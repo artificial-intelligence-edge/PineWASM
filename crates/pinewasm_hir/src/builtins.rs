@@ -54,8 +54,9 @@ pub enum BuiltinSeries {
     /// `time_close` — the bar's close time in UNIX epoch milliseconds,
     /// `series int`. A supplied close takes precedence over a calculated one.
     TimeClose,
-    /// `timenow` — the current time. Deterministic in this VM: it equals the
-    /// last bar's close time on every bar (see docs/runtime.md). `series int`.
+    /// `timenow` — the clock that the host supplies for the run or for a live
+    /// tick, or else the last bar's close time (see docs/runtime.md). The VM never
+    /// reads the system clock. `series int`.
     Timenow,
     /// `last_bar_index` — the `bar_index` of the last bar in the dataset,
     /// `series int` (same value on every bar in historical execution).

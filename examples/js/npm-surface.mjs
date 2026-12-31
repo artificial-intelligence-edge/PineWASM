@@ -222,6 +222,70 @@ for (const integer of [9_007_199_254_740_993n, '9007199254740993']) {
   );
 }
 
+// The clock that `timenow` reads, through each class and function that takes run
+// options, and on live ticks.
+const clockSource = '//@version=6\nindicator("Clock")\nplot(timenow)\n';
+const clockCompile = compile(clockSource);
+assert(clockCompile.success && clockCompile.program, 'clock fixture did not compile', clockCompile);
+const lastClose = 1_700_086_400_000;
+const clockPrepared = new PreparedProgram(clockCompile.program);
+const clockDataset = new PreparedDataset(
+  Float64Array.from([1, 1, 1, 1, 1, lastClose - 86_400_000]),
+  { open: [], high: [], low: [], close: [], volume: [], time: [] },
+);
+const clockRoutes = {
+  runProgram: (options) => runProgram(clockCompile.program, oneBar, options),
+  compileAndRun: (options) => compileAndRun(clockSource, oneBar, undefined, options),
+  PreparedProgram: (options) => clockPrepared.runDataset(clockDataset, options, false),
+  IncrementalSession: (options) => {
+    const live = new IncrementalSession(clockCompile.program, oneBar, options);
+    const outcome = live.result();
+    live.free();
+    return outcome;
+  },
+};
+for (const [options, value] of [
+  [{ timeNow: 1_700_000_000_123 }, 1_700_000_000_123],
+  [{ timeNow: 1_700_000_000_123n }, 1_700_000_000_123],
+  [{ timeNow: -5 }, -5],
+  [{ timeNow: null }, lastClose],
+  [{}, lastClose],
+  [null, lastClose],
+]) {
+  for (const [route, call] of Object.entries(clockRoutes)) {
+    const outcome = call(options);
+    assert(
+      outcome.runtimeErrors.length === 0 && outcome.plots[0].values[0] === value,
+      `${route} did not read the run clock`,
+      { options, values: outcome.plots[0]?.values },
+    );
+  }
+}
+const badClocks = [1.5, NaN, Infinity, 2 ** 53, 2n ** 63n, '7', true, [7], {}];
+for (const timeNow of badClocks) {
+  for (const [route, call] of Object.entries(clockRoutes)) {
+    expectThrow(`${route} run clock ${String(timeNow)}`, 'invalid run options', () => call({ timeNow }));
+  }
+}
+const clockSession = new IncrementalSession(clockCompile.program, oneBar, { timeNow: 1_000 });
+const clockTick = (timeNow) => ({
+  barIndex: 1, open: 1, high: 1, low: 1, close: 1, volume: 1, time: lastClose, isBarClose: false, timeNow,
+});
+for (const [timeNow, value] of [[null, 1_000], [2_000, 2_000], [3_000n, 3_000], [null, 3_000]]) {
+  const outcome = clockSession.advance([clockTick(timeNow)]);
+  assert(
+    outcome.runtimeErrors.length === 0 && render(outcome.plots[0].values) === render([1_000, value]),
+    'a tick did not set the clock',
+    { timeNow, outcome },
+  );
+}
+for (const timeNow of badClocks) {
+  expectThrow(`tick clock ${String(timeNow)}`, 'invalid realtime ticks', () => clockSession.advance([clockTick(timeNow)]));
+}
+clockSession.free();
+clockDataset.free();
+clockPrepared.free();
+
 expectThrow('plain-object input map', 'invalid run options', () => runProgram(inputProgram, oneBar, {
   inputs: { '0': { Int: 2 } },
 }));

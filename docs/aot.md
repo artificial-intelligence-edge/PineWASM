@@ -716,7 +716,8 @@ alike. The module then answers these reads itself:
 - `timeframe.in_seconds()`, and `timeframe.in_seconds(timeframe.period)` or
   `timeframe.in_seconds(timeframe.main_period)` written out;
 - `time_close`, computed on the exchange clock, and `timenow`, the last
-  bar's `time_close`. Weekly and monthly bars end with their period's last
+  bar's `time_close`. A standalone request carries no clock for `timenow`. A module
+  that has a VM, linked or hosted, follows the `timeNow` run option. Weekly and monthly bars end with their period's last
   session, or where the next bar opens around the clock and without a session.
   Fixed widths such as `30D` keep their elapsed length. An intraday bar in
   a single daytime session ends no later than that session. Only a VM-backed

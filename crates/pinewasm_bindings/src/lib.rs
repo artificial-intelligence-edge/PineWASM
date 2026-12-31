@@ -674,10 +674,10 @@ pub fn compile(
 /// Compile and execute against data described by the generated `MarketData`
 /// contract. `mintick` defaults to 0.01. The generated `RunOptions` contract
 /// covers budgets, input and external-source maps, realtime execution,
-/// profiling, and strategy overrides. The cumulative instruction, string, and
-/// VM-owned-memory defaults are four billion units, 256 MiB, and 256 MiB
-/// respectively; exhaustion returns the corresponding structured runtime
-/// error. `realtime` is `{ ticks: Tick[] }`; when
+/// profiling, the clock that `timenow` reads, and strategy overrides. The
+/// cumulative instruction, string, and VM-owned-memory defaults are four
+/// billion units, 256 MiB, and 256 MiB respectively; exhaustion returns the
+/// corresponding structured runtime error. `realtime` is `{ ticks: Tick[] }`; when
 /// `realtimeTrace` is true the `RunResult` carries a per-tick `realtimeTrace`.
 /// Returns a `RunResult`; plot values use `null` for `na`.
 #[wasm_bindgen(js_name = compileAndRun, unchecked_return_type = "RunResult")]
@@ -2862,7 +2862,12 @@ mod tests {
     fn structured_binding_seeds(program: &pinewasm_compiler::Program) -> Vec<serde_json::Value> {
         vec![
             serde_json::to_value(CompileOptions::default()).unwrap(),
-            serde_json::to_value(RunOptions::default()).unwrap(),
+            // The default options leave `timeNow` out of their JSON form.
+            serde_json::to_value(RunOptions {
+                time_now: Some(7),
+                ..RunOptions::default()
+            })
+            .unwrap(),
             serde_json::to_value(MarketData::default()).unwrap(),
             serde_json::json!([["library.pine", "library(\"Fixture\")"]]),
             serde_json::json!({
@@ -3022,6 +3027,10 @@ mod tests {
         assert_structured_field_refusal::<CompileOptions>(&cases, compile);
         let mut options = seeds[1].clone();
         options["maxBars"] = invalid.clone();
+        assert_structured_field_refusal::<RunOptions>(&cases, options);
+        let mut options = seeds[1].clone();
+        assert_eq!(options["timeNow"], serde_json::json!(7));
+        options["timeNow"] = invalid.clone();
         assert_structured_field_refusal::<RunOptions>(&cases, options);
         let mut market = seeds[2].clone();
         market["open"] = serde_json::json!([invalid]);
@@ -3196,7 +3205,7 @@ mod tests {
         .program
         .expect("first-party binding seed must compile");
         let compile_options = br#"{"emitIl":true}"#;
-        let run_options = br#"{"maxInstructionsPerBar":64,"maxBars":1}"#;
+        let run_options = br#"{"maxInstructionsPerBar":64,"maxBars":1,"timeNow":-7}"#;
         let market_data = br#"{"open":[1],"high":[2],"low":[0],"close":[1],"volume":[5]}"#;
         let libraries = br#"[["library.pine","library(\"Fixture\")"]]"#;
         let standalone_wasm_options = br#"{"signal_plot":null,"module_type":"indicator"}"#;

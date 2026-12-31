@@ -9451,6 +9451,7 @@ mod day_session_buckets;
 mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+mod host_clock;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
 #[path = "tests/request_runs.rs"]

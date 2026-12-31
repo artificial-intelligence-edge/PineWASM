@@ -74,7 +74,9 @@ inspect `RunResult::requested_feeds` after a successful run. To supply a missing
 pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
 `MarketData::request_feeds` and call `run_program` again. Both collections
 default to empty on deserialization. Rust callers that spell out every field
-in a struct literal must add the new fields.
+in a struct literal must add the new fields. That also holds for
+`RunOptions::time_now` and `Tick::time_now`, the
+[clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
 
 <details>
 <summary>Exact supported compiler-root item manifest</summary>

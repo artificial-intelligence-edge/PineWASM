@@ -185,10 +185,32 @@ snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
-realtime simulation, input overrides, external source lanes, and strategy
-overrides. Defaults are applied when the object is `null` or `undefined`.
-The authoritative field definitions and defaults live in
+realtime simulation, the clock that `timenow` reads, input overrides, external
+source lanes, and strategy overrides. Defaults are applied when the object is
+`null` or `undefined`. The authoritative field definitions and defaults live in
 `crates/pinewasm_vm/src/lib.rs`.
+
+By default `timenow` is the close of the last bar, so a countdown to that close
+always shows 0. Pass `timeNow` to give the script the current time:
+
+```ts
+const result = runProgram(program, marketData, { timeNow: Date.now() });
+```
+
+- The value is in epoch milliseconds, as a safe integer or a signed 64-bit
+  `bigint`. Leave it out, or pass `null`, for the default.
+- Every bar of the run reads the same value. PineWASM never reads the system
+  clock, so the same options give the same result.
+- Choose the value once for a run. Pass the same options again when you rebuild
+  an incremental session, or when you run a declined chart module on the
+  interpreter. A new value there can change bars that the user has already seen.
+- With live ticks, give each tick its own `timeNow`. See
+  [incremental execution](#incremental-execution).
+- A linked chart module contains the VM of the package that compiled it. A
+  stored module from an older package ignores `timeNow` without an error.
+  Compile stored modules again. A standalone WebAssembly module has no clock.
+
+See [the clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
 
 `RunResult` contains compile diagnostics, structured runtime errors, plot and
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,
@@ -555,6 +577,17 @@ realtime snapshots to the same VM state. `result()` returns the current
 `RunResult`; `committedBars`, `residentBars`, and `failed` expose bounded
 session state.
 
+A tick can carry the time at which it arrived, for `timenow`:
+
+```ts
+session.advance([{ ...tick, timeNow: Date.now() }]);
+```
+
+A bar that is over keeps the `timeNow` of its last tick. A tick without one keeps
+the last value that a tick supplied. When only the run options have a `timeNow`, the
+clock stands still on live bars, so send it with every tick. To rebuild a session with
+the same result, store each tick with its `timeNow` and send it again.
+
 Call the generated `free()` method when a session is no longer needed. A failed
 session is terminal and should be replaced rather than reused.
 
@@ -683,7 +716,8 @@ other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
 refuses a request without it; every other module ignores the field. Send the
 timeframe of the bars being evaluated with every request: the same module
-serves each dataset it is evaluated on. Bar times must be safe integer
+serves each dataset it is evaluated on. A request carries no clock: `timenow` is
+always the close of the last bar, and a `timeNow` field has no effect. Bar times must be safe integer
 milliseconds in a JSON request, as they must in binary input. See
 [the chart timeframe in the AOT guide](aot.md#the-chart-timeframe-and-fixed-timezone-calendars).
 

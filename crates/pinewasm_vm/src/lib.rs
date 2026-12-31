@@ -3309,7 +3309,8 @@ struct Vm {
     window_scratch: Vec<f64>,
     bar: usize,
     /// Effective bar count for this run (`min(data.bars(), max_bars)`).
-    /// `last_bar_index`/`last_bar_time`/`timenow` reference `bars - 1`.
+    /// `last_bar_index` and `last_bar_time` reference `bars - 1`, and so does
+    /// `timenow` when the host supplies no clock.
     bars: usize,
     /// Remaining cumulative instruction units for the whole run. Unlike the
     /// local per-bar counter this is never reset at a bar or realtime-tick
@@ -3440,7 +3441,8 @@ struct Vm {
     /// While live ticks can follow: the engine of each request program, kept so
     /// that a tick runs only the requested bars that changed.
     request_runs: request_program::KeptRuns,
-    /// Which chart bars have been live, from the first live tick on.
+    /// Which chart bars have been live, from the first live tick on, and the
+    /// clocks that their ticks supplied.
     live_bars: Option<request_program::LiveBars>,
     /// When this run is a request program's: what it takes from the chart.
     requesting_chart: Option<request_program::RequestingChart>,
@@ -5758,6 +5760,10 @@ fn vm_preallocation_bytes_for_rings(
                 .checked_mul(size_of::<f64>())?
                 .checked_add(2usize.checked_mul(size_of::<i64>())?)?,
         )?;
+        if sim.ticks.iter().any(|tick| tick.time_now.is_some()) {
+            // One clock for each live bar, of which there are no more than ticks.
+            add_product(&mut bytes, realtime_ticks, size_of::<Option<i64>>())?;
+        }
 
         // The first appended bar turns an omitted time lane into a full
         // historical lane before adding the realtime value, and so does the
@@ -6951,6 +6957,11 @@ impl Vm {
                     "realtime bar size arithmetic overflowed",
                 )
             })?;
+        self.reserve_persistent(bytes)
+    }
+
+    /// Reserve `bytes` that a live tick adds for the rest of the run.
+    fn reserve_persistent(&mut self, bytes: usize) -> Result<(), RuntimeError> {
         self.make_room(bytes);
         let persistent = self.bytes_reserved.checked_add(bytes).ok_or_else(|| {
             vm_memory_limit_error(
@@ -7431,16 +7442,15 @@ impl Vm {
             }
             BuiltinSeries::Close => Value::from_f64(c),
             BuiltinSeries::TimeClose => Value::Int(self.data.time_close_at(index)),
-            // `timenow`/`last_bar_*` reference the run's last bar; they hold
-            // the same value on every bar, so the history offset only shifts
-            // which bar we read them "on" — the value is bar-independent. An
-            // empty run (bars == 0) can't reach here (index < bar < bars).
-            //
-            // `timenow` is deterministic here: it equals the last bar's CLOSE
-            // time and does not read the wall clock.
+            // `last_bar_*` reference the run's last bar; they hold the same
+            // value on every bar, so the history offset only shifts which bar
+            // we read them "on" — the value is bar-independent. An empty run
+            // (bars == 0) can't reach here (index < bar < bars).
             // `last_bar_time` is the last bar's open time.
-            // Inside a request it is the chart's.
-            BuiltinSeries::Timenow => Value::Int(self.timenow()),
+            //
+            // `timenow` never reads the system clock. It depends on the bar once
+            // a live tick has supplied a clock.
+            BuiltinSeries::Timenow => Value::Int(self.timenow_at(index)),
             // Calendar series: decompose the bar open time in the exchange
             // (fixed-offset) timezone. `weekofyear` is the ISO 8601 week
             // (1..=53) of the bar's open date; `na` when the date's ISO
@@ -7695,13 +7705,35 @@ impl Vm {
         )
     }
 
-    /// `timenow`: the close of the last chart bar. Inside a request it is the
-    /// chart's, as it was when the requested bar ran.
-    fn timenow(&self) -> i64 {
-        match &self.requesting_chart {
-            Some(chart) => chart.timenow,
-            None => self.data.time_close_at(self.bars - 1),
+    /// `timenow` on bar `index`: the clock of the bar's last tick once a tick has
+    /// supplied one, or else the run's clock, or the close of the last bar.
+    /// Inside a request it is the chart's, as it was when the requested bar ran.
+    fn timenow_at(&self, index: usize) -> i64 {
+        if let Some(chart) = &self.requesting_chart {
+            let recorded = chart.recorded.as_ref().and_then(|clocks| clocks.get(index));
+            return recorded.copied().unwrap_or(chart.timenow);
         }
+        let run_clock = self.options.time_now;
+        match self.live_bars.as_ref().filter(|live| live.has_clock()) {
+            Some(live) => live.timenow(&self.data, run_clock, index),
+            None => run_clock.unwrap_or_else(|| self.data.time_close_at(self.bars - 1)),
+        }
+    }
+
+    /// Note the clock of a tick on chart bar `bar`. The one-shot preflight has
+    /// reserved the clocks of its ticks. A session reserves them here.
+    fn record_tick_clock(&mut self, bar: usize, supplied: Option<i64>) -> Result<(), RuntimeError> {
+        let Some(live) = &self.live_bars else {
+            return Ok(());
+        };
+        let cells = live.new_clock_cells(bar, supplied.is_some());
+        if cells > 0 && self.options.realtime.is_none() {
+            self.reserve_persistent(cells.saturating_mul(std::mem::size_of::<Option<i64>>()))?;
+        }
+        if let Some(live) = &mut self.live_bars {
+            live.set_clock(bar, supplied);
+        }
+        Ok(())
     }
 
     /// `timeframe.main_period`: the chart's timeframe, inside a request too.
@@ -16708,6 +16740,7 @@ impl Vm {
                 self.live_bars
                     .get_or_insert_with(|| request_program::LiveBars::new(bar, self.bars))
                     .tick(bar, first_tick_on_bar);
+                self.record_tick_clock(bar, tick.time_now)?;
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;

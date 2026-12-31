@@ -1024,6 +1024,34 @@ fn hosted_instructions_match_the_interpreter() {
     }
 }
 
+/// The request brings the run's clock to the VM in a linked module.
+#[test]
+fn a_linked_chart_reads_the_run_clock() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run clock\")\nf() =>\n    var int kept = 0\n    kept := timenow\n    kept\nplot(timenow)\nplot(year(timenow, \"UTC\"))\nplot(request.security(syminfo.tickerid, \"W\", f(), lookahead = barmerge.lookahead_on))\nplot(timenow[1])\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    assert!(imports_of(&module.wasm).is_empty());
+    let data = synthetic_data(9);
+    let close = data.time_at(8) + 86_400_000;
+    for (time_now, value) in [
+        (Some(1_700_000_000_123), 1_700_000_000_123),
+        (Some(-86_400_000), -86_400_000),
+        (None, close),
+    ] {
+        let options = RunOptions {
+            time_now,
+            ..RunOptions::default()
+        };
+        let chart = run_chart(&module, &program, &data, &options);
+        for plot in [0, 2] {
+            assert_eq!(chart.plots[plot], [value as f64; 9], "{time_now:?}");
+        }
+        let reference = run(&program, &data, &options);
+        assert_run_matches(&reference, &chart, 9, &format!("run clock {time_now:?}"));
+    }
+}
+
 /// One linked module, run with two choices of its inputs: each run resolves the
 /// timeframe and the host symbol its own inputs select.
 #[test]

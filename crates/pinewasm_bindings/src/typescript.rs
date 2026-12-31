@@ -392,6 +392,12 @@ export interface Tick {
   readonly close: number;
   readonly volume: number;
   readonly time: IntegerInput;
+  /**
+   * The value of timenow on this tick, in epoch milliseconds. Omit it, or pass
+   * null, to keep the value of an earlier tick. If no tick had one, timenow
+   * follows RunOptions.timeNow.
+   */
+  readonly timeNow?: IntegerInput | null;
   readonly tradingDay?: IntegerInput | null;
   readonly isBarClose: boolean;
 }
@@ -434,6 +440,12 @@ export interface RunOptions {
   readonly realtime?: { readonly ticks: ReadonlyArray<Tick> } | null;
   readonly realtimeTrace?: boolean;
   readonly profile?: boolean;
+  /**
+   * The value of timenow on every bar, in epoch milliseconds, such as
+   * Date.now(): a safe integer or a signed 64-bit bigint. Omit it, or pass null,
+   * for the close of the last bar. PineWASM never reads the system clock.
+   */
+  readonly timeNow?: IntegerInput | null;
   /** A native JavaScript Map keyed by the numeric id from Program.inputs. */
   readonly inputs?: Map<number, InputValue>;
   readonly externalSources?: Map<number, ExternalSourceLane>;

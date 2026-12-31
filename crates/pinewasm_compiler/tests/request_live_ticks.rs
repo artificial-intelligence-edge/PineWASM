@@ -556,6 +556,235 @@ fn a_closed_requested_bar_keeps_its_timenow() {
     }
 }
 
+/// The plotted values after each tick of a session with `options`, or `None` where a
+/// tick or the history stops it.
+fn session_with(
+    program: &Program,
+    data: &MarketData,
+    ticks: &[Tick],
+    options: &RunOptions,
+) -> Option<Vec<Vec<Option<f64>>>> {
+    let mut session = IncrementalSession::new(program, data, options).ok()?;
+    let values = ticks.iter().map(|tick| {
+        let live = session.advance(std::slice::from_ref(tick));
+        live.runtime_errors.is_empty().then(|| last_values(&live))
+    });
+    values.collect()
+}
+
+/// Search the least memory with which `run` still succeeds, and check that every run
+/// that succeeds gives `expected`.
+fn with_the_least_memory(
+    expected: &[Vec<Option<f64>>],
+    run: impl Fn(usize) -> Option<Vec<Vec<Option<f64>>>>,
+) {
+    let (mut fails, mut least) = (0, RunOptions::default().max_vm_bytes_per_run);
+    while least - fails > 16 {
+        let middle = fails + (least - fails) / 2;
+        match run(middle) {
+            Some(values) => {
+                assert_eq!(values, expected, "{middle} bytes");
+                least = middle;
+            }
+            None => fails = middle,
+        }
+    }
+}
+
+const DAY: i64 = 86_400_000;
+/// 2020-01-01 UTC, the first bar of a chart without times.
+const FIRST_DAY: i64 = 1_577_836_800_000;
+
+fn daily(bars: usize) -> MarketData {
+    MarketData {
+        open: vec![10.0; bars],
+        high: vec![10.0; bars],
+        low: vec![10.0; bars],
+        close: vec![10.0; bars],
+        volume: vec![1.0; bars],
+        ..MarketData::default()
+    }
+}
+
+fn daily_tick(bar_index: usize, time_now: Option<i64>, is_bar_close: bool) -> Tick {
+    Tick {
+        bar_index,
+        open: 10.0,
+        high: 10.0,
+        low: 10.0,
+        close: 10.0,
+        volume: 1.0,
+        time: FIRST_DAY + bar_index as i64 * DAY,
+        trading_day: None,
+        time_now,
+        is_bar_close,
+    }
+}
+
+/// The history of a request's `timenow` counts requested bars. The offset can be fixed
+/// or change on every bar.
+#[test]
+fn a_request_reads_the_supplied_clock() {
+    let source = |timeframe: &str| {
+        program(&format!("//@version=6\nindicator(\"t\")\nf() =>\n    var int kept = 0\n    kept := timenow\n    offset = bar_index - bar_index + 2\n    [kept, timenow[1], timenow[2], timenow[offset], kept[1]]\n[a, b, c, d, e] = request.security(syminfo.tickerid, {timeframe}, f(), lookahead = barmerge.lookahead_on)\nplot(a)\nplot(b)\nplot(c)\nplot(d)\nplot(e)\nplot(timenow)\nplot(timenow[1])\nplot(timenow[2])\n"))
+    };
+    let end = FIRST_DAY + 4 * DAY;
+    let [a, b, c, d] = [
+        end + 1_000,
+        end + 2_000,
+        end + DAY + 2_000,
+        end + 2 * DAY + 2_000,
+    ];
+    let ticks = [
+        daily_tick(4, Some(a), false),
+        daily_tick(4, Some(b), true),
+        daily_tick(5, Some(c), true),
+        daily_tick(6, Some(d), false),
+    ];
+    for time_now in [None, Some(1_600_000_000_123)] {
+        let h = time_now.unwrap_or(end);
+        let options = RunOptions {
+            time_now,
+            ..RunOptions::default()
+        };
+        // Requested bars of days 0-1, 2-3, 4-5 and 6-7.
+        let live = session_with(&source("\"2D\""), &daily(4), &ticks, &options).expect("room");
+        for (at, [now, before]) in [[a, h], [b, h], [c, h], [d, c]].into_iter().enumerate() {
+            let expected = [now, before, h, h, before].map(|value| Some(value as f64));
+            assert_eq!(live[at][..5], expected, "{time_now:?}: tick {at}");
+        }
+        // The chart's own timeframe.
+        let live = session_with(&source("timeframe.period"), &daily(4), &ticks, &options);
+        let live = live.expect("room");
+        let clocks = [[a, h, h], [b, h, h], [c, b, h], [d, c, b]];
+        for (at, [now, before, second]) in clocks.into_iter().enumerate() {
+            let expected = [now, before, second, second, before, now, before, second]
+                .map(|value| Some(value as f64));
+            assert_eq!(live[at], expected, "{time_now:?}: tick {at}");
+        }
+    }
+}
+
+/// The first clock can be equal to the close that `timenow` read before. `timenow[1]`
+/// then changes, although nothing else does. The kept engine, one that starts anew and a
+/// request that is first read on that tick give the same, and so does the chart.
+#[test]
+fn the_first_clock_counts_when_it_equals_the_close_of_the_bar() {
+    let source = |timeframe: &str, condition: &str| {
+        program(&format!("//@version=6\nindicator(\"t\")\nf() =>\n    var int kept = 0\n    kept := timenow\n    [kept, timenow[1]]\nint a = na\nint b = na\nif {condition}\n    [x, y] = request.security(syminfo.tickerid, {timeframe}, f(), lookahead = barmerge.lookahead_on)\n    a := x\n    b := y\nplot(a)\nplot(b)\nplot(timenow)\nplot(timenow[1])\n"))
+    };
+    let history = FIRST_DAY + 4 * DAY;
+    let close = history + DAY;
+    let ticks = [
+        daily_tick(4, None, false),
+        daily_tick(4, None, false),
+        daily_tick(4, None, false),
+        daily_tick(4, Some(close), true),
+    ];
+    let run = |program: &Program, bytes: usize| {
+        let options = RunOptions {
+            max_vm_bytes_per_run: bytes,
+            ..RunOptions::default()
+        };
+        session_with(program, &daily(4), &ticks, &options)
+    };
+    let default = RunOptions::default().max_vm_bytes_per_run;
+    let now = [Some(close as f64); 2];
+    let last = [close, history].map(|value| Some(value as f64));
+    for timeframe in ["\"2D\"", "timeframe.period"] {
+        let every = source(timeframe, "true");
+        let kept = run(&every, default).expect("room");
+        for tick in &kept[..3] {
+            assert_eq!([&tick[..2], &tick[2..]], [now, now], "{timeframe}");
+        }
+        assert_eq!([&kept[3][..2], &kept[3][2..]], [last, last], "{timeframe}");
+        with_the_least_memory(&kept, |bytes| run(&every, bytes));
+        // No tick before the closing one reads the request.
+        let late = source(timeframe, "barstate.isrealtime and barstate.isconfirmed");
+        let late = run(&late, default).expect("room");
+        assert_eq!(late[2][..2], [None, None], "{timeframe}");
+        assert_eq!(late[3], kept[3], "{timeframe}");
+    }
+}
+
+/// [`a_closed_requested_bar_keeps_its_timenow`] with clocks on some of the ticks. The
+/// state adds up `timenow` and `timenow[1]` of every requested bar, also of those that
+/// were over before the first clock.
+#[test]
+fn a_closed_requested_bar_keeps_its_supplied_clock() {
+    let data = chart(100);
+    let source = |condition: &str| {
+        let code = "f() =>\n    var float seen = 0\n    seen += (timenow - time) * (bar_index % 7 + 1) + (timenow - nz(timenow[1])) % 1000003\n    [seen, timenow, seen[1]]\nfloat a = na\nfloat b = na\nfloat c = na\n";
+        let request = "[x, y, z] = request.security(syminfo.tickerid, \"15\", f(), lookahead = barmerge.lookahead_on)";
+        program(&format!("//@version=6\nindicator(\"t\")\n{code}if {condition}\n    {request}\n    a := x\n    b := y\n    c := z\nplot(a)\nplot(b)\nplot(c)\n"))
+    };
+    let every = source("true");
+    for (history, first) in [(60, 60), (61, 61), (62, 63)] {
+        for (time_now, clocks_from) in [(None, 0), (None, 40), (Some(START + 17), 40)] {
+            let mut feed_ticks = ticks(&data, first..90);
+            for (at, tick) in feed_ticks.iter_mut().enumerate() {
+                tick.bar_index -= first - history;
+                // Two ticks of three bring a clock.
+                let clock = tick.time + 60_000 * (at as i64 % 3) + at as i64 + 7;
+                tick.time_now = (at >= clocks_from && at % 3 != 1).then_some(clock);
+            }
+            let run = |program: &Program, bytes: usize| {
+                let options = RunOptions {
+                    time_now,
+                    max_vm_bytes_per_run: bytes,
+                    ..RunOptions::default()
+                };
+                session_with(program, &truncated(&data, history), &feed_ticks, &options)
+            };
+            let default = RunOptions::default().max_vm_bytes_per_run;
+            let whole = run(&every, default).expect("room for all");
+            let what = format!("{history}, {time_now:?}, {clocks_from}");
+
+            // By hand: the clock of each requested bar is that of the last tick in it.
+            let known = time_now.unwrap_or(data.time[history - 1] + FIVE_MINUTES);
+            let bar = |time: i64| ((time - START) / (3 * FIVE_MINUTES)) as usize;
+            // For each requested bar its clock, and whether a tick supplied it.
+            let mut bars = vec![(known, false); bar(feed_ticks[0].time)];
+            let mut supplied = None;
+            for (at, (tick, values)) in feed_ticks.iter().zip(&whole).enumerate() {
+                supplied = tick.time_now.or(supplied);
+                let own = time_now.unwrap_or(tick.time + FIVE_MINUTES);
+                bars.resize(bar(tick.time) + 1, (0, false));
+                *bars.last_mut().expect("a bar") = (supplied.unwrap_or(own), supplied.is_some());
+                let sum = |bars: &[(i64, bool)]| -> i64 {
+                    let of = |index: usize| {
+                        let (clock, supplied) = bars[index];
+                        let before = match index.checked_sub(1) {
+                            None => 0,
+                            Some(before) if supplied => bars[before].0,
+                            Some(_) => clock,
+                        };
+                        let opens = START + index as i64 * 3 * FIVE_MINUTES;
+                        (clock - opens) * (index as i64 % 7 + 1) + (clock - before) % 1_000_003
+                    };
+                    (0..bars.len()).map(of).sum()
+                };
+                let now = bars[bars.len() - 1].0;
+                let expected = [sum(&bars), now, sum(&bars[..bars.len() - 1])];
+                let expected = expected.map(|value| Some(value as f64));
+                assert_eq!(values[..], expected, "{what}: tick {at}");
+            }
+            for condition in ["bar_index % 4 == 1", "bar_index > 80", "close % 2 == 0"] {
+                let some = run(&source(condition), default).expect("room");
+                let mut reads = 0;
+                for (some, whole) in some.iter().zip(&whole) {
+                    if some[0].is_some() {
+                        assert_eq!(some, whole, "{what}: {condition}");
+                        reads += 1;
+                    }
+                }
+                assert!(reads > 0, "{condition}");
+            }
+            with_the_least_memory(&whole, |bytes| run(&every, bytes));
+        }
+    }
+}
+
 /// `timenow` is one clock: a request reads the chart's, also on a tick that
 /// changes nothing else.
 #[test]
