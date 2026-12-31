@@ -303,7 +303,7 @@ pub enum BuiltinSeries {
     Ask,
     /// `syminfo.expiration_date` — a host-provided UNIX timestamp (epoch ms)
     /// for the start of the last day of a non-continuous futures contract.
-    /// PineWASM currently models this as `series int`; the host is responsible
+    /// PineWASM models this as `simple int`; the host is responsible
     /// for applicability and omission produces `na`.
     SyminfoExpirationDate,
     // ---- SYMINFO fundamentals (host-or-default, `na` by default). Company
@@ -311,13 +311,13 @@ pub enum BuiltinSeries {
     // `SymInfo` field; no real-time data feed is involved. Field
     // names follow the Pine Script naming convention. ----
     /// `syminfo.employees` — the number of employees the company has,
-    /// `series int`. Host-or-default `na`.
+    /// `simple int`. Host-or-default `na`.
     SyminfoEmployees,
     /// `syminfo.shareholders` — the number of shareholders the company has,
-    /// `series int`. Host-or-default `na`.
+    /// `simple int`. Host-or-default `na`.
     SyminfoShareholders,
     /// `syminfo.shares_outstanding_float` — the total shares outstanding
-    /// excluding restricted shares, `series float`. Host-or-default `na`.
+    /// excluding restricted shares, `simple float`. Host-or-default `na`.
     SyminfoSharesOutstandingFloat,
     /// `syminfo.shares_outstanding_total` — the total shares outstanding
     /// including restricted shares, `simple int`. Host-or-default `na`.
@@ -350,7 +350,7 @@ pub enum BuiltinSeries {
     /// target prediction, `series int`. Host-or-default `na`.
     SyminfoTargetPriceDate,
     /// `syminfo.target_price_estimates` — number of price target predictions,
-    /// `series int`. Host-or-default `na`.
+    /// `series float`. Host-or-default `na`.
     SyminfoTargetPriceEstimates,
     /// `syminfo.target_price_high` — the last highest yearly analyst price
     /// target, `series float`. Host-or-default `na`.
@@ -816,8 +816,9 @@ impl BuiltinSeries {
                 | BuiltinSeries::ChartLeftVisibleBarTime
                 | BuiltinSeries::ChartRightVisibleBarTime
                 // SYMINFO fundamental integer counts and epoch-ms dates. The
-                // share-count and target-price fields below are `series float`
-                // (see the resolver's Float default), not listed here.
+                // float share count, the price targets and the estimate count
+                // are floats (see the resolver's Float default), not listed
+                // here.
                 | BuiltinSeries::SyminfoEmployees
                 | BuiltinSeries::SyminfoShareholders
                 | BuiltinSeries::SyminfoSharesOutstandingTotal

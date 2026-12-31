@@ -8444,6 +8444,25 @@ fn context_accessors_registry() {
     assert_eq!(series_ty("syminfo.shares_outstanding_total"), Type::Int);
     assert_eq!(series_ty("syminfo.shares_outstanding_float"), Type::Float);
     assert_eq!(series_ty("syminfo.target_price_average"), Type::Float);
+    // The company counts are fixed for the run. The analyst data is a series.
+    for (name, simple) in [
+        ("syminfo.employees", true),
+        ("syminfo.shareholders", true),
+        ("syminfo.shares_outstanding_float", true),
+        ("syminfo.shares_outstanding_total", true),
+        ("syminfo.expiration_date", true),
+        ("syminfo.recommendations_total", false),
+        ("syminfo.recommendations_date", false),
+        ("syminfo.target_price_date", false),
+        ("syminfo.target_price_estimates", false),
+        ("syminfo.target_price_average", false),
+    ] {
+        assert_eq!(
+            registry.lookup_series(name).unwrap().is_simple(),
+            simple,
+            "{name}"
+        );
+    }
     // The two timeframe.* functions register as pure builtins.
     for name in ["timeframe.in_seconds", "timeframe.from_seconds"] {
         assert!(

@@ -748,8 +748,9 @@ pub struct SymInfo {
     // ---- SYMINFO fundamentals (host-or-default, `na` by default). Company
     // fundamental / analyst data the headless VM reads from these OPTIONAL
     // host fields; there is no fundamentals feed. Names
-    // follow the `syminfo.*` field names. Integer counts / epoch-ms dates are
-    // `Option<i64>`; share counts and price targets are `Option<f64>`. ----
+    // follow the `syminfo.*` field names. Integer counts (the total share
+    // count included) and epoch-ms dates are `Option<i64>`; the float share
+    // count, the price targets and the estimate count are `Option<f64>`. ----
     /// `syminfo.employees` — number of employees. `None` → `na`.
     #[serde(default)]
     pub employees: Option<i64>,
@@ -7535,8 +7536,9 @@ impl Vm {
             // visible-bar-time viewport accessors and the
             // `dividends.future_*` / `earnings.future_*` events. Each reads
             // a per-run host value (`na` when an optional field is absent;
-            // the headless VM has no viewport). Integer counts / epoch-ms
-            // dates are ints; amounts, share counts and price targets are
+            // the headless VM has no viewport). Integer counts (the total
+            // share count included) and epoch-ms dates are ints; amounts, the
+            // float share count, the price targets and the estimate count are
             // floats (`na` when non-finite). ----
             BuiltinSeries::SyminfoMintick => self.read_host(vm_ops::HostSeries::SyminfoMintick),
             BuiltinSeries::SyminfoMinmove => self.read_host(vm_ops::HostSeries::SyminfoMinmove),

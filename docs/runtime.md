@@ -818,19 +818,22 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   string; the signatures are PineWASM's own canonical form.
 - **`syminfo.*`** are host-or-default reads off `MarketData::syminfo` /
   `mintick` (see the input struct above). A host that omits a field gets the
-  listed default. `syminfo.expiration_date` (epoch ms, `series int`)
+  listed default. `syminfo.expiration_date` (epoch ms, `simple int`)
   reads the optional `SymInfo::expiration_date` — `na` by default for a
   non-expiring symbol. — **verified**:
   `syminfo_expiration_date_default_na_and_host_supplied`.
 - **`syminfo.*` fundamentals** are company fundamental / analyst
   data the headless VM reads from optional `SymInfo` fields — **`na` by default**
   (there is no live fundamentals feed), host value when supplied. Names are listed in the
-  coverage matrix. Integer counts / epoch-ms
-  dates are `series int` (`employees`, `shareholders`, the `recommendations_*`
-  counts + `recommendations_date`, `target_price_estimates`, `target_price_date`);
-  share counts and analyst price targets are `series float`
-  (`shares_outstanding_float`/`_total`, `target_price_average`/`_high`/`_low`/`_median`).
-  — **verified**: `syminfo_fundamentals_default_na_and_host_supplied`.
+  coverage matrix. `employees`, `shareholders` and `shares_outstanding_total` are `simple int`, and
+  `shares_outstanding_float` is `simple float`. The `recommendations_*` counts,
+  `recommendations_date` and `target_price_date` (epoch ms) are `series int`.
+  `target_price_estimates` and the analyst price targets
+  (`target_price_average`/`_high`/`_low`/`_median`) are `series float`. A host
+  value with a fraction is refused for the `int` fields.
+  — **verified**: `syminfo_fundamentals_default_na_and_host_supplied`,
+  `outstanding_total_is_an_exact_integer_and_defaults_to_na`,
+  `host_metadata_integers_are_declared_as_integers`.
 - **`bid` / `ask`** (MISC) are `series float` reading the optional per-bar host
   series `MarketData::bid` / `ask`; `na` by default (this VM has no tick feed). A short host series reads
   `na` past its end. — **verified**: `bid_and_ask_default_na_and_read_host_series`.
