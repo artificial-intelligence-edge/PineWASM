@@ -30149,6 +30149,9 @@ mod ta_int_forms;
 #[path = "tests/linefill_lifetimes.rs"]
 mod linefill_lifetimes;
 
+#[path = "tests/strategy_cancelled_entries.rs"]
+mod strategy_cancelled_entries;
+
 #[test]
 fn prepared_float_overrides_install_resolved_params() {
     use crate::{PreparedProgram, Vm};

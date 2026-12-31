@@ -1588,6 +1588,16 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   `max(1, pyramiding)`; values `0` and `1` therefore allow one lot, while `2`
   allows two. The over-cap entry is dropped (**verified**:
   `pyramiding_zero_and_one_allow_one_entry_while_two_allows_two`).
+  A waiting entry takes a place too, until it fills or is cancelled
+  (**verified**: `prior_execution_pending_entry_reserves_pyramiding_capacity`).
+  `strategy.cancel` and `strategy.cancel_all` free the place at once. A script
+  can therefore cancel its waiting entry and place it again in the same
+  calculation, on every bar or tick (**verified**:
+  `an_entry_that_is_cancelled_and_placed_again_on_every_bar_stays_in_the_book`,
+  `only_the_cancelled_order_gives_its_place_back`,
+  `every_run_of_a_bar_can_cancel_and_place_the_entry`,
+  `live_ticks_can_cancel_and_place_the_entry`). An open trade keeps its place
+  (**verified**: `a_cancel_does_not_give_back_the_place_of_an_open_trade`).
   `strategy.order` ignores this cap (**verified**:
   `strategy_order_ignores_pyramiding_and_splits_reversal_quantity`).
 - **Quantity steps.** The broker rounds a partial order down to whole

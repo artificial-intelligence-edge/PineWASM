@@ -1766,6 +1766,7 @@ fn strategies_match_the_interpreter() {
         "fast = ta.sma(close, 3)\nslow = ta.sma(close, 8)\nif ta.crossover(fast, slow)\n    strategy.entry(\"L\", strategy.long)\nif ta.crossunder(fast, slow)\n    strategy.close(\"L\")\nplot(strategy.position_size)\nplot(strategy.equity)\n",
         "if bar_index % 10 == 2\n    strategy.entry(\"S\", strategy.short, qty=2, alert_message=\"short \" + str.tostring(close))\nif bar_index % 10 == 7\n    strategy.exit(\"X\", \"S\", profit=50, loss=50)\nplot(strategy.netprofit)\nplot(strategy.closedtrades)\n",
         "if bar_index == 5\n    strategy.order(\"A\", strategy.long, limit=close * 0.99)\nif bar_index == 20\n    strategy.close_all(comment=\"done\")\nplot(strategy.opentrades)\n",
+        "strategy.cancel_all()\nif strategy.position_size == 0\n    strategy.entry(\"L\", strategy.long, limit=low)\nelse\n    strategy.close_all()\nplot(strategy.closedtrades)\n",
     ] {
         let source = format!(
             "//@version=6\nstrategy(\"Broker\", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1)\n{body}"

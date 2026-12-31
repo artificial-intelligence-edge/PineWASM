@@ -4896,6 +4896,42 @@ fn a_position_opened_and_stopped_inside_one_bar_is_a_closed_trade() {
 }
 
 #[test]
+fn an_entry_that_every_bar_cancels_and_places_again_fills() {
+    // Every flat bar moves the limit to two points under its close. Bars 1 to
+    // 3 do not reach it. Bar 4 falls to the limit of bar 3, 101, and the
+    // script closes the trade at the next open.
+    for cancel in ["strategy.cancel_all()", "strategy.cancel(\"L\")"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Moved limit\", initial_capital=10000)\n\
+             if strategy.position_size == 0\n    {cancel}\n    \
+             strategy.entry(\"L\", strategy.long, limit = close - 2.0)\n\
+             else\n    strategy.close_all()\nplot(close)\n"
+        );
+        let bars = [
+            bar(0, 100.0, 100.0, 100.0, 100.0),
+            bar(1, 100.0, 101.0, 99.0, 101.0),
+            bar(2, 101.0, 102.0, 100.0, 102.0),
+            bar(3, 102.0, 103.0, 101.0, 103.0),
+            bar(4, 103.0, 103.0, 100.5, 102.0),
+            bar(5, 104.0, 104.0, 104.0, 104.0),
+        ];
+        let document = assert_trade_results("moved limit", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{cancel}");
+        assert_eq!(
+            (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+            (4, 101.0),
+            "{cancel}"
+        );
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (5, 104.0),
+            "{cancel}"
+        );
+    }
+}
+
+#[test]
 fn a_stop_out_and_same_direction_reentry_inside_one_bar_are_two_trades() {
     // The stop fills during the bar and the script, seeing a flat position
     // at the close, re-enters on that bar's close pass. The bar-close posture

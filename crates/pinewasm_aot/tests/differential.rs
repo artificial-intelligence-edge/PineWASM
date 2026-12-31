@@ -14840,6 +14840,18 @@ if bar_index % 29 == 0
 plot(strategy.position_size)
 ";
 
+const CHART_CANCELLED_ENTRIES: &str = "//@version=6
+strategy(\"Cancelled entries\", initial_capital = 20000, pyramiding = 2)
+strategy.cancel(\"L\")
+strategy.entry(\"L\", strategy.long, limit = low)
+if bar_index % 3 == 0
+    strategy.cancel_all()
+    strategy.entry(\"S\", strategy.short, stop = low - 0.5)
+if bar_index % 20 == 0
+    strategy.close_all()
+plot(strategy.position_size)
+";
+
 const CHART_ON_CLOSE: &str = "//@version=6
 strategy(\"On close\", process_orders_on_close = true, initial_capital = 10000)
 if close > open and strategy.position_size <= 0
@@ -14934,6 +14946,7 @@ const CHART_STRATEGIES: &[(&str, &str)] = &[
     ("trades", CHART_TRADES),
     ("risk", CHART_RISK),
     ("orders", CHART_ORDERS),
+    ("cancelled entries", CHART_CANCELLED_ENTRIES),
     ("on close", CHART_ON_CLOSE),
     ("alerts", CHART_ALERTS),
     ("costs", CHART_COSTS),
