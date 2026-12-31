@@ -25,6 +25,8 @@ mod matrix;
 
 #[path = "support/kept_quotients.rs"]
 mod kept_quotients;
+#[path = "support/tick_levels.rs"]
+mod tick_levels;
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 use kept_quotients::{
@@ -14511,6 +14513,14 @@ fn a_chart_strategy_closes_whole_lots_like_the_interpreter() {
     let mut data = synthetic_data(whole_lot::BARS);
     data.syminfo.mincontract = whole_lot::MINCONTRACT;
     whole_lot::assert_closed(&strategy_differential(whole_lot::SOURCE, &data, "whole"));
+}
+
+#[test]
+fn a_chart_strategy_fills_tick_distances_on_an_exact_touch() {
+    for case in &tick_levels::CASES {
+        let data = case.data(&synthetic_data(case.bars.len()));
+        case.assert_filled(&strategy_differential(&case.source(), &data, "tick levels"));
+    }
 }
 
 #[test]

@@ -31,6 +31,8 @@ use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_mir::Value;
 use pinewasm_vm::{run, MarketData, RunOptions};
 
+#[path = "support/tick_levels.rs"]
+mod tick_levels;
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 
@@ -3448,6 +3450,31 @@ fn whole_lots_close_like_the_interpreters() {
     let wasm = compile_strategy_standalone_wasm(whole_lot::SOURCE);
     let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
     assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+}
+
+/// The linked broker runtime puts tick distances on the tick grid too.
+#[test]
+fn tick_distances_fill_on_an_exact_touch_like_the_interpreters() {
+    for case in &tick_levels::CASES {
+        let source = case.source();
+        let bars: Vec<Bar> = (0..)
+            .zip(&case.bars)
+            .map(|(index, &[open, high, low, close])| bar(index, open, high, low, close))
+            .collect();
+        let expected = run(
+            &compile_csil(&source),
+            &case.data(&market_data(&bars)),
+            &RunOptions::default(),
+        );
+        case.assert_filled(&expected);
+        let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+        input["currency"] = "USD".into();
+        input["mintick"] = case.mintick.into();
+        input["include_results"] = true.into();
+        let wasm = compile_strategy_standalone_wasm(&source);
+        let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
+        assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+    }
 }
 
 /// A native heap guard inside an outlined region must abort immediately

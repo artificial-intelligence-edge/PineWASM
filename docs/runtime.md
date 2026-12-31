@@ -1466,6 +1466,31 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
 | Exit bracket (both legs)          | either leg's price touched | the leg the assumed intrabar path reaches first                                                                                          | verified (`exit_bracket_profit_and_loss_legs`, `both_legs_touched_same_bar_uses_open_proximity_path`)                                  |
 | Both limit **and** stop, same bar | both touched               | intrabar path `open→high→low→close` when the open is nearer the high, else `open→low→high→close`; whichever level the path reaches first | **assumed** — the single-order tie ordering is a PineWASM design choice; pinned by `both_legs_touched_same_bar_uses_open_proximity_path` |
 
+#### Order prices and the tick grid
+
+Every price that an order fills at or waits for is a whole number of ticks, like
+the market prices the broker compares it with. A market price equal to the level
+reaches it.
+
+- `profit`, `loss` and `trail_points` count ticks from the entry price of each
+  trade, and `trail_offset` counts ticks from the best price since activation.
+  With a tick of 0.1, an entry at 10.2 and `profit=3`, a bar with a high of 10.5
+  fills the exit (**verified**: `an_exit_distance_in_ticks_fills_on_an_exact_touch`,
+  `a_trailing_stop_fills_on_an_exact_touch`,
+  `an_exit_for_later_lots_fills_each_on_an_exact_touch`).
+- A level between two ticks goes to the one that is harder to reach. A take
+  profit and a trail activation go up for a long and down for a short. A stop
+  loss and a trailing stop go down for a long and up for a short. With a tick of
+  0.25, an entry at 100 and `profit=2.3`, the exit is at 100.75 (**assumed**;
+  pinned by `an_exit_distance_between_ticks_ends_at_the_harder_tick` and
+  `a_trail_price_between_ticks_waits_for_the_harder_tick`).
+- A written `limit`, `stop` or `trail_price` follows the same rule. The float
+  error of a calculation such as `close + 3 * syminfo.mintick` does not move it
+  to another tick (**verified**: `a_trail_price_activates_on_an_exact_touch`).
+- `backtest_fill_limits_assumption` counts whole ticks past the limit. A price
+  exactly that far past it fills the order, at the limit (**verified**:
+  `limit_verification_counts_whole_ticks_from_the_limit`).
+
 #### Position, trades, equity, and the honored params
 
 - **Position** is a FIFO stack of lots; `size` is the signed sum, `avg_price`
@@ -1532,7 +1557,8 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   the same bar or a subsequent bar (**verified**:
   `stop_limit_activates_before_limit_and_persists_across_bars`).
 - `strategy.exit` supports trailing exits using `trail_price` or `trail_points`
-  for activation plus `trail_offset` for the ratcheting stop (**verified**:
+  for activation plus `trail_offset` for the ratcheting stop. For their levels, see
+  [Order prices and the tick grid](#order-prices-and-the-tick-grid) (**verified**:
   `strategy_exit_uses_profit_loss_and_trailing_comments_and_alerts`,
   `strategy_short_trailing_exit_ratchets_across_bars`).
 - Strategies run through the realtime rollback model while the broker's orders,
