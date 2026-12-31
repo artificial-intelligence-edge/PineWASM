@@ -19,6 +19,7 @@ mod expansion_size;
 mod exprs;
 mod for_bound;
 mod inputs;
+mod loop_value;
 mod outputs;
 mod persistent_writes;
 mod registry;
@@ -698,6 +699,9 @@ struct Analyzer<'r> {
     allow_tuple_expr: bool,
     /// Defer bare tuple-component `na` types until conditional siblings unify.
     defer_tuple_na: bool,
+    /// Set only for a loop that initializes a `var` or `varip`, which ends
+    /// after its first iteration.
+    first_iteration_only: bool,
     /// User-defined enums, keyed by name. Collected from top-level `EnumDef`
     /// items before any statement is analyzed, so a member reference or a `na`
     /// type annotation may name an enum defined later in the source. A
@@ -1459,6 +1463,7 @@ impl<'r> Analyzer<'r> {
             conditional_stateful_context: None,
             allow_tuple_expr: false,
             defer_tuple_na: false,
+            first_iteration_only: false,
             enums: HashMap::new(),
             types: HashMap::new(),
             object_types: Vec::new(),

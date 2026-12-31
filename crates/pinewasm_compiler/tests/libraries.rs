@@ -538,6 +538,29 @@ export both() => n * 10 + m
 }
 
 #[test]
+fn unread_library_loop_values_keep_their_writes() {
+    let library = r#"//@version=6
+library("L")
+var n = 0
+var m = 0
+unused = for i = 1 to 2
+    n += i
+    n
+also_unused = while m % 10 < 3
+    m += 1
+    m
+shadowed_demo = for v in array.from(1, 2)
+    n = v
+    runtime.error("a local value should not retain demonstration code")
+    n
+export both() => n * 10 + m
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    let main = "indicator(\"t\")\nimport me/L/1 as lib\nplot(lib.both())\n";
+    assert_eq!(first_plot(main, &libraries), Value::Float(33.0));
+}
+
+#[test]
 fn a_field_write_in_a_kept_statement_keeps_the_object_assignment() {
     let library = r#"//@version=6
 library("L")
