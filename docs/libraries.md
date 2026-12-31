@@ -74,7 +74,8 @@ a parameter or create it inside the function.
 The names in every function and method of a linked library are checked,
 exported or not, called or not. A reassigned parameter or global, a plot call,
 an unknown name or recursion in an unused function therefore refuses the
-importing script. The error carries the library's source id. See
+importing script. The error carries the library's source id. Names from a
+library that the host did not supply are not reported in an unused function. See
 [bodies that no call reaches](language-support.md#uncalled-functions).
 
 ## Library-oriented syntax

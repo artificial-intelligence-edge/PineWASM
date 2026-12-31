@@ -982,6 +982,14 @@ fn resolve_library(
     // Resolve this library's own imports (transitive), mapping each alias to an
     // arena index.
     let imports = resolve_import_items(&parsed.program.items, map, src_ids, arena, by_path, errors);
+    let aliases = parsed.program.items.iter().filter_map(|item| match item {
+        Item::Import(import) => Some(&import.alias.name),
+        _ => None,
+    });
+    let unresolved_imports = aliases
+        .filter(|alias| !imports.contains_key(*alias))
+        .cloned()
+        .collect();
 
     let bodies: Vec<&pinewasm_syntax::FuncDef> =
         functions.values().flatten().chain(&methods).collect();
@@ -995,6 +1003,7 @@ fn resolve_library(
         enums,
         globals,
         imports,
+        unresolved_imports,
     };
     Some(idx)
 }

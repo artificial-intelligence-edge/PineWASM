@@ -2980,12 +2980,7 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::AlertCondition => {
                         // Global-only like the plot family.
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "alertcondition() is only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }

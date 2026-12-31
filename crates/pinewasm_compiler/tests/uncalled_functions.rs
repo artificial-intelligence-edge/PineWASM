@@ -83,11 +83,17 @@ fn refused_like_called(definitions: &str, call: &str, expected: &[(&str, &str)])
     let uncalled = diagnostics(&format!("{plain}\nplot(close)"));
     let called = diagnostics(&format!("{plain}\n{call}\nplot(close)"));
     assert_eq!(errors(&called), errors(&uncalled), "{definitions}\n{call}");
-    let notes = |found: &[Diagnostic]| -> Vec<Vec<String>> {
+    let details = |found: &[Diagnostic]| -> Vec<(String, Vec<String>)> {
         let errors = found.iter().filter(|d| d.is_error());
-        errors.map(|d| d.notes.clone()).collect()
+        errors
+            .map(|d| (d.labels[0].message.clone(), d.notes.clone()))
+            .collect()
     };
-    assert_eq!(notes(&called), notes(&uncalled), "{definitions}\n{call}");
+    assert_eq!(
+        details(&called),
+        details(&uncalled),
+        "{definitions}\n{call}"
+    );
 }
 
 /// Nothing is reported for `definitions` when no call reaches them.
@@ -377,12 +383,13 @@ fn an_unknown_function_in_an_uncalled_function_is_an_error() {
         "input.integer",
         "time.nope",
         "alert.nope",
-        // These receivers are built-in or function names, which have no methods.
+        // No method has the name `m`.
         "close.m",
         "ta.tr.m",
         "math.pi.m",
         "syminfo.tickerid.contains",
-        "line.all.size",
+        "close.push",
+        "line.all.m",
         "f0.m",
         "color.red.m",
     ] {
@@ -520,12 +527,6 @@ fn recursion_through_methods_is_an_error() {
             "f(P.new(1))",
             "f",
         ),
-        // A method of the script comes before a built-in one of the same name.
-        (
-            "method push(array<float> a, float x) => «a.push(x)»",
-            "array.new<float>().push(1.0)",
-            "array<float>.push",
-        ),
     ] {
         let definitions = format!("{types}{definitions}");
         let message = format!("function `{name}` is recursive");
@@ -541,6 +542,91 @@ fn recursion_through_methods_is_an_error() {
     ] {
         silent(&format!("{types}{definitions}"));
     }
+}
+
+/// A method can replace the built-in one of its name. A call of that name in its
+/// body can mean the built-in, so it is no recursion that names alone show.
+#[test]
+fn a_method_that_calls_the_built_in_method_of_its_name_is_left_to_a_call() {
+    for (receiver, call) in [
+        ("P", "copy()"),
+        ("array<float>", "sum()"),
+        ("array<P>", "push(x)"),
+        ("matrix<float>", "rows()"),
+        ("map<string, float>", "get(x)"),
+        ("line", "delete()"),
+        ("label", "set_text(x)"),
+        ("chart.point", "copy()"),
+        ("footprint", "delta()"),
+        ("volume_row", "delta()"),
+    ] {
+        let name = call.split('(').next().unwrap();
+        let types = "type P\n    int v\n";
+        let method =
+            format!("method {name}({receiver} this, float x) =>\n    n = this.{call}\n    n");
+        silent(&format!("{types}{method}"));
+        let source = library(&format!("{types}export {method}\nexport ok(int x) => x"));
+        let found = linked("import P/L1/1 as l\nplot(l.ok(1))", &[&source]);
+        assert_eq!(found, [], "{method}");
+    }
+    // The built-in of an array is none of a type of the script.
+    refused(
+        "type P\n    int v\nmethod sum(P p) => «p.sum()»",
+        &[("E0224", "function `P.sum` is recursive")],
+    );
+    // A method of an imported library can be replaced too.
+    let source = library("export type Q\n    int v\nexport method twice(Q q) => q.v * 2");
+    let main = "import P/L1/1 as l\nmethod twice(l.Q q) => q.twice()\nplot(close)";
+    assert_eq!(linked(main, &[&source]), []);
+}
+
+/// `close.m()` is refused in a body that a call reaches. A method `m` exists,
+/// so its name is no unknown one.
+#[test]
+fn a_method_of_a_built_in_value_is_left_to_a_call() {
+    for (receiver, value) in [
+        ("array<line>", "line.all"),
+        ("float", "close"),
+        ("float", "ta.tr"),
+        ("float", "ta.obv"),
+        ("float", "math.pi"),
+        ("string", "syminfo.ticker"),
+        ("color", "color.red"),
+    ] {
+        let method = format!("method m({receiver} this) => na(this)");
+        silent(&format!("{method}\nf() => {value}.m()"));
+        let body = format!("export f() => {value}.m()\nexport ok(int x) => x");
+        let main = "import P/L1/1 as l\nplot(l.ok(1))";
+        assert_eq!(linked(main, &[&library(&format!("{method}\n{body}"))]), []);
+        // The method of an imported library.
+        let main = format!("import P/L1/1 as l\nf() => {value}.m()\nplot(close)");
+        let source = library(&format!("export {method}"));
+        assert_eq!(linked(&main, &[&source]), [], "{value}");
+    }
+    silent("f() => line.all.size()");
+    // A function has no methods.
+    refused(
+        "method m(float this) => this\nf() => «ta.sma.m»()",
+        &[("E0202", "unknown function `ta.sma.m`")],
+    );
+}
+
+/// A body can have a variable with the name of a type or a drawing namespace.
+#[test]
+fn a_member_of_a_variable_named_like_a_type_is_left_to_a_call() {
+    let types = "type P\n    int v\nenum E\n    a\n";
+    for body in [
+        "f(array<float> line) => line.size()",
+        "f(array<float> P) => P.size()",
+        "f(P E) => E.v",
+        "label = array.new<float>()\nf() => label.size()",
+    ] {
+        silent(&format!("{types}{body}"));
+    }
+    // So can an import.
+    let source = library("export size(int x) => x");
+    let main = "import P/L1/1 as line\nf() => line.size(1)\nplot(close)";
+    assert_eq!(linked(main, &[&source]), []);
 }
 
 #[test]
@@ -653,6 +739,45 @@ fn an_import_without_that_function_is_an_error_in_an_uncalled_function() {
     }
     let good = "import P/L1/1 as l\nh(x) =>\n    q = l.Q.new(1)\n    l.ok(1) + l.shown(q) + q.shown() + x.nope()\nplot(close)";
     assert_eq!(linked(good, &[&source]), []);
+}
+
+/// What a library holds that was not supplied is not known, so the names under
+/// its alias are not reported.
+#[test]
+fn the_names_of_a_library_that_was_not_supplied_are_not_reported() {
+    let uses = "import P/Missing/1 as k\n\
+        export f() => k.kf(2)\n\
+        export g(int z) => k.KT.new(1).v + z\n\
+        export h() => k.E.a\n\
+        export i() => close.km()\n";
+    let source = library(&format!("{uses}export ok(int x) => x"));
+    let main = "import P/L1/1 as l\nplot(l.ok(1))";
+    assert_eq!(linked(main, &[&source]), []);
+    // The other names in the library are still checked.
+    let (source, places) = marked(1, &library(&format!("{uses}export ok(int x) => «nosuch»")));
+    let main = "import P/L1/1 as l\nplot(close)";
+    let expected = at_places(&[NOSUCH], &places, "the other names");
+    assert_eq!(errors(&linked(main, &[&source])), expected);
+    // On its own, the library is refused for the import alone. So is a script.
+    for text in [
+        library(uses),
+        script("import P/Missing/1 as k\nf() => k.kf(2)\nplot(close)"),
+    ] {
+        let found = errors(&compile(&text, CompileOptions::default()).diagnostics);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].1, "unresolved import `P/Missing/1`");
+    }
+}
+
+/// Recursion that leads through an import is left to a call.
+#[test]
+fn recursion_through_an_import_is_left_to_a_call() {
+    let source = library("import P/L1/1 as me\nexport f(int x) => me.f(x)");
+    let main = "import P/L1/1 as l\nplot(close)";
+    assert_eq!(linked(main, &[&source]), []);
+    let found = errors(&linked("import P/L1/1 as l\nplot(l.f(1))", &[&source]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "E0224");
 }
 
 #[test]

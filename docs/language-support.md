@@ -1698,12 +1698,31 @@ same messages as for a call:
 - a `:=` or compound assignment to a parameter, a global, or another name that
   cannot be assigned (`E0217`);
 - a plot-family call or `alertcondition()` (`E0254`) and `indicator(...)`
-  (`E0214`);
+  (`E0214`; a call that uses it as a value reports `E0212` instead);
 - an unknown value or function (`E0201`, `E0202`), an unknown member of an
   enum, a drawing namespace or a type (`E0239`, `E0238`, `E0237`), and a
   function that an imported library does not export (`E0243`);
 - recursion (`E0224`). A call of a name with several overloads is left out, and
-  so is a method call, except on a parameter with a declared type.
+  so are a call through an import alias and a method call, except on a parameter
+  with a declared type. A method call that could mean a built-in or imported
+  method of the same name is left out too, as in
+  `method sum(array<float> a) => a.sum()`.
+
+A name that PineWASM does not support counts as unknown, also when it is valid
+Pine. An unused function with such a name therefore refuses the script, and in
+a library it refuses every importer.
+
+These names are not reported:
+
+- a method of a built-in variable or constant (`close.m()`, `line.all.size()`)
+  when some method has that name;
+- a member of a variable that is named like a type, an enum or a drawing
+  namespace, or of an import that is named like a drawing namespace;
+- names under the alias of a library that was not supplied. When a script or a
+  library compiled on its own has such an import, the import is `E0243`.
+
+A body that a call reaches can still be refused for the first two, and for a
+method that calls the built-in method of its own name.
 
 This covers functions and methods, those that only another uncalled function
 calls, and every function of a linked library, whether or not it is exported
@@ -1723,6 +1742,9 @@ the function is called
 [`a_global_only_call_in_an_uncalled_function_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`an_unknown_value_in_an_uncalled_function_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`recursion_among_uncalled_functions_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`a_method_that_calls_the_built_in_method_of_its_name_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`a_method_of_a_built_in_value_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`the_names_of_a_library_that_was_not_supplied_are_not_reported`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`a_library_is_checked_whether_or_not_its_functions_are_used`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`what_depends_on_a_type_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs)).
 

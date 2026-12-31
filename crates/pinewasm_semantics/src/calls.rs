@@ -565,7 +565,11 @@ impl<'r> Analyzer<'r> {
             codes::E0254,
             format!("Cannot use \"{name}\" in local scope"),
             span,
-            "plot-family calls are only allowed in global scope",
+            if name == "alertcondition" {
+                "alertcondition() is only allowed in global scope"
+            } else {
+                "plot-family calls are only allowed in global scope"
+            },
         );
     }
 
@@ -1096,7 +1100,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The arena units the current namespace imports, ascending and distinct.
-    fn imported_units(&self) -> Vec<usize> {
+    pub(crate) fn imported_units(&self) -> Vec<usize> {
         let mut units: Vec<usize> = match self.lib_ctx.last() {
             Some(frame) => self.libs.units[frame.unit]
                 .imports

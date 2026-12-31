@@ -836,6 +836,9 @@ pub struct LibUnit {
     /// The library's own `import`s, mapping each local alias to the arena index
     /// of the imported unit. A body's `alias.fn(...)` resolves through this map.
     pub imports: HashMap<String, usize>,
+    /// The aliases of the library's `import`s whose path was not in the source
+    /// map. They are not in [`Self::imports`].
+    pub unresolved_imports: HashSet<String>,
 }
 
 /// The full set of libraries linked into one compile, as a flat arena.

@@ -5,7 +5,8 @@
 //! would therefore never be read. After the statements,
 //! [`Analyzer::check_uncalled_functions`] walks each such body once, in the
 //! script and in every linked library, and reports what follows from names
-//! and scopes alone, with the reports that a call would give:
+//! and scopes alone, with the reports that a call would give. Only an
+//! `indicator(...)` used as a value differs: a call reports `E0212` for it.
 //!
 //! - a `:=` whose target cannot be assigned (`E0217`);
 //! - an output or declaration call that a local scope may not hold (`E0254`,
@@ -15,10 +16,14 @@
 //!
 //! What depends on the type of a value is left to a call: fields, methods,
 //! arguments and declared types. Where a name could be legal the walk is
-//! silent, so it refuses no body that a call could accept. It only reads the
-//! analysis and adds errors to it, so it changes nothing in a script that
-//! compiles. No list of the script or of a library is searched again for a name
-//! that was looked up before, so the work follows the size of the bodies.
+//! silent, so it refuses no body that a call could accept. A call refuses some
+//! names that are legal in Pine, such as a method on `close` and a method that
+//! calls the built-in one of its own name. The walk is silent there too.
+//!
+//! The walk only reads the analysis and adds errors to it, so it changes nothing
+//! in a script that compiles. No list of the script or of a library is searched
+//! again for a name that was looked up before, so the work follows the size of
+//! the bodies.
 
 use crate::exprs::{declared_above, head_segment};
 use crate::stmts::Unassignable;
@@ -43,6 +48,13 @@ struct Namespace<'a> {
     /// The functions and methods of each library, and whether one of that name
     /// is exported.
     exports: &'a [HashMap<String, bool>],
+    /// The names of the methods that each library exports.
+    exported_methods: &'a [HashSet<String>],
+    /// The libraries that the namespace imports.
+    imports: Vec<usize>,
+    /// The aliases of imports whose library was not supplied. What such a
+    /// library holds is not known.
+    unresolved: HashSet<String>,
     /// The types and enums that names were found to be, and the receivers that
     /// written types were found to be. The analyzer looks at each type of a
     /// library for a name, so each name is looked up once.
@@ -131,6 +143,16 @@ impl<'r> Analyzer<'r> {
         let exports: Vec<HashMap<String, bool>> = (0..self.libs.units.len())
             .map(|unit| self.library_exports(unit))
             .collect();
+        let exported_methods: Vec<HashSet<String>> = self
+            .lib_methods
+            .iter()
+            .map(|methods| {
+                let exported = methods
+                    .iter()
+                    .filter(|(_, defs)| defs.iter().any(|def| def.exported));
+                exported.map(|((_, name), _)| name.clone()).collect()
+            })
+            .collect();
         for unit in std::iter::once(None).chain((0..self.libs.units.len()).map(Some)) {
             let uncalled = self.uncalled_definitions(unit);
             if uncalled.is_empty() {
@@ -143,6 +165,20 @@ impl<'r> Analyzer<'r> {
                 })),
                 Some(unit) => global_names(&self.libs.units[unit].globals),
             };
+            let unresolved = match unit {
+                None => {
+                    let aliases = program.items.iter().filter_map(|item| match item {
+                        ast::Item::Import(import) => Some(&import.alias.name),
+                        _ => None,
+                    });
+                    let resolved = &self.libs.main_aliases;
+                    aliases
+                        .filter(|alias| !resolved.contains_key(*alias))
+                        .cloned()
+                        .collect()
+                }
+                Some(unit) => self.libs.units[unit].unresolved_imports.clone(),
+            };
             // A library's names mean what they mean in the library.
             if let Some(unit) = unit {
                 self.lib_ctx.push(LibFrame { unit });
@@ -153,6 +189,9 @@ impl<'r> Analyzer<'r> {
                 globals: &globals,
                 methods: &methods,
                 exports: &exports,
+                exported_methods: &exported_methods,
+                imports: self.imported_units(),
+                unresolved,
                 types: RefCell::default(),
                 enums: RefCell::default(),
                 receivers: RefCell::default(),
@@ -223,6 +262,20 @@ impl<'r> Analyzer<'r> {
         }
         uncalled.sort_by_key(|uncalled| uncalled.def.span.start);
         uncalled
+    }
+
+    /// Whether values of the type with the key `receiver` have a built-in method
+    /// `method`.
+    fn is_built_in_method(&self, receiver: &str, method: &str) -> bool {
+        if self.types.contains_key(receiver) && method == "copy" {
+            return true;
+        }
+        // The name of a collection type is what comes before its elements.
+        let namespace = receiver.split('<').next().unwrap_or(receiver);
+        let function = format!("{namespace}.{method}");
+        self.registry.lookup_function(&function).is_some()
+            || pinewasm_hir::drawing::drawing_function_spec(&function).is_some()
+            || is_footprint_function(&function)
     }
 
     fn report_finding(&mut self, finding: Finding<'_>) {
@@ -383,6 +436,21 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
     /// declared below the function.
     fn declared_below(&self, name: &str) -> bool {
         self.global(head_segment(name)) == Some(false)
+    }
+
+    /// Whether a dotted name starts with the alias of an import whose library was
+    /// not supplied.
+    fn is_unresolved(&self, name: &str) -> bool {
+        let alias = name.split_once('.').map(|(alias, _)| alias);
+        alias.is_some_and(|alias| self.names.unresolved.contains(alias))
+    }
+
+    /// Whether an imported library exports a method `name`, or may export one
+    /// because it was not supplied.
+    fn may_import_method(&self, name: &str) -> bool {
+        let mut imports = self.names.imports.iter();
+        !self.names.unresolved.is_empty()
+            || imports.any(|&unit| self.names.exported_methods[unit].contains(name))
     }
 
     /// The targets of a tuple replace what the scope had under their names.
@@ -615,6 +683,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             || registry.lookup_constant(name).is_some()
             || registry.lookup_function(name).is_some()
             || self.analyzer.current_functions().contains_key(name)
+            || self.is_unresolved(name)
         {
             return;
         }
@@ -625,7 +694,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
     }
 
     /// Whether the part of `name` before its last dot is an enum. The enum may
-    /// lack the member.
+    /// lack the member. That is no error if a variable has the name of the enum.
     fn enum_member(&mut self, name: &'a str, span: Span) -> bool {
         let Some((enum_name, member)) = name.rsplit_once('.') else {
             return false;
@@ -635,7 +704,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             return false;
         };
         let variant = self.analyzer.enums[&enum_name].variant_index(member);
-        if variant.is_none() {
+        if variant.is_none() && !self.is_variable(head_segment(name)) {
             self.findings.push(Finding::UnknownEnumMember {
                 enum_name,
                 member,
@@ -654,7 +723,12 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             return;
         }
         if let Some((kind, _)) = analyzer.split_drawing_callee(name) {
-            if pinewasm_hir::drawing::drawing_function_spec(name).is_none() {
+            // A variable or an import can have the name of the namespace.
+            let namespace = head_segment(name);
+            let shadowed = self.is_variable(namespace)
+                || analyzer.resolve_alias(namespace).is_some()
+                || self.is_unresolved(name);
+            if !shadowed && pinewasm_hir::drawing::drawing_function_spec(name).is_none() {
                 self.findings
                     .push(Finding::UnknownDrawingMember { kind, callee });
             }
@@ -666,7 +740,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((prefix, member)) = name.rsplit_once('.') {
             let find = |name: &str| analyzer.object_type_name(name);
             if let Some(type_name) = found_once(&self.names.types, prefix, find) {
-                if !matches!(member, "new" | "copy") {
+                if !matches!(member, "new" | "copy") && !self.is_variable(head_segment(name)) {
                     self.findings.push(Finding::UnknownTypeMember {
                         type_name,
                         member,
@@ -697,7 +771,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 self.own_method_edge(receiver, method, span);
                 return;
             }
-            if self.enum_member(receiver, callee.span) {
+            if self.enum_member(receiver, callee.span) || self.built_in_receiver(receiver, method) {
                 return;
             }
         }
@@ -712,6 +786,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                         span: callee.span,
                     });
                 }
+                return;
+            }
+            if self.is_unresolved(name) {
                 return;
             }
         }
@@ -752,8 +829,30 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         }
     }
 
+    /// Whether `receiver` is a built-in variable or constant and `method` can be
+    /// one of its methods. Whether the types fit is left to a call.
+    fn built_in_receiver(&self, receiver: &str, method: &str) -> bool {
+        let drawings = receiver.strip_suffix(".all").and_then(DrawKind::from_tag);
+        let registry = self.analyzer.registry;
+        if drawings.is_some_and(DrawKind::is_registered) {
+            if registry
+                .lookup_function(&format!("array.{method}"))
+                .is_some()
+            {
+                return true;
+            }
+        } else if registry.lookup_series(receiver).is_none()
+            && registry.lookup_constant(receiver).is_none()
+            && !is_ta_variable(registry, receiver)
+        {
+            return false;
+        }
+        self.names.methods.contains(method) || self.may_import_method(method)
+    }
+
     /// Note a call of a method on a parameter whose type is written in the
-    /// definition.
+    /// definition. A built-in or imported method of that name is left out: a
+    /// method can replace it, and then this may be a call of the replaced one.
     fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span) {
         let Some(Binding::Parameter(place)) = self.local(receiver) else {
             return;
@@ -768,11 +867,27 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         let Some(receiver) = found_once(&self.names.receivers, &ty.describe(), find) else {
             return;
         };
+        let key = (receiver, method.to_string());
         let methods = analyzer.current_methods();
-        if let Some(defs) = methods.and_then(|m| m.get(&(receiver, method.to_string()))) {
+        let Some(defs) = methods.and_then(|methods| methods.get(&key)) else {
+            return;
+        };
+        if !analyzer.is_built_in_method(&key.0, method) && !self.may_import_method(method) {
             self.edge(defs, call);
         }
     }
+}
+
+/// Whether `name` is a variable such as `ta.tr` or `ta.obv`, which the registry
+/// holds as a function.
+fn is_ta_variable(registry: &BuiltinRegistry, name: &str) -> bool {
+    registry
+        .lookup_function(name)
+        .is_some_and(|function| match function.kind {
+            BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap) => true,
+            BuiltinFunctionKind::Ta(_) => function.ta_engine.as_ref().is_some_and(Vec::is_empty),
+            _ => false,
+        })
 }
 
 /// Whether `name` is one of the functions of the footprint namespaces, which
