@@ -41,6 +41,12 @@ pub(crate) struct ChartTimeframe {
     /// beyond its dispatch unit: a unit per byte of the trimmed timeframe,
     /// the string it passes, after the first (`charge_pure_string_work`).
     pub period_extra: i64,
+    /// Whether the text itself names this length, by the strict reading of
+    /// `pinewasm_vm::resample::host_timeframe_key`. Tick charts, unknown units,
+    /// malformed counts and an empty text only have a nominal length, so no
+    /// requested timeframe equals the chart's. The emitted code does not read
+    /// it: it has no scratch cell.
+    pub exact: bool,
 }
 
 /// The timeframe of a request's `timeframe` string, or `None` when its
@@ -86,6 +92,13 @@ pub(crate) fn chart_timeframe(raw: &[u8]) -> Option<ChartTimeframe> {
         multiplier: parsed.max(1),
         flags,
         period_extra: trimmed.len().saturating_sub(1) as i64,
+        exact: raw.len() <= 32
+            && !trimmed.is_empty()
+            && matches!(unit, None | Some(b'S' | b'D' | b'W' | b'M'))
+            && (numeral.is_empty()
+                || (parsed > 0
+                    && numeral.iter().all(u8::is_ascii_digit)
+                    && parse_i64_decimal(numeral).is_some())),
     })
 }
 
