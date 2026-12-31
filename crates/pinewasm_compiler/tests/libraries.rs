@@ -2668,3 +2668,191 @@ plot(unresolvedDemoOnly)
         );
     }
 }
+
+const HALF_IMPORTER: &str =
+    "//@version=6\nindicator(\"M\")\nimport me/Half/1 as h\nplot(h.half())\n";
+
+fn half_library(version_line: &str) -> Vec<(String, String)> {
+    let source = format!("{version_line}library(\"Half\")\nexport half() => 1 / 2\n");
+    vec![("me/Half/1".to_owned(), source)]
+}
+
+fn codes_of(diagnostics: &[pinewasm_span::Diagnostic]) -> Vec<&str> {
+    diagnostics
+        .iter()
+        .filter_map(|d| d.code.as_deref())
+        .collect()
+}
+
+/// The source id and text that the first label of a diagnostic points at.
+fn pointed_at<'a>(
+    diagnostic: &pinewasm_span::Diagnostic,
+    main: &'a str,
+    libs: &'a [(String, String)],
+) -> (u32, &'a str) {
+    let span = diagnostic.primary_span().expect("a label");
+    let source = match span.source.0 {
+        0 => main,
+        id => &libs[id as usize - 1].1,
+    };
+    (
+        span.source.0,
+        &source[span.start as usize..span.end as usize],
+    )
+}
+
+#[test]
+fn an_imported_library_below_version_6_is_e0249_in_its_own_source() {
+    // `1 / 2` is 0 in version 5 and 0.5 in version 6.
+    for version in 0..6 {
+        let line = format!("//@version={version}");
+        let libs = half_library(&format!("{line}\n"));
+        for main in [
+            HALF_IMPORTER,
+            // The version is checked whether or not the script calls the library.
+            "indicator(\"M\")\nimport me/Half/1\nplot(close)\n",
+        ] {
+            let result = compile_with_libraries(main, &libs, CompileOptions::default());
+            assert!(!result.success && result.program.is_none(), "{line}");
+            assert_eq!(
+                codes_of(&result.diagnostics),
+                ["E0243", "E0249"],
+                "{line}: {:?}",
+                result.diagnostics
+            );
+            let (summary, old) = (&result.diagnostics[0], &result.diagnostics[1]);
+            assert!(summary.message.contains("`me/Half/1`"), "{summary:?}");
+            let (source, text) = pointed_at(summary, main, &libs);
+            assert!(source == 0 && text.starts_with("import me/Half/1"));
+            assert!(old.message.contains("`me/Half/1`"), "{old:?}");
+            assert_eq!(pointed_at(old, main, &libs), (1, line.as_str()));
+        }
+    }
+}
+
+#[test]
+fn the_version_of_a_library_is_found_on_any_line() {
+    for source in [
+        "library(\"Half\")\n//@version=5\nexport half() => 1 / 2\n",
+        "library(\"Half\")\nexport half() =>\n    //@version=5\n    1 / 2\n",
+        "library(\"Half\")\nexport half() => 1 / 2\n//@version=5",
+        // The first of two directives applies.
+        "//@version=5\n//@version=6\nlibrary(\"Half\")\nexport half() => 1 / 2\n",
+    ] {
+        let libs = [("me/Half/1".to_owned(), source.to_owned())];
+        let result = compile_with_libraries(HALF_IMPORTER, &libs, CompileOptions::default());
+        assert!(!result.success, "{source}");
+        let old: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("E0249"))
+            .collect();
+        assert_eq!(old.len(), 1, "{source}: {:?}", result.diagnostics);
+        assert_eq!(
+            pointed_at(old[0], HALF_IMPORTER, &libs),
+            (1, "//@version=5")
+        );
+    }
+}
+
+#[test]
+fn every_reachable_library_below_version_6_is_reported_once() {
+    let main = "indicator(\"M\")\nimport me/A/1 as a\nimport me/B/1 as b\nplot(a.f() + b.f())\n";
+    let libs = [
+        (
+            "me/A/1",
+            "library(\"A\")\nimport me/L/1 as l\nexport f() => l.f()\n",
+        ),
+        (
+            "me/B/1",
+            "//@version=4\nlibrary(\"B\")\nimport me/L/1 as l\nexport f() => l.f()\n",
+        ),
+        (
+            "me/L/1",
+            "//@version=5\nlibrary(\"L\")\nimport me/A/1 as a\nexport f() => 1 / 2\n",
+        ),
+        // Nothing imports this one.
+        (
+            "me/Unused/1",
+            "//@version=5\nlibrary(\"Unused\")\nexport f() => 1\n",
+        ),
+    ]
+    .map(|(path, source)| (path.to_owned(), source.to_owned()));
+    let result = compile_with_libraries(main, &libs, CompileOptions::default());
+    assert!(!result.success);
+    let pointed: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_deref().unwrap(), pointed_at(d, main, &libs)))
+        .collect();
+    assert_eq!(
+        pointed,
+        [
+            ("E0243", (1, "import me/L/1 as l")),
+            ("E0249", (3, "//@version=5")),
+            ("E0243", (0, "import me/B/1 as b")),
+            ("E0249", (2, "//@version=4")),
+        ]
+    );
+}
+
+#[test]
+fn an_imported_library_that_runs_as_version_6_keeps_its_values_and_its_warnings() {
+    for (version_line, expected) in [
+        ("//@version=6\n", vec![]),
+        // As in a main script, no directive means version 6.
+        ("", vec![]),
+        ("//@version=7\n", vec![("W0003", (1, "//@version=7"))]),
+        (
+            "//@version=6\n//@version=5\n",
+            vec![("W0005", (1, "//@version=5"))],
+        ),
+    ] {
+        let libs = half_library(version_line);
+        let run = compile_and_run_with_libraries(
+            HALF_IMPORTER,
+            &libs,
+            &flat_data(),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        let compiled = run.compile.as_ref().unwrap();
+        assert!(compiled.success, "{version_line}: {:?}", run.diagnostics);
+        let warnings: Vec<_> = compiled
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    d.code.as_deref().unwrap(),
+                    pointed_at(d, HALF_IMPORTER, &libs),
+                )
+            })
+            .collect();
+        assert_eq!(warnings, expected);
+        assert_eq!(run.plots[0].values, vec![Value::Float(0.5); 4]);
+    }
+}
+
+#[test]
+fn a_version_warning_of_a_library_hides_no_error() {
+    // The warning is kept beside an error of the library and of the script.
+    let bad_library =
+        "//@version=7\nlibrary(\"Half\", bogus = true)\nexport half() => 1 / 2\n".to_owned();
+    for (main, libs, code) in [
+        (
+            HALF_IMPORTER.to_owned(),
+            vec![("me/Half/1".to_owned(), bad_library)],
+            "E0228",
+        ),
+        (
+            format!("{HALF_IMPORTER}plot(h.missing())\n"),
+            half_library("//@version=7\n"),
+            "E0243",
+        ),
+    ] {
+        let result = compile_with_libraries(&main, &libs, CompileOptions::default());
+        assert!(!result.success && result.program.is_none());
+        assert_eq!(codes_of(&result.diagnostics), ["W0003", code]);
+        assert!(result.diagnostics[0].message.contains("`me/Half/1`"));
+    }
+}

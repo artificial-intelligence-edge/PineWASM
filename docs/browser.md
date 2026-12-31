@@ -485,7 +485,9 @@ bounded fallback validates surrogate pairs.
 Imports resolve against this array only. The compiler never accesses the
 network. Diagnostic spans use source id `0` for the main buffer and `i + 1`
 for `libraries[i]`, allowing the host to route each diagnostic back to the
-correct source.
+correct source. A library that declares a version below 6 is rejected with
+`E0249` in the library's own source. A host that offers a conversion for
+`E0249` must convert the source that the span names.
 
 ## Repeated independent evaluations
 

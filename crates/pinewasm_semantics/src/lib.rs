@@ -98,6 +98,43 @@ pub fn analyze_with_registry(program: &ast::Program, registry: &BuiltinRegistry)
     analyze_with_libraries(program, registry, ImportedLibraries::default())
 }
 
+/// `E0249` for a source that declares a version below 6 and `W0003` for one
+/// above 6. A source without a directive counts as version 6. `library` is the
+/// import path of an imported source, which the message then names.
+///
+/// Compiling an earlier version as version 6 would change what
+/// unchanged-looking code computes, without any error.
+pub fn check_version_directive(
+    program: &ast::Program,
+    library: Option<&str>,
+) -> Option<Diagnostic> {
+    let directive = program.version.as_ref()?;
+    let version = directive.version;
+    let subject = library.map_or_else(String::new, |path| format!("library `{path}`: "));
+    let (diagnostic, label) = match version.cmp(&6) {
+        std::cmp::Ordering::Less => (
+            Diagnostic::error(
+                codes::E0249,
+                format!("{subject}`//@version={version}` source must be migrated to version 6 before it can compile"),
+            ),
+            if version == 5 {
+                "run `pinewasm migrate FILE` to rewrite this script as version 6"
+            } else {
+                "convert the script to version 5, then run `pinewasm migrate FILE`"
+            },
+        ),
+        std::cmp::Ordering::Greater => (
+            Diagnostic::warning(
+                codes::W0003,
+                format!("{subject}`//@version={version}` is not supported; treating as version 6"),
+            ),
+            "only version 6 semantics are implemented",
+        ),
+        std::cmp::Ordering::Equal => return None,
+    };
+    Some(diagnostic.with_label(directive.span, label))
+}
+
 /// Validate declarations in the imported source's own namespace. Only the
 /// main script normally goes through the statement analyzer. Running a full
 /// analysis here would include unrelated demo statements in the import.
@@ -2073,39 +2110,8 @@ impl<'r> Analyzer<'r> {
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
         self.persistent_write_plan = persistent_writes::summarize(program, self.registry);
-        if let Some(v) = &program.version {
-            match v.version.cmp(&6) {
-                std::cmp::Ordering::Less => {
-                    // Compiling earlier versions as v6 would change what
-                    // unchanged-looking code computes, without any error.
-                    self.error(
-                        codes::E0249,
-                        format!(
-                            "`//@version={}` source must be migrated to version 6 before it can compile",
-                            v.version
-                        ),
-                        v.span,
-                        if v.version == 5 {
-                            "run `pinewasm migrate FILE` to rewrite this script as version 6"
-                        } else {
-                            "convert the script to version 5, then run `pinewasm migrate FILE`"
-                        },
-                    );
-                }
-                std::cmp::Ordering::Greater => {
-                    self.warning(
-                        codes::W0003,
-                        format!(
-                            "`//@version={}` is not supported; treating as version 6",
-                            v.version
-                        ),
-                        v.span,
-                        "only version 6 semantics are implemented",
-                    );
-                }
-                std::cmp::Ordering::Equal => {}
-            }
-        }
+        self.diagnostics
+            .extend(check_version_directive(program, None));
 
         // Collect user-defined functions before analyzing statements, so a
         // call may reference a function defined later in the source. Each

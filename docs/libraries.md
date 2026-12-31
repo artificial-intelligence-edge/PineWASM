@@ -35,6 +35,14 @@ the title, `overlay` and `dynamic_requests`. Importing it leaves the chart's
 display settings alone. Unreachable entries in the source map and unrelated
 demonstration statements do not participate in this check.
 
+A library is always compiled as version 6. Each reachable library that
+declares an older version is therefore rejected with `E0249`, which names
+the library and points at its `//@version=` line. A second error, `E0243`,
+marks the `import` statement. `pinewasm migrate` rewrites version 5 source
+(see [migration](migration.md)). A version above 6 compiles with warning
+`W0003`. A library without a version line counts as version 6, as a script
+does.
+
 Library source may carry `// @function`, `// @param`, and
 `// @returns` annotations above an `export`. An embedding application may use
 those comments for documentation or editor assistance.

@@ -567,7 +567,10 @@ fn compile_stages(
     let resolved = resolve_imports(&parsed.program, libraries);
     sw.timings.libraries_ms = sw.lap();
     let libs = match resolved {
-        Ok(libs) => libs,
+        Ok((libs, warnings)) => {
+            result.diagnostics.extend(warnings);
+            libs
+        }
         Err(diagnostics) => {
             result.diagnostics.extend(diagnostics);
             return result;
@@ -743,8 +746,9 @@ fn internal_error(message: String) -> Diagnostic {
 /// the arena holds each library once; an import **cycle** terminates (the
 /// in-progress path is reused rather than re-parsed). An import whose path is
 /// **not** in the map produces no arena entry — the analyzer reports the missing
-/// alias as `E0243`. A library whose source fails to parse, or is oversized, is
-/// a hard error returned in `Err`.
+/// alias as `E0243`. A library whose source fails to parse, is oversized or
+/// declares a version below 6 is a hard error returned in `Err`. The warnings
+/// about the libraries come with the arena, or with the errors.
 ///
 /// Each library is parsed under a **distinct** [`SourceId`] derived from its
 /// position in the `libraries` slice — `libraries[i]` is source id `i + 1`
@@ -760,8 +764,9 @@ fn internal_error(message: String) -> Diagnostic {
 fn resolve_imports(
     program: &pinewasm_syntax::Program,
     libraries: &[(String, String)],
-) -> Result<ImportedLibraries, Vec<Diagnostic>> {
+) -> Result<(ImportedLibraries, Vec<Diagnostic>), Vec<Diagnostic>> {
     let mut errors = Diagnostics::new();
+    let start = errors.mark();
 
     // Build the path → source map and the path → source-id map together,
     // rejecting a duplicate import path in the `libraries` slice (E0243) rather
@@ -803,14 +808,14 @@ fn resolve_imports(
         &mut errors,
     );
 
-    if errors.is_empty() {
-        Ok(ImportedLibraries {
-            units: arena,
-            main_aliases,
-        })
-    } else {
-        Err(errors.finish())
+    if errors.errors_since(start) {
+        return Err(errors.finish());
     }
+    let libraries = ImportedLibraries {
+        units: arena,
+        main_aliases,
+    };
+    Ok((libraries, errors.finish()))
 }
 
 /// Resolve the `import` items of one script (the main script or a library) into
@@ -919,6 +924,26 @@ fn resolve_library(
             }
         }
         return None;
+    }
+
+    // Only warnings are left, such as one for a repeated version directive.
+    errors.extend(parsed.diagnostics);
+    if let Some(diagnostic) =
+        pinewasm_semantics::check_version_directive(&parsed.program, Some(path))
+    {
+        if diagnostic.is_error() {
+            // As for a parse failure, a host that shows only the importing
+            // buffer needs an error there too.
+            errors.push(
+                Diagnostic::error(
+                    codes::E0243,
+                    format!("library `{path}` is written for a version below 6"),
+                )
+                .with_label(import_span, "imported here")
+                .with_note("migrate the library source to version 6 before importing it"),
+            );
+        }
+        errors.push(diagnostic);
     }
 
     let (declaration, diagnostics) =
