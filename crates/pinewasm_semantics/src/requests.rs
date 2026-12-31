@@ -184,6 +184,8 @@ struct RequestCheckpoint {
     nesting_reported: bool,
     request_nodes: usize,
     request_limit_reported: bool,
+    /// Whether each active function call has reported its skipped history.
+    warned_history: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1605,6 +1607,7 @@ impl<'r> Analyzer<'r> {
             self.ta_states.push(TaStateDecl {
                 func: TaFunc::Ema,
                 params: vec![length],
+                runtime_params: 0,
             });
             id
         };
@@ -1768,6 +1771,9 @@ impl<'r> Analyzer<'r> {
             nesting_reported: self.nesting_reported,
             request_nodes: self.request_nodes,
             request_limit_reported: self.request_limit_reported,
+            warned_history: (self.function_scope_bases.iter())
+                .map(|frame| frame.warned_history)
+                .collect(),
         }
     }
 
@@ -1802,6 +1808,10 @@ impl<'r> Analyzer<'r> {
         self.nesting_reported = before.nesting_reported;
         self.request_nodes = before.request_nodes;
         self.request_limit_reported = before.request_limit_reported;
+        // A warning that is gone can be reported again.
+        for (frame, &warned) in (self.function_scope_bases.iter_mut()).zip(&before.warned_history) {
+            frame.warned_history = warned;
+        }
     }
 
     /// The value or values of a requested expression.
@@ -1818,6 +1828,11 @@ impl<'r> Analyzer<'r> {
         let conditional = self.conditional_stateful_context.take();
         let initializer = std::mem::take(&mut self.in_var_initializer);
         let loop_depth = std::mem::take(&mut self.loop_depth);
+        // The same holds for a condition around a call of the function that
+        // contains the request.
+        let guards: Vec<_> = (self.function_scope_bases.iter_mut())
+            .map(|frame| frame.history_guard.take())
+            .collect();
         let mut inner = expression_arg;
         while let ast::Expr::Group { inner: grouped, .. } = inner {
             inner = grouped;
@@ -1854,6 +1869,9 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
+        for (frame, guard) in self.function_scope_bases.iter_mut().zip(guards) {
+            frame.history_guard = guard;
+        }
         self.loop_depth = loop_depth;
         self.in_var_initializer = initializer;
         self.conditional_stateful_context = conditional;

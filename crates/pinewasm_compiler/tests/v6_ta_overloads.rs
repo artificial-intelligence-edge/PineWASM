@@ -720,12 +720,12 @@ fn runtime_wma_in_a_conditional_warns_once() {
     assert!(result.success, "{:?}", result.diagnostics);
     assert!(is_runtime_wma(&result));
     assert_eq!(diagnostic_codes(&result), ["W0004"]);
-    // Inside a loop the run-time form is rejected like every stateful call.
+    // A loop may repeat the window on a bar.
     let result = csil_compile(
         "float a = na\nfor i = 0 to 2\n    a := ta.wma(close, bar_index % 3 + 2)\nplot(a)",
     );
-    assert!(!result.success);
-    assert_eq!(diagnostic_codes(&result), ["E0222"]);
+    assert!(result.success, "{:?}", result.diagnostics);
+    assert_eq!(diagnostic_codes(&result), ["W0004"]);
 }
 
 /// A request of the chart's own timeframe reads the chart's bars, so a length
