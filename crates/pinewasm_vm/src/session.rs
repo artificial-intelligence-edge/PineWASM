@@ -1095,6 +1095,11 @@ fn iso_weekday(days: i64) -> Option<i64> {
 mod format_time;
 pub(crate) use format_time::{format_time_string, projected_bytes as format_time_bytes};
 
+/// Date and time arguments in a message use English text and UTC.
+pub(crate) fn format_message_time(epoch_ms: i64, format: &str) -> String {
+    format_time_string(epoch_ms, format, &pinewasm_tz::TimeZone::Fixed(0), "UTC")
+}
+
 /// The UNIX time in **milliseconds** of a calendar date/time expressed in a
 /// fixed-offset timezone (`tz_offset_seconds` east of UTC). Uses the standard
 /// `days_from_civil` algorithm (proleptic Gregorian, the exact

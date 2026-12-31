@@ -279,31 +279,40 @@ impl Vm {
         let value = if n <= INLINE_CALL_ARGS {
             let mut buf: [Value; INLINE_CALL_ARGS] = std::array::from_fn(|_| Value::Na);
             self.fill_call_args(&mut buf, n);
-            let projected = self.charge_pure_string_work(func, &buf[..n], pc, budget)?;
-            let value = self.call_pure(func, &buf[..n], pc, budget)?;
-            if projected.is_none() {
-                if let Value::String(s) = &value {
-                    self.reserve_string_bytes(s.len(), pc)?;
-                }
-            }
-            value
+            self.call_pure_charged(func, &buf[..n], pc, budget)?
         } else {
             let args = self.take_call_args(n);
-            let result = self
-                .charge_pure_string_work(func, &args, pc, budget)
-                .and_then(|projected| {
-                    let value = self.call_pure(func, &args, pc, budget)?;
-                    if projected.is_none() {
-                        if let Value::String(s) = &value {
-                            self.reserve_string_bytes(s.len(), pc)?;
-                        }
-                    }
-                    Ok(value)
-                });
+            let result = self.call_pure_charged(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
         self.push(value, pc)
+    }
+
+    fn call_pure_charged(
+        &mut self,
+        func: PureFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        let projected = self.charge_pure_string_work(func, args, pc, budget)?;
+        let value = self.call_pure(func, args, pc, budget)?;
+        if let Value::String(text) = &value {
+            match projected {
+                // A wide fixed-point value or long month can exceed the
+                // estimate even for a single placeholder.
+                Some(bytes) if func == PureFunc::StrFormat => {
+                    let extra = text.len().saturating_sub(bytes);
+                    self.charge_extra_work(budget, extra as u64, pc)?;
+                    self.reserve_string_bytes(extra, pc)?;
+                }
+                Some(_) => {}
+                // `format_message` has charged the work of an array expansion.
+                None => self.reserve_string_bytes(text.len(), pc)?,
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn exec_call_pivot_point_levels(

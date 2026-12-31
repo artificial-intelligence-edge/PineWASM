@@ -332,8 +332,8 @@ pub use pinewasm_broker::strategy_metrics;
 
 use broker::Broker;
 use format::{
-    default_num_string, format_placeholders, parse_pine_number, str_repeat, str_replace_all,
-    str_replace_nth, str_substring, tostring_value, MAX_STRING_LEN,
+    default_num_string, parse_pine_number, str_repeat, str_replace_all, str_replace_nth,
+    str_substring, tostring_value, MAX_STRING_LEN,
 };
 #[cfg(test)]
 use format::{format_number, format_pattern, format_pattern_int};
@@ -14685,10 +14685,9 @@ impl Vm {
 
     /// `str.format(formatString, arg0, ...)`: `{N}` placeholder substitution.
     /// A `na` format string yields `na`; individual `na` args stringify to
-    /// `"NaN"`. Implements plain `{N}` plus the `MessageFormat` `number`
-    /// type (`{0,number,#.##}`, `integer`/`currency`/`percent` keywords —
-    /// see `format::placeholder`); `date`/`time`/`choice` types are not
-    /// implemented.
+    /// `"NaN"`. Implements plain `{N}` plus the `MessageFormat` `number`,
+    /// `date`, `time` and `choice` types (see `format::placeholder` and
+    /// `format::choice`).
     fn str_format(
         &mut self,
         args: &[Value],
@@ -14714,8 +14713,9 @@ impl Vm {
     }
 
     /// The same placeholders are used by `str.format` and formatted logs.
-    /// A reference is read only when its placeholder is used. Each use pays
-    /// for the entire array and each element's copy of the number pattern.
+    /// Limit a single expanded result even if the cumulative run limit is
+    /// larger. An array is read only when its placeholder is used. Each use
+    /// pays for the entire array and each element's copy of the number pattern.
     fn format_message(
         &mut self,
         fmt: &str,
@@ -14723,6 +14723,15 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<String, RuntimeError> {
+        if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+            return format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
+                self.fail(
+                    RuntimeErrorKind::StringLimitExceeded,
+                    format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
+                    pc,
+                )
+            });
+        }
         const MAX_CHARS: usize = 40_960;
         let too_long = |vm: &Self| {
             vm.fail(
@@ -14731,14 +14740,19 @@ impl Vm {
                 pc,
             )
         };
-        let arrays = subs.iter().any(|v| matches!(v, Value::Ref(_)));
-        let text = format_placeholders(fmt, subs, |out, value, pattern| {
+        let text = format::format_placeholders(fmt, subs, |out, value, pattern| {
             // Bound the temporary output even when one array or scalar is
             // repeated many times. Count Unicode scalars once on completion.
             const MAX_BYTES: usize = MAX_CHARS * 4;
-            if let Value::Ref(handle) = value {
+            let written = if let Value::Ref(handle) = value {
+                // Date and time fields take one timestamp, never an array.
+                let style = match pattern {
+                    None => "",
+                    Some(format::Pattern::Number(style)) => style,
+                    Some(format::Pattern::Utc(_)) => return Ok(false),
+                };
                 let n = self.format_array(*handle, pc)?.len();
-                let cost = n.saturating_mul(1 + pattern.map_or(0, str::len));
+                let cost = n.saturating_mul(1 + style.len());
                 self.charge_extra_work(budget, cost as u64, pc)?;
                 out.push('[');
                 for (index, item) in self.format_array(*handle, pc)?.iter().enumerate() {
@@ -14761,20 +14775,19 @@ impl Vm {
                     }
                 }
                 out.push(']');
+                true
             } else {
-                format::append_scalar(out, value, pattern, self.data.mintick);
-            }
-            if arrays && out.len() > MAX_BYTES {
+                format::append_scalar(out, value, pattern, self.data.mintick)
+            };
+            if out.len() > MAX_BYTES {
                 self.charge_extra_work(budget, out.len() as u64, pc)?;
                 return Err(too_long(self));
             }
-            Ok(())
+            Ok(written)
         })?;
-        if arrays {
-            self.charge_extra_work(budget, text.len() as u64, pc)?;
-            if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
-                return Err(too_long(self));
-            }
+        self.charge_extra_work(budget, text.len() as u64, pc)?;
+        if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
+            return Err(too_long(self));
         }
         Ok(text)
     }

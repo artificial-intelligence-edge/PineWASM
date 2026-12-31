@@ -688,13 +688,32 @@ produces `na`, while a missing substitution renders as `NaN`. String
 length and position count Unicode **code points**. The case conversions
 `str.upper` and `str.lower` change ASCII letters only.
 
-The indexed fields in `str.format` and formatted `log.*` messages accept
-scalar values and arrays of int, float, bool or string. Each array takes
+The indexed fields in `str.format` and formatted `log.*` messages share
+the same rules. A numeric `{0}` groups thousands and rounds to at most
+three fractional digits. For example, `str.format("{0}", 1234.56789)`
+returns `"1,234.568"`. A negative number that rounds to zero keeps its sign,
+so `{0}` with `-0.0001` gives `"-0"`. Zero itself gives `"0"`, also where a
+calculation leaves a negative zero. Use `str.tostring` for its separate
+numeric defaults, which round to eight digits and never give `"-0"`.
+A `number` pattern that has no `0` before the point and requires a digit after
+it prints no leading zero: `str.format("{0,number,#.00}", 0.25)` gives `".25"`.
+`str.tostring(0.25, "#.00")` gives `"0.25"`.
+The formatter also supports `number` patterns, English `date` and `time`
+fields in UTC for integer milliseconds, and `choice` fields with up to
+16 levels of nesting. Date and time patterns use the fields of
+`str.format_time` listed below. A `{` that does not open a valid field is
+literal text, and the fields after it still work: `"{\"qty\":{0}}"` fills
+`{0}`. Two closing braces in a row, `}}`, write one brace, so put a space
+between the closing braces of nested JSON groups or double each one.
+
+A field also accepts an array of int, float, bool or string. Each array takes
 one argument position. For example, `str.format("{0}", array.from(2, 3))`
-returns `"[2, 3]"`. A `number` modifier applies to each numeric element.
-The formatter charges work for each use of an array. A message expanded
-from arrays can contain at most 40,960 code points and remains subject
-to the VM byte limit. See [coverage](pine-v6-coverage.md) for the limits.
+returns `"[2, 3]"`. Every numeric element follows the default above or the
+`number` pattern of the field. A `date`, `time` or `choice` field with an
+array stays literal. The formatter charges work for each use of an array. A
+message expanded from arrays can contain at most 40,960 code points and
+remains subject to the VM byte limit. See [coverage](pine-v6-coverage.md)
+for the limits.
 
 `str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including
