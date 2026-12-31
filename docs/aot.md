@@ -353,9 +353,10 @@ sees the same roots as in an unsplit bar) and runs the first piece.
 For a standalone strategy, the wrapper runs the broker's pre-script phase
 before the piece tree and its post-script close pass and equity sample
 after the tree returns 0. The broker fills at the bars the module receives,
-also when the script sets `fill_orders_on_standard_ohlc`. A nonzero stop returns immediately, unchanged,
-without running that post-script phase. A normal CSIL `Return` leaves the
-body and still completes the post-script phase.
+also when the script sets `fill_orders_on_standard_ohlc`. A nonzero stop
+returns immediately, unchanged, without running that post-script phase. A
+normal CSIL `Return` leaves the body and still completes the post-script
+phase.
 The pieces sit after the heap helpers and before the stop functions, so
 `bar_step` stays last for chart artifacts and just before the consumer
 entry point for standalone artifacts. Engine compilation, tiering,
@@ -1626,8 +1627,9 @@ call, which leaves the first run's results as they were. A loader that needs
 a second run instantiates the module again. The compiled
 `WebAssembly.Module` is what a host caches.
 
-`chartInit` first validates `data` with the same `MarketData::validate`
-check used by the interpreter and incremental sessions. It then declines,
+For a strategy, `chartInit` first validates `data` with the same
+`MarketData::validate` check used by the interpreter and incremental
+sessions. An indicator's `data` gets no such check. `chartInit` then declines,
 with status 6 and its reason as command 9, a request that lies outside the
 module's memory, whose `bars` differ from `prepare`'s or from
 `min(maxBars, data bars)`, a `realtime` or `profile` run, a `maxStackDepth`

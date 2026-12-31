@@ -364,7 +364,7 @@ fn each_history_tick_shows_the_script_the_chart_path() {
 
 /// Scripts that read no price, so that only the broker's prices can matter.
 const PRICE_FREE: [(&str, &str); 15] = [
-("", "strategy.risk.max_cons_loss_days(2)\nif bar_index >= 45\n    strategy.entry(\"L\", strategy.long)"),
+    ("", "strategy.risk.max_cons_loss_days(2)\nif bar_index >= 45\n    strategy.entry(\"L\", strategy.long)"),
     ("", "if bar_index % 7 == 0\n    strategy.entry(\"L\", strategy.long)\nif bar_index % 7 == 4\n    strategy.close(\"L\")"),
     ("", "if bar_index % 5 == 0\n    strategy.entry(\"L\", strategy.long, limit=99)\nif bar_index % 11 == 0\n    strategy.entry(\"S\", strategy.short, limit=102)"),
     ("", "if bar_index % 5 == 0\n    strategy.entry(\"L\", strategy.long, stop=101)\nif bar_index % 9 == 0\n    strategy.entry(\"S\", strategy.short, stop=99)"),
@@ -591,6 +591,20 @@ fn a_tick_that_reruns_the_last_history_bar_fills_at_its_actual_price() {
         true,
     )]);
     assert_values(&next, &[&[NAN, 110.0, 110.0], &[0.0, 0.0, 3.0]]);
+
+    // A re-run that ends on a forming tick marks the open profit at that
+    // tick's actual close: a fill at 110, then 113.
+    let mut open = IncrementalSession::new(&on, &history, &RunOptions::default()).unwrap();
+    let ticks = [(109.0, 110.0), (106.0, 113.0)].map(|(chart, actual)| {
+        tick(
+            1,
+            [103.625, 114.0, 103.625, chart],
+            Some([107.0, 114.0, 105.0, actual]),
+            false,
+        )
+    });
+    let forming = open.advance(&ticks);
+    assert_eq!(forming.strategy.as_ref().unwrap().open_profit, 3.0);
 }
 
 /// Live ticks and the settings that run the script more than once.

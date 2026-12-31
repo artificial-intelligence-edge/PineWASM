@@ -1905,6 +1905,14 @@ fn standard_prices_fill_orders_like_the_interpreter() {
         refused.init(&request(&data, &options, 64)).unwrap_err(),
         "the market data is malformed"
     );
+
+    // An indicator places no orders, so its module ignores the prices, also
+    // when they are malformed.
+    let program = compile_csil("//@version=6\nindicator(\"Own\")\nplot(close)\n");
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let chart = run_chart(&module, &program, &data, &options);
+    data.standard_ohlc = None;
+    assert_run_matches(&run(&program, &data, &options), &chart, 64, "indicator");
 }
 
 /// A close of a whole lot leaves nothing open in a linked chart module.

@@ -1486,7 +1486,9 @@ and `close`, with one entry for each chart bar. The host override
 - A price can be missing (`null` or `NaN`) only on a bar whose chart `close` is
   missing (**assumed**). Such a bar behaves like a chart bar without prices.
   Any other missing price, an infinite price and an array of another length are
-  `MalformedMarketData`, also when the run does not use the prices.
+  `MalformedMarketData`, also when the run does not use the prices. Only a
+  compiled chart module of an indicator does not check them: it ignores
+  `standardOhlc`.
 - PineWASM does not check the chart type during the run (**assumed**). Supply
   `standardOhlc` only for a Heikin Ashi chart.
 
@@ -1609,10 +1611,11 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   the re-run bar keep the broker's state, as on any realtime bar. A re-run
   that ends on a forming tick leaves the bar open again, as an appended bar
   is before its closing tick: `open_profit` marks the open position at that
-  tick's close, after the fills of the re-run's ticks so far, and the equity
-  and margin lanes hold no entry for the bar until its closing tick. The
-  replaced run's entries for the bar are gone, in a one-shot run as in a
-  session
+  tick's close, or its [actual close](#actual-prices-for-orders) when orders
+  fill at actual prices, after the fills of the re-run's ticks so far, and
+  the equity and margin lanes hold no entry for the bar until its closing
+  tick. The replaced run's entries for the bar are gone, in a one-shot run as
+  in a session
   (**verified**: the tests in
   `crates/pinewasm_vm/src/tests/vm_session_group/strategy_rerun.rs`, among
   them `a_rerun_that_begins_a_new_risk_session_counts_the_previous_losing_day_once`,
@@ -1762,8 +1765,10 @@ the script through indexed accessor functions:
   `entry_bar_index`/`exit_bar_index`, `entry_time`/`exit_time` (the bar's epoch
   ms, mapped through the feed's time axis), `entry_id`/`exit_id`,
   `entry_comment`/`exit_comment`. Open-trade `profit` is marked to the current
-  close, or to the [actual close](#actual-prices-for-orders) when orders fill at actual prices; `max_runup`/`max_drawdown` track the best/worst per-lot excursion using
-  the high/low of the same bars and are preserved onto closed trades. The corresponding
+  close, or to the [actual close](#actual-prices-for-orders) when orders fill at
+  actual prices; `max_runup`/`max_drawdown` track the best/worst per-lot
+  excursion using the high/low of the same bars and are preserved onto closed
+  trades. The corresponding
   `profit_percent`, `max_runup_percent`, and `max_drawdown_percent` accessors
   divide those account-currency amounts by entry notional and multiply by 100.
   Accessors are `CALL_PURE` tags (no new opcode) and, like the getters, are
@@ -1947,7 +1952,7 @@ All `RuntimeErrorKind`s:
 
 | Kind                          | Raised when                                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `MalformedMarketData`         | OHLCV arrays have unequal lengths, or `mintick` is non-finite or not positive (checked before bar 0; `bar_index`/`span` are absent) — **verified**: `malformed_market_data_is_a_structured_error`, `invalid_mintick_is_a_structured_error`                                                                                                             |
+| `MalformedMarketData`         | OHLCV arrays have unequal lengths, `mintick` is non-finite or not positive, or `standardOhlc` breaks the rules for [actual prices](#actual-prices-for-orders) (checked before bar 0; `bar_index`/`span` are absent) — **verified**: `malformed_market_data_is_a_structured_error`, `invalid_mintick_is_a_structured_error`, `malformed_actual_prices_are_refused_for_every_script`. Also a [realtime tick](#realtime-tick-execution) whose time or actual prices do not go with the history (`bar_index` is the tick's bar) — **verified**: `overflowing_market_timestamps_are_structured_failures`, `a_run_on_actual_prices_needs_them_on_every_tick` |
 | `InstructionLimitExceeded`    | a bar exceeds `max_instructions_per_bar`                                                                                                                                                                                                                                                                                                               |
 | `RunInstructionLimitExceeded` | the complete run exceeds `max_instructions_per_run`                                                                                                                                                                                                                                                                                                    |
 | `VmMemoryLimitExceeded`       | predictable or dynamic VM-owned state exceeds `max_vm_bytes_per_run`, or its checked size arithmetic overflows                                                                                                                                                                                                                                         |

@@ -74,7 +74,8 @@ inspect `RunResult::requested_feeds` after a successful run. To supply a missing
 pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
 `MarketData::request_feeds` and call `run_program` again. Both collections
 default to empty on deserialization. Rust callers that spell out every field
-in a struct literal must add the new fields.
+in a struct literal must add the new fields. The same holds for
+`Tick::standard_ohlc`, where `None` is a tick without actual prices.
 
 <details>
 <summary>Exact supported compiler-root item manifest</summary>

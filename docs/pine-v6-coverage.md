@@ -1073,7 +1073,9 @@ broker, and `convert_to_account`/`convert_to_symbol` are host-rate currency
 interfaces (identity by default). `strategy.default_entry_qty(fill_price)`
 exposes the broker's default sizing calculation without placing an order.
 Per-trade `profit`, `max_runup`, and `max_drawdown` are marked from per-bar OHLC
-excursions; their `_percent` accessors divide by entry notional.
+excursions; their `_percent` accessors divide by entry notional. When orders
+fill at [actual prices](runtime.md#actual-prices-for-orders), these are the
+actual OHLC prices.
 
 <details>
 <summary>Functions, state variables & constants</summary>
@@ -1103,7 +1105,7 @@ excursions; their `_percent` accessors divide by entry notional.
 | `strategy.avg_losing_trade_percent`, `avg_trade_percent`, `avg_winning_trade_percent`, `grossloss_percent`, `grossprofit_percent`, `max_drawdown_percent`, `max_runup_percent`, `netprofit_percent`, `openprofit_percent` | supported | [`complete_strategy_surface_compiles_to_validated_csil`](../crates/pinewasm_compiler/tests/strategy_v6_surface.rs), [`global_excursion_percentages_keep_their_peak_trough_equity_definition`](../crates/pinewasm_vm/src/tests.rs) | Percent-valued snapshot series. Average percentages are means of per-trade returns; gross/net profit and loss use absolute initial capital as their basis; open profit uses absolute realized equity; max drawdown/runup percentages follow marked-equity peak/trough excursions. The max-drawdown/runup pair is value-asserted; the remaining percent-series names and types currently have compiler test coverage only, so this grouped row is `supported`, not `verified`. Empty average denominators and zero percentage bases read `na`. |
 | `strategy.closedtrades` | verified | [`strategy_netprofit_and_trade_counts_series`](../crates/pinewasm_vm/src/tests.rs) | `series int` count of closed trades. |
 | `strategy.closedtrades.first_index` | verified | [`filled_order_retention_preserves_global_gaps_accessors_wire_and_metrics`](../crates/pinewasm_vm/src/tests.rs), [`filled_order_retention_reports_total_trade_count_when_no_detail_survives`](../crates/pinewasm_vm/src/tests.rs) | `series int` global index of the first retained closed trade. It advances when the bounded detail list evicts old trades, while `strategy.closedtrades` remains the lifetime closed-trade count; indexed access before `first_index` reads `na`. |
-| `strategy.equity` | verified | [`strategy_openprofit_and_equity_series`](../crates/pinewasm_vm/src/tests.rs) | `initial_capital + netprofit + openprofit`, marked to the bar close. |
+| `strategy.equity` | verified | [`strategy_openprofit_and_equity_series`](../crates/pinewasm_vm/src/tests.rs) | `initial_capital + netprofit + openprofit`, marked to the bar close, or to the [actual close](runtime.md#actual-prices-for-orders) when orders fill at actual prices. |
 | `strategy.eventrades` | verified | [`strategy_netprofit_and_trade_counts_series`](../crates/pinewasm_vm/src/tests.rs) | `series int` count of break-even trades. |
 | `strategy.grossloss` | verified | [`strategy_netprofit_and_trade_counts_series`](../crates/pinewasm_vm/src/tests.rs) | Cumulative realized losing-trade loss magnitude (>= 0). |
 | `strategy.grossprofit` | verified | [`strategy_netprofit_and_trade_counts_series`](../crates/pinewasm_vm/src/tests.rs) | Cumulative realized winning-trade profit (>= 0). |
@@ -1116,7 +1118,7 @@ excursions; their `_percent` accessors divide by entry notional.
 | `strategy.max_runup` | verified | [`strategy_max_drawdown_over_a_losing_then_winning_sequence`](../crates/pinewasm_vm/src/tests.rs) | Running largest trough-to-peak rise of the realized-equity curve (>= 0). Shares the metrics core with `max_drawdown`. |
 | `strategy.margin_liquidation_price` | verified | [`fx_margin_uses_current_rate_entry_capital_and_outstanding_commission`](../crates/pinewasm_vm/src/tests.rs) | Current margin-call price, rounded to `syminfo.mintick`, using position direction/size, margin percentage, current account-currency rate, realized PnL, and outstanding entry commission. A flat position, disabled margin, invalid point value/rate, or unattainable divisor reads `na`. |
 | `strategy.netprofit` | verified | [`strategy_netprofit_and_trade_counts_series`](../crates/pinewasm_vm/src/tests.rs) | Cumulative realized net profit (sum of closed-trade PnL). |
-| `strategy.openprofit` | verified | [`strategy_openprofit_and_equity_series`](../crates/pinewasm_vm/src/tests.rs) | Unrealized profit of the open position marked to the bar close. |
+| `strategy.openprofit` | verified | [`strategy_openprofit_and_equity_series`](../crates/pinewasm_vm/src/tests.rs) | Unrealized profit of the open position marked to the bar close, or to the [actual close](runtime.md#actual-prices-for-orders) when orders fill at actual prices. |
 | `strategy.opentrades` | verified | [`strategy_opentrades_and_max_contracts_series`](../crates/pinewasm_vm/src/tests.rs) | `series int` count of currently open lots. |
 | `strategy.opentrades.capital_held` | verified | [`fx_margin_uses_current_rate_entry_capital_and_outstanding_commission`](../crates/pinewasm_vm/src/tests.rs), [`opentrades_capital_held_is_na_only_when_both_margin_modes_are_disabled`](../crates/pinewasm_vm/src/tests.rs) | Sum of each open lot's entry account notional times its directional margin percentage. It preserves the entry-bar FX/notional basis; it is `0` with no open lots when either margin mode is enabled, and `na` only when both long and short margin are disabled. |
 | `strategy.position_avg_price` | verified | [`strategy_position_size_and_avg_price_series`](../crates/pinewasm_vm/src/tests.rs) | Average entry price of the open position; `na` when flat. |

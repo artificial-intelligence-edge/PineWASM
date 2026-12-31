@@ -1024,10 +1024,10 @@ changes.
 
 ### Actual prices for Heikin Ashi orders
 
-Strategy orders fill at the prices of the supplied bars for every chart type.
-A strategy that sets `fill_orders_on_standard_ohlc=true` asks for fills at the
-actual prices on a Heikin Ashi chart. The host supplies those prices next to
-the chart's own bars, one entry for each bar:
+By default, strategy orders fill at the prices of the supplied bars for every
+chart type. A strategy that sets `fill_orders_on_standard_ohlc=true` asks for
+fills at the actual prices on a Heikin Ashi chart. The host supplies those
+prices next to the chart's own bars, one entry for each bar:
 
 ```ts
 const data: MarketData = {
@@ -1045,7 +1045,8 @@ the script's setting.
 
 - Without `standardOhlc`, the setting has no effect and gives no message.
 - With the setting off, and for an indicator, `standardOhlc` has no effect.
-  It is still checked.
+  Malformed prices are still refused, except in a compiled chart module of an
+  indicator, which ignores them.
 - Send `standardOhlc` only for a Heikin Ashi chart, whose bars match the
   standard bars one to one. PineWASM does not check the chart type during a
   run.
