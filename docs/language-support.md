@@ -1169,8 +1169,8 @@ execution. In a loop, `color.t` and an enum title can also change between
 iterations of one bar.
 
 When an argument must stay fixed, the compiler checks later assignments
-before accepting the initial value. This includes a request symbol that
-starts as `""` and a `matrix.sort` field. A possible change can produce
+before accepting the initial value. This includes a `request.security` symbol
+that starts as `""` and a `matrix.sort` field. A possible change can produce
 `E0252` at the argument. A write the compiler proves unreachable, such as
 one guarded by a helper parameter bound to `false`, leaves the value fixed.
 
