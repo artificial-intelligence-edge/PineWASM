@@ -93,7 +93,10 @@ pub enum Value {
     ),
     /// A collection reached through a previous bar. The restriction belongs
     /// to this reference. Other references to the same object can be current.
-    HistoricalRef(HandleId),
+    HistoricalRef(
+        /// Handle to the run-local collection.
+        HandleId,
+    ),
 }
 
 // Color provenance identifies a palette entry, not a different Pine
