@@ -905,6 +905,24 @@ indicator("😀")
     }
 
     #[test]
+    fn an_unknown_tag_keeps_the_descriptions_around_it() {
+        let text = annotated_hover(concat!(
+            "//@function Doubles.\n//@author Someone\n// Second author line\n",
+            "//@param x Input.\ndbl(float x) => x * 2\nplot(db|l(close))",
+        ));
+        for expected in ["Doubles.", "`x` Input."] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for absent in ["author", "Someone"] {
+            assert!(!text.contains(absent), "{text}");
+        }
+        let text = annotated_hover(
+            "//@function Doubles.\n//@author Someone\ndbl(float x) => x * 2\nplot(db|l(close))",
+        );
+        assert!(text.contains("Doubles."), "{text}");
+    }
+
+    #[test]
     fn annotations_do_not_cross_declarations_scopes_or_trivia() {
         for body in [
             "//@variable Stray\na = open\nb = close\nplot(b|)",

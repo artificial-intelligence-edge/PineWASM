@@ -199,7 +199,9 @@ impl<'a> Block<'a> {
                 "field" | "param" => word(rest),
                 "description" | "function" | "type" | "enum" | "variable" | "returns" => ("", rest),
                 _ => {
-                    *self = Self::default();
+                    // Skip a tag the editor does not show, and the lines that
+                    // continue it. The descriptions before it still count.
+                    self.current = None;
                     return;
                 }
             };

@@ -96,7 +96,8 @@ and `//@returns` for functions and methods, `//@type` or `//@enum` with
 A blank source line ends the association. `//@variable` applies to a
 statement that declares one variable, so it has no effect above a tuple
 declaration or a loop. When a block repeats a tag, the editor shows the first
-`//@param` for each name and the last of every other tag. Code spans that close
+`//@param` for each name and the last of every other tag. The editor skips a tag
+that it does not know and still shows the rest of the block. Code spans that close
 on their own line appear as written. The editor shows links, images, HTML,
 tables and fenced code blocks as plain text. Native completion and signature
 help also show attached descriptions. The editor omits member descriptions
