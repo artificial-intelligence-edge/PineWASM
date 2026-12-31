@@ -1111,7 +1111,8 @@ impl<'r> Analyzer<'r> {
             }
 
             // A second definition with an identical signature. Different
-            // parameter counts or declared types make an overload instead.
+            // parameter counts, declared types or qualifiers make an overload
+            // instead.
             if let Some(existing) = self
                 .functions
                 .get(&def.name.name)
@@ -2013,7 +2014,8 @@ impl<'r> Analyzer<'r> {
             !is_var && !is_varip && self.current_chart_timeframe_for_expr(&value_hir);
         if let Some(origin) = input_origin {
             if let Some(decl) = self.inputs.get_mut(origin.input as usize) {
-                if decl.title.is_none() {
+                // A hidden variable is not a name that the script gives it.
+                if decl.title.is_none() && !name.name.starts_with('%') {
                     decl.title = Some(name.name.clone());
                 }
             }

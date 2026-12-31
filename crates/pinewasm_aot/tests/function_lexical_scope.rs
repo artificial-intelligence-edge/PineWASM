@@ -119,3 +119,28 @@ fn standalone_controls_keep_their_results() {
         assert_standalone(case, body, expected);
     }
 }
+
+/// A calculated argument and a qualifier each choose an overload. The other
+/// overload would plot 9.
+#[test]
+fn standalone_calls_keep_the_chosen_overload() {
+    for (case, body, expected) in [
+        (
+            "calculated argument",
+            "g() => 2\nf(int x) => x + 0.5\nf(string x) => 9.0\nplot(f(g()))",
+            &[2.5][..],
+        ),
+        (
+            "calculated arguments by name",
+            "xs = array.from(1.0, 2.0)\nnx() => xs.pop()\nf(float a, float b) => a * 10 + b\nf(string a, string b) => 9.0\nplot(f(b = nx(), a = nx()))",
+            &[21.0],
+        ),
+        (
+            "qualifier",
+            "f(simple int x) => x + 1.0\nf(series int x) => x - bar_index + 4.0\nplot(f(1))\nplot(f(bar_index))\nplot(f(bar_index + 2))",
+            &[2.0, 4.0, 6.0],
+        ),
+    ] {
+        assert_standalone(case, body, expected);
+    }
+}

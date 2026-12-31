@@ -409,11 +409,12 @@ Notes on the grammar:
   When the declared parameters cannot bind the call or their known types
   disagree, the compiler tries the built-in. For example, a method
   `get(array<int> a, string key)` leaves `a.get(0)` available.
-  Computed arguments can disambiguate a method even when several types
-  are unknown before analysis. Each argument runs once, in the selected
-  signature's parameter order. A bare `na` and a ternary such as
+  Computed arguments can disambiguate a function or a method even when
+  several types are unknown before analysis. Each argument runs once, in the
+  selected signature's parameter order. A bare `na` and a ternary such as
   `cond ? na : na` take their type from the selected parameter. Neither can
-  distinguish overloads on its own. A ternary with one typed arm can.
+  distinguish the types of overloads on its own. A ternary with one typed arm
+  can.
   An error in an argument or in the chosen method body ends analysis of
   that call.
   Exported types and enums link through the library alias. A method
@@ -1585,21 +1586,48 @@ Other rules:
   before analysis, so a call may name a function or method defined below it,
   at the top level or in another body.
 - **Overloads.** Several definitions may share a name when their parameter
-  counts or declared types differ. A call picks the one whose parameters can
-  bind its arguments (positional, named and defaulted); when more than one can,
-  the declared parameter types decide against the argument types known before
-  analysis: literals, variables, built-in series and constants, casts, pure
-  built-ins with a fixed result type, history references, and arithmetic,
-  comparisons, logic and ternaries over those. A known mismatch disqualifies,
-  and an exact match outranks an `int` argument for a `float` parameter. The
-  choice is never a guess: a tie, or candidates that declare different types
-  for an argument whose type is not known before analysis (a `ta.*` call, say),
-  is `E0224` ("cannot tell which overload"); assigning that argument to a
-  typed variable first resolves it. One overload may call another of the same
-  name; that is not recursion. A call no overload can take is `E0224`.
+  counts, declared types or qualifiers differ. A call picks the one whose
+  parameters can bind its arguments (positional, named and defaulted); when more
+  than one can, the declared parameter types decide against the argument types.
+  A mismatch disqualifies, and an exact match outranks an `int` argument for a
+  `float` parameter. An argument whose type does not follow from the source, such
+  as `f(ta.sma(close, 2))` or `f(g())`, is evaluated first, and its result
+  decides. It still runs once, and the arguments run in the order of the
+  parameters. The choice is never a guess: a tie, or candidates that declare
+  different types for a bare `na` or for `cond ? na : na`, is `E0224` ("cannot
+  tell which overload"); assigning that argument to a typed variable first
+  resolves it. One overload may call another of the same name; that is not
+  recursion. A call no overload can take is `E0224`.
+- **Overloads by qualifier.** `f(simple int x)` and `f(series int x)` are two
+  overloads. The type decides first. Qualifiers are compared only among
+  overloads that match the argument types equally well.
+  - An overload cannot take an argument with a stronger qualifier than it
+    declares (`const` < `input` < `simple` < `series`). Of those that can, the
+    closest one wins: `f(1)` picks `simple`, and `f(bar_index)` picks `series`
+    (*assumed*). With several such arguments, one overload must be the closest
+    for each of them. Otherwise the call is `E0224`.
+  - A parameter with a type and no qualifier counts as `series` (*assumed*), also
+    where its function needs a `simple` value. So `f(int x)` and
+    `f(series int x)` are the same signature, and `f(int x)` and
+    `f(simple int x)` are two overloads. With `f(int n) => ta.ema(close, n)` and
+    `f(simple int n)`, the call `f(bar_index)` picks the first one, and the error
+    comes from its `ta.ema`.
+  - A variable without a qualifier keyword counts as `series` when a `:=`
+    assigns to it anywhere in its scope, before or after the call (*assumed*).
+    So does a value that is worked out from such a variable, and the result of a
+    function that uses one.
+  - A bare `na` counts as `const`. `cond ? na : na` has no known qualifier, so
+    the call is `E0224`.
+  - A qualifier makes no other overload on an optional parameter, on an array,
+    matrix, map, object or enum parameter.
+  - There is no way back to another type: with `f(simple int x)` and
+    `f(series float x)`, the call `f(bar_index)` is `E0206`.
 - **Definitions are top-level only** (`E0224` inside a block); a **duplicate
   parameter name**, or a second definition with the **same name and
-  signature** (parameter count and declared types), is `E0224`.
+  signature** (parameter count, declared types and qualifiers, as above), is
+  `E0224`. Overloads that differ only in the type of an optional parameter are
+  accepted. The same types with a default in only one definition, as in
+  `f(int x, int y)` and `f(int x, int y = 5)`, are the same signature.
 - **Plot-family calls inside a function body are `E0254`; an
   `indicator(...)` declaration there is `E0214`.** Output declarations are
   global-scope-only, so use them at the top level.
@@ -1862,11 +1890,13 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   also works on the right of a tuple destructure (`[a, b] = f(obj)`).
 - **Dispatch** keys on the receiver's concrete type, so the same method name may
   be declared on two different types without collision (`(type, name)` is the
-  key). Overloading one name across arities on the same type is not yet
-  supported.
+  key). Methods of one name on the same type may also differ in their other
+  parameters, or in the qualifier of a scalar receiver. A call picks one as for
+  [functions](#functions-user-defined).
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
-  unknown type is `E0237`; a duplicate method for one receiver type is `E0224`.
+  unknown type is `E0237`; a second method with the same signature for one
+  receiver type is `E0224`.
 
 ### Collections of UDTs
 

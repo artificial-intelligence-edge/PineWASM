@@ -38,6 +38,9 @@ pub(super) struct Summary {
     /// hide one before a possibly reachable write. Normal typed HIR must
     /// discharge unresolved guards before fixed capture.
     pub potential_carried_reads: HashSet<Span>,
+    /// The declarations without a qualifier keyword that a `:=` in their scope
+    /// assigns to, before or after a read.
+    pub reassigned: HashSet<Span>,
     #[cfg(test)]
     pub(super) operation_counts: OperationCounts,
 }
@@ -212,6 +215,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         .filter(|b| b.persistent && b.written && b.known_carried_read)
         .filter_map(|b| b.declaration)
         .collect();
+    let reassigned = reassigned(&scan.bindings);
     let floors = scan
         .bindings
         .into_iter()
@@ -258,19 +262,34 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         floors,
         known_carried_reads,
         potential_carried_reads,
+        reassigned,
         #[cfg(test)]
         operation_counts,
     }
 }
 
-/// Function bodies are instantiated by the normal analyzer. Retain only a
-/// possible temporal dependency here; parameter/capture values and overloads
-/// are resolved by that actual instantiation, never by this lexical pass.
-/// No declaration floor or known-Series proof is imported from this scan.
-pub(super) fn function_potential_reads(
-    body: &[ast::Stmt],
-    registry: &BuiltinRegistry,
-) -> HashSet<Span> {
+impl Summary {
+    /// Function bodies are instantiated by the normal analyzer. Retain only a
+    /// possible temporal dependency and the reassigned declarations here;
+    /// parameter/capture values and overloads are resolved by that actual
+    /// instantiation, never by this lexical pass. No declaration floor or
+    /// known-Series proof is imported from this scan.
+    pub(super) fn include_body(&mut self, body: &[ast::Stmt], registry: &BuiltinRegistry) {
+        let (carried, reassigned) = scan_body(body, registry);
+        self.potential_carried_reads.extend(carried);
+        self.reassigned.extend(reassigned);
+    }
+}
+
+fn reassigned(bindings: &[Binding]) -> HashSet<Span> {
+    let written = bindings
+        .iter()
+        .filter(|b| b.written && !b.explicit_qualifier);
+    written.filter_map(|b| b.declaration).collect()
+}
+
+/// The declarations of `body` that may carry a read, and those that are reassigned.
+fn scan_body(body: &[ast::Stmt], registry: &BuiltinRegistry) -> (HashSet<Span>, HashSet<Span>) {
     let helpers = HelperDefinitions::new();
     let empty = HashSet::new();
     let mut scan = Scan::new(registry, &helpers, &empty, &empty);
@@ -278,14 +297,16 @@ pub(super) fn function_potential_reads(
         scan.stmt(statement);
     }
     if !scan.complete {
-        return HashSet::new();
+        return Default::default();
     }
     let unknown_effect_epochs = scan
         .scopes
         .iter()
         .map(|scope| scope.unknown_effect_epoch)
         .collect::<Vec<_>>();
-    scan.bindings
+    let reassigned = reassigned(&scan.bindings);
+    let carried = scan
+        .bindings
         .into_iter()
         .filter(|binding| {
             binding.persistent
@@ -295,7 +316,8 @@ pub(super) fn function_potential_reads(
                     || binding.loop_write)
         })
         .filter_map(|binding| binding.declaration)
-        .collect()
+        .collect();
+    (carried, reassigned)
 }
 
 fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {

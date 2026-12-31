@@ -3726,6 +3726,29 @@ fn refused_calls_and_overloads_do_not_cost_more_than_they_count() {
     assert_eq!(error_codes(&found), ["E0224"]);
 }
 
+/// A calculated argument makes a call choose again. The size limit has to stop many
+/// such calls among many overloads, by type and by qualifier.
+#[test]
+fn choosing_again_for_a_calculated_argument_counts_too() {
+    let types: String = (0..1600)
+        .map(|n| format!("type T{n}\n    int a\nf(T{n} x) => 0\n"))
+        .collect();
+    let calls = |argument: &str| {
+        let calls = format!("    f({argument})\n").repeat(200);
+        format!("g() =>\n{calls}    1\n{}", "g()\n".repeat(200))
+    };
+    let typed = format!("{types}{}", calls("T0.new()"));
+    let qualified = format!(
+        "{types}f(simple int x) => 0\nf(series int x) => 0\n{}",
+        calls("bar_index")
+    );
+    for script in [typed, qualified] {
+        let parsed = parse(&format!("indicator(\"x\")\n{script}"));
+        let found = analyze(&parsed.program).diagnostics;
+        assert_eq!(error_codes(&found), ["E0224"]);
+    }
+}
+
 /// Lines in a block of a function count like those outside of it, and so do the parts
 /// of an expression, the default of a parameter and the fields of an object.
 #[test]

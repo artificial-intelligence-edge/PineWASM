@@ -48,6 +48,9 @@ pub(crate) struct NamesFound {
     /// For each variable that a library's own code writes, what the lowered value
     /// and the conditions around the write read.
     library_flow: HashMap<SymbolId, Vec<SymbolId>>,
+    /// The variables that a `:=` anywhere in their scope assigns to, and those
+    /// whose value was worked out from one.
+    reassigned: HashSet<SymbolId>,
     /// The names of the parameters, whose variables are hidden.
     parameters: HashMap<SymbolId, String>,
 }
@@ -60,6 +63,16 @@ impl NamesFound {
     /// `variable` is the parameter `name` of a function.
     pub(crate) fn note_parameter(&mut self, variable: SymbolId, name: &str) {
         self.parameters.insert(variable, name.to_owned());
+    }
+
+    /// Whether `variable` is reassigned or gets its value from one that is.
+    pub(crate) fn is_reassigned(&self, variable: SymbolId) -> bool {
+        self.reassigned.contains(&variable)
+    }
+
+    /// The qualifier of `variable` is written, whatever its value comes from.
+    pub(crate) fn settle_qualifier(&mut self, variable: SymbolId) {
+        self.reassigned.remove(&variable);
     }
 
     /// The name of `variable`, if it is a parameter.
@@ -149,6 +162,15 @@ impl Analyzer<'_> {
         let mut names = found.split_off(since.min(found.len()));
         let mut seen = HashSet::with_capacity(names.len());
         names.retain(|name| seen.insert(*name));
+        let declared = self.symbols[variable.0 as usize].decl_span;
+        if !self.declared_qualifiers.contains_key(&variable)
+            && (self.persistent_write_plan.reassigned.contains(&declared)
+                || names
+                    .iter()
+                    .any(|name| self.names.reassigned.contains(name)))
+        {
+            self.names.reassigned.insert(variable);
+        }
         let sources = self.names.sources.entry(variable).or_default();
         sources.extend_from_slice(&names);
         found.append(&mut names);
