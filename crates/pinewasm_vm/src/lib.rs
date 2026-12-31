@@ -4254,8 +4254,8 @@ pub(crate) mod vm_heap_ops {
         grow_array(heap, allocated, max_string, h, elem_ty, value, Place::Front)
     }
 
-    /// `array.insert(recv, index, value)`: the index must lie in `[0, len]`
-    /// (append at the end).
+    /// `array.insert(recv, index, value)` inserts before the selected element.
+    /// Valid indices are in `[-len, len]`, where `len` appends.
     pub(crate) fn array_insert(
         heap: &mut Heap,
         allocated: &mut usize,
@@ -4276,9 +4276,9 @@ pub(crate) mod vm_heap_ops {
             Ok(idx) => idx,
             Err(error) => return Err(error),
         };
-        if idx < 0 || idx as usize > len {
+        let Some(position) = crate::array_get::insertion_index(idx, len) else {
             return Err(HeapOpError::OutOfBounds { index: idx, len });
-        }
+        };
         grow_array(
             heap,
             allocated,
@@ -4286,7 +4286,7 @@ pub(crate) mod vm_heap_ops {
             h,
             elem_ty,
             value,
-            Place::At(idx as usize),
+            Place::At(position),
         )
     }
 

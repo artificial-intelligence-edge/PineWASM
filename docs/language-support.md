@@ -3031,9 +3031,12 @@ Mixed int and float values widen to float. Mixed unrelated types give
 `slice`/`copy` return an independent
 shallow copy, `concat` mutates and returns its receiver, and out-of-bounds
 `get`/`set`/`insert`/`remove`/`slice`/`fill` and `pop`/`shift`/`first`/`last`
-on an empty array are structured runtime errors. `get`, `set` and `remove` take
-a negative index from the end (`-1` is the last element); `insert`, `slice` and
-`fill` do not.
+on an empty array are structured runtime errors. `get`, `set`, `insert` and
+`remove` count [negative indices](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/#negative-indices-in-arrays)
+from the end. On a nonempty array, `insert(-1, value)` inserts before the
+last element and `insert(-a.size(), value)` prepends to `a`. An index equal
+to the size appends, including at zero on an empty array. The endpoints of
+`slice` and `fill` must be nonnegative.
 Element typing is strict: `array<int>` is not `array<float>`, and the only
 implicit element coercion is int → float widening (`E0234` otherwise). A
 non-array receiver is `E0235`.

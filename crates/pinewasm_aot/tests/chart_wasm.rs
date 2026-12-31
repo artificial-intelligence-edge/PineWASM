@@ -791,6 +791,30 @@ fn hosted_instructions_match_the_interpreter() {
     }
 }
 
+#[test]
+fn array_insertion_uses_the_full_index_in_the_linked_host() {
+    let options = RunOptions::default();
+    assert_source_matches(
+        "//@version=6\nindicator('Insert')\na = array.from(1, 2, 3)\na.insert(-(bar_index % 3) - 1, 7)\nplot(a.indexof(7))\n",
+        &options,
+        &[0, 1, 4],
+    );
+    // Each invalid index would name a valid element if truncated to 32 bits.
+    for index in ["4294967296", "4294967297", "-4294967297"] {
+        let source = format!(
+            "//@version=6\nindicator('Wide')\na = array.from(1, 2, 3)\narray.insert(a, bar_index == 0 ? -1 : {index}, 7)\nplot(a.size())\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("linked array operations");
+        let data = synthetic_data(3);
+        let reference = run(&program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(1));
+        assert!(reference.errors[0].message.contains(index));
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_agrees(&reference, &chart, &source);
+    }
+}
+
 /// One linked module, run with two choices of its inputs: each run resolves the
 /// timeframe and the host symbol its own inputs select.
 #[test]
