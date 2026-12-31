@@ -23,6 +23,17 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        // These defaults depend on the receiver's live dimensions. Bind
+        // them before normalizing names so an omission stays distinct from
+        // a supplied negative index or an explicit na.
+        if matches!(
+            func,
+            CollectionFunc::MatrixRemoveRow
+                | CollectionFunc::MatrixRemoveCol
+                | CollectionFunc::MatrixSubmatrix
+        ) {
+            return self.analyze_matrix_region(func, args, span);
+        }
         // Collection names use the same documented parameter binding as scalar
         // built-ins. Preserve trailing omissions for each operation's existing
         // default handling. Variadic array.from has a separate surface.
@@ -31,6 +42,7 @@ impl<'r> Analyzer<'r> {
         {
             let (param_names, _) = func.surface_params();
             let zero = ast::Expr::Int { value: 0, span };
+            let missing = ast::Expr::Na { span };
             let minus_one = ast::Expr::Int { value: -1, span };
             let mut defaults = vec![None; param_names.len()];
             match func {
@@ -40,6 +52,9 @@ impl<'r> Analyzer<'r> {
                 | CollectionFunc::ArrayNewString
                 | CollectionFunc::ArrayNewColor => defaults[0] = Some(&zero),
                 CollectionFunc::ArrayFill => defaults[2] = Some(&zero),
+                CollectionFunc::MatrixAddRow | CollectionFunc::MatrixAddCol => {
+                    defaults[1] = Some(&missing);
+                }
                 CollectionFunc::MatrixSort => {
                     defaults[1] = Some(&zero);
                     defaults[2] = Some(&zero);
@@ -134,14 +149,11 @@ impl<'r> Analyzer<'r> {
             | CollectionFunc::MatrixCopy
             | CollectionFunc::MatrixAddRow
             | CollectionFunc::MatrixAddCol
-            | CollectionFunc::MatrixRemoveRow
-            | CollectionFunc::MatrixRemoveCol
             | CollectionFunc::MatrixSwapRows
             | CollectionFunc::MatrixSwapColumns
             | CollectionFunc::MatrixReverse
             | CollectionFunc::MatrixTranspose
             | CollectionFunc::MatrixReshape
-            | CollectionFunc::MatrixSubmatrix
             | CollectionFunc::MatrixConcat
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
@@ -389,6 +401,157 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    fn matrix_receiver(
+        &mut self,
+        func: CollectionFunc,
+        receiver: &ast::Expr,
+    ) -> Option<(HirExpr, Type)> {
+        let recv = self.analyze_expr(receiver);
+        if let Some(elem) = recv.ty.matrix_elem().cloned() {
+            return Some((recv, elem));
+        }
+        if !recv.ty.is_error() {
+            self.error(
+                codes::E0235,
+                format!(
+                    "`{}` expects a matrix receiver, found {}",
+                    func.name(),
+                    recv.ty.describe()
+                ),
+                receiver.span(),
+                "the first argument must be a matrix",
+            );
+        }
+        None
+    }
+
+    /// Expand omitted matrix bounds to ordinary dimension queries. Each
+    /// caller expression runs once, before we inspect the resulting shape.
+    /// The existing CSIL calls keep their fixed arities and index checks.
+    fn analyze_matrix_region(
+        &mut self,
+        func: CollectionFunc,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        use CollectionFunc as F;
+        let (names, _) = func.surface_params();
+        let Some((bound, overflow)) = self.bind_call_args(func.name(), names, args) else {
+            return self.error_expr(span);
+        };
+        if !overflow.is_empty() {
+            self.arity_error(func, &format!("1 to {}", names.len()), args, span);
+            return self.error_expr(span);
+        }
+        let Some(receiver) = bound[0] else {
+            self.report_bind_error(
+                func.name(),
+                names,
+                args,
+                span,
+                binder::BindErr::Gaps(vec![0]),
+            );
+            return self.error_expr(span);
+        };
+        let Some((recv, elem)) = self.matrix_receiver(func, receiver) else {
+            for expr in bound[1..].iter().flatten() {
+                let _ = self.analyze_expr(expr);
+            }
+            return self.error_expr(span);
+        };
+        let submatrix = func == F::MatrixSubmatrix;
+        let ty = if submatrix {
+            recv.ty.clone()
+        } else {
+            Type::Array(Box::new(elem))
+        };
+        let needs_shape = if submatrix {
+            bound[2].is_none() || bound[4].is_none()
+        } else {
+            bound[1].is_none()
+        };
+        let mut bindings = Vec::new();
+        let mut capture = |this: &mut Self, value: HirExpr| {
+            if !needs_shape {
+                return value;
+            }
+            let slot = this.allocate_synthetic_slot(value.ty.clone(), value.span);
+            let symbol = SymbolId(slot.0);
+            this.temporal_binding(symbol, &value);
+            let read = HirExpr {
+                kind: HirExprKind::ReadVar { symbol, offset: 0 },
+                ty: value.ty.clone(),
+                qualifier: value.qualifier,
+                span: value.span,
+            };
+            bindings.push((slot, value));
+            read
+        };
+        let recv = capture(self, recv);
+        let dimension = |axis| HirExpr {
+            kind: HirExprKind::CallCollection {
+                func: axis,
+                args: vec![recv.clone()],
+            },
+            ty: Type::Int,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let mut values = Vec::with_capacity(names.len());
+        for (index, arg) in bound[1..].iter().enumerate() {
+            let value = if let Some(expr) = arg {
+                let value = self.analyze_expr_expecting(expr, Some(&Type::Int));
+                let Some(value) = self.coerce_element_arg(func, &Type::Int, value, expr.span())
+                else {
+                    return self.error_expr(span);
+                };
+                capture(self, value)
+            } else if submatrix {
+                match index {
+                    1 => dimension(F::MatrixRows),
+                    3 => dimension(F::MatrixColumns),
+                    _ => Self::const_int_expr(0, span),
+                }
+            } else {
+                let axis = if func == F::MatrixRemoveRow {
+                    F::MatrixRows
+                } else {
+                    F::MatrixColumns
+                };
+                HirExpr {
+                    kind: HirExprKind::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(dimension(axis)),
+                        rhs: Box::new(Self::const_int_expr(1, span)),
+                    },
+                    ty: Type::Int,
+                    qualifier: Qualifier::Series,
+                    span,
+                }
+            };
+            values.push(value);
+        }
+        values.insert(0, recv);
+        let result = HirExpr {
+            kind: HirExprKind::CallCollection { func, args: values },
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        if bindings.is_empty() {
+            return result;
+        }
+        HirExpr {
+            ty: result.ty.clone(),
+            qualifier: result.qualifier,
+            span,
+            kind: HirExprKind::EvalSequence {
+                bindings,
+                result: Box::new(result),
+            },
+        }
+    }
+
     /// The receiver-taking `matrix.*` operations. The receiver (first argument)
     /// must be a `matrix<T>`; argument and result types derive from `T` and the
     /// operation. Range/index defaults are materialized here so the emitted CSIL
@@ -404,31 +567,11 @@ impl<'r> Analyzer<'r> {
             self.arity_error(func, "at least 1", args, span);
             return self.error_expr(span);
         }
-        let recv = self.analyze_expr(&args[0].value);
-        if recv.ty.is_error() {
+        let Some((recv, elem_ty)) = self.matrix_receiver(func, &args[0].value) else {
             for a in &args[1..] {
                 let _ = self.analyze_expr(&a.value);
             }
             return self.error_expr(span);
-        }
-        let elem_ty = match recv.ty.matrix_elem() {
-            Some(t) => t.clone(),
-            None => {
-                self.error(
-                    codes::E0235,
-                    format!(
-                        "`{}` expects a matrix receiver, found {}",
-                        func.name(),
-                        recv.ty.describe()
-                    ),
-                    args[0].value.span(),
-                    "the first argument must be a matrix",
-                );
-                for a in &args[1..] {
-                    let _ = self.analyze_expr(&a.value);
-                }
-                return self.error_expr(span);
-            }
         };
         let rest = &args[1..];
         let mat_ty = Type::Matrix(Box::new(elem_ty.clone()));
@@ -439,16 +582,11 @@ impl<'r> Analyzer<'r> {
 
         // (surface non-receiver arg count, result type). `want` is the surface
         // count; some ops materialize extra CSIL args below.
-        let (want, result): (usize, Type) = match func {
+        let (want, mut result): (usize, Type) = match func {
             F::MatrixRows | F::MatrixColumns | F::MatrixElementsCount | F::MatrixRank => {
                 (0, Type::Int)
             }
-            // Structural line operations preserve the receiver's element
-            // type. Removal mutates the receiver and returns the cells it
-            // detached; row / col return a fresh shallow array copy.
-            F::MatrixRow | F::MatrixCol | F::MatrixRemoveRow | F::MatrixRemoveCol => {
-                (1, Type::Array(Box::new(elem_ty.clone())))
-            }
+            F::MatrixRow | F::MatrixCol => (1, Type::Array(Box::new(elem_ty.clone()))),
             // All three operations compute in f64, including for matrix<int>
             // receivers; the VM allocates float-valued results.
             F::MatrixEigenvalues => (0, Type::Array(Box::new(Type::Float))),
@@ -472,7 +610,6 @@ impl<'r> Analyzer<'r> {
             // four bounds are individually optional, so accept the surface
             // count and validate its range in the arm below (as `MatrixSort`).
             F::MatrixFill => (rest.len(), Type::Void),
-            F::MatrixSubmatrix => (4, mat_ty.clone()),
             F::MatrixConcat => (1, mat_ty.clone()),
             F::MatrixSum | F::MatrixDiff | F::MatrixMult => (1, float_mat_ty.clone()),
             F::MatrixKron => (1, float_mat_ty.clone()),
@@ -571,6 +708,7 @@ impl<'r> Analyzer<'r> {
         }
 
         let mut final_args = vec![recv];
+        let mut selected = func;
         match func {
             // Unary (id).
             F::MatrixRows
@@ -662,11 +800,6 @@ impl<'r> Analyzer<'r> {
                     }
                 }
             }
-            // (index:int).
-            F::MatrixRemoveRow | F::MatrixRemoveCol => match self.coerce_int_arg(func, &rest[0]) {
-                Some(e) => final_args.push(e),
-                None => return self.error_expr(span),
-            },
             // (row, column, value).
             F::MatrixSet => {
                 match self.coerce_int_arg(func, &rest[0]) {
@@ -757,15 +890,6 @@ impl<'r> Analyzer<'r> {
                     }
                 }
             }
-            // submatrix: (from_row, to_row, from_column, to_column).
-            F::MatrixSubmatrix => {
-                for a in rest {
-                    match self.coerce_int_arg(func, a) {
-                        Some(e) => final_args.push(e),
-                        None => return self.error_expr(span),
-                    }
-                }
-            }
             // (other: matrix<same T>).
             F::MatrixConcat | F::MatrixKron => {
                 let other = self.analyze_expr(&rest[0].value);
@@ -788,29 +912,55 @@ impl<'r> Analyzer<'r> {
                 }
                 final_args.push(other);
             }
-            // (matrix<T> | scalar). Elementwise with a matrix, or broadcast a
-            // scalar. `mult` additionally accepts a matrix product.
+            // A scalar broadcasts. Only multiplication accepts a column
+            // vector. Two integer operands keep the integer result type.
             F::MatrixSum | F::MatrixDiff | F::MatrixMult => {
                 let other = self.analyze_expr_expecting(&rest[0].value, Some(&elem_ty));
                 if other.ty.is_error() {
                     return self.error_expr(span);
                 }
-                let ok = other.ty == mat_ty
+                if func == F::MatrixMult {
+                    match (&elem_ty, other.ty.array_elem()) {
+                        (Type::Int, Some(Type::Int)) => {
+                            selected = F::MatrixMultVectorInt;
+                            result = Type::Array(Box::new(Type::Int));
+                        }
+                        (Type::Int | Type::Float, Some(Type::Int | Type::Float)) => {
+                            selected = F::MatrixMultVectorFloat;
+                            result = Type::Array(Box::new(Type::Float));
+                        }
+                        _ => {}
+                    }
+                }
+                let ok = selected != func
+                    || other.ty == mat_ty
                     || other.ty == elem_ty
                     || (elem_ty == Type::Float && other.ty == Type::Int);
                 if !ok {
-                    self.error(
-                        codes::E0234,
-                        format!(
-                            "`{}` second operand must be a {} or a {} scalar, found {}",
-                            func.name(),
-                            mat_ty.describe(),
-                            elem_ty.describe(),
-                            other.ty.describe()
-                        ),
-                        rest[0].value.span(),
-                        "pass a matrix of the same element type or a scalar",
-                    );
+                    if func == F::MatrixMult {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`matrix.mult` second operand must be {}, a numeric array or a compatible scalar, found {}",
+                                mat_ty.describe(), other.ty.describe()
+                            ),
+                            rest[0].value.span(),
+                            "use a matrix of the same element type, a numeric vector, or a scalar",
+                        );
+                    } else {
+                        self.error(
+                            codes::E0234,
+                            format!(
+                                "`{}` second operand must be a {} or a {} scalar, found {}",
+                                func.name(),
+                                mat_ty.describe(),
+                                elem_ty.describe(),
+                                other.ty.describe()
+                            ),
+                            rest[0].value.span(),
+                            "pass a matrix of the same element type or a scalar",
+                        );
+                    }
                     return self.error_expr(span);
                 }
                 // Widen an int scalar for a float matrix.
@@ -835,7 +985,7 @@ impl<'r> Analyzer<'r> {
             .join(Qualifier::Series);
         HirExpr {
             kind: HirExprKind::CallCollection {
-                func,
+                func: selected,
                 args: final_args,
             },
             ty: result,

@@ -807,7 +807,9 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => return None,
+        Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::MatrixMultVectorInt,
+        Some(CollectionFunc::MatrixMultVectorInt) => CollectionFunc::MatrixMultVectorFloat,
+        Some(CollectionFunc::MatrixMultVectorFloat) => return None,
     })
 }
 
@@ -928,6 +930,28 @@ fn every_collection_row_holds_in_the_vm() {
                 vec![matrix.clone(), int(row), int(col), Value::Float(value)],
             );
         }
+        let vector = witness(
+            &mut vm,
+            CollectionFunc::ArrayNewFloat,
+            vec![int(2), Value::Float(1.0)],
+        );
+        witness(
+            &mut vm,
+            CollectionFunc::MatrixMultVectorFloat,
+            vec![matrix.clone(), vector],
+        );
+        let m = witness(
+            &mut vm,
+            CollectionFunc::MatrixNew,
+            vec![
+                int(1),
+                int(1),
+                int(3),
+                int(pinewasm_mir::ElemType::Int.to_tag()),
+            ],
+        );
+        let v = witness(&mut vm, CollectionFunc::ArrayNewInt, vec![int(1), int(2)]);
+        witness(&mut vm, CollectionFunc::MatrixMultVectorInt, vec![m, v]);
         witness(&mut vm, CollectionFunc::MatrixInv, vec![matrix.clone()]);
         witness(
             &mut vm,

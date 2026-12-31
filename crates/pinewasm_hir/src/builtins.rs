@@ -246,7 +246,7 @@ pub enum BuiltinSeries {
     SyminfoRoot,
     /// `syminfo.prefix` — the exchange prefix, `string` (default "").
     SyminfoPrefix,
-    /// `syminfo.session` — the session specification, `string` (default "").
+    /// `syminfo.session` — the active session name, `string` (default "regular").
     SyminfoSession,
     /// `syminfo.timezone` — the exchange timezone, `string` (default "UTC").
     SyminfoTimezone,
@@ -2402,15 +2402,15 @@ pub enum CollectionFunc {
     /// `matrix.col(id, column)` — the given column's cells as a fresh
     /// `array<T>`.
     MatrixCol,
-    /// `matrix.eigenvalues(id)` — the eigenvalues of a symmetric matrix as a
-    /// fresh `array<float>` (descending; via cyclic Jacobi rotations).
+    /// `matrix.eigenvalues(id)` — the real eigenvalues of a square matrix as a
+    /// fresh `array<float>` (descending).
     MatrixEigenvalues,
-    /// `matrix.eigenvectors(id)` — the eigenvectors of a symmetric matrix as a
+    /// `matrix.eigenvectors(id)` — the real eigenvectors of a square matrix as a
     /// new matrix (columns are unit eigenvectors, matched to
     /// `matrix.eigenvalues`'s descending order).
     MatrixEigenvectors,
-    /// `matrix.pinv(id)` — the Moore-Penrose pseudo-inverse of a full-rank
-    /// matrix as a new matrix (normal-equations form; reuses the LU inverse).
+    /// `matrix.pinv(id)` returns a new Moore-Penrose pseudoinverse with
+    /// the transposed shape, including for rank-deficient input.
     MatrixPinv,
     /// `matrix.sort(id, column, order)` — reorder the receiver's rows in place.
     MatrixSort,
@@ -2425,6 +2425,11 @@ pub enum CollectionFunc {
     /// Compiler-internal ordered scan over numeric arrays; returns the final
     /// threshold and mutates the two existing arrays. Metered inside the VM.
     InternalDistanceScan,
+    /// Matrix by column vector with two integer inputs. A distinct tag
+    /// preserves the result type even when every array entry is missing.
+    MatrixMultVectorInt,
+    /// Matrix by column vector with at least one floating-point input.
+    MatrixMultVectorFloat,
 }
 
 impl CollectionFunc {
@@ -2517,7 +2522,9 @@ impl CollectionFunc {
             CollectionFunc::MatrixConcat => "matrix.concat",
             CollectionFunc::MatrixSum => "matrix.sum",
             CollectionFunc::MatrixDiff => "matrix.diff",
-            CollectionFunc::MatrixMult => "matrix.mult",
+            CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt
+            | CollectionFunc::MatrixMultVectorFloat => "matrix.mult",
             CollectionFunc::MatrixDet => "matrix.det",
             CollectionFunc::MatrixInv => "matrix.inv",
             CollectionFunc::MatrixTrace => "matrix.trace",
@@ -2653,15 +2660,19 @@ impl CollectionFunc {
             ),
             F::MatrixAddRow => (&["id", "row", "array_id"], 1),
             F::MatrixAddCol => (&["id", "column", "array_id"], 1),
-            F::MatrixRemoveRow => (&["id", "row"], 2),
-            F::MatrixRemoveCol => (&["id", "column"], 2),
+            F::MatrixRemoveRow => (&["id", "row"], 1),
+            F::MatrixRemoveCol => (&["id", "column"], 1),
             F::MatrixSwapRows => (&["id", "row1", "row2"], 3),
             F::MatrixSwapColumns => (&["id", "column1", "column2"], 3),
             F::MatrixReshape => (&["id", "rows", "columns"], 3),
-            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 5),
-            F::MatrixConcat | F::MatrixSum | F::MatrixDiff | F::MatrixMult | F::MatrixKron => {
-                (&["id1", "id2"], 2)
-            }
+            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 1),
+            F::MatrixConcat
+            | F::MatrixSum
+            | F::MatrixDiff
+            | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
+            | F::MatrixKron => (&["id1", "id2"], 2),
             F::MatrixPow => (&["id", "power"], 2),
             F::MatrixRow => (&["id", "row"], 2),
             F::MatrixCol => (&["id", "column"], 2),
@@ -2808,6 +2819,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
             | CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
             | CollectionFunc::MatrixPow
             | CollectionFunc::MatrixKron
             | CollectionFunc::MatrixRow
@@ -2919,6 +2931,7 @@ impl CollectionFunc {
                 | CollectionFunc::MatrixSum
                 | CollectionFunc::MatrixDiff
                 | CollectionFunc::MatrixMult
+                | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
                 | CollectionFunc::MatrixDet
                 | CollectionFunc::MatrixInv
                 | CollectionFunc::MatrixTrace
@@ -3114,8 +3127,11 @@ impl CollectionFunc {
             | CollectionFunc::MatrixCol => vec![Int, Ref],
             // sort: (id, column:int, order:int). Top is order.
             CollectionFunc::MatrixSort => vec![Int, Int, Int, Ref],
-            // (id, other:ref). Top is the second matrix.
-            CollectionFunc::MatrixConcat | CollectionFunc::MatrixKron => vec![Ref, Ref],
+            // (id, other:ref). Top is the second matrix or vector.
+            CollectionFunc::MatrixConcat
+            | CollectionFunc::MatrixKron
+            | CollectionFunc::MatrixMultVectorInt
+            | CollectionFunc::MatrixMultVectorFloat => vec![Ref, Ref],
             // (id, matrix-or-scalar). Top is the second operand (Elem accepts a
             // Ref or a scalar at the CSIL level; the checker disambiguates).
             CollectionFunc::MatrixSum | CollectionFunc::MatrixDiff | CollectionFunc::MatrixMult => {
@@ -3230,6 +3246,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
             | CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
             | CollectionFunc::MatrixInv
             | CollectionFunc::MatrixPow
             | CollectionFunc::MatrixKron
