@@ -689,7 +689,10 @@ ASCII letters only. Notable subsets and limits (also tracked in
 `docs/pine-v6-coverage.md`): `str.format` handles plain `{N}` index placeholders
 (no typed `{0,number,...}`/date modifiers); `str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including
-lookbehind patterns (see the `str.match` tests);
+lookbehind patterns. It treats text between `\Q` and `\E` literally. Double
+the backslashes in Pine string literals. The original and translated patterns
+each have a 16 KiB limit. See the `str.match` tests.
+
 `str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
 separator) → array<string>` builds a fresh heap `array<string>` (an empty
 separator splits into characters; consecutive/trailing separators yield

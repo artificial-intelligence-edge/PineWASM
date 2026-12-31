@@ -7120,6 +7120,93 @@ fn str_match_returns_first_regex_match() {
 }
 
 #[test]
+fn str_match_quotes_literal_regions_without_disabling_surrounding_patterns() {
+    for (expr, expected) in [
+        (r#"str.match("abc123", "\\Qabc\\E")"#, "abc"),
+        (r#"str.match("a[^abc]b", "\\Q[^abc]\\E")"#, "[^abc]"),
+        (r#"str.match("x<A&B>y", "\\Q<A&B>\\E")"#, "<A&B>"),
+        (r#"str.match("abc", "\\Q.\\E")"#, ""),
+        (r#"str.match("aaa.bbb", "\\Qa.b\\E+")"#, "a.bbb"),
+        (r#"str.match("a.b[1]", "(?<=a)\\Q.\\E.\\Q[1]\\E")"#, ".b[1]"),
+        (r#"str.match("x a # ☃", "(?x)\\Q a # ☃\\E")"#, " a # ☃"),
+        (r#"str.match("aa2", "(a)\\1\\Q2\\E")"#, "aa2"),
+        (r#"str.match("---", "[\\Q]-^\\E]+")"#, "---"),
+    ] {
+        assert_eq!(str_eq_check(expr, expected), Some(1.0), "{expr}");
+    }
+}
+
+#[test]
+fn str_match_respects_escaped_backslashes_and_literal_quote_boundaries() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    for (source, pattern, expected) in [
+        (r"\Qabc\E", r"\\Qabc\\E", r"\Qabc\E"),
+        (r"\.abc", r"\\\Q.\E", r"\."),
+        (r"\", r"\Q\\E", r"\"),
+        (r"\E", r"\Q\E\\E\Q\E", r"\E"),
+        (r"a\Qb", r"\Qa\Qb\E", r"a\Qb"),
+        ("ab.", r"\Qb.", "b."),
+        ("a", r"\Q\Ea", "a"),
+    ] {
+        let args = [Value::String(source.into()), Value::String(pattern.into())];
+        assert_eq!(
+            vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+                .unwrap(),
+            Value::String(expected.into()),
+            "{pattern}"
+        );
+    }
+    let args = [Value::String(String::new()), Value::String(r"\E".into())];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Unsupported);
+}
+
+#[test]
+fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
+    let program = compile("indicator(\"S\")\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).expect("small VM state");
+    let mut budget = u64::MAX;
+    let pattern = format!(
+        r"\Q{}\E",
+        "+".repeat(crate::MAX_REGEX_PATTERN_BYTES / 2 + 1)
+    );
+    let oversized = [Value::String(String::new()), Value::String(pattern)];
+    let err = vm
+        .call_pure(PureFunc::StrMatch, &oversized, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(vm.string_bytes_allocated, 0);
+    assert!(vm.regex_memo.is_empty());
+
+    let pattern = r"\Q.+\E";
+    let args = [Value::String(String::new()), Value::String(pattern.into())];
+    // One translation, the two builder copies and the original memo key.
+    let needed = 3 * r"\.\+".len() + pattern.len();
+    for _ in 0..2 {
+        vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+            .unwrap();
+        assert_eq!(vm.string_bytes_allocated, needed);
+        assert_eq!(vm.regex_memo_bytes, pattern.len());
+    }
+    let options = RunOptions {
+        max_string_bytes_per_run: needed - 1,
+        ..RunOptions::default()
+    };
+    let mut limited = crate::Vm::new(&program, &data, &options).expect("small VM state");
+    let err = limited
+        .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
+    assert!(limited.regex_memo.is_empty());
+}
+
+#[test]
 fn str_match_invalid_regex_is_structured_error() {
     let src = "indicator(\"S\")\nplot(str.length(str.match(\"abc\", \"(\")))\n";
     let outcome = run_outcome(src, &[1.0], &RunOptions::default());
