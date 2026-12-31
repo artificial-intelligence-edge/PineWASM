@@ -124,6 +124,7 @@ pub enum MirInstr {
     ReadDynamicRequest {
         dst: ValueId,
         func: pinewasm_hir::RequestFunc,
+        currency: pinewasm_hir::CurrencyOperand,
         args: Vec<ValueId>,
         span: Span,
     },
@@ -891,11 +892,19 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                     );
                 }
                 MirInstr::ReadDynamicRequest {
-                    dst, func, args, ..
+                    dst,
+                    func,
+                    currency,
+                    args,
+                    ..
                 } => {
+                    let named = match currency {
+                        pinewasm_hir::CurrencyOperand::Absent => String::new(),
+                        named => format!("{named:?} "),
+                    };
                     let _ = writeln!(
                         out,
-                        "  v{} = read_dynamic_request {} {args:?}",
+                        "  v{} = read_dynamic_request {} {named}{args:?}",
                         dst.0,
                         func.member()
                     );

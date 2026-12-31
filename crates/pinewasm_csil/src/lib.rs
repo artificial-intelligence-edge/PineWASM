@@ -52,10 +52,10 @@ pub use validate::{
 
 use pinewasm_hir::{default_max_bars_back, BuiltinSeries, HtfExpr};
 pub use pinewasm_hir::{
-    CalendarField, CellAttr, CollectionFunc, DisplayKind, DisplayStyle, DrawKind, DrawingCaps,
-    ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect, InputActiveExpr,
-    InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind, InputValue,
-    InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
+    CalendarField, CellAttr, CollectionFunc, CurrencyOperand, DisplayKind, DisplayStyle, DrawKind,
+    DrawingCaps, ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect,
+    InputActiveExpr, InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind,
+    InputValue, InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
     PlotDisplay, PlotLineStyle, PlotStyleKind, PureFunc, RequestFunc, RequestProgram, StrategyInfo,
     TaFunc, TaStateDecl, TickerFunc, TradeAccessor,
 };
@@ -119,8 +119,9 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 
-/// A scalar `request.*` call that reads its identifiers from the stack, and a run
-/// that lists the host series it asked for.
+/// A scalar `request.*` call that reads its identifiers or its currency from the
+/// stack, or whose selector names a currency, and a run that lists the host series it
+/// asked for.
 pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1212,10 +1213,13 @@ pub enum CsilInstr {
         spec: pinewasm_hir::DynamicSecurity,
     },
 
-    /// Pop a bool, then the strings of [`RequestFunc::identifiers`], last one first.
-    /// Push the current bar's value of the host series that they name.
+    /// Pop the currency if there is one, a bool, then the strings of
+    /// [`RequestFunc::identifiers`], last one first. Push the current bar's value of
+    /// the host series that they name.
     ReadDynamicRequest {
         func: RequestFunc,
+        #[serde(default, skip_serializing_if = "CurrencyOperand::is_absent")]
+        currency: CurrencyOperand,
     },
 }
 
@@ -1306,8 +1310,8 @@ impl CsilInstr {
             CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::EmaSimpleDynamic { .. }
             | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
-            CsilInstr::ReadDynamicRequest { func } => Fixed {
-                pops: func.identifiers().len() as u32 + 1,
+            CsilInstr::ReadDynamicRequest { func, currency } => Fixed {
+                pops: func.identifiers().len() as u32 + 1 + u32::from(currency.is_given()),
                 pushes: 1,
             },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },

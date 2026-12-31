@@ -2514,14 +2514,15 @@ pub struct RequestedFeed {
 }
 
 /// One series that a scalar `request.*` call named while the script ran, such as
-/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`, or a series in a currency, such as
+/// `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
 ///
 /// A host can supply a missing one under this name in [`MarketData::request_data`]
 /// and rerun the program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestedData {
-    /// The key of [`MarketData::request_data`], as constant identifiers give it.
+    /// The key of [`MarketData::request_data`], as constant arguments give it.
     pub name: String,
     /// Whether the host supplied the series. A bar of it can still be `na`.
     pub supplied: bool,
@@ -2533,7 +2534,8 @@ pub struct RunOutcome {
     /// Unique per-bar request contexts in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
-    /// Host series that requests named in the run, in historical first-use order.
+    /// Host series that requests named in the run or in a currency, in historical
+    /// first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_data: Vec<RequestedData>,
     /// Numeric plot outputs in compiled slot order.
@@ -15321,8 +15323,8 @@ impl Vm {
             CsilInstr::ReadDynamicSecurity { spec } => {
                 self.exec_dynamic_security(*spec, pc, budget)?;
             }
-            CsilInstr::ReadDynamicRequest { func } => {
-                self.exec_dynamic_request(*func, pc, budget)?;
+            CsilInstr::ReadDynamicRequest { func, currency } => {
+                self.exec_dynamic_request(*func, *currency, pc, budget)?;
             }
             CsilInstr::ReadSecurity {
                 selector,
@@ -15395,8 +15397,8 @@ impl Vm {
                     budget,
                 )?;
             }
-            CsilInstr::ReadRequest { func: _, selector } => {
-                self.exec_read_request(selector, pc)?;
+            CsilInstr::ReadRequest { func, selector } => {
+                self.exec_read_request(*func, selector, pc)?;
             }
             CsilInstr::BuildFootprint { selector } => {
                 let value = self.build_footprint(selector, pc)?;

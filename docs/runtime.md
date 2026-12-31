@@ -3061,7 +3061,9 @@ VM resolves it against the chart's actual symbol for each run. Any other string 
 the compiler does not know is [read each time the call
 runs](#identifiers-read-on-each-execution). Positional and named arguments bind against each
 function's parameter list in the coverage matrix, including maximum arity and scalar
-types. Optional merge/invalid-symbol/currency/history-cap arguments are
+types. The `currency` of dividends, earnings and financials [is a part of the
+name](#currency-of-dividends-earnings-and-financials). Optional
+merge/invalid-symbol/history-cap arguments are
 type-checked but otherwise remain host concerns: this interface returns the
 host value or `na` without fetching, merging, or converting data.
 
@@ -3122,15 +3124,16 @@ identifiers have a slash: it has more parts than its function has identifiers.
 other. `na` written as the identifier is `E0242`. One that is `na` in the run
 names no data: the run stops at that bar with `Unsupported`, or the call gives `na` when
 its `ignore_invalid_symbol` (`ignore_invalid_currency`) is true. A series that the
-host did not supply is `na` in both cases, as for a constant name. The other
-optional arguments are type-checked and stay host concerns. Two equal currencies give 1
+host did not supply is `na` in both cases, as for a constant name. The merge
+arguments are type-checked and stay host concerns. Two equal currencies give 1
 and need no series.
 
 **Discovery.** `RunResult::requested_data` lists the names that these calls put
 together, in historical first-use order and each one once, with `supplied = false`
 for a series that `request_data` does not have. Supply it under that name and [run
 the program again](browser.md#supplying-named-series-on-demand). A call with a fixed
-name is not listed. A run lists at most 4,096 names, and a name takes at most 64
+name is not listed, unless the name has a
+[currency](#currency-of-dividends-earnings-and-financials). A run lists at most 4,096 names, and a name takes at most 64
 KiB. More of either stops the run with `Unsupported`, and the memory limit of the
 run counts each name.
 
@@ -3151,6 +3154,95 @@ does not settle them: that a missing identifier counts as an invalid symbol, tha
 strings are compared as they are (`"usd"` and `"USD"` are two currencies), and that a
 live bar may use a name that only another call has read. A read of
 `request.security` does not count as one.
+
+### Currency of dividends, earnings and financials
+
+`request.dividends`, `request.earnings` and `request.financial` take a `currency`, a
+`series string` that says in which currency the script wants the values
+([currency](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#currency)).
+PineWASM does not convert anything. It asks the host for a series of its own:
+
+```pine
+//@version=6
+indicator("Revenue in euros")
+plot(request.financial("NASDAQ:AAPL", "TOTAL_REVENUE", "FQ", currency = currency.EUR))
+```
+
+reads `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`
+(`a_currency_reads_its_own_series`). When the host did not supply that series, the call
+gives `na`. It never gives the series without a currency instead, and it uses no
+`currency_rate/...` series, so a value in another currency cannot pass for the one that
+the script asked for (`a_missing_currency_is_na_and_never_another_series`). Before
+version 39 the argument was ignored.
+
+**Which name.** The plain name is the one that the call has without the argument, such
+as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+
+| Currency | Symbol | Name |
+| --- | --- | --- |
+| none, or `currency.NONE` | any | the plain name |
+| the chart's `syminfo.currency`, as itself or as its text | the chart's own | the plain name |
+| any other case | any | `currency/<CODE>/<plain name>` |
+
+The chart's own symbol is `syminfo.tickerid`, `syminfo.ticker`, their texts,
+`syminfo.prefix + ":" + syminfo.ticker` and `""`. The same symbol in another spelling, or
+with modifiers, counts as another symbol. Each run decides it again, so one program
+serves charts in different currencies.
+
+**What the host answers.** The amounts in a plain series must be in the currency of the
+symbol's prices. For the chart's symbol that is `syminfo.currency`, not the currency in
+which the company reports. A request for the chart's own currency reads this plain
+series, and PineWASM cannot see a wrong unit in it. PineWASM also does not know which
+metrics are amounts of money. A currency on a number of employees or on a ratio asks for a
+`currency/...` name as well, and the host decides what it answers.
+
+**Valid currencies.** A currency is one of the codes of `currency.*`, as the constant or
+as its text, exactly as written: `"usd"` and `""` are none. A constant that is not a code is
+`E0219`, as in `strategy()`. `na` written as the currency is `E0242`. A currency that is
+known only in the run and is `na` or no code stops the run at that call with
+`Unsupported`, also when `ignore_invalid_symbol` is true, which is about the symbol
+(`a_computed_currency_that_is_no_code_stops_the_run`). The chart's own `syminfo.currency`
+is valid even if the list does not have it, such as `"GBX"`. For another symbol it must
+not be empty or have a slash.
+
+**The host must supply `syminfo.currency`.** It is `""` by default. Then
+`currency = currency.USD` on the chart's symbol cannot be seen as the chart's own currency
+and reads `currency/USD/...`, and `currency = syminfo.currency` on another symbol stops
+the run.
+
+**The omitted argument.** The reference gives `syminfo.currency` as the default. A
+call without the argument reads the plain name for every symbol, and the host answers in
+that symbol's own currency. A call with `currency = syminfo.currency` on another symbol
+asks for the chart's currency. PineWASM keeps the two apart because it does not know the
+currency of another symbol, and a script that names no currency must not lose its data.
+
+**Discovery.** `RunResult::requested_data` lists every name with a currency that a
+historical bar reads, also when all arguments are constants
+(`names_are_listed_once_and_in_order`). A plain name follows the rule for
+[identifiers](#identifiers-read-on-each-execution).
+
+**Realtime.** A call whose identifiers are fixed can run for the first time on a live
+bar. It reads a series that the host supplied. A series with a currency that the host did
+not supply stops the run with `Unsupported`, because a live bar cannot list it. So does a
+missing series whose currency is known only in the run
+(`a_live_bar_reads_supplied_data_and_stops_without_it`). A call with an identifier
+that is known only in the run keeps the [rule for
+those](#identifiers-read-on-each-execution).
+
+**Without dynamic requests.** A currency that can change from bar to bar is `E0242`. One
+that is fixed for the run, such as an `input.string()`, is accepted.
+
+A constant currency and `syminfo.currency` work on the compiled chart routes when the
+identifiers are fixed too. Those routes report no `requested_data`. A currency from an input or a calculation needs the interpreter, and so
+does a currency on a written symbol when the symbol or another identifier has a slash.
+Every program that names a currency needs runtime ABI 8, except where the argument
+changes nothing: `currency.NONE`, and `syminfo.currency` on `syminfo.tickerid` or
+`syminfo.ticker`.
+
+These points are *assumed*: that codes are compared as they are, that a wrong currency
+stops the run whatever `ignore_invalid_symbol` says, the meaning of the omitted argument
+for another symbol, the spellings that count as the chart's symbol, and that
+`dynamic_requests = false` applies to the currency.
 
 ### `request.seed` and `request.security_lower_tf`
 

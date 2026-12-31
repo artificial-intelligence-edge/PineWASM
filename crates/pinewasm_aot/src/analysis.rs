@@ -5910,9 +5910,9 @@ impl<'p> TypeInference<'p> {
             I::ReadDynamicSecurity { .. } => {
                 return Err(AotError::UnsupportedOpcode(crate::CHANGING_REQUEST.into()));
             }
-            I::ReadDynamicRequest { func } => {
-                return Err(AotError::UnsupportedOpcode(crate::changing_identifiers(
-                    *func,
+            I::ReadDynamicRequest { func, currency } => {
+                return Err(AotError::UnsupportedOpcode(crate::changing_name(
+                    *func, *currency,
                 )));
             }
             I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequest { .. } => {

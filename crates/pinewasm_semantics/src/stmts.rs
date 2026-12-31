@@ -1032,15 +1032,8 @@ impl<'r> Analyzer<'r> {
     /// Validate an account currency code against the supported code list;
     /// any other text is rejected.
     pub(crate) fn strategy_const_currency(&mut self, arg: &ast::Expr) -> Option<String> {
-        const CODES: &[&str] = &[
-            "AED", "ARS", "AUD", "BDT", "BHD", "BRL", "BTC", "CAD", "CHF", "CLP", "CNY", "COP",
-            "CZK", "DKK", "EGP", "ETH", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK",
-            "JPY", "KES", "KRW", "KWD", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NONE", "NZD",
-            "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB",
-            "TND", "TRY", "TWD", "USD", "USDT", "VES", "VND", "ZAR",
-        ];
         let value = self.strategy_const_string("currency", arg)?;
-        if CODES.contains(&value.as_str()) {
+        if pinewasm_hir::is_currency_code(&value) {
             Some(value)
         } else {
             self.e0219(
@@ -2004,9 +1997,7 @@ impl<'r> Analyzer<'r> {
             self.request_input_expr_origin(&value_hir, &input_active_origin);
         let current_feed_symbol = self
             .chart_symbol_origin_for_expr(&value_hir)
-            .filter(|series| {
-                *series != BuiltinSeries::SyminfoBasecurrency || (!is_var && !is_varip)
-            });
+            .filter(|series| Self::is_feed_symbol(*series) || (!is_var && !is_varip));
         // A `var` can retain a later `:=` value on the next bar, even when
         // that reassignment appears after this request in source order.
         let current_chart_timeframe =

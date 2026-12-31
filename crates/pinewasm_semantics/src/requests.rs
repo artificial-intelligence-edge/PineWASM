@@ -8,7 +8,10 @@ use crate::request_program::{program_after_steps, Newer, Refusal, MERGED};
 use crate::request_selector::{RequestSymbol, Unworkable};
 use crate::temporal_fixedness::visit_expr;
 use crate::*;
-use pinewasm_hir::{DynamicSecurity, SecuritySymbol};
+use pinewasm_hir::{
+    is_currency_code, CurrencyOperand, CurrencySelector, DynamicSecurity, SecuritySymbol,
+    NO_CURRENCY,
+};
 
 /// Who evaluates a requested expression.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -613,22 +616,32 @@ impl<'r> Analyzer<'r> {
     /// literal string that happens to contain `"syminfo.tickerid"` with the
     /// builtin itself.
     pub(crate) fn current_feed_symbol_for_expr(&self, expr: &HirExpr) -> Option<BuiltinSeries> {
-        self.chart_symbol_origin_for_expr(expr).filter(|series| {
-            matches!(
-                series,
-                BuiltinSeries::SyminfoTicker | BuiltinSeries::SyminfoTickerid
-            )
-        })
+        self.chart_symbol_origin_for_expr(expr)
+            .filter(|series| Self::is_feed_symbol(*series))
     }
 
-    /// Preserve unchanged chart symbol accessors through ordinary aliases.
+    /// Whether `series` names the chart's symbol. The currencies do not.
+    pub(crate) fn is_feed_symbol(series: BuiltinSeries) -> bool {
+        matches!(
+            series,
+            BuiltinSeries::SyminfoTicker | BuiltinSeries::SyminfoTickerid
+        )
+    }
+
+    /// Whether `expr` is the chart's `syminfo.currency`, also through unchanged aliases.
+    fn is_chart_currency(&self, expr: &HirExpr) -> bool {
+        self.chart_symbol_origin_for_expr(expr) == Some(BuiltinSeries::SyminfoCurrency)
+    }
+
+    /// Preserve unchanged chart symbol and currency accessors through ordinary aliases.
     pub(crate) fn chart_symbol_origin_for_expr(&self, expr: &HirExpr) -> Option<BuiltinSeries> {
         match &expr.kind {
             HirExprKind::ReadBuiltin {
                 series:
                     series @ (BuiltinSeries::SyminfoTicker
                     | BuiltinSeries::SyminfoTickerid
-                    | BuiltinSeries::SyminfoBasecurrency),
+                    | BuiltinSeries::SyminfoBasecurrency
+                    | BuiltinSeries::SyminfoCurrency),
                 offset: 0,
             } => Some(*series),
             HirExprKind::ReadVar { symbol, offset: 0 } => {
@@ -3523,8 +3536,8 @@ impl<'r> Analyzer<'r> {
         hir
     }
 
-    /// Whether an identifier can have another value when the call runs again than
-    /// the one known here: a loop around the call changes it further down, or it
+    /// Whether an identifier or a currency can have another value when the call runs
+    /// again than the one known here: a loop around the call changes it further down, or it
     /// has a value from an earlier bar.
     fn identifier_changes(&self, value: &HirExpr) -> bool {
         self.temporal_dependencies(value)
@@ -3532,13 +3545,14 @@ impl<'r> Analyzer<'r> {
             || self.for_end_changes_value(value)
     }
 
-    /// Whether the run can read the identifier `value` each time the call runs.
-    /// Reports why not.
+    /// Whether the run can read `value`, an identifier or the currency, each time the
+    /// call runs. Reports why not. `label` says what to pass instead of `na`.
     fn identifier_in_the_run(
         &mut self,
         callee: &str,
         param: &str,
         value: &HirExpr,
+        label: &str,
         span: Span,
     ) -> bool {
         if value.ty != Type::String {
@@ -3558,7 +3572,7 @@ impl<'r> Analyzer<'r> {
                 codes::E0242,
                 format!("`{callee}` `{param}` cannot be `na`"),
                 span,
-                "pass the text that names the data",
+                label,
             );
             return false;
         }
@@ -3583,6 +3597,51 @@ impl<'r> Analyzer<'r> {
         true
     }
 
+    /// The currency of a request, or `None` after an error. `of_chart` says that the
+    /// requested symbol is the chart's own.
+    fn analyze_request_currency(
+        &mut self,
+        callee: &str,
+        value: &HirExpr,
+        of_chart: bool,
+        span: Span,
+    ) -> Option<RequestCurrency> {
+        const PARAM: &str = "currency";
+        let changes = self.identifier_changes(value);
+        if let Some(text) = self.constant_request_text(value).filter(|_| !changes) {
+            let code = text.as_str();
+            if code == NO_CURRENCY {
+                return Some(RequestCurrency::Unnamed);
+            }
+            if is_currency_code(code) {
+                return Some(RequestCurrency::Code(code.into()));
+            }
+            const SHOWN: usize = 40;
+            let mut reason = match code.char_indices().nth(SHOWN) {
+                Some((end, _)) => format!("unsupported currency \"{}...\"", &code[..end]),
+                None => format!("unsupported currency {code:?}"),
+            };
+            let upper = code.trim().to_ascii_uppercase();
+            if is_currency_code(&upper) {
+                reason.push_str(&format!(", use {upper:?}"));
+            }
+            self.e0219(callee, PARAM, reason, span);
+            return None;
+        }
+        if self.is_chart_currency(value) && !(self.dynamic_requests_enabled() && changes) {
+            self.defer_temporal_fixedness_at(value, callee, PARAM, span);
+            // The chart's symbol in the chart's currency is the plain request.
+            return Some(if of_chart {
+                RequestCurrency::Unnamed
+            } else {
+                RequestCurrency::Charts
+            });
+        }
+        let label = "pass a currency code, or leave the argument out";
+        self.identifier_in_the_run(callee, PARAM, value, label, span)
+            .then_some(RequestCurrency::InTheRun)
+    }
+
     /// Store the parts of an operand that the statements of a `later` argument
     /// could change. Those statements run before the whole call.
     fn keep_ahead_of<'a>(
@@ -3600,9 +3659,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Parameter names and arity are fixed per function in this compiler's
-    /// signature table. Identifying strings fold into deterministic host-table keys;
-    /// the chart symbol in corporate-action and financial requests is resolved
-    /// against the current feed at run time.
+    /// signature table. Identifying strings and the currency fold into deterministic
+    /// host-table keys; the chart's symbol and currency in corporate-action and
+    /// financial requests are resolved against the current feed at run time.
     pub(crate) fn analyze_request_call(
         &mut self,
         func: RequestFunc,
@@ -3646,9 +3705,18 @@ impl<'r> Analyzer<'r> {
 
         let mut ok = true;
         let mut selector = String::from(member);
-        // The operands of a read whose identifiers are known only in the run.
+        // The operands of a read whose identifiers or currency are known only in the
+        // run.
         let mut operands = Vec::new();
         let mut in_the_run = false;
+        let mut of_chart = false;
+        let mut currency = RequestCurrency::Unnamed;
+        let ignores_nothing = || HirExpr {
+            kind: HirExprKind::ConstBool(false),
+            ty: Type::Bool,
+            qualifier: Qualifier::Const,
+            span,
+        };
         for (idx, ((param, kind), arg)) in param_names
             .iter()
             .zip(param_kinds.iter())
@@ -3679,7 +3747,9 @@ impl<'r> Analyzer<'r> {
             let mut hir = self.analyze_expr_expecting(
                 arg,
                 match kind {
-                    RequestParamKind::String | RequestParamKind::Selector => Some(&Type::String),
+                    RequestParamKind::String
+                    | RequestParamKind::Selector
+                    | RequestParamKind::Currency => Some(&Type::String),
                     RequestParamKind::Bool => Some(&Type::Bool),
                     RequestParamKind::Int => Some(&Type::Int),
                     RequestParamKind::Numeric => Some(&Type::Float),
@@ -3716,13 +3786,20 @@ impl<'r> Analyzer<'r> {
                     && !(self.dynamic_requests_enabled() && self.identifier_changes(&hir))
                 {
                     self.defer_temporal_fixedness_at(&hir, &callee, param, arg.span());
+                    of_chart = true;
                     let series = self.current_feed_symbol_for_expr(&hir).unwrap();
                     selector.push_str(match series {
                         BuiltinSeries::SyminfoTicker => "_chart_ticker",
                         BuiltinSeries::SyminfoTickerid => "_chart_tickerid",
                         _ => unreachable!("chart symbol provenance has only two builtins"),
                     });
-                } else if self.identifier_in_the_run(&callee, param, &hir, arg.span()) {
+                } else if self.identifier_in_the_run(
+                    &callee,
+                    param,
+                    &hir,
+                    "pass the text that names the data",
+                    arg.span(),
+                ) {
                     in_the_run = true;
                 } else {
                     ok = false;
@@ -3731,9 +3808,26 @@ impl<'r> Analyzer<'r> {
                 operands.push(hir);
                 continue;
             }
+            // The last argument, so nothing runs after it.
+            if matches!(kind, RequestParamKind::Currency) {
+                match self.analyze_request_currency(&callee, &hir, of_chart, arg.span()) {
+                    Some(RequestCurrency::Unnamed) => {}
+                    Some(named) => {
+                        currency = named;
+                        if operands.len() == func.identifiers().len() {
+                            operands.push(ignores_nothing());
+                        }
+                        operands.push(hir);
+                    }
+                    None => ok = false,
+                }
+                continue;
+            }
 
             let valid = match kind {
-                RequestParamKind::Selector => unreachable!("selector positions handled above"),
+                RequestParamKind::Selector | RequestParamKind::Currency => {
+                    unreachable!("names of the data handled above")
+                }
                 RequestParamKind::String => hir.ty == Type::String,
                 RequestParamKind::Bool => hir.ty == Type::Bool,
                 RequestParamKind::Int => hir.ty == Type::Int,
@@ -3741,7 +3835,9 @@ impl<'r> Analyzer<'r> {
             };
             if !valid {
                 let expected = match kind {
-                    RequestParamKind::Selector | RequestParamKind::String => "string",
+                    RequestParamKind::Selector
+                    | RequestParamKind::Currency
+                    | RequestParamKind::String => "string",
                     RequestParamKind::Bool => "bool",
                     RequestParamKind::Int => "int",
                     RequestParamKind::Numeric => "int or float series",
@@ -3756,8 +3852,12 @@ impl<'r> Analyzer<'r> {
                     format!("expected {expected}"),
                 );
                 ok = false;
-            } else if matches!(kind, RequestParamKind::Bool) && in_the_run {
-                // The one bool: whether a request without data gives `na`.
+            } else if matches!(kind, RequestParamKind::Bool)
+                && (in_the_run
+                    || func.takes_currency() && bound[idx + 1..].iter().any(Option::is_some))
+            {
+                // The one bool: whether a request without data gives `na`. A currency
+                // after it can still make it an operand.
                 self.keep_ahead_of(&mut hir, bound[idx + 1..].iter().flatten().copied());
                 operands.push(hir);
             }
@@ -3766,17 +3866,29 @@ impl<'r> Analyzer<'r> {
         if !ok {
             return self.error_expr(span);
         }
-        if in_the_run {
+        let code = match &currency {
+            RequestCurrency::Code(code) => Some(Some(&**code)),
+            RequestCurrency::Charts => Some(None),
+            RequestCurrency::Unnamed | RequestCurrency::InTheRun => None,
+        };
+        // Whether the currency is the chart's own depends on the symbol. With a slash in
+        // an identifier the selector does not tell where a symbol in it ends.
+        let finds_symbol = of_chart || selector.matches('/').count() == func.identifiers().len();
+        if let Some(code) = code.filter(|_| !in_the_run && finds_symbol) {
+            let plain = &selector;
+            selector = CurrencySelector { code, plain }.text();
+        } else if in_the_run || !matches!(currency, RequestCurrency::Unnamed) {
             if operands.len() == func.identifiers().len() {
-                operands.push(HirExpr {
-                    kind: HirExprKind::ConstBool(false),
-                    ty: Type::Bool,
-                    qualifier: Qualifier::Const,
-                    span,
-                });
+                operands.push(ignores_nothing());
             }
+            let currency = match currency {
+                RequestCurrency::Unnamed => CurrencyOperand::Absent,
+                _ if in_the_run => CurrencyOperand::Given,
+                _ => CurrencyOperand::GivenForFixedIdentifiers,
+            };
             let read = HirExprKind::ReadDynamicRequest {
                 func,
+                currency,
                 args: operands,
             };
             return Self::requested_value(read, Type::Float, span);
@@ -3814,6 +3926,17 @@ impl<'r> Analyzer<'r> {
             span,
         }
     }
+}
+
+/// What the `currency` argument of a request asks for.
+enum RequestCurrency {
+    /// Nothing: no argument, `currency.NONE`, or what the chart's symbol has anyway.
+    Unnamed,
+    Code(Box<str>),
+    /// `syminfo.currency`, which the run knows.
+    Charts,
+    /// A string that is read each time the call runs.
+    InTheRun,
 }
 
 #[cfg(test)]

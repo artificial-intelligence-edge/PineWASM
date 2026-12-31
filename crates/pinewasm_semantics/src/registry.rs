@@ -664,8 +664,8 @@ pub const GENERIC_INPUT_SOURCE_PARAM_NAMES: [&str; 7] = [
 ];
 
 /// Parameter taxonomy shared by the host-backed `request.*` analyzer and the
-/// public compiler metadata generator. Selector strings are compile-time host
-/// lookup keys; the other parameters are ordinary series-capable values.
+/// public compiler metadata generator. Selector strings and the currency name the
+/// host's series; the other parameters are ordinary series-capable values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestParamKind {
     Selector,
@@ -673,14 +673,15 @@ pub(crate) enum RequestParamKind {
     Bool,
     Int,
     Numeric,
+    Currency,
 }
 
 pub(crate) fn request_param_signature(func: RequestFunc) -> &'static [RequestParamKind] {
-    use RequestParamKind::{Bool, Int, Numeric, Selector, String};
+    use RequestParamKind::{Bool, Currency, Int, Numeric, Selector, String};
 
-    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool, String];
+    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool, Currency];
     const SPLITS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool];
-    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, String, Bool, String];
+    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, String, Bool, Currency];
     const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, String, Bool];
     const CURRENCY_RATE: &[RequestParamKind] = &[Selector, Selector, Bool];
     const SEED: &[RequestParamKind] = &[Selector, Selector, Numeric, Bool, Int];
@@ -2051,7 +2052,7 @@ fn request_params(func: RequestFunc) -> Vec<ParamSpec> {
                 RequestParamKind::Selector => {
                     declared_param(name, Type::String, Qualifier::Const, required)
                 }
-                RequestParamKind::String => {
+                RequestParamKind::String | RequestParamKind::Currency => {
                     declared_param(name, Type::String, Qualifier::Series, required)
                 }
                 RequestParamKind::Bool => {

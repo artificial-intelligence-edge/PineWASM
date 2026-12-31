@@ -1105,7 +1105,8 @@ pub struct RunResult {
     /// Dynamic price feeds, in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
-    /// Host series that other requests named in the run, in historical first-use order.
+    /// Host series that other requests named in the run or in a currency, in historical
+    /// first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_data: Vec<RequestedData>,
     /// Ordered compile-stage diagnostics, including warnings on success.

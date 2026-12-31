@@ -196,7 +196,7 @@ bar counts, optional realtime traces, and timing data. It includes
 [`requestedFeeds`](#supplying-feeds-on-demand) when the script runs a
 per-execution price request, and
 [`requestedData`](#supplying-named-series-on-demand) when another request names its
-data while the script runs. A language-level `na` is serialized as `null`.
+data while the script runs or asks for a currency. A language-level `na` is serialized as `null`.
 
 ## Wire rules
 
@@ -400,7 +400,7 @@ that change while the script runs](runtime.md#identifiers-read-on-each-execution
 name is a key of `market.requestData`, the same one that constant identifiers
 give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The interpreter reads a
 missing one as `na` and reports it in `result.requestedData`, as `{ name, supplied }`. The
-field is absent when no call named its data in the run. Supply one number for each
+field is absent when no call named its data in the run or asked for a currency. Supply one number for each
 chart bar under that name and run the same program again:
 
 ```ts
@@ -417,7 +417,38 @@ than its function has identifiers: one that [holds a
 slash](runtime.md#identifiers-read-on-each-execution) can stand for other identifiers as
 well. A host that does not read
 `requestedData` sees the same `na` values as for a constant name that it does not
-supply. Requests with constant identifiers are not listed.
+supply. Requests with constant identifiers are listed only if they ask for a currency.
+
+### Series in a currency
+
+`request.financial`, `request.dividends` and `request.earnings` [take a
+currency](runtime.md#currency-of-dividends-earnings-and-financials). PineWASM does not
+convert values. It asks for `currency/<CODE>/<plain name>`, such as
+`currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`, and lists that name in
+`requestedData`. The code has no slash, so the text after the second slash is the plain
+name:
+
+```ts
+const [, code, plain] = /^currency\/([^/]*)\/(.*)$/s.exec(name) ?? [, null, name];
+```
+
+- Answer such a name in that currency, or leave it out. The script then reads `na`.
+  Never copy the plain series under it unless its values are already in that currency.
+- Amounts under a plain name are in the currency of the symbol's prices, not in the one that
+  the company reports in.
+- PineWASM does not know which metrics are money. For a count or a ratio, which has no
+  currency, the plain series is the right answer.
+- Set `syminfo.currency`. A request for the chart's own symbol in the chart's own currency
+  reads the plain name, but only if PineWASM knows that currency. Without it, such a
+  request reads `currency/...` too.
+
+A host that finds names in the program instead sees the currency at the start of the
+`selector` of a `ReadRequest`: `currency/<CODE>/`, or `currency_chart/` for
+`syminfo.currency`. The rest is the selector without a currency. In it,
+`financial_chart_tickerid/...` and `financial_chart_ticker/...` have the chart's symbol in
+their head, and stand for `financial/<symbol>/...`. When the symbol and the currency are both
+the chart's, the plain name is read. A `ReadDynamicRequest` has no selector. Its names are
+known only from a run.
 
 ## Series for symbols that are worked out in the run
 

@@ -902,7 +902,7 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 }
 
 /// The lowest runtime ABI an assembled program needs: 8 for a scalar request
-/// whose identifiers are read per execution, 7 for per-bar prices,
+/// whose identifiers are read per execution or that names a currency, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -916,7 +916,7 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
-    if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicRequest { .. })) {
+    if crate::request_selectors::needs_dynamic_request_abi(program) {
         return crate::DYNAMIC_REQUEST_ABI_VERSION;
     }
     if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. })) {
@@ -1948,10 +1948,18 @@ impl LowerCtx {
                 self.push_value(*dst);
             }
             MirInstr::ReadDynamicRequest {
-                dst, func, args, ..
+                dst,
+                func,
+                currency,
+                args,
+                ..
             } => {
                 self.pop_values_rev(args, span)?;
-                self.emit(CsilInstr::ReadDynamicRequest { func: *func }, span);
+                let read = CsilInstr::ReadDynamicRequest {
+                    func: *func,
+                    currency: *currency,
+                };
+                self.emit(read, span);
                 self.push_value(*dst);
             }
             MirInstr::ReadSecurity {

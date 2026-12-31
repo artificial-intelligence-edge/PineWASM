@@ -9656,6 +9656,22 @@ fn currency_constants_fold_to_their_iso_codes() {
         assert_eq!(c.ty, pinewasm_hir::Type::String);
         assert_eq!(c.string_value, Some(code));
     }
+    // Strategies and requests accept exactly the values of these constants. The list
+    // is in order, because it is searched by halves.
+    let mut codes: Vec<_> = registry
+        .constants()
+        .filter(|constant| constant.name.starts_with("currency."))
+        .map(|constant| {
+            let code = constant.name.trim_start_matches("currency.");
+            assert_eq!(constant.string_value, Some(code));
+            code
+        })
+        .collect();
+    codes.sort_unstable();
+    assert_eq!(codes, pinewasm_hir::CURRENCY_CODES);
+    assert!(codes
+        .iter()
+        .all(|code| pinewasm_hir::is_currency_code(code)));
     // And it is usable as the strategy `currency` argument, folding to the code.
     let result = analyze_src("strategy(\"S\", currency=currency.EUR)\nplot(close)\n");
     assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);

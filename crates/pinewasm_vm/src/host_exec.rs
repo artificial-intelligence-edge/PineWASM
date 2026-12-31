@@ -18,7 +18,7 @@ use crate::{
     TABLE_CELL_RESERVATION_BYTES,
 };
 use pinewasm_csil::{CollectionFunc, CsilInstr};
-use pinewasm_hir::{BuiltinSeries, CellAttr, DrawKind, HtfExpr, LogLevel, PureFunc};
+use pinewasm_hir::{BuiltinSeries, CellAttr, DrawKind, HtfExpr, LogLevel, PureFunc, RequestFunc};
 use pinewasm_mir::heap::{ElemType, HeapObj};
 use pinewasm_mir::{HandleId, Heap, Value};
 
@@ -117,11 +117,16 @@ impl Vm {
                 "per-bar request.security requires the interpreter".into(),
                 pc,
             )),
-            CsilInstr::ReadDynamicRequest { func } => Err(self.fail(
+            CsilInstr::ReadDynamicRequest { func, currency } => Err(self.fail(
                 RuntimeErrorKind::Unsupported,
                 format!(
-                    "request.{} with per-bar identifiers requires the interpreter",
-                    func.member()
+                    "request.{} with per-bar identifiers{} requires the interpreter",
+                    func.member(),
+                    if currency.is_given() {
+                        " or a per-bar currency"
+                    } else {
+                        ""
+                    }
                 ),
                 pc,
             )),
@@ -190,7 +195,9 @@ impl Vm {
                 pc,
                 budget,
             ),
-            CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
+            CsilInstr::ReadRequest { func, selector } => {
+                self.exec_read_request(*func, selector, pc)
+            }
             CsilInstr::BuildFootprint { selector } => {
                 let value = self.build_footprint(selector, pc)?;
                 self.push(value, pc)
@@ -1504,7 +1511,7 @@ impl Vm {
             pc,
         )?;
         if let Some(selector) = spec.selector {
-            if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
+            if let Some(value) = self.read_host_series(selector, spec.symbol_input, None, pc)? {
                 return self.push(value, pc);
             }
         }
@@ -1537,7 +1544,7 @@ impl Vm {
             pc,
         )?;
         if let Some(selector) = spec.selector {
-            if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
+            if let Some(value) = self.read_host_series(selector, spec.symbol_input, None, pc)? {
                 return self.push(value, pc);
             }
         }
@@ -1561,10 +1568,11 @@ impl Vm {
     #[inline]
     pub(crate) fn exec_read_request(
         &mut self,
+        func: RequestFunc,
         selector: &str,
         pc: usize,
     ) -> Result<(), RuntimeError> {
-        let value = self.read_host_series(selector, None, pc)?;
+        let value = self.read_host_series(selector, None, Some(func), pc)?;
         self.push(value.unwrap_or(Value::Na), pc)
     }
 

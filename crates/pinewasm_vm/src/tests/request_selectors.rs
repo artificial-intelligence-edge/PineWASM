@@ -1646,7 +1646,9 @@ fn a_malformed_symbol_stops_the_run() {
             "its text is not in hex",
         ),
     ] {
-        let error = vm.read_host_series(selector, input, 0).expect_err(selector);
+        let error = vm
+            .read_host_series(selector, input, None, 0)
+            .expect_err(selector);
         assert_eq!(error.kind, RuntimeErrorKind::InvalidProgram, "{selector}");
         assert_eq!(
             error.message,

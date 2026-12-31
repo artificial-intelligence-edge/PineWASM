@@ -9447,6 +9447,7 @@ mod dynamic_requests;
 mod exchange_timezones;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
+mod request_currency;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
 #[path = "tests/request_selectors.rs"]
