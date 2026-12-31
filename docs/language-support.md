@@ -2921,7 +2921,7 @@ after the run. See the [focused contract
 tests](../crates/pinewasm_compiler/tests/v6_display_arithmetic_variables.rs).
 
 For `plot()` and `hline()`, use a constant `linewidth` of at least 1.
-A smaller literal still compiles, with an unsupported-option entry.
+A smaller constant is refused with `E0219`.
 The host uses the `linewidth` entry in `boundScalars` when present and
 `lineWidth` otherwise. Literal widths through 4,294,967,295 fit in
 `lineWidth`. Larger literals use the same exact integer binding as a named
