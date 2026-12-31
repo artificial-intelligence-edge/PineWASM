@@ -973,7 +973,12 @@ fn resolve_library(
             }
             // Methods link too: the library's own bodies call them, and an
             // importer calls the exported ones on its values.
-            Item::FuncDef(def) => methods.push(def.clone()),
+            Item::FuncDef(def) => {
+                if def.exported {
+                    exported.insert(def.name.name.clone());
+                }
+                methods.push(def.clone());
+            }
             // A library's top-level statements are its module-level globals,
             // shared across call sites when analyzed.
             Item::Stmt(stmt) => globals.push(stmt.clone()),

@@ -14,14 +14,23 @@ struct Detector<'a, 'p> {
     model: &'a Model<'p>,
     opts: &'a MigrationOptions,
     notes: &'a mut Vec<Note>,
+    library_calls: Vec<ast::Ident>,
 }
 
-pub(super) fn run(src: &str, model: &Model<'_>, opts: &MigrationOptions, notes: &mut Vec<Note>) {
+/// Add the findings to `notes`. Returns the names of the calls that an imported
+/// library may answer in place of a built-in ([`Model::may_call_library`]).
+pub(super) fn run(
+    src: &str,
+    model: &Model<'_>,
+    opts: &MigrationOptions,
+    notes: &mut Vec<Note>,
+) -> Vec<ast::Ident> {
     let mut d = Detector {
         src,
         model,
         opts,
         notes,
+        library_calls: Vec::new(),
     };
     for item in &model.program.items {
         match item {
@@ -34,6 +43,7 @@ pub(super) fn run(src: &str, model: &Model<'_>, opts: &MigrationOptions, notes: 
             _ => {}
         }
     }
+    d.library_calls
 }
 
 impl Detector<'_, '_> {
@@ -66,6 +76,11 @@ impl Detector<'_, '_> {
 
     fn expr(&mut self, expr: &Expr) {
         self.boolean_tuple_na(expr);
+        if let Expr::Call { callee, .. } = expr {
+            if self.model.may_call_library(&callee.name) {
+                self.library_calls.push(callee.clone());
+            }
+        }
         match expr {
             Expr::Call { span, .. } | Expr::MethodCall { span, .. } => {
                 if let Some((func, args, receiver)) = builtin_call(self.model, expr) {

@@ -8,8 +8,8 @@
 //! bodies remain opaque rather than becoming execution sites.
 
 use crate::{
-    ast, is_cast_name, BuiltinFunctionKind, BuiltinRegistry, PureFunc, Qualifier, Span, Text,
-    MAX_ANALYSIS_NESTING,
+    ast, is_cast_name, BuiltinFunction, BuiltinFunctionKind, BuiltinRegistry, PureFunc, Qualifier,
+    Span, Text, MAX_ANALYSIS_NESTING,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -116,6 +116,9 @@ struct BranchOutcome {
 
 struct Scan<'r, 'p> {
     registry: &'r BuiltinRegistry,
+    /// Whether a call of this name means a library function, although it is also the
+    /// name of a built-in (`Analyzer::library_call`).
+    library_call: &'r dyn Fn(&str) -> bool,
     helpers: &'r HelperDefinitions<'p>,
     /// Scope records stay allocated after pop so bindings can retain their
     /// event epochs without an end-of-block binding scan.
@@ -143,7 +146,11 @@ struct Scan<'r, 'p> {
 /// Only main-program declarations receive new support. Unresolved calls,
 /// reference effects, loop writes, and helper-local declarations retain the
 /// analyzer's existing conservative persistence rule.
-pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> Summary {
+pub(super) fn summarize(
+    program: &ast::Program,
+    registry: &BuiltinRegistry,
+    library_call: &dyn Fn(&str) -> bool,
+) -> Summary {
     // Count raw plain definitions before testing eligibility. Filtering an
     // overload, invalid duplicate or defaulted definition must not manufacture
     // a unique helper. Methods occupy a separate namespace in the analyzer.
@@ -164,7 +171,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
     // caller scalars; unknown calls still record captured-read effects. An initially false
     // persistent guard that is later written must never prune its own flow.
     let empty = HashSet::new();
-    let mut initial = Scan::new(registry, &helpers, &empty, &empty);
+    let mut initial = Scan::new(registry, library_call, &helpers, &empty, &empty);
     initial.program(program);
     if !initial.complete {
         return Summary::default();
@@ -183,7 +190,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         .collect();
     #[cfg(test)]
     let initial_operation_counts = initial.operation_counts;
-    let mut scan = Scan::new(registry, &helpers, &readonly, &loop_written);
+    let mut scan = Scan::new(registry, library_call, &helpers, &readonly, &loop_written);
     scan.program(program);
     // The real analyzer owns its existing nesting diagnostic. If this pure
     // summary cannot finish within that same bound, retain old behavior rather
@@ -270,10 +277,11 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
 pub(super) fn function_potential_reads(
     body: &[ast::Stmt],
     registry: &BuiltinRegistry,
+    library_call: &dyn Fn(&str) -> bool,
 ) -> HashSet<Span> {
     let helpers = HelperDefinitions::new();
     let empty = HashSet::new();
-    let mut scan = Scan::new(registry, &helpers, &empty, &empty);
+    let mut scan = Scan::new(registry, library_call, &helpers, &empty, &empty);
     for statement in body {
         scan.stmt(statement);
     }
@@ -307,12 +315,14 @@ fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {
 impl<'r, 'p> Scan<'r, 'p> {
     fn new(
         registry: &'r BuiltinRegistry,
+        library_call: &'r dyn Fn(&str) -> bool,
         helpers: &'r HelperDefinitions<'p>,
         readonly: &'r HashSet<Span>,
         loop_written: &'r HashSet<Span>,
     ) -> Self {
         Self {
             registry,
+            library_call,
             helpers,
             readonly,
             loop_written,
@@ -332,6 +342,12 @@ impl<'r, 'p> Scan<'r, 'p> {
             #[cfg(test)]
             operation_counts: OperationCounts::default(),
         }
+    }
+
+    fn builtin_function(&self, name: &str) -> Option<&'r BuiltinFunction> {
+        self.registry
+            .lookup_function(name)
+            .filter(|_| !(self.library_call)(name))
     }
 
     fn program(&mut self, program: &ast::Program) {
@@ -1022,7 +1038,7 @@ impl<'r, 'p> Scan<'r, 'p> {
                 // Bare cast dispatch precedes user-function/type fallback.
                 // Casts are pure, but their arguments still need the scan above.
                 let builtin_cast = type_args.is_empty() && is_cast_name(&callee.name);
-                if !builtin_cast && self.registry.lookup_function(&callee.name).is_none() {
+                if !builtin_cast && self.builtin_function(&callee.name).is_none() {
                     self.read(&callee.name);
                     self.unknown_effect();
                 }
@@ -1254,8 +1270,7 @@ impl<'r, 'p> Scan<'r, 'p> {
             }
             ast::Expr::Call { callee, args, .. } => {
                 let intrinsic =
-                    self.registry
-                        .lookup_function(&callee.name)
+                    self.builtin_function(&callee.name)
                         .is_some_and(|f| match &f.kind {
                             BuiltinFunctionKind::Pure(pure) => {
                                 matches!(pure, PureFunc::MathRandom | PureFunc::StrFormatTime)
@@ -1394,7 +1409,7 @@ mod tests {
             "test Pine source must parse: {:?}",
             parsed.diagnostics
         );
-        let summary = summarize(&parsed.program, BuiltinRegistry::standard_ref());
+        let summary = summarize(&parsed.program, BuiltinRegistry::standard_ref(), &|_| false);
         (parsed.program, summary)
     }
 
@@ -1651,7 +1666,13 @@ if alias
                 }
             }
             let none = HashSet::new();
-            let mut scan = Scan::new(BuiltinRegistry::standard_ref(), &helpers, &none, &none);
+            let mut scan = Scan::new(
+                BuiltinRegistry::standard_ref(),
+                &|_| false,
+                &helpers,
+                &none,
+                &none,
+            );
             scan.program(&parsed.program);
             let Some(ast::Item::Stmt(ast::Stmt::Assign { value, .. })) =
                 parsed.program.items.last()

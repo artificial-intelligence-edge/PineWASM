@@ -837,9 +837,11 @@ pub struct LibUnit {
     /// exported), with a name's overloads in declaration order. A
     /// sibling/private call inside a library body resolves here.
     pub functions: HashMap<String, Vec<ast::FuncDef>>,
-    /// Names carrying the `export` modifier — the only functions callable as
-    /// `alias.name(...)` from an importer. An overload is callable that way
-    /// only when its own definition is exported.
+    /// Names of the functions and methods carrying the `export` modifier — the
+    /// only ones callable as `alias.name(...)` from an importer. An overload is
+    /// callable that way only when its own definition is exported. Under an alias
+    /// that is the name of a built-in namespace, these names take the place of the
+    /// built-ins (`Analyzer::library_call`).
     pub exported: HashSet<String>,
     /// Every top-level `method` definition (private and exported), in source
     /// order. An importer calls an exported one on a value of its receiver
@@ -2082,7 +2084,10 @@ impl<'r> Analyzer<'r> {
     }
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
-        self.persistent_write_plan = persistent_writes::summarize(program, self.registry);
+        self.persistent_write_plan =
+            persistent_writes::summarize(program, self.registry, &|name| {
+                self.library_call(name).is_some()
+            });
         if let Some(v) = &program.version {
             match v.version.cmp(&6) {
                 std::cmp::Ordering::Less => {
@@ -3470,13 +3475,14 @@ fn accepts_call_args(def: &ast::FuncDef, args: &[ast::CallArg]) -> bool {
         .all(|(param, filled)| *filled || param.default.is_some())
 }
 
-/// Prefix of an identifier the compiler builds to read a built-in variable
-/// (see [`builtin_ident`]). `@` cannot start a source identifier.
+/// Prefix of an identifier the compiler builds to read a built-in variable or to
+/// call a built-in function (see [`builtin_ident`]). `@` cannot start a source identifier.
 pub(crate) const BUILTIN_IDENT_PREFIX: &str = "@builtin:";
 
 /// An identifier that always reads the built-in variable `name`, even where
 /// the script declares a variable of the same name, and that does not count
-/// as the script using the built-in.
+/// as the script using the built-in. As the name of a call it means the built-in
+/// function, even where a library function takes its place in the script.
 pub(crate) fn builtin_ident(name: &str, span: Span) -> ast::Ident {
     ast::Ident {
         name: format!("{BUILTIN_IDENT_PREFIX}{name}"),

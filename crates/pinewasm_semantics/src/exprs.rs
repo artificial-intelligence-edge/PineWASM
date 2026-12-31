@@ -1717,6 +1717,7 @@ impl<'r> Analyzer<'r> {
         if callee.name != "ta.valuewhen"
             || cond_hir.qualifier != Qualifier::Const
             || !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+            || self.library_call(&callee.name).is_some()
         {
             return None;
         }

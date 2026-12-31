@@ -43,6 +43,15 @@ it through per-call-site inlining (see [architecture](architecture.md) and
 Details of `export`/`import`/namespace isolation are in
 [feature coverage](pine-v6-coverage.md) and [language support](language-support.md).
 
+### Aliases with the name of a built-in namespace
+
+An import alias can be `math`, `ta` or another built-in namespace. A function or
+method that the library exports then takes the place of the built-in with the
+same name, and every other name of the namespace stays the built-in. The
+replacement is decided during analysis, so the compiled program is the same as
+with any other alias. The exact rules are in
+[language support](language-support.md#grammar).
+
 ### Imported object types and enums
 
 Exported types and enums are registered under the library's own identity and

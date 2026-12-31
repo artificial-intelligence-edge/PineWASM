@@ -824,6 +824,9 @@ impl<'r> Analyzer<'r> {
                 receiver, field, ..
             } => field_type(self.drawing_operand_type(receiver)?, &field.name),
             ast::Expr::Call { callee, args, .. } => {
+                if self.library_call(&callee.name).is_some() {
+                    return None;
+                }
                 if callee.name.starts_with("chart.point.") {
                     return Some(Type::Object(DrawKind::Point.type_name().into()));
                 }

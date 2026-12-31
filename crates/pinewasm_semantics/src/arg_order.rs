@@ -248,7 +248,7 @@ impl<'r> Analyzer<'r> {
             // `nz`, and a script can have a function of its own with such a name,
             // but not with one in a namespace.
             (ast::Expr::Call { callee, args, .. }, HirExprKind::CallPure { func, .. }) => {
-                let kind = self.registry.lookup_function(&callee.name).map(|f| f.kind);
+                let kind = self.builtin_function(&callee.name).map(|f| f.kind);
                 *func != PureFunc::MathRandom
                     && callee.name.contains('.')
                     && kind == Some(BuiltinFunctionKind::Pure(*func))
@@ -422,11 +422,14 @@ impl<'r> Analyzer<'r> {
             return false;
         };
         let name = callee.name.as_str();
+        if self.library_call(name).is_some() {
+            return false;
+        }
         if name.starts_with("request.") || name.starts_with("input.") {
             return true;
         }
         matches!(
-            self.registry.lookup_function(name).map(|f| f.kind),
+            self.builtin_function(name).map(|f| f.kind),
             Some(
                 BuiltinFunctionKind::Input(_)
                     | BuiltinFunctionKind::InputGeneric
@@ -449,7 +452,10 @@ impl<'r> Analyzer<'r> {
             return true;
         }
         let name = callee.name.as_str();
-        if let Some(func) = self.registry.lookup_function(name) {
+        if self.library_call(name).is_some() {
+            return false;
+        }
+        if let Some(func) = self.builtin_function(name) {
             return matches!(
                 func.kind,
                 BuiltinFunctionKind::Plot
@@ -568,7 +574,10 @@ impl<'r> Analyzer<'r> {
             return false;
         }
         let name = callee.name.as_str();
-        if let Some(func) = self.registry.lookup_function(name) {
+        if self.library_call(name).is_some() {
+            return true;
+        }
+        if let Some(func) = self.builtin_function(name) {
             // A `plot()`/`hline()` used as a value emits its plot statement.
             return matches!(
                 func.kind,

@@ -1192,14 +1192,15 @@ pub(crate) fn run(
     };
     // Diagnostics about behavior no rewrite can keep are judged on the
     // original script.
-    {
+    let library_calls = {
         let model = Model::build(&parsed.program);
         let mut notes = Vec::new();
-        detect::run(source, &model, options, &mut notes);
+        let library_calls = detect::run(source, &model, options, &mut notes);
         for n in notes {
             push_finding(&mut state, &n, range);
         }
-    }
+        library_calls
+    };
     for phase in PHASES {
         if phase == Phase::Modernize && !options.modernize {
             continue;
@@ -1272,7 +1273,36 @@ pub(crate) fn run(
             state.offsets.push(map);
         }
     }
+    review_library_calls(&mut state, &library_calls);
     finish(source, state, range)
+}
+
+/// Report each call that a rewrite took for a built-in, where an imported library
+/// has the name of its namespace: if the library exports the function, the call runs
+/// the library's.
+fn review_library_calls(state: &mut State, calls: &[ast::Ident]) {
+    // These rules keep the call as it is and at most move it.
+    const KEEP_THE_CALL: [&str; 7] = ["D9", "E1", "E2", "E3", "E4", "F1", "F2"];
+    for call in calls {
+        let (start, end) = (call.span.start, call.span.end);
+        let rewritten = state.findings.iter().any(|f| {
+            f.applied && f.start <= start && end <= f.end && !KEEP_THE_CALL.contains(&f.rule)
+        });
+        let Some((alias, function)) = call.name.split_once('.').filter(|_| rewritten) else {
+            continue;
+        };
+        state.findings.push(Finding {
+            rule: "D-14",
+            class: RuleClass::Diagnostic,
+            severity: Severity::Warning,
+            message: format!(
+                "A rewrite here takes `{alias}.{function}()` for the built-in, but a library is imported as `{alias}`. If the library exports `{function}`, the call runs the library's function in v6; check the rewrite."
+            ),
+            start,
+            end,
+            applied: false,
+        });
+    }
 }
 
 // Only successfully parsed sources enter migration. Rewrites can grow the

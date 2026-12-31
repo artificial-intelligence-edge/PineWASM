@@ -461,9 +461,20 @@ impl<'p> Model<'p> {
         }
     }
 
+    /// Whether `name` is a built-in that an imported library may replace: an import
+    /// alias is the name of its namespace. The library's source is not known here.
+    pub(crate) fn may_call_library(&self, name: &str) -> bool {
+        name.split_once('.')
+            .is_some_and(|(head, _)| self.imports.contains(head))
+            && builtins::is_known_function(name)
+    }
+
     fn call_must_evaluate(&self, name: &str, first_arg: Option<&Expr>) -> bool {
         if let Some(facts) = self.fn_facts.get(name) {
             return facts.must_evaluate;
+        }
+        if self.may_call_library(name) {
+            return true;
         }
         if builtins::is_known_function(name) {
             return builtins::effect(name) != Effect::Pure;
@@ -612,6 +623,8 @@ impl<'p> Model<'p> {
                 } else if let Some(f) = self.fn_facts.get(name) {
                     facts.must_evaluate |= f.must_evaluate;
                     facts.requests |= f.requests;
+                } else if self.may_call_library(name) {
+                    facts.must_evaluate = true;
                 } else if builtins::is_known_function(name) {
                     facts.must_evaluate |= builtins::effect(name) != Effect::Pure;
                 } else if let Some((_, method)) = name.rsplit_once('.') {

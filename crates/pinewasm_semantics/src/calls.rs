@@ -291,6 +291,21 @@ impl<'r> Analyzer<'r> {
         span: Span,
         allow_tuple: bool,
     ) -> HirExpr {
+        // A call that the compiler built means the built-in; from here on it has the
+        // name that messages show.
+        let built;
+        let callee = if let Some(name) = callee.name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            built = ast::Ident {
+                name: name.to_string(),
+                span: callee.span,
+            };
+            &built
+        } else {
+            if let Some((unit, alias, fname)) = self.library_call(&callee.name) {
+                return self.expand_lib_call(unit, alias, fname, callee, args, span);
+            }
+            callee
+        };
         if matches!(
             self.registry.lookup_function(&callee.name).map(|f| f.kind),
             Some(BuiltinFunctionKind::Ta(_))
@@ -498,8 +513,8 @@ impl<'r> Analyzer<'r> {
                 // variable). It desugars to the namespace form with the
                 // receiver as the first argument (`a.push(x)` ≡
                 // `array.push(a, x)`). Detected here (after the registry miss)
-                // so the namespace form always wins for a dotted name that is
-                // itself a registered builtin.
+                // so the namespace form wins for a dotted name that is itself a
+                // registered builtin.
                 if let Some(result) = self.try_method_call(callee, args, span) {
                     return result;
                 }
@@ -731,6 +746,54 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The library function or method that the call `name(...)` means although
+    /// `name` is also a built-in: an import alias may be the name of a built-in
+    /// namespace (`import me/M/1 as math`), and what the library exports then takes
+    /// the place of the built-in with that name. Gives the library's unit, the alias
+    /// and the name in the library.
+    ///
+    /// `None` for any other name, which the usual order resolves: a built-in that the
+    /// library does not replace, and a library function that is no built-in too. Code
+    /// that asks the registry about a call in a script must ask this first, or use
+    /// [`Self::builtin_function`].
+    pub(crate) fn library_call<'n>(&self, name: &'n str) -> Option<(usize, &'n str, &'n str)> {
+        let (alias, function) = name.split_once('.')?;
+        let unit = self.resolve_alias(alias)?;
+        (self.libs.units[unit].exported.contains(function) && self.names_builtin_call(name))
+            .then_some((unit, alias, function))
+    }
+
+    /// Whether a call of `name` is taken for a built-in, or for a wrong use of a
+    /// built-in namespace, before import aliases are looked at.
+    fn names_builtin_call(&self, name: &str) -> bool {
+        const NAMESPACES: [&str; 4] = ["request.", "input.", "footprint.", "volume_row."];
+        self.registry.lookup_function(name).is_some()
+            || self.split_drawing_callee(name).is_some()
+            || DrawKind::from_array_constructor_name(name).is_some()
+            || NAMESPACES.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    /// The registered built-in that the call `name(...)` means here: none where a
+    /// library function takes its place ([`Self::library_call`]). A name that the
+    /// compiler built (`builtin_ident`) always means the built-in.
+    pub(crate) fn builtin_function(&self, name: &str) -> Option<&'r BuiltinFunction> {
+        if let Some(name) = name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return self.registry.lookup_function(name);
+        }
+        if self.library_call(name).is_some() {
+            return None;
+        }
+        self.registry.lookup_function(name)
+    }
+
+    /// The persistent variables of `body`, code of the *current* namespace, that an
+    /// earlier read may see changed.
+    fn potential_carried_reads(&self, body: &[ast::Stmt]) -> HashSet<Span> {
+        persistent_writes::function_potential_reads(body, self.registry, &|name| {
+            self.library_call(name).is_some()
+        })
+    }
+
     /// Expand an imported `alias.fn(...)` call. The exported function's
     /// body is inlined with the callee library's namespace active — its own
     /// function table, its own imports, and its own global scope — so free names
@@ -886,9 +949,12 @@ impl<'r> Analyzer<'r> {
         let globals = self.libs.units[unit].globals.clone();
         // A library initializes its own persistent bindings before the
         // script. Their earlier reads can still observe a later bar's write.
-        self.persistent_write_plan.potential_carried_reads.extend(
-            persistent_writes::function_potential_reads(&globals, self.registry),
-        );
+        self.lib_ctx.push(LibFrame { unit });
+        let reads = self.potential_carried_reads(&globals);
+        self.lib_ctx.pop();
+        self.persistent_write_plan
+            .potential_carried_reads
+            .extend(reads);
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
@@ -1454,7 +1520,7 @@ impl<'r> Analyzer<'r> {
                 if let Some(ty) = cast_result_type(&callee.name) {
                     return Some(ty);
                 }
-                let function = self.registry.lookup_function(&callee.name)?;
+                let function = self.builtin_function(&callee.name)?;
                 match function.pure_result? {
                     PureResult::Float => Some(Type::Float),
                     PureResult::Bool => Some(Type::Bool),
@@ -2453,9 +2519,10 @@ impl<'r> Analyzer<'r> {
         }
         self.call_stack.push(frame);
         if self.temporal_summarized_functions.insert(def.span) {
-            self.persistent_write_plan.potential_carried_reads.extend(
-                persistent_writes::function_potential_reads(&def.body, self.registry),
-            );
+            let reads = self.potential_carried_reads(&def.body);
+            self.persistent_write_plan
+                .potential_carried_reads
+                .extend(reads);
         }
         let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // A function body's trailing statement may be a tuple expression
@@ -2630,18 +2697,15 @@ impl<'r> Analyzer<'r> {
             Some(ast::Stmt::Expr {
                 expr: ast::Expr::Call { callee, .. },
                 ..
-            }) => self
-                .registry
-                .lookup_function(&callee.name)
-                .is_none_or(|func| {
-                    matches!(
-                        func.kind,
-                        BuiltinFunctionKind::Log(_)
-                            | BuiltinFunctionKind::Alert
-                            | BuiltinFunctionKind::RuntimeErrorFn
-                            | BuiltinFunctionKind::Order(_)
-                    )
-                }),
+            }) => self.builtin_function(&callee.name).is_none_or(|func| {
+                matches!(
+                    func.kind,
+                    BuiltinFunctionKind::Log(_)
+                        | BuiltinFunctionKind::Alert
+                        | BuiltinFunctionKind::RuntimeErrorFn
+                        | BuiltinFunctionKind::Order(_)
+                )
+            }),
             Some(ast::Stmt::If(branch)) => {
                 self.block_has_statement_tail(&branch.then_branch)
                     || branch

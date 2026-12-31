@@ -98,6 +98,13 @@ receiver type takes precedence over the builtin of that name.
 Use namespace calls for `footprint` and `volume_row` accessors. The browser
 language query exposes the same hover information.
 
+A library can be imported under the name of a built-in namespace, such as
+`import me/M/1 as math`. Completion, hover and signature help then show the
+library's exported function in place of the built-in function with that name.
+The browser language query exposes the same hover information. The outline does
+not read libraries, so it still lists a call such as `strategy.entry()` or
+`input.int()` under such an alias as an order or an input.
+
 Both editors show [Pine documentation annotations](https://www.tradingview.com/pine-script-docs/language/script-structure/#compiler-annotations)
 on hover. Put a comment block directly above its declaration. Use
 `//@description` for the local `library` keyword, `//@function`, `//@param name`
