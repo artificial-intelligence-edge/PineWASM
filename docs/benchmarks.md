@@ -211,7 +211,7 @@ longer feed.
 The generator
 ([`tests/support/large_strategy.rs`](../crates/pinewasm_aot/tests/support/large_strategy.rs))
 writes one deterministic `strategy()` source per size. Declarations are spread
-over helper functions to stay under the 1,000-variables-per-scope limit, and
+over helper functions to stay under the 1,200-variables-per-scope limit, and
 every size has the same eight top-level plots. Only the helper count and the
 statements per helper grow. The source uses moving averages, history
 references, bounded loops, float arrays, crossover entries and exits, and one

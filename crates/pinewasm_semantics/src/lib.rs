@@ -1140,7 +1140,7 @@ const MAX_BARS_BACK_DEFAULT: u32 = 500;
 const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
-const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
+const MAX_VARIABLES_PER_SCOPE: usize = 1_200;
 
 /// The hard maximum of the history ceiling is 5000 bars. An
 /// explicit `max_bars_back` request for more is `E0219`; a literal history
