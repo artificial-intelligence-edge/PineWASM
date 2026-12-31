@@ -10420,7 +10420,7 @@ impl Vm {
             }
         };
         match func {
-            F::ArrayFrom => args.len() as u64,
+            F::ArrayFrom | F::ArrayFromTyped(_) => args.len() as u64,
             // str.split cost: the source length (an upper bound on the number of
             // produced pieces). A non-string source costs 1 (it aborts anyway).
             F::StrSplit => match args.first() {
@@ -10581,23 +10581,53 @@ impl Vm {
                 .map_err(|error| self.heap_op_error(func, error, args, 1, pc))?;
                 Ok(Value::Ref(h))
             }
-            F::ArrayFrom => {
-                // Element type inferred from the first non-na arg (the checker
-                // has verified they all agree); default to float if all na.
-                let elem_ty = args
-                    .iter()
-                    .find_map(|value| {
-                        elem_type_of_value(value).or_else(|| match value {
-                            Value::Ref(handle) => match self.heap.get(*handle) {
-                                Some(HeapObj::Object { type_id, .. }) => {
-                                    Some(ElemType::Object(*type_id))
-                                }
+            F::ArrayFrom | F::ArrayFromTyped(_) => {
+                use pinewasm_hir::ArrayFromType as A;
+                let elem_ty = if let F::ArrayFromTyped(storage) = func {
+                    match storage {
+                        A::Float => ElemType::Float,
+                        A::Int => ElemType::Int,
+                        A::Bool => ElemType::Bool,
+                        A::String => ElemType::String,
+                        A::Color => ElemType::Color,
+                        A::Object(id) => {
+                            if id as usize >= self.program.object_types.len() {
+                                return Err(self.fail(
+                                    RuntimeErrorKind::InvalidProgram,
+                                    "array.from object type is out of range".to_owned(),
+                                    pc,
+                                ));
+                            }
+                            // A reference on the CSIL stack may also denote a
+                            // collection or an instance of another object type.
+                            // A table another one displaced reads as na.
+                            if args.iter().any(|v| match v {
+                                v if v.is_na() => false,
+                                Value::Ref(h) => !matches!(self.heap.get(*h), Some(HeapObj::Object { type_id, .. }) if *type_id == id),
+                                _ => true,
+                            }) {
+                                return Err(self.fail(RuntimeErrorKind::TypeMismatch,
+                                    "array.from expected matching object references".to_owned(), pc));
+                            }
+                            ElemType::Object(id)
+                        }
+                    }
+                } else {
+                    // Keep the original inference rule for legacy artifacts.
+                    args.iter()
+                        .find_map(|value| {
+                            elem_type_of_value(value).or_else(|| match value {
+                                Value::Ref(handle) => match self.heap.get(*handle) {
+                                    Some(HeapObj::Object { type_id, .. }) => {
+                                        Some(ElemType::Object(*type_id))
+                                    }
+                                    _ => None,
+                                },
                                 _ => None,
-                            },
-                            _ => None,
+                            })
                         })
-                    })
-                    .unwrap_or(ElemType::Float);
+                        .unwrap_or(ElemType::Float)
+                };
                 self.check_capacity(CollectionKind::Array, args.len(), pc)?;
                 let string_bytes = self.projected_string_clone_bytes(args.iter(), pc)?;
                 let charged_before = self.string_bytes_allocated;
@@ -11873,9 +11903,11 @@ impl Vm {
                         pc,
                     ));
                 }
-                // array.from infers its runtime tag from the first non-na
-                // value and defaults to float when every value is missing. An
-                // integer written to such an array later is stored as a float.
+                // An untyped `ArrayFrom` in an earlier program takes its
+                // runtime tag from the first non-na value and defaults to
+                // float when every value is missing. An integer written to
+                // such an array later is stored as a float. `ArrayFromTyped`
+                // keeps integer storage.
                 let integer = func == F::MatrixMultVectorInt;
                 let whole = |value: &Value| match value {
                     Value::Int(n) => Some(*n),
@@ -13103,6 +13135,7 @@ impl Vm {
             | F::ArrayNewColor
             | F::ArrayNewObject
             | F::ArrayFrom
+            | F::ArrayFromTyped(_)
             | F::StrSplit => unreachable!("constructors handled in call_collection"),
 
             // Map functions are routed to `call_map_op` in `call_collection`.

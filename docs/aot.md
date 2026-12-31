@@ -1481,12 +1481,14 @@ the program on `host.vm`. So does a request whose
 objects of its own: they count toward the script's element limit, and only the host
 runs the request.
 
-A typed constructor gives its array a lane at once. An `array.from` array's
-lane is the type of its arguments, which only the typed pass knows, so the
-first element pass leaves it open, and an open lane admits only `size` and
-`clear`. When that first gate fails, the analyzer takes each `array.from`
-site's lane from the typed pass and runs the element pass and the typed pass
-again with those lanes. It keeps the new analysis when the inferred lanes
+A typed constructor gives its array a lane at once. This includes
+`ArrayFromTyped`, which carries the type even if every argument is missing.
+The native implementation uses the declared numeric, boolean or color lane
+only when the operands agree with it. For `ArrayFrom` without a type tag,
+the first element pass leaves the lane open, and an open lane admits only
+`size` and `clear`. When that first gate fails, the analyzer takes each
+untagged site's lane from the typed pass and runs the element pass and the
+typed pass again with those lanes. It keeps the new analysis when the inferred lanes
 stabilize. Even when strings or object handles keep the heap on the host,
 those lanes tell the module how to read the result of an element access.
 

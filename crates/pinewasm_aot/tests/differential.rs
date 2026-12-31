@@ -16638,3 +16638,27 @@ plot(math.random(0, 1, 7))
         );
     }
 }
+
+#[test]
+fn array_from_preserves_the_static_lane_for_missing_and_dynamic_values() {
+    for (name, body) in [
+        ("missing_int", "int x = na\na = array.from(x)\na.set(0,9007199254740993)\nplot(a.get(0)-9007199254740992)"),
+        ("missing_string", "string x = bar_index < 0 ? \"hello\" : na\na = array.from(x)\na.set(0,\"hello\")\nplot(str.length(a.get(0)))"),
+        ("missing_color", "color x = na\na = array.from(x)\na.set(0,color.red)\nplot(color.r(a.get(0)))"),
+        ("missing_object", "type Sample\n    float price\nSample x = na\na = array.from(x)\na.set(0,Sample.new(close))\nplot(a.get(0).price)"),
+        ("dynamic_int", "a = array.from(bar_index,bar_index+1)\nplot(a.get(1))"),
+        // The element type is an object, and the searched value has the type of a field.
+        ("missing_object_sorted_by_field", "type Sample\n    float price\n    int id\nSample x = na\na = array.from(x,x)\na.set(0,Sample.new(close,1))\na.set(1,Sample.new(close-1,bar_index))\na.sort(sort_field=\"price\")\nplot(a.get(0).id)\nplot(a.binary_search(close,\"price\"))\nplot(a.binary_search_leftmost(close-1))\na.sort(order.descending,1)\nplot(a.get(0).price)"),
+        ("missing_int_column_vector", "int x = na\nv = array.from(x,x)\nv.set(0,9007199254740993)\nv.set(1,-9007199254740992)\nm = matrix.new<int>(1,2,1)\nplot(m.mult(v).get(0))"),
+        // The host returns these elements without a lane of their own.
+        ("matrix_int", "m = matrix.new<int>(1,1,9007199254740993)\nplot(array.from(m.get(0,0),m.get(0,0)).max()-9007199254740992)"),
+        ("matrix_int_beside_na", "m = matrix.new<int>(1,1,7)\na = array.from(m.get(0,0),na)\nplot(a.get(0))\nplot(a.get(1))"),
+        ("sorted_index", "ix = array.from(close,open).sort_indices()\na = array.from(ix.get(0))\nplot(a.get(0))"),
+        ("matrix_int_through_a_function", "f(int x,int y) => array.from(x,y)\nm = matrix.new<int>(1,2,3)\nplot(f(m.get(0,0),m.get(0,1)).sum())"),
+        ("matrix_bool", "m = matrix.new<bool>(1,2,true)\nplot(array.from(m.get(0,0),m.get(0,1)).every() ? 1 : 0)"),
+        ("matrix_string", "m = matrix.new<string>(1,2,\"ab\")\nplot(str.length(array.from(m.get(0,0),m.get(0,1)).join(\",\")))"),
+        ("matrix_color", "m = matrix.new<color>(1,2,color.red)\nplot(color.r(array.from(m.get(0,0),m.get(0,1)).get(1)))"),
+    ] {
+        differential_with(&format!("//@version=6\nindicator(\"Array\")\n{body}\n"), &synthetic_data(4), name);
+    }
+}

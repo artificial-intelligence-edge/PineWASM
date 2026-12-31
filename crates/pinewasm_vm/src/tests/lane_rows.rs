@@ -809,7 +809,10 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
         Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::MatrixMultVectorInt,
         Some(CollectionFunc::MatrixMultVectorInt) => CollectionFunc::MatrixMultVectorFloat,
-        Some(CollectionFunc::MatrixMultVectorFloat) => return None,
+        Some(CollectionFunc::MatrixMultVectorFloat) => {
+            CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
+        }
+        Some(CollectionFunc::ArrayFromTyped(_)) => return None,
     })
 }
 

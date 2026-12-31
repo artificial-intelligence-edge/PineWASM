@@ -164,7 +164,8 @@ fn forged_vector_calls_require_references_and_a_real_array() {
 #[test]
 fn forged_vector_with_a_wrong_heap_element_type_is_rejected() {
     // A whole number in float storage is what a late write to an all-missing
-    // `array.from` leaves behind. A fraction can only come from a forged call.
+    // untyped `ArrayFrom` leaves behind. A fraction can only come from a
+    // forged call.
     let mut program = compile(
         "indicator(\"M\")\nm = matrix.new<int>(1,1,1)\nv = array.new<float>(1,3.5)\ny = m.mult(v)\nplot(y.get(0))\n",
     );
@@ -188,4 +189,30 @@ fn an_integer_written_after_an_all_missing_constructor_still_multiplies() {
     let body = "int x = na\nv = array.from(x, x)\nv.set(0, 3)\nm = matrix.new<int>(2, 2, 2)\n\
                 a = m.mult(v)\nv.set(1, -4)\nb = m.mult(v)\nplot(a.get(0))\nplot(b.get(1))";
     assert_eq!(first_bar(body), vec![None, Some(-2.0)]);
+    // An earlier program has the untyped constructor, which stores floats
+    // when every value is missing.
+    let mut program = compile(&format!("//@version=6\nindicator(\"Matrix\")\n{body}\n"));
+    program.functions[0].budget_reference = None;
+    let mut untyped = 0;
+    for instr in &mut program.functions[0].code {
+        if let CsilInstr::CallCollection { func, .. } = instr {
+            if matches!(func, F::ArrayFromTyped(_)) {
+                *func = F::ArrayFrom;
+                untyped += 1;
+            }
+        }
+    }
+    assert_eq!(untyped, 1);
+    validate(&program).expect("the untyped constructor stays valid");
+    let out = run(&program, &data_from_close(&[1.0]), &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let first: Vec<_> = out.plots.iter().map(|p| floats(&p.values)[0]).collect();
+    assert_eq!(first, vec![None, Some(-2.0)]);
+}
+
+#[test]
+fn an_all_missing_vector_keeps_large_integers_exact() {
+    let body = "int x = na\nv = array.from(x, x)\nv.set(0, 9007199254740993)\nv.set(1, -9007199254740992)\n\
+                m = matrix.new<int>(1, 2, 1)\nplot(m.mult(v).get(0))";
+    assert_eq!(first_bar(body), vec![Some(1.0)]);
 }

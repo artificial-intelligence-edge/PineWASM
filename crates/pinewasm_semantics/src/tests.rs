@@ -11948,3 +11948,30 @@ fn var_method_call_on_a_plain_variable_is_not_guarded() {
         "a method call on a plain variable must not be guarded"
     );
 }
+
+#[test]
+fn array_from_rejects_nested_collections_and_requires_a_type_for_na() {
+    for item in [
+        "array.from(1)",
+        "matrix.new<int>(1,1,1)",
+        "map.new<string,int>()",
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\nv = array.from({item})\nplot(close)\n"
+        ));
+        assert_eq!(
+            error_codes(&diagnostics),
+            vec!["E0234"],
+            "{item}: {diagnostics:?}"
+        );
+    }
+    for args in ["na, na", "na, true", "true, (na)"] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\nv = array.from({args})\nplot(close)\n"
+        ));
+        assert!(
+            error_codes(&diagnostics).contains(&"E0220"),
+            "{args}: {diagnostics:?}"
+        );
+    }
+}

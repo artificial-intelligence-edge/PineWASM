@@ -3048,9 +3048,12 @@ elements. This has three observable consequences:
 **Typed constructors:** `array.new_float(size = 0,
 initial = na)` and its `array.new_int`/`new_bool`/`new_string`/`new_color`
 siblings, plus `array.from(v0, v1, …)` with 1 to 255 arguments (`E0204`
-outside that range). The element type is inferred from the arguments.
-Mixed int and float values widen to float. Mixed unrelated types give
-`E0234` ([boundary tests](../crates/pinewasm_compiler/tests/for_bounds.rs)).
+outside that range). The arguments determine the element type even when every
+runtime value is missing. A bare `na` needs a sibling that supplies a type
+and cannot stand for a boolean. Mixing integers and floats widens to float.
+Unrelated types and direct nesting of collections give `E0234`. An object
+stored in the array can contain a collection field.
+See the [boundary tests](../crates/pinewasm_compiler/tests/for_bounds.rs).
 
 **Operations** (receiver-first): `push`, `pop`, `get`, `set`, `size`, `clear`,
 `shift`, `unshift`, `insert`, `remove`, `includes`, `indexof`, `lastindexof`,

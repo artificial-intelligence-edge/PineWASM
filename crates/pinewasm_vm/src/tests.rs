@@ -9,6 +9,7 @@ use pinewasm_semantics::analyze;
 use pinewasm_span::has_errors;
 use pretty_assertions::assert_eq;
 
+mod array_from;
 mod array_math;
 mod array_math_store_read;
 mod constant_pow;
