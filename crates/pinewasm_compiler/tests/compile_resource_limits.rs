@@ -27,14 +27,14 @@ const TIME_LIMIT: Duration = Duration::from_secs(300);
 /// compiler joins at compile time.
 const LONGEST_DOUBLING: usize = 15;
 
-const TOO_LONG: &str = "constant string is longer than the 65536 bytes the compiler can join";
+const TOO_LONG: &str = "constant string is longer than the 65536 bytes the compiler can make";
 
 const TOO_MANY_NODES: &str = "the script's `request.security` expressions are too large together: more than 1048576 nodes once expanded";
 
 const TOO_MANY_STEPS: &str = "the script's `request.security` expressions take too much work together: more than 8388608 steps to replace their variables by their values";
 
 const TOO_MUCH_TEXT: &str =
-    "the script needs more than the 16777216 bytes of text that the compiler can join and copy";
+    "the script needs more than the 16777216 bytes of text that the compiler can make and copy";
 
 fn script(body: &str) -> String {
     format!("//@version=6\nindicator(\"Limits\")\n{body}\n")

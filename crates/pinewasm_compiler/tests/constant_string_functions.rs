@@ -4,7 +4,7 @@
 
 use pinewasm_compiler::{
     compile, compile_with_libraries, run_program, CompileOptions, CompileResult, Diagnostic,
-    InputValue, MarketData, PreparedProgram, Program, RunOptions, Value,
+    InputValue, MarketData, PreparedProgram, Program, RequestTimeframeBars, RunOptions, Value,
 };
 
 const UNKNOWN: &str = "title must be a constant string expression";
@@ -236,7 +236,13 @@ fn a_name_a_function_and_an_enum_title_carry_the_text() {
             "enum E\n    a = \"One\"\nplot(close, title=str.upper(str.tostring(E.a)))",
             "ONE",
         ),
-        // The one function that gives a text for a missing one.
+        // The two arguments that may be missing where the call gives a text.
+        ("plotshape(true, title=str.substring(\"abc\", na))", "abc"),
+        ("hline(1, title=str.substring(\"abc\", na, 2))", "ab"),
+        (
+            "int n = na\nplot(close, title=str.substring(\"abc\", n))",
+            "abc",
+        ),
         ("plotshape(true, title=str.trim(na))", ""),
         ("string s = na\nplot(close, title=str.trim(s))", ""),
     ] {
@@ -300,6 +306,7 @@ fn numbers_and_conditions_from_texts_are_input_defaults() {
         let inputs = program(&indicator(&format!("plot({body})"))).inputs;
         assert_eq!(inputs[0].defval, expected, "{body}");
     }
+    assert_plots("plot(str.substring(\"abc\", na) == \"abc\" ? 1 : 0)", 1.0);
     let body = "plot(input.int(2, minval=str.length(\"a\"), maxval=str.length(\"abc\"), step=math.min(2, 5)))";
     let limits = program(&indicator(body)).inputs.remove(0).constraints;
     assert_eq!(limits.min, Some(InputValue::Int(1)));
@@ -364,6 +371,96 @@ fn a_constant_condition_of_an_input_is_known() {
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         let inputs = result.program.expect("a program").inputs;
         assert_eq!(inputs[0].active.default, expected, "{condition}");
+    }
+}
+
+/// The host gets the result of the call where a condition also reads an input, as it
+/// gets the literal.
+#[test]
+fn a_condition_with_an_input_holds_the_result_of_a_call() {
+    let active = |body: &str| {
+        let result = compiled(&indicator(body));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{body}: {:?}",
+            result.diagnostics
+        );
+        let inputs = result.program.expect("a program").inputs;
+        serde_json::to_value(&inputs.last().expect("an input").active).unwrap()
+    };
+    for (before, condition, literal, default) in [
+        (
+            "m = input.string(\"AB\")",
+            "m == str.upper(\"ab\")",
+            "m == \"AB\"",
+            true,
+        ),
+        (
+            "m = input.string(\"x\")",
+            "m == str.trim(na)",
+            "m == \"\"",
+            false,
+        ),
+        (
+            "m = input.int(2)",
+            "m == str.length(\"ab\")",
+            "m == 2",
+            true,
+        ),
+        (
+            "m = input.int(1)",
+            "m > str.tonumber(\"1.5\")",
+            "m > 1.5",
+            false,
+        ),
+        (
+            "m = input.bool(true)",
+            "m and str.contains(\"a\", \"z\")",
+            "m and false",
+            false,
+        ),
+        (
+            "m = input.bool(false)",
+            "m or str.contains(\"a\", \"a\")",
+            "m or true",
+            true,
+        ),
+    ] {
+        let script =
+            |condition: &str| format!("{before}\nplot(input.int(1, \"x\", active={condition}))");
+        let expected = active(&script(literal));
+        assert_eq!(expected["default"], default, "{literal}");
+        assert!(!expected["expression"].is_null(), "{literal}");
+        assert_eq!(active(&script(condition)), expected, "{condition}");
+        let named = format!("{before}\nc = {condition}\nplot(input.int(1, \"x\", active=c))");
+        assert_eq!(active(&named), expected, "{named}");
+    }
+    let body = "up = str.upper(\"ma\")\nm = input.string(\"EMA\", \"mode\", options=[up, \"EMA\"])\nplot(input.int(3, \"x\", active=m == up))";
+    assert_eq!(active(body)["default"], false);
+
+    // A description holds only small texts.
+    let body =
+        "m = input.string(\"a\")\nplot(input.int(1, \"x\", active=m == str.repeat(\"a\", N)))";
+    active(&body.replace('N', "64"));
+    let result = compiled(&indicator(&body.replace('N', "65")));
+    let [warning] = &result.diagnostics[..] else {
+        panic!("{:?}", result.diagnostics);
+    };
+    assert_eq!(warning.code.as_deref(), Some("W0011"));
+}
+
+/// An error in the operand of `string()` is reported once.
+#[test]
+fn an_unknown_name_in_a_title_is_one_error() {
+    for body in [
+        "bgcolor(color.red, title=string(zzz))",
+        "hline(1, title=true ? string(zzz) : \"a\")",
+        "plot(close, title=string(zzz))",
+        "plot(close, title=str.upper(zzz))",
+    ] {
+        let found = errors(&indicator(body));
+        assert_eq!(found.len(), 1, "{body}: {found:?}");
+        assert_eq!(found[0].0, "E0201", "{body}");
     }
 }
 
@@ -532,7 +629,7 @@ fn checks_of_constants_see_the_value() {
 }
 
 #[test]
-fn requests_take_the_text_like_the_literal() {
+fn requests_read_the_text_like_the_literal() {
     for (call, literal) in [
         (
             "request.security(syminfo.tickerid, str.upper(\"w\"), close)",
@@ -554,6 +651,90 @@ fn requests_take_the_text_like_the_literal() {
     let run = run_program(&program(&indicator(body)), &data, &RunOptions::default());
     assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
     assert_eq!(run.plots[0].values, vec![Value::Float(5.0); 10]);
+}
+
+/// The host supplies the bars of such a request on demand, and the chart's own symbol
+/// is the chart, as for any string that the call reads each time it runs. A literal
+/// symbol would read neither.
+#[test]
+fn a_request_reads_a_text_from_a_call_each_time_it_runs() {
+    let mut data = market();
+    data.syminfo.tickerid = "NASDAQ:MSFT".into();
+    data.syminfo.prefix = "NASDAQ".into();
+    data.syminfo.ticker = "MSFT".into();
+    let prices: Vec<f64> = (0..10).map(|bar| 50.0 + f64::from(bar)).collect();
+    let feed = RequestTimeframeBars {
+        time: data.time.clone(),
+        time_close: data.time.iter().map(|time| time + 86_400_000).collect(),
+        open: prices.clone(),
+        high: prices.clone(),
+        low: prices.clone(),
+        close: prices.clone(),
+        volume: prices.clone(),
+    };
+    let mut supplied = data.clone();
+    supplied
+        .request_feeds
+        .entry("NASDAQ:AAPL".into())
+        .or_default()
+        .insert("1D".into(), feed);
+    let run = |body: &str, data: &MarketData| {
+        let outcome = run_program(&program(&indicator(body)), data, &RunOptions::default());
+        assert!(
+            outcome.runtime_errors.is_empty(),
+            "{body}: {:?}",
+            outcome.runtime_errors
+        );
+        let feeds = outcome.requested_feeds.into_iter();
+        let feeds: Vec<_> = feeds
+            .map(|feed| (feed.symbol, feed.timeframe, feed.supplied))
+            .collect();
+        (outcome.plots[0].values.clone(), feeds)
+    };
+    let floats = |first: f64| -> Vec<Value> {
+        (0..10)
+            .map(|bar| Value::Float(first + f64::from(bar)))
+            .collect()
+    };
+    let pair = |symbol: &str, supplied| vec![(symbol.to_owned(), "1D".to_owned(), supplied)];
+    for request in [
+        "request.security(str.upper(\"nasdaq:aapl\"), \"1D\", close)",
+        "request.security(string(\"NASDAQ:AAPL\"), \"1D\", close)",
+        "request.security(\"NASDAQ:AAPL\", str.upper(\"1d\"), close)",
+        "request.security(\"NASDAQ:\" + str.upper(\"aapl\"), \"1D\", close)",
+        "request.security(str.contains(\"ab\", \"b\") ? \"NASDAQ:AAPL\" : \"X\", \"1D\", close)",
+        "request.security(str.contains(\"ab\", \"b\") ? input.string(\"NASDAQ:AAPL\") : \"X\", \"1D\", close)",
+        "request.security(\"NASDAQ:AAPL\", str.length(\"ab\") == 2 ? input.timeframe(\"1D\") : \"W\", close)",
+    ] {
+        let body = format!("plot({request})");
+        assert_eq!(run(&body, &supplied), (floats(50.0), pair("NASDAQ:AAPL", true)), "{body}");
+        let missing = (vec![Value::Na; 10], pair("NASDAQ:AAPL", false));
+        assert_eq!(run(&body, &data), missing, "{body}");
+    }
+    for body in [
+        "f(s) => request.security(\"NASDAQ:\" + str.upper(s), \"1D\", close)\nplot(f(\"aapl\"))",
+        "s = str.upper(\"nasdaq:aapl\")\nt = s\nf(x) => request.security(x, \"1D\", close)\nplot(f(t))",
+        "s = switch str.length(\"ab\")\n    2 => \"NASDAQ:AAPL\"\n    => \"X\"\nplot(request.security(s, \"1D\", close))",
+        "b = str.contains(\"ab\", \"b\") and true\nplot(request.security(b ? \"NASDAQ:AAPL\" : \"X\", \"1D\", close))",
+        "f(x) =>\n    y = x\n    y\nplot(request.security(str.contains(\"ab\", \"b\") ? f(\"NASDAQ:AAPL\") : f(\"X\"), \"1D\", close))",
+    ] {
+        assert_eq!(run(body, &supplied), (floats(50.0), pair("NASDAQ:AAPL", true)), "{body}");
+    }
+    for symbol in [
+        "str.upper(\"nasdaq:msft\")",
+        "string(\"MSFT\")",
+        "str.trim(\" \")",
+    ] {
+        let body = format!("plot(request.security({symbol}, \"1D\", close))");
+        assert_eq!(run(&body, &data).0, floats(100.0), "{body}");
+    }
+    // The arm that is not chosen has no part in the symbol: this is the literal.
+    let body = "plot(request.security(true ? \"NASDAQ:AAPL\" : str.upper(\"x\"), \"1D\", close))";
+    assert_eq!(run(body, &supplied), (vec![Value::Na; 10], vec![]));
+
+    // Such a call can only read a price.
+    let body = "plot(request.security(str.upper(\"nasdaq:aapl\"), \"1D\", close + 1))";
+    assert_eq!(errors(&indicator(body))[0].0, "E0244");
 }
 
 /// A name that changes has no constant value, and the run still works it out.

@@ -2176,6 +2176,9 @@ impl<'r> Analyzer<'r> {
         if !plot_handle_roots.is_empty() {
             self.plot_handle_roots.insert(id, plot_handle_roots);
         }
+        if self.reads_text_call(&value_hir) {
+            self.values_from_text_calls.insert(id);
+        }
         self.keep_folded(id, const_value);
         if let Some(mask) = default_display_mask {
             self.default_display_masks.insert(id, mask);

@@ -558,11 +558,15 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// The constant text of `expr`. The request that keeps it counts it
+    /// The constant text of `expr`, unless a text function has a part in it
+    /// ([`Self::worked_out_string`]). The request that keeps it counts it
     /// ([`Self::copy_request_text`]).
     pub(crate) fn constant_request_text(&self, expr: &HirExpr) -> Option<Text> {
         if let HirExprKind::ConstString(text) = &expr.kind {
             return Some(text.clone());
+        }
+        if self.reads_text_call(expr) {
+            return None;
         }
         match self.fold_const(expr) {
             Ok(ConstValue::String(text)) => Some(text),
@@ -574,6 +578,9 @@ impl<'r> Analyzer<'r> {
     /// of the input that it reads.
     fn known_request_text(&self, expr: &HirExpr) -> Option<Text> {
         if let Some(text) = self.constant_request_text(expr) {
+            return Some(text);
+        }
+        if let Ok(ConstValue::String(text)) = self.fold_const(expr) {
             return Some(text);
         }
         let origin = self.input_origin_for_expr(expr)?;
@@ -588,14 +595,8 @@ impl<'r> Analyzer<'r> {
     /// through a const binding, is read as `syminfo.tickerid`, so every later
     /// check treats it as the chart feed.
     fn chart_symbol_for_empty(&self, hir: &HirExpr) -> Option<HirExpr> {
-        let empty = match &hir.kind {
-            HirExprKind::ConstString(value) => value.as_str().is_empty(),
-            _ => matches!(
-                self.fold_const(hir),
-                Ok(ConstValue::String(value)) if value.as_str().is_empty()
-            ),
-        };
-        if !empty {
+        let text = self.constant_request_text(hir);
+        if text.is_none_or(|text| !text.as_str().is_empty()) {
             return None;
         }
         let series = BuiltinSeries::SyminfoTickerid;
@@ -959,7 +960,11 @@ impl<'r> Analyzer<'r> {
             timeframe_arg.span(),
         );
         let mut chart_tf = self.current_chart_timeframe_for_expr(&tf_hir);
+        // A timeframe from a text function is read each time the call runs. One that
+        // can never be valid is an error all the same.
+        let reads_text_call = self.reads_text_call(&tf_hir);
         let tf_input = if tf_hir.ty == Type::String
+            && !reads_text_call
             && !matches!(&tf_hir.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent
                     || self.symbols[symbol.0 as usize].varip)
@@ -990,7 +995,11 @@ impl<'r> Analyzer<'r> {
             } else {
                 let constant = self.const_input_value_from_hir(&tf_hir);
                 match constant {
-                    Some(InputValue::String(tf)) => {
+                    Some(InputValue::String(tf))
+                        if !reads_text_call
+                            || (!tf.is_empty()
+                                && pinewasm_hir::check_script_timeframe(&tf).is_err()) =>
+                    {
                         if tf.is_empty() {
                             chart_tf = true;
                             tf_token = Some("@chart".to_owned());

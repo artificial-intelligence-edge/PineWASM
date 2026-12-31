@@ -704,14 +704,31 @@ usable as `str.tostring`'s format argument.
 `str.length`, `str.pos`, `str.contains`, `str.startswith`, `str.endswith`,
 `str.tonumber` and `string(x)` of a string itself when all arguments are
 constants. The result is the one that the run gives. It can be a title, an
-input text, default, limit or option, or the symbol or timeframe of a request:
+input text, default, limit or option, a part of an `active` condition, or the
+timeframe of `request.security_lower_tf`:
 `input.int(1, group=str.repeat("=", 5) + " G")`. The checks of a constant apply
 to it as they do to a literal, so `linewidth=str.length("")` is `E0219`. A
 result of more than 65,536 bytes is left to the run. So is a call that gives
 `na` or an error in the run, such as `str.pos("abc", "z")` or
-`str.substring("abc", 5)`. Where the value must be known at compile time, each
-of these is an error. `str.format`, `str.replace_all`, `str.match` and
-`str.tostring` of a number give a `simple` string, which is not a constant.
+`str.substring("abc", 5)`, and `str.trim` or the `begin` of `str.substring` with
+an `na` that another call gives, as in `str.trim(str.upper(na))`. Where the value
+must be known at compile time, each of these is an error. `str.format`,
+`str.replace_all`, `str.match` and `str.tostring` of a number give a `simple`
+string, which is not a constant.
+
+These places do not use the results:
+
+- The symbol and the timeframe of `request.security`. A string that a text
+  function has a part in is
+  [read each time the call runs](runtime.md#prices-selected-on-each-execution). A
+  timeframe that can never be valid, such as `str.upper("bad")`, is still `E0242`.
+  Other `request.*` calls that need a literal refuse such a call.
+- The fixed numbers of `ta.*` calls and of `max_bars_back()`. They take the
+  [calculations listed for them](#calculated-fixed-arguments) only, so
+  `ta.rma(close, str.length("abc"))` is `E0219`. A length that the run can work out,
+  as in `ta.sma(close, str.length("abc"))`, is checked there.
+- An `active` condition that also reads an input, when the function reads or makes
+  more than 64 bytes of text. The input then stays enabled (`W0011`).
 
 **Text limit.** The compiler handles at most 16,777,216 bytes of constant text
 for one script (`MAX_CONST_TEXT_PER_SCRIPT`), apart from the text of its source.

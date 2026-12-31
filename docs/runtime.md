@@ -2334,7 +2334,9 @@ Selectors that can be worked out before the run keep the
 [rules below](#symbols-and-timeframes-that-are-worked-out-in-the-run) and take any
 expression. A string that stays the same but is not built from those forms, such as
 the value of an `if` or `str.upper(timeframe.period)`, is read at each call like a
-changing one.
+changing one. So is one from a text function on constants, such as
+`str.upper("nasdaq:aapl")`
+(`a_request_reads_a_text_from_a_call_each_time_it_runs`).
 
 **Choosing the data.** An empty period or `timeframe.period` selects the chart
 period. A missing (`na`) string operand or an invalid timeframe stops the run

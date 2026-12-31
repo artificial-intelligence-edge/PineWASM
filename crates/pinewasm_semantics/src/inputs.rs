@@ -167,9 +167,9 @@ pub(crate) struct DescribedValue {
     pub(crate) expression: InputActiveExpr,
     pub(crate) nodes: usize,
     /// A part of it is the value of an `if`, or of a `switch` whose blocks have
-    /// statements of their own. Only `active =` reads such a description. A
-    /// style takes the value from the run instead, and a request does not
-    /// accept it.
+    /// statements of their own, or the result of a text function. Only `active =`
+    /// reads such a description. A style takes the value from the run instead, and
+    /// a request does not accept it.
     pub(crate) active_only: bool,
     /// A part of it is a `?:` with statements in an arm. Only a request reads
     /// such a description (see [`Analyzer::keep_choice_for_requests`]).
@@ -980,7 +980,7 @@ impl<'r> Analyzer<'r> {
                     .flatten()
             })
             .or_else(|| {
-                // Such as a constant text that contains another one.
+                // A text function may read a text that is too long to describe.
                 let constant = dependencies.is_empty();
                 let value = constant.then(|| self.source_constant_condition(&hir));
                 value.flatten().map(ActiveScalar::Bool)
@@ -1348,8 +1348,82 @@ impl<'r> Analyzer<'r> {
                         .collect::<Option<Vec<_>>>()?,
                 })
             }
+            // The host cannot call a text function, but it can hold the result of one
+            // whose arguments are constants. Only `active =` needs it: a style takes
+            // the value from the run, and a request reads it each time it runs.
+            HirExprKind::CallPure { func, .. } if Self::folds_text_call(*func) => {
+                size.active_only = true;
+                match self.fold_small_text(expr)? {
+                    ConstValue::Int(number) => value(InputValue::Int(number)),
+                    ConstValue::Float(number) => value(InputValue::Float(number)),
+                    ConstValue::Bool(boolean) => value(InputValue::Bool(boolean)),
+                    ConstValue::String(text) => {
+                        size.add(text.as_str().len() / DESCRIBED_TEXT_BYTES_PER_NODE);
+                        value(InputValue::String(text.to_string()))
+                    }
+                    ConstValue::Color { .. } | ConstValue::Enum { .. } => None,
+                }
+            }
             _ => None,
         }
+    }
+
+    /// [`Self::fold_const`] where nothing reads or makes a text of more than
+    /// [`SMALL_CONST_TEXT`] bytes. One value is described several times, and the
+    /// limits for the script must not count its texts each time.
+    fn fold_small_text(&self, expr: &HirExpr) -> Option<ConstValue> {
+        let before = self.small_text_only.replace(true);
+        let value = self.fold_const(expr);
+        self.small_text_only.set(before);
+        value.ok()
+    }
+
+    /// Whether the value of `expr` depends on a call of a text function, by itself or
+    /// by a name. The arm that a constant condition does not choose has no part in it.
+    pub(crate) fn reads_text_call(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::ReadVar { symbol, .. } => self.values_from_text_calls.contains(symbol),
+            HirExprKind::CallPure { func, args }
+                if Self::folds_text_call(*func)
+                    && (*func != PureFunc::StrTostring
+                        || matches!(args.as_slice(), [arg] if arg.ty == Type::String)) =>
+            {
+                true
+            }
+            HirExprKind::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => self.selection_reads_text_call([(&**cond, &**then_e)], else_e),
+            _ => {
+                let mut found = false;
+                temporal_fixedness::expr_children(expr, &mut |child| {
+                    found = found || self.reads_text_call(child);
+                });
+                found
+            }
+        }
+    }
+
+    /// [`Self::reads_text_call`] for a selection (see
+    /// [`Self::active_origin_of_selection`]).
+    pub(crate) fn selection_reads_text_call<'e>(
+        &self,
+        selected: impl IntoIterator<Item = (&'e HirExpr, &'e HirExpr)>,
+        otherwise: &HirExpr,
+    ) -> bool {
+        for (condition, value) in selected {
+            if self.reads_text_call(condition) {
+                return true;
+            }
+            match self.source_constant_condition(condition) {
+                Some(true) => return self.reads_text_call(value),
+                Some(false) => {}
+                None if self.reads_text_call(value) => return true,
+                None => {}
+            }
+        }
+        self.reads_text_call(otherwise)
     }
 
     /// Prove source closure independently of the host binding representation:
@@ -1370,7 +1444,11 @@ impl<'r> Analyzer<'r> {
             self.source_closed_active_leaves_are_proven(condition)
                 && self.source_closed_active_leaves_are_proven(value)
         }) && self.source_closed_active_leaves_are_proven(otherwise)
-            && self.describe_selection(selected, otherwise) != HostDescription::Unsupported
+            && match self.describe_selection(selected, otherwise) {
+                HostDescription::Complete(described) => !described.active_only,
+                HostDescription::TooLarge => true,
+                HostDescription::Unsupported => false,
+            }
     }
 
     fn source_closed_active_leaves_are_proven(&self, expr: &HirExpr) -> bool {
@@ -1543,12 +1621,6 @@ impl<'r> Analyzer<'r> {
             ActiveScalar::Int(value) => Some(*value),
             _ => None,
         };
-        fn string(value: &ActiveScalar) -> Option<&str> {
-            match value {
-                ActiveScalar::String(value) => Some(value.as_str()),
-                _ => None,
-            }
-        }
         let bounded_string = |value: String| {
             (value.len() <= MAX_INPUT_ACTIVE_STRING_BYTES).then_some(ActiveScalar::String(value))
         };
@@ -1641,57 +1713,6 @@ impl<'r> Analyzer<'r> {
                     _ => values.iter().sum::<f64>() / values.len() as f64,
                 };
                 Some(ActiveScalar::Float(value))
-            }
-            "str.tonumber" => string(args.first()?)?
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite())
-                .map(ActiveScalar::Float),
-            "str.length" => Some(ActiveScalar::Int(
-                string(args.first()?)?.chars().count() as i64
-            )),
-            "str.contains" => Some(ActiveScalar::Bool(
-                string(args.first()?)?.contains(string(args.get(1)?)?),
-            )),
-            "str.startswith" => Some(ActiveScalar::Bool(
-                string(args.first()?)?.starts_with(string(args.get(1)?)?),
-            )),
-            "str.endswith" => Some(ActiveScalar::Bool(
-                string(args.first()?)?.ends_with(string(args.get(1)?)?),
-            )),
-            "str.pos" => Some(ActiveScalar::Int(
-                string(args.first()?)?
-                    .find(string(args.get(1)?)?)
-                    .map_or(-1, |index| index as i64),
-            )),
-            "str.upper" => bounded_string(string(args.first()?)?.to_ascii_uppercase()),
-            "str.lower" => bounded_string(string(args.first()?)?.to_ascii_lowercase()),
-            "str.trim" => bounded_string(string(args.first()?)?.trim().to_string()),
-            "str.repeat" => {
-                let source = string(args.first()?)?;
-                let repeat = usize::try_from(integer(args.get(1)?)?).ok()?;
-                if repeat > MAX_INPUT_ACTIVE_STRING_BYTES {
-                    return None;
-                }
-                let separator = match args.get(2) {
-                    Some(value) => string(value)?,
-                    None => "",
-                };
-                let projected = source
-                    .len()
-                    .checked_mul(repeat)?
-                    .checked_add(separator.len().checked_mul(repeat.saturating_sub(1))?)?;
-                if projected > MAX_INPUT_ACTIVE_STRING_BYTES {
-                    return None;
-                }
-                let mut result = String::with_capacity(projected);
-                for index in 0..repeat {
-                    if index > 0 {
-                        result.push_str(separator);
-                    }
-                    result.push_str(source);
-                }
-                Some(ActiveScalar::String(result))
             }
             "color.r" | "color.g" | "color.b" | "color.t" => {
                 let ActiveScalar::Color(r, g, b, t) = args.first()? else {
@@ -2131,6 +2152,9 @@ impl<'r> Analyzer<'r> {
     /// Remember the compile-time value of `value` for later reads of
     /// `symbol`, or that only a long constant string keeps it from having one.
     pub(crate) fn keep_const_input_value(&mut self, symbol: SymbolId, value: &HirExpr) {
+        if self.reads_text_call(value) {
+            self.values_from_text_calls.insert(symbol);
+        }
         let value = self.fold_const(value);
         self.keep_folded(symbol, value);
     }
@@ -2166,7 +2190,7 @@ impl<'r> Analyzer<'r> {
         } else if long {
             self.error(
                 codes::E0205,
-                format!("constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can join"),
+                format!("constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can make"),
                 span,
                 "this value must be known at compile time; use a shorter string",
             );
@@ -2177,7 +2201,7 @@ impl<'r> Analyzer<'r> {
     fn error_for_spent_const_text(&mut self, span: Span, label: &str) {
         self.error(
             codes::E0205,
-            format!("the script needs more than the {MAX_CONST_TEXT_PER_SCRIPT} bytes of text that the compiler can join and copy"),
+            format!("the script needs more than the {MAX_CONST_TEXT_PER_SCRIPT} bytes of text that the compiler can make and copy"),
             span,
             label,
         );
@@ -2187,8 +2211,8 @@ impl<'r> Analyzer<'r> {
     /// ([`MAX_CONST_TEXT_PER_SCRIPT`]). Returns whether it may: after the first
     /// text that does not fit, it makes only small ones.
     pub(crate) fn make_const_text(&self, bytes: usize) -> bool {
-        if bytes <= SMALL_CONST_TEXT {
-            return true;
+        if bytes <= SMALL_CONST_TEXT || self.small_text_only.get() {
+            return bytes <= SMALL_CONST_TEXT;
         }
         self.const_text
             .set(self.const_text.get().saturating_add(bytes));
@@ -2233,8 +2257,8 @@ impl<'r> Analyzer<'r> {
     /// [`Self::make_const_text`] for the text that a call of a text function reads
     /// and makes.
     fn take_call_text(&self, bytes: usize) -> bool {
-        if bytes <= SMALL_CONST_TEXT {
-            return true;
+        if bytes <= SMALL_CONST_TEXT || self.small_text_only.get() {
+            return bytes <= SMALL_CONST_TEXT;
         }
         self.call_text
             .set(self.call_text.get().saturating_add(bytes));
@@ -2443,11 +2467,14 @@ impl<'r> Analyzer<'r> {
             match self.fold_const(arg) {
                 Ok(value) => values.push(value),
                 Err(Unfolded::LongString) => long = true,
-                // The one function that gives a text for `na`: an empty one.
-                Err(Unfolded::Other) if func == PureFunc::StrTrim && self.is_known_missing(arg) => {
-                    values.push(ConstValue::String(String::new().into()));
-                }
-                Err(Unfolded::Other) => return Err(Unfolded::Other),
+                // The two arguments that may be `na` where the call gives a text.
+                Err(Unfolded::Other) => values.push(match (func, values.len()) {
+                    (PureFunc::StrTrim, 0) if self.is_known_missing(arg) => {
+                        ConstValue::String(String::new().into())
+                    }
+                    (PureFunc::StrSubstring, 1) if self.is_known_missing(arg) => ConstValue::Int(0),
+                    _ => return Err(Unfolded::Other),
+                }),
             }
         }
         if long {

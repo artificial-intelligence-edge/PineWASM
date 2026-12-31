@@ -57,6 +57,9 @@ impl Analyzer<'_> {
         when_false: &HirExpr,
     ) -> HostDescription {
         let choice = Self::select_expr(cond.clone(), when_true.clone(), when_false.clone());
+        if self.reads_text_call(&choice) {
+            return HostDescription::Unsupported;
+        }
         let mut described = self.describe_request_expr(&choice);
         if let HostDescription::Complete(described) = &mut described {
             Rc::make_mut(described).arm_statements = true;
@@ -89,7 +92,13 @@ impl Analyzer<'_> {
     ) -> Result<String, Unworkable> {
         // String overloads can promote input-only expressions to simple. The
         // qualifier alone is not proof: the tree must hold what the VM knows.
-        if expr.ty != Type::String || expr.qualifier == Qualifier::Series {
+        // A tree has no text functions. Where the compiler knows what one gives, the
+        // string still is read each time the call runs, which also finds the chart's
+        // own symbol and the feeds that the host supplies on demand.
+        if expr.ty != Type::String
+            || expr.qualifier == Qualifier::Series
+            || self.reads_text_call(expr)
+        {
             return Err(Unworkable::NotFixed);
         }
         if matches!(&expr.kind, HirExprKind::ReadVar { symbol, .. }
