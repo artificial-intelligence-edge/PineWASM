@@ -44,13 +44,20 @@ const fn case(
     }
 }
 
-pub const CASES: [Case; 9] = [
+pub const CASES: [Case; 10] = [
     case("long", "profit=3", ABOVE, [102, 105]),
     case("short", "loss=3", ABOVE, [102, 105]),
     case("long", "loss=3", BELOW, [105, 102]),
     case("short", "profit=3", BELOW, [105, 102]),
     case("long", "trail_points=3, trail_offset=1", ABOVE, [102, 104]),
     case("short", "trail_points=3, trail_offset=1", BELOW, [105, 103]),
+    // A trail price that is never reached and whose tick count overflows.
+    case(
+        "long",
+        "trail_price=1e308, trail_offset=1, stop=10.2",
+        BELOW,
+        [105, 102],
+    ),
     // Best 10.5 on bar 1, three ticks above the low of bar 2.
     case(
         "long",

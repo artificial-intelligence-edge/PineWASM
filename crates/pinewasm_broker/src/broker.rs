@@ -29,8 +29,9 @@
 //!   remaining path reaches the limit at that price or better.
 //! * **Levels on the tick grid**: every limit, stop and trailing level is a
 //!   whole number of ticks, like the market prices it is compared with, so a
-//!   price equal to the level reaches it. An exit distance counts ticks from the
-//!   entry price, or from the best price for the trailing stop.
+//!   price equal to the level reaches it, unless limit verification asks for
+//!   more ticks. An exit distance counts ticks from the entry price, or from
+//!   the best price for the trailing stop.
 //! * **Slippage**: `slippage` ticks × `mintick` are added adversely to market
 //!   and stop fills (worse for the filling side), not to limit-only fills.
 //! * **Commission**: `percent` (of fill notional), `cash_per_contract`, or
@@ -1831,12 +1832,19 @@ impl Broker {
     /// because the market reaches it in the favorable direction. The rule
     /// depends only on the order's side and kind, never on where the market is,
     /// so a stop already crossed still rounds the same way, and the recorded
-    /// trade shows the rounded price.
+    /// trade shows the rounded price. A price so large that its tick count
+    /// overflows stays as it is: a finite price must stay finite, because a
+    /// trailing exit without a finite activation is ignored with all its legs.
     fn round_order_price(&self, price: f64, buy: bool, kind: OrderPriceKind) -> f64 {
         if !price.is_finite() || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return price;
         }
-        self.price_at_tick(price / self.mintick, buy, kind)
+        let rounded = self.price_at_tick(price / self.mintick, buy, kind);
+        if rounded.is_finite() {
+            rounded
+        } else {
+            price
+        }
     }
 
     /// The level `distance` ticks above `from`, or below it when negative,
@@ -4321,11 +4329,9 @@ impl Broker {
         if !raw.is_finite() || raw < 0.0 || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return f64::NAN;
         }
-        if direction > 0.0 {
-            libm::floor(raw / self.mintick) * self.mintick
-        } else {
-            libm::ceil(raw / self.mintick) * self.mintick
-        }
+        // A margin call closes a long at a falling price and a short at a
+        // rising one, so its price rounds like the stop of that exit.
+        self.round_order_price(raw, direction < 0.0, OrderPriceKind::Stop)
     }
 
     // Monetary sizing budgets, margin requirements and paid commissions
@@ -6305,6 +6311,22 @@ mod tests {
                 fine.round_order_price(16777.314, buy, kind),
                 fine.quantize_fill_price(16777.314)
             );
+        }
+    }
+
+    #[test]
+    fn an_order_price_with_too_many_ticks_to_count_stays_finite() {
+        for (mintick, price) in [(0.01, 1e308), (1e-8, 1e301), (1e300, f64::MAX)] {
+            let broker = Broker::new_with_symbol(&config(), mintick, 1.0, 1.0, "USD");
+            for (buy, kind) in SIDES {
+                for price in [price, -price] {
+                    let rounded = broker.round_order_price(price, buy, kind);
+                    assert!(
+                        (rounded / price - 1.0).abs() < 1e-7,
+                        "{price} at {mintick}, buy {buy}, {kind:?}: {rounded}"
+                    );
+                }
+            }
         }
     }
 

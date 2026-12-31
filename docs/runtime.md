@@ -1470,10 +1470,11 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
 
 Every price that an order fills at or waits for is a whole number of ticks, like
 the market prices the broker compares it with. A market price equal to the level
-reaches it.
+reaches it, unless `backtest_fill_limits_assumption` asks for more ticks.
 
 - `profit`, `loss` and `trail_points` count ticks from the entry price of each
-  trade, and `trail_offset` counts ticks from the best price since activation.
+  trade, and `trail_offset` counts ticks from the best price that the trailing
+  stop has recorded.
   With a tick of 0.1, an entry at 10.2 and `profit=3`, a bar with a high of 10.5
   fills the exit (**verified**: `an_exit_distance_in_ticks_fills_on_an_exact_touch`,
   `a_trailing_stop_fills_on_an_exact_touch`,
@@ -1490,6 +1491,10 @@ reaches it.
 - `backtest_fill_limits_assumption` counts whole ticks past the limit. A price
   exactly that far past it fills the order, at the limit (**verified**:
   `limit_verification_counts_whole_ticks_from_the_limit`).
+- `strategy.margin_liquidation_price` is also a whole number of ticks. A price
+  between two ticks goes down for a long and up for a short. Float error does not
+  move it to another tick (**verified**:
+  `a_margin_liquidation_price_on_a_tick_stays_on_it`).
 
 #### Position, trades, equity, and the honored params
 
