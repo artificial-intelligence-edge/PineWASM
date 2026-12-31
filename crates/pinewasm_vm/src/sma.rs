@@ -1,17 +1,16 @@
 //! Bounded observation history for slot-based SMA instructions and the
-//! run-time-length weighted means, extrema and pivots.
+//! run-time-length weighted means, order statistics, ranges, extrema and pivots.
 //!
 //! Bar history and SMA history have different clocks: an `na` source consumes
 //! a bar but no SMA observation. Keep the latter separately so a long gap
 //! cannot evict a valid value from the ordinary user-slot ring.
 //!
 //! Extrema and pivots retain present observations too. A pivot also keeps
-//! the bar of each one, since its confirmation distance counts bars. Only
-//! the weighted mean counts every execution, including an `na` source.
+//! the bar of each one, since its confirmation distance counts bars.
 
 use crate::vm_window::{self, MeanCell, MeanOut, MeanView};
 use pinewasm_csil::{CsilInstr, CsilProgram, MAX_WINDOW_LENGTH};
-use pinewasm_hir::{TaFunc, TaInputTarget};
+use pinewasm_hir::TaInputTarget;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -106,10 +105,7 @@ fn capacities(
             ),
             CsilInstr::WindowMeanDynamic { slot }
             | CsilInstr::WindowExtremumDynamic { slot, .. }
-            | CsilInstr::WindowStatisticDynamic {
-                slot,
-                func: TaFunc::Wma,
-            } => (*slot, MAX_WINDOW_LENGTH),
+            | CsilInstr::WindowStatisticDynamic { slot, .. } => (*slot, MAX_WINDOW_LENGTH),
             // `leftbars + rightbars + 1` cells at most.
             CsilInstr::WindowPivotDynamic { slot, .. } => (*slot, 2 * MAX_WINDOW_LENGTH + 1),
             _ => continue,
@@ -204,10 +200,33 @@ impl States {
         }
     }
 
+    /// Record the current source even during warm-up. Supply the newest
+    /// present observations in chronological order to the VM's shared
+    /// scratch buffer, leaving the ring intact while the caller sorts.
+    pub(crate) fn statistic(
+        &mut self,
+        slot: u32,
+        bar: usize,
+        source: Option<f64>,
+        length: usize,
+        scratch: &mut Vec<f64>,
+    ) -> bool {
+        scratch.clear();
+        let Some(state) = self.0.get_mut(slot as usize).and_then(Option::as_mut) else {
+            return false;
+        };
+        let mask = state.observe(bar, source.filter(|x| !x.is_nan()));
+        if length == 0 || length > state.cells.len() || state.observations < length {
+            return false;
+        }
+        let start = state.observations - length;
+        scratch.extend((start..state.observations).map(|i| state.cells[i & mask]));
+        true
+    }
+
     /// The run-time-length `ta.wma`: the linearly weighted mean of the newest
-    /// `length` observations (oldest weight 1, newest weight `length`). Every
-    /// execution records one observation, a missing source as NaN, so the
-    /// window matches the fixed `ta.wma` state. The same-bar rule of
+    /// `length` present observations (oldest weight 1, newest weight `length`).
+    /// Missing sources leave the window intact. The same-bar rule of
     /// [`States::mean`] applies.
     ///
     /// The arithmetic repeats `pinewasm_ta`'s `weighted_mean_last` in the
@@ -222,7 +241,7 @@ impl States {
         length: u32,
     ) -> Option<f64> {
         let state = self.0.get_mut(slot as usize)?.as_mut()?;
-        let mask = state.observe(bar, Some(source.unwrap_or(f64::NAN)));
+        let mask = state.observe(bar, source.filter(|x| !x.is_nan()));
         let k = length as usize;
         if k == 0 || k > state.cells.len() || state.observations < k {
             return None;
@@ -462,14 +481,35 @@ mod tests {
     }
 
     #[test]
-    fn weighted_mean_keeps_a_missing_observation_until_it_is_evicted() {
+    fn statistic_recovers_a_full_window_after_a_long_gap_and_a_replaced_bar() {
+        let mut rings = states(4);
+        let mut scratch = Vec::with_capacity(4);
+        for (bar, value) in [3., 2., 1., 4.].into_iter().enumerate() {
+            let ready = rings.statistic(0, bar, Some(value), 4, &mut scratch);
+            assert_eq!(ready, bar == 3);
+        }
+        for bar in 4..24 {
+            scratch.sort_by(f64::total_cmp);
+            assert!(rings.statistic(0, bar, None, 3, &mut scratch));
+            assert_eq!(scratch, [2., 1., 4.]);
+        }
+        assert!(rings.statistic(0, 24, Some(9.), 4, &mut scratch));
+        assert_eq!(scratch, [2., 1., 4., 9.]);
+        assert!(rings.statistic(0, 24, None, 4, &mut scratch));
+        assert_eq!(scratch, [3., 2., 1., 4.]);
+        assert!(rings.statistic(0, 24, Some(8.), 2, &mut scratch));
+        assert_eq!(scratch, [4., 8.]);
+    }
+
+    #[test]
+    fn weighted_mean_skips_missing_sources_at_every_length() {
         let mut states = states(4);
         assert_eq!(states.weighted_mean(0, 0, Some(3.0), 2), None);
         assert_eq!(states.weighted_mean(0, 1, None, 2), None);
-        assert_eq!(states.weighted_mean(0, 2, Some(6.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 2, Some(6.0), 2), Some(5.0));
         assert_eq!(states.weighted_mean(0, 3, Some(9.0), 2), Some(8.0));
-        // A longer window still reaches the missing value.
-        assert_eq!(states.weighted_mean(0, 4, Some(3.0), 4), None);
+        // A longer window reaches past the missing source to bar zero.
+        assert_eq!(states.weighted_mean(0, 4, Some(3.0), 4), Some(5.4));
         assert_eq!(states.weighted_mean(0, 5, Some(3.0), 4), Some(4.5));
     }
 
@@ -477,12 +517,13 @@ mod tests {
     fn weighted_mean_restores_a_full_ring_on_same_bar_replacement() {
         let mut states = states(2);
         assert_eq!(states.weighted_mean(0, 0, Some(10.0), 2), None);
-        assert_eq!(states.weighted_mean(0, 1, None, 2), None);
-        assert_eq!(states.weighted_mean(0, 2, Some(30.0), 2), None);
-        // Bar 2 overwrote bar 0's cell. Replacing bar 2's observation twice
-        // keeps bar 1's missing value as the window's older cell.
+        assert_eq!(states.weighted_mean(0, 1, Some(13.0), 2), Some(12.0));
+        assert_eq!(states.weighted_mean(0, 2, Some(31.0), 2), Some(25.0));
+        // Bar 2 overwrote bar 0's cell. Replacing it with a missing source
+        // must recover the full earlier window before appending again.
+        assert_eq!(states.weighted_mean(0, 2, None, 2), Some(12.0));
         assert_eq!(states.weighted_mean(0, 2, Some(40.0), 1), Some(40.0));
-        assert_eq!(states.weighted_mean(0, 2, Some(20.0), 2), None);
+        assert_eq!(states.weighted_mean(0, 2, Some(20.0), 2), Some(53.0 / 3.0));
         assert_eq!(states.weighted_mean(0, 3, Some(50.0), 2), Some(40.0));
     }
 
@@ -641,8 +682,8 @@ mod tests {
                     model.begin(bar);
                     if let Some(value) = mean_source {
                         model.mean.push(value);
+                        model.weighted.push(value);
                     }
-                    model.weighted.push(source.unwrap_or(f64::NAN));
                     if let Some(value) = pivot_source.filter(|x| !x.is_nan()) {
                         model.pivot.push(value);
                         model.pivot_bars.push(bar);

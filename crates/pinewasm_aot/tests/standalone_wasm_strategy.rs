@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "ed005261dbece28e3a4e43a3069ab29398150e202f53d4b254150d2cc2e4880a",
+        "e264fbf69d31e4369147873dd6aaf05f47af84bf5d6449453dacf0f3312bba98",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "dd125cf21e6f4ef8d05576b7f5eab835b9078fdeec19ef5d6a2e8cd4c1f243f8",
+        "ee840fa386948210488691af5557e48403b47766e41efcbe81f6ec51d4073fc6",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "e6787a50ece8bec2be2add56389de672a04a19b8e57d006f1641867b1efad62e",
+        "3df7449a3ca2a0f2e6d92942aaadd7f30f1e68805401b5554a48ceb3e7d64f9f",
     ),
 ];
 
@@ -665,7 +665,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "94343d4ed719b7d07f388c39059bb0cac11fdd099987ffdedaef049524abd9ee".to_owned(),
+        "dca8e0b985966aab76dd44b4d4d045b72a9a17d3f0cca8397077bf1676e60a5f".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -738,6 +738,33 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
     );
 }
 
+#[test]
+fn color_input_comparisons_can_decide_orders_without_a_palette() {
+    let source = r#"//@version=6
+strategy("Color comparisons")
+a = input.color(#123456, "First")
+b = input.color(#123456, "Second")
+c = bar_index % 4 < 2 ? a : color.new(b, 40)
+if c[1] == b
+    strategy.entry("L", strategy.long)
+if c[1] != a
+    strategy.close("L")
+"#;
+    let bars = &synthetic_bars()[..24];
+    let expected = interpreter_posture(source, &market_data(bars));
+    assert!(expected.contains(&1));
+    assert!(expected.windows(2).any(|p| p == [1, 0]));
+    for wasm in [
+        compile_strategy_standalone_wasm(source),
+        compile_strategy_sliced(source),
+    ] {
+        pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
+        let out = StandaloneWasm::new(&wasm).evaluate(&wire(bars)).unwrap();
+        let signals = posture_signals(&out, bars, bars.len());
+        assert_eq!(posture_lane(&signals, bars), expected);
+    }
+}
+
 /// A strategy's standalone artifact links the broker runtime, which carries
 /// its own copy of the pivot rule: an equal older bar is allowed, an equal
 /// newer bar is not.
@@ -767,6 +794,31 @@ fn a_strategy_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     // Bar 3 confirms the pivot high of 5 and bar 5 the pivot low of 2. Each
     // order fills on the bar after.
     assert_eq!(lane, [0, 0, 0, 0, 1, 1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_statistics_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse observations")
+x = bar_index == 2 ? na : bar_index + 1.0
+m = ta.median(x, 2)
+r = ta.range(x, 2)
+w = ta.wma(x, 2)
+h = ta.hma(x, 2)
+v = ta.mode(x, 2)
+rising = ta.rising(x, 2)
+if bar_index == 2 and m == 1.5 and r == 1 and w > 1 and h > 2 and v == 1 and not rising
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and m == 3 and r == 2 and w > 3 and h > 4 and v == 2 and rising
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
     assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
 }
 
@@ -1794,6 +1846,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
     };
     let gated =
         |value: &str| format!("{value}if x > 1\n    strategy.entry(\"L\", strategy.long)\n");
+
+    let drawing = feature_of(&gated(
+        "a = label.new(bar_index, close, \"a\")\nb = a.copy()\nx = a != b ? 2 : 0\n",
+    ));
+    assert!(
+        drawing.contains("drawing ID comparison (== / !=)"),
+        "{drawing}"
+    );
+    assert!(!drawing.contains("string comparison"), "{drawing}");
 
     // An array operation the native heap has no lowering for, was
     // "CallCollection". `array.from` has one and is held back only by

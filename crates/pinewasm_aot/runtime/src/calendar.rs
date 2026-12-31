@@ -23,6 +23,7 @@ pub(crate) mod flag {
     pub const MONTHLY: i64 = 1 << 4;
     pub const DWM: i64 = 1 << 5;
     pub const INTRADAY: i64 = 1 << 6;
+    pub const TICKS: i64 = 1 << 7;
 }
 
 /// A request's timeframe as the emitted code reads it: four scratch
@@ -40,6 +41,12 @@ pub(crate) struct ChartTimeframe {
     /// beyond its dispatch unit: a unit per byte of the trimmed timeframe,
     /// the string it passes, after the first (`charge_pure_string_work`).
     pub period_extra: i64,
+    /// Whether the text itself names this length, by the strict reading of
+    /// `pinewasm_vm::resample::host_timeframe_key`. Tick charts, unknown units,
+    /// malformed counts and an empty text only have a nominal length, so no
+    /// requested timeframe equals the chart's. The emitted code does not read
+    /// it: it has no scratch cell.
+    pub exact: bool,
 }
 
 /// The timeframe of a request's `timeframe` string, or `None` when its
@@ -67,18 +74,31 @@ pub(crate) fn chart_timeframe(raw: &[u8]) -> Option<ChartTimeframe> {
     };
     // A numeral that does not parse counts as one.
     let parsed = parse_i64_decimal(numeral).unwrap_or(1);
-    let flags = match unit_class(unit) {
-        Class::Seconds => flag::SECONDS | flag::INTRADAY,
-        Class::Minutes => flag::MINUTES | flag::INTRADAY,
-        Class::Daily => flag::DAILY | flag::DWM,
-        Class::Weekly => flag::WEEKLY | flag::DWM,
-        Class::Monthly => flag::MONTHLY | flag::DWM,
+    // Mirror pinewasm_vm::session::tick_timeframe before malformed counts
+    // can fall back to one. A chart class does not set a bar duration.
+    let flags = if unit == Some(b'T') && matches!(numeral, b"" | b"1" | b"10" | b"100" | b"1000") {
+        flag::TICKS | flag::INTRADAY
+    } else {
+        match unit_class(unit) {
+            Class::Seconds => flag::SECONDS | flag::INTRADAY,
+            Class::Minutes => flag::MINUTES | flag::INTRADAY,
+            Class::Daily => flag::DAILY | flag::DWM,
+            Class::Weekly => flag::WEEKLY | flag::DWM,
+            Class::Monthly => flag::MONTHLY | flag::DWM,
+        }
     };
     Some(ChartTimeframe {
         seconds: nominal_timeframe_seconds(parsed, unit),
         multiplier: parsed.max(1),
         flags,
         period_extra: trimmed.len().saturating_sub(1) as i64,
+        exact: raw.len() <= 32
+            && !trimmed.is_empty()
+            && matches!(unit, None | Some(b'S' | b'D' | b'W' | b'M'))
+            && (numeral.is_empty()
+                || (parsed > 0
+                    && numeral.iter().all(u8::is_ascii_digit)
+                    && parse_i64_decimal(numeral).is_some())),
     })
 }
 
@@ -286,10 +306,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
         .checked_sub(719_468)
 }
 
-/// `timestamp(year, month, day, hour, minute, second)` and
-/// `timestamp(timezone, ...)` with a literal timezone: the epoch
+/// `timestamp` with an exchange timezone, an explicit literal timezone,
+/// or the legacy UTC tag: the epoch
 /// milliseconds the interpreter returns (`PureFunc::Timestamp` and
-/// `PureFunc::TimestampTz`), `na` (`i64::MIN`) where its is. The emitter
+/// `PureFunc::TimestampTz` or `PureFunc::TimestampExchange`), `na` (`i64::MIN`) where its is. The emitter
 /// passes `na` for a call with an `na` field, so only the arithmetic is here.
 ///
 /// The fields are read as a wall-clock time and turned into epoch
@@ -308,8 +328,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 ///
 /// For `zoned > 1`, the next `zoned` bytes starting at `offset_or_address`
 /// must be readable for the lifetime of the instance. The emitter supplies
-/// the address and size of a literal's static TZif data. Neither value
-/// depends on the six input fields or the request.
+/// a literal's static TZif entry or the bounded slice of the static table
+/// selected by `standalone_wasm_timestamp_zone`. The six fields cannot
+/// affect the address or length.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn standalone_wasm_timestamp(
