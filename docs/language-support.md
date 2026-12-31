@@ -3117,7 +3117,7 @@ and `chart.point` values by
 | Function | Result | Notes |
 |---|---|---|
 | `map.put(id, key, value)` | `V` | Insert or overwrite; returns the **previous** value for `key`, or `na` if new. An overwrite keeps the key's insertion position. int→float value/key widening only (`E0234` otherwise). Value-producing, so a bare `map.put(...)` statement warns `W0002`. |
-| `map.get(id, key)` | `V` | The value for `key`, or `na` if absent. |
+| `map.get(id, key)` | `V` | The value for `key`, or `na` if absent. `key` may be `na` (see below). |
 | `map.contains(id, key)` | `bool` | Membership test. |
 | `map.remove(id, key)` | `V` | Remove `key`; returns the removed value, or `na` if absent. |
 | `map.size(id)` | `int` | Entry count. |
@@ -3126,6 +3126,22 @@ and `chart.point` values by
 | `map.values(id)` | `array<V>` | The values, **in insertion order**. |
 | `map.copy(id)` | `map<K, V>` | A shallow copy; mutating it leaves the source untouched. |
 | `map.put_all(dest, src)` | void | Copy every entry of `src` into `dest`, overwriting on key collision. Both maps must share key/value types (`E0234`). |
+
+**`na` keys.** `na` is one key of its own. `put`, `get`, `contains`, `remove`
+and `put_all` find it like any other key, and `keys` and a `for...in` loop
+return it in its place. The Pine manual allows
+[`na` as a key of a map with enum keys](https://www.tradingview.com/pine-script-docs/language/enums/#collecting-enum-members).
+PineWASM uses the same rule for `int`, `float`, `string` and `color` keys; that
+part is **assumed**. An empty string is a different key from `na`, although
+`na("")` is `true` (**assumed**). The `==` operator and `array.indexof` still do
+not match `na` with `na`. A Pine `bool` has no `na`: a literal `na` for a `bool`
+key is `E0220`. A `bool` that is missing at run time, for example from
+`map.get` with an absent key, stops the run with a `TypeMismatch` error
+([`an_na_enum_key_counts_as_a_pair_of_its_own`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
+[`an_na_key_is_found_replaced_and_removed_like_any_key`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
+[`an_empty_string_and_na_are_two_keys`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
+[`a_missing_bool_key_still_stops_the_run`](../crates/pinewasm_vm/src/tests/map_na_keys.rs),
+[`a_map_finds_its_na_key_natively`](../crates/pinewasm_aot/tests/differential.rs)).
 
 A key or value argument whose type does not match the map's key/value type is
 `E0234`; a non-map receiver is `E0235`. A map holds at most 50 000 pairs; growing

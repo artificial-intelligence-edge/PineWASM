@@ -15475,6 +15475,46 @@ fn map_copy_and_put_all_keep_element_types_natively() {
 }
 
 #[test]
+fn a_map_finds_its_na_key_natively() {
+    // One pair under `na` beside one other key, for each key type. The first
+    // plot reads `na` back from `map.keys`; the loop reads 7 and then 4.
+    for (name, ty, other) in [
+        ("na enum key", "Side", "Side.sell"),
+        ("na int key", "int", "0"),
+        ("na float key", "float", "0.0"),
+        ("na string key", "string", "\"x\""),
+        ("na color key", "color", "color.red"),
+    ] {
+        map_element_case(
+            name,
+            &format!(
+                "enum Side\n    buy\n    sell\n\
+                 m = map.new<{ty}, int>()\n\
+                 {ty} k = na\n\
+                 m.put(k, 3)\n\
+                 m.put({other}, 4)\n\
+                 prev = m.put(k, 7)\n\
+                 plot(m.get(m.keys().get(0)))\n\
+                 plot(prev)\n\
+                 plot(m.size())\n\
+                 plot(m.contains(k) ? 1 : 0)\n\
+                 int seen = 0\n\
+                 for [key, value] in m\n    \
+                     seen := seen * 100 + (na(key) ? 10 : 0) + value\n\
+                 plot(seen)\n\
+                 d = map.new<{ty}, int>()\n\
+                 d.put(na, 1)\n\
+                 d.put_all(m)\n\
+                 plot(d.size() * 10 + d.get(k))\n\
+                 plot(m.remove(k))\n\
+                 plot(m.get(k))\n"
+            ),
+            &[7.0, 3.0, 2.0, 1.0, 1704.0, 27.0, 7.0, f64::NAN],
+        );
+    }
+}
+
+#[test]
 fn map_held_in_an_object_field_keeps_element_types_natively() {
     // The map handle travels through a UDT field (NewObject, GetField).
     map_element_case(

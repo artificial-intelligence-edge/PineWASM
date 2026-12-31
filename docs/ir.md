@@ -533,7 +533,8 @@ value-producing (a bare `map.put(...)` statement raises the `W0002` discard
 warning); `map.clear`/`map.put_all` are void mutators (push a placeholder `na`).
 `map.keys`/`map.values` allocate and push a fresh `array<K>`/`array<V>` handle in
 **insertion order** (maps are insertion-ordered); `map.get`/`map.remove`
-return the value type or `na`. **Metering:** `map.size` is O(1) (cost 1); the
+return the value type or `na`. `na` is a valid key and matches itself, except in
+a map with `bool` keys, where it is a `TypeMismatch`. **Metering:** `map.size` is O(1) (cost 1); the
 scanning/duplicating operations `put`/`get`/`contains`/`remove`/`clear`/`keys`/
 `values`/`copy`/`put_all` are O(n), charged the receiver's entry count (a Vec-
 backed lookup scans entries, so their cost is honest), and `put_all` additionally
