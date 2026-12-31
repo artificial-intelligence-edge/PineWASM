@@ -1626,8 +1626,7 @@ fn a_skipped_call_whose_length_can_divide_by_zero_still_runs() {
     }
 }
 
-/// Extrema retain present observations across skipped calls in either form.
-/// Other statistics still read chart slots at run time. A repeated `while`
+/// Windows retain present observations across skipped calls. A repeated `while`
 /// check can replace the current observation in a run-time window.
 #[test]
 fn guarded_windows_preserve_their_history_rules() {
@@ -1663,7 +1662,7 @@ fn guarded_windows_preserve_their_history_rules() {
             source("math.max(n, 2)")
         );
         let fixed = plots(&run(&source("10"), &[]));
-        if matches!(function, "highest" | "lowest") && !place.contains("while") {
+        if !place.contains("while") {
             assert_eq!(plots(&guarded), fixed, "{function}: {place}");
             let selected = run(&source("math.max(n, 2)"), &[(0, 20)]);
             assert_eq!(plots(&selected), plots(&run(&source("20"), &[])));
@@ -1678,9 +1677,8 @@ fn guarded_windows_preserve_their_history_rules() {
     }
 }
 
-/// The run-time window of these functions skips the `na` cells in it, and
-/// their fixed one gives `na`. A guarded length keeps the run-time one, so it
-/// keeps its values, and still follows the input.
+/// A guarded length follows its input. It must agree with a literal and
+/// a bar-varying length even when the window reaches past a gap.
 #[test]
 fn a_guarded_statistic_keeps_its_values_over_gaps() {
     for function in ["median", "mode", "range"] {
@@ -1711,10 +1709,10 @@ fn a_guarded_statistic_keeps_its_values_over_gaps() {
                 );
             }
         }
-        assert_ne!(
+        assert_eq!(
             plots(&run(&source("math.max(n, 2)"), &[])),
             plots(&run(&source("10"), &[])),
-            "{function}: the two forms differ over gaps"
+            "{function}: both forms count present values"
         );
     }
 }

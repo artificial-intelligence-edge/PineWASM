@@ -181,8 +181,9 @@ fn an_unset_bool_field_is_false() {
 fn sorting_moves_na_and_empty_strings_by_direction() {
     // `array.join` writes an `na` element as "NaN"; missing elements keep
     // their relative order (the sort is stable).
-    run("words = array.from(\"pear\", \"\", \"apple\", \"fig\")\n\
-         string missing = na\n\
+    run("string empty = na\n\
+         words = array.from(\"pear\", empty, \"apple\", \"fig\")\n\
+         string missing = false ? \"\" : na\n\
          words.push(missing)\n\
          up = words.copy()\n\
          up.sort()\n\

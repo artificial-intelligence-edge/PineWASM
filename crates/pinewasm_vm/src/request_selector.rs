@@ -408,7 +408,11 @@ impl Vm {
             }
         }
         self.check_security_timeframe(seconds, pc)?;
-        Ok(DynamicFeed::Chart((seconds, calendar, pair.chart_period)))
+        Ok(DynamicFeed::Chart(self.chart_security_timeframe(
+            seconds,
+            calendar,
+            pair.chart_period,
+        )))
     }
 }
 
