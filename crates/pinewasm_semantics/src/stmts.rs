@@ -2693,9 +2693,14 @@ impl<'r> Analyzer<'r> {
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
+        generic: bool,
         span: Span,
     ) -> Option<TupleRhs> {
-        if let Some((unit, alias, fname)) = self.library_call(&callee.name) {
+        // A constructor with type arguments is always the built-in.
+        if generic {
+            return None;
+        }
+        if let Some((unit, alias, fname)) = self.library_call(&callee.name, false) {
             let result = self.expand_lib_call(unit, alias, fname, callee, args, span);
             return Some(Self::expanded_tuple_rhs(result));
         }
@@ -2743,7 +2748,9 @@ impl<'r> Analyzer<'r> {
         // A user function (or an imported `alias.fn(...)`): expand it.
         // Expansion permits a tuple body-tail, so the result is a `Tuple`
         // when the body ends in one.
-        let expanded = if let Some((alias, fname)) = callee.name.split_once('.') {
+        let expanded = if self.names_builtin_call(&callee.name) {
+            None
+        } else if let Some((alias, fname)) = callee.name.split_once('.') {
             self.resolve_alias(alias)
                 .map(|unit| self.expand_lib_call(unit, alias, fname, callee, args, span))
         } else if self.current_functions().contains_key(&callee.name) {
@@ -2781,14 +2788,18 @@ impl<'r> Analyzer<'r> {
         }
 
         if let ast::Expr::Call {
-            callee, args, span, ..
+            callee,
+            args,
+            generic,
+            span,
+            ..
         } = inner
         {
             // The statement analyzer dispatches these calls itself, so give
             // them the argument-order frame (or the inline suppression) the
             // expression path installs for the same call.
             if let Some(rhs) = self.with_call_arg_order(inner, |this| {
-                this.analyze_tuple_call_rhs(callee, args, *span)
+                this.analyze_tuple_call_rhs(callee, args, *generic, *span)
             }) {
                 return rhs;
             }
@@ -2967,7 +2978,7 @@ impl<'r> Analyzer<'r> {
             ..
         } = expr
         {
-            if let Some(func) = self.builtin_function(&callee.name) {
+            if let Some(func) = self.builtin_function(&callee.name, false) {
                 match func.kind {
                     BuiltinFunctionKind::Plot => {
                         if self.in_local_scope() {
@@ -4112,6 +4123,7 @@ impl<'r> Analyzer<'r> {
                 })
                 .collect(),
             type_args: Vec::new(),
+            generic: false,
             span,
         };
 
@@ -4426,9 +4438,14 @@ impl<'r> Analyzer<'r> {
                 else_e,
                 ..
             } => any(&[cond.as_ref(), then_e.as_ref(), else_e.as_ref()]),
-            ast::Expr::Call { callee, args, .. } => {
+            ast::Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
                 let name = callee.name.as_str();
-                let opaque_or_writer = if self.library_call(name).is_some() {
+                let opaque_or_writer = if self.library_call(name, *generic).is_some() {
                     true
                 } else if let Some(func) = self.registry.lookup_function(name) {
                     name.strip_prefix("map.")
@@ -4517,23 +4534,18 @@ impl<'r> Analyzer<'r> {
             ),
             _ => return None,
         };
-        // A name with type arguments is always the built-in constructor.
-        let callee = if type_args.is_empty() {
-            builtin_ident(callee, span)
-        } else {
-            ast::Ident {
+        Some(ast::Expr::Call {
+            callee: ast::Ident {
                 name: callee.to_string(),
                 span,
-            }
-        };
-        Some(ast::Expr::Call {
-            callee,
+            },
             args: vec![ast::CallArg {
                 name: None,
                 value: ast::Expr::Int { value: 0, span },
                 span,
             }],
             type_args,
+            generic: true,
             span,
         })
     }
@@ -4557,7 +4569,7 @@ impl<'r> Analyzer<'r> {
         let builtin_member = |name: &str| {
             name.strip_prefix("array.")
                 .is_some_and(|member| FORIN_ROW_LOCAL_ARRAY_MEMBERS.contains(&member))
-                && self.library_call(name).is_none()
+                && self.library_call(name, false).is_none()
         };
         let mut local = true;
         for stmt in body {

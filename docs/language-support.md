@@ -373,9 +373,16 @@ Notes on the grammar:
   library's function, or if an exported method is for another receiver type. The
   call is then an error (*assumed*). Everything else in the namespace stays the
   built-in: functions that the library does not export, constants such as
-  `math.pi`, and a variable such as `ta.tr` written without parentheses
-  (*assumed*). A method call on a value, such as `a.sum()`, and a generic
-  constructor, such as `array.new<MyType>()`, do not go through the alias. An
+  `math.pi`, the type `chart.point` unless the library exports a type or enum
+  `point`, and a variable such as `ta.tr` written without parentheses
+  (*assumed*). A generic constructor, such as `array.new<float>()`, is always the
+  built-in. A variable or a type of the script comes before a library with the
+  same name, as with any other alias: if the library exports `max` and `ta` is
+  also an array, `ta.max()` is the method of that array. A method call on a value, such as `a.sum()`, does not
+  depend on the alias; as always, a method that a library exports for the
+  value's type comes before the built-in method. In a script that imports a
+  library as `math`, no `math.*` call is calculated at compile time, so
+  `math.max(1, 2)` is not accepted there where a length must be a literal. An
   alias counts only in the source that has the `import`. Imports resolve
   **only** against a caller-provided source map (`compile_with_libraries`,
   docs/browser.md) — never the network; an import path absent from the map is

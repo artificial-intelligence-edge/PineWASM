@@ -413,7 +413,8 @@ impl<'r> Analyzer<'r> {
     /// namespace member; otherwise `None`.
     pub(crate) fn split_drawing_callee(&self, name: &str) -> Option<(DrawKind, String)> {
         if let Some(rest) = name.strip_prefix("chart.point.") {
-            if !rest.contains('.') {
+            // A library under the alias `chart` may export a type `point`.
+            if !rest.contains('.') && self.names_built_in_point("chart.point") {
                 return Some((DrawKind::Point, rest.to_string()));
             }
         }
@@ -823,8 +824,13 @@ impl<'r> Analyzer<'r> {
             ast::Expr::FieldAccess {
                 receiver, field, ..
             } => field_type(self.drawing_operand_type(receiver)?, &field.name),
-            ast::Expr::Call { callee, args, .. } => {
-                if self.library_call(&callee.name).is_some() {
+            ast::Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
+                if self.library_call(&callee.name, *generic).is_some() {
                     return None;
                 }
                 if callee.name.starts_with("chart.point.") {

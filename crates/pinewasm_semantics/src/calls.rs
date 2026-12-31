@@ -53,7 +53,13 @@ impl<'r> Analyzer<'r> {
         // identifier through expansion so its normal read checks still run.
         let head = prefix.split('.').next()?;
         let binding = self.lookup_variable(head);
-        if binding.is_none() && self.resolve_alias(head).is_none() {
+        // Under an alias `math`, `math.pi.f()` still has the built-in as its receiver,
+        // unless the library exports an enum with that member.
+        let receiver_in_library = || match prefix.rsplit_once('.') {
+            Some((owner, _)) => self.enum_type_name(owner).is_some(),
+            None => true,
+        };
+        if binding.is_none() && !(self.resolve_alias(head).is_some() && receiver_in_library()) {
             if let Some(ty) = self.builtin_receiver_type(prefix) {
                 if self.builtin_receiver_type(&callee.name).is_some() {
                     return None;
@@ -288,6 +294,7 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         args: &[ast::CallArg],
         type_args: &[ast::Ident],
+        generic: bool,
         span: Span,
         allow_tuple: bool,
     ) -> HirExpr {
@@ -301,7 +308,11 @@ impl<'r> Analyzer<'r> {
             };
             &built
         } else {
-            if let Some((unit, alias, fname)) = self.library_call(&callee.name) {
+            if let Some((unit, alias, fname)) = self.library_call(&callee.name, generic) {
+                // As with any alias, a value of that name comes first.
+                if let Some(result) = self.try_method_call(callee, args, span) {
+                    return result;
+                }
                 return self.expand_lib_call(unit, alias, fname, callee, args, span);
             }
             callee
@@ -756,16 +767,51 @@ impl<'r> Analyzer<'r> {
     /// library does not replace, and a library function that is no built-in too. Code
     /// that asks the registry about a call in a script must ask this first, or use
     /// [`Self::builtin_function`].
-    pub(crate) fn library_call<'n>(&self, name: &'n str) -> Option<(usize, &'n str, &'n str)> {
-        let (alias, function) = name.split_once('.')?;
+    ///
+    /// `generic` tells that the call has type arguments: `array.new<float>()` is no
+    /// call of `new_float`, although the parser gives it that name.
+    pub(crate) fn library_call<'n>(
+        &self,
+        name: &'n str,
+        generic: bool,
+    ) -> Option<(usize, &'n str, &'n str)> {
+        let (alias, function) = name.split_once('.').filter(|_| !generic)?;
         let unit = self.resolve_alias(alias)?;
-        (self.libs.units[unit].exported.contains(function) && self.names_builtin_call(name))
-            .then_some((unit, alias, function))
+        (self.libs.units[unit].exported.contains(function)
+            && self.names_builtin_call(name)
+            // As with any alias, a type of that name comes first.
+            && !self.names_declared_type(alias))
+        .then_some((unit, alias, function))
+    }
+
+    /// Whether `name` is an object type that the current source declares.
+    fn names_declared_type(&self, name: &str) -> bool {
+        self.object_type_name(name)
+            .and_then(|name| self.types.get(&name))
+            .is_some_and(|info| info.name_span != Span::dummy())
+    }
+
+    /// Whether the call `value.method(...)` with this name is a method call on a
+    /// variable. The variable then hides an import alias with its name.
+    pub(crate) fn names_method_receiver(&self, name: &str) -> bool {
+        let Some((receiver, method)) = name.split_once('.') else {
+            return false;
+        };
+        let Some(id) = self.lookup_variable(receiver) else {
+            return false;
+        };
+        let ty = &self.symbols[id.0 as usize].ty;
+        matches!(
+            ty,
+            Type::Array(_) | Type::Matrix(_) | Type::Map(..) | Type::Object(_)
+        ) || self
+            .find_method(&(Self::value_type_key(ty), method.to_string()))
+            .is_some()
     }
 
     /// Whether a call of `name` is taken for a built-in, or for a wrong use of a
     /// built-in namespace, before import aliases are looked at.
-    fn names_builtin_call(&self, name: &str) -> bool {
+    pub(crate) fn names_builtin_call(&self, name: &str) -> bool {
         const NAMESPACES: [&str; 4] = ["request.", "input.", "footprint.", "volume_row."];
         self.registry.lookup_function(name).is_some()
             || self.split_drawing_callee(name).is_some()
@@ -776,11 +822,15 @@ impl<'r> Analyzer<'r> {
     /// The registered built-in that the call `name(...)` means here: none where a
     /// library function takes its place ([`Self::library_call`]). A name that the
     /// compiler built (`builtin_ident`) always means the built-in.
-    pub(crate) fn builtin_function(&self, name: &str) -> Option<&'r BuiltinFunction> {
+    pub(crate) fn builtin_function(
+        &self,
+        name: &str,
+        generic: bool,
+    ) -> Option<&'r BuiltinFunction> {
         if let Some(name) = name.strip_prefix(BUILTIN_IDENT_PREFIX) {
             return self.registry.lookup_function(name);
         }
-        if self.library_call(name).is_some() {
+        if self.library_call(name, generic).is_some() {
             return None;
         }
         self.registry.lookup_function(name)
@@ -790,7 +840,7 @@ impl<'r> Analyzer<'r> {
     /// earlier read may see changed.
     fn potential_carried_reads(&self, body: &[ast::Stmt]) -> HashSet<Span> {
         persistent_writes::function_potential_reads(body, self.registry, &|name| {
-            self.library_call(name).is_some()
+            self.library_call(name, false).is_some()
         })
     }
 
@@ -1520,7 +1570,7 @@ impl<'r> Analyzer<'r> {
                 if let Some(ty) = cast_result_type(&callee.name) {
                     return Some(ty);
                 }
-                let function = self.builtin_function(&callee.name)?;
+                let function = self.builtin_function(&callee.name, false)?;
                 match function.pure_result? {
                     PureResult::Float => Some(Type::Float),
                     PureResult::Bool => Some(Type::Bool),
@@ -2695,17 +2745,21 @@ impl<'r> Analyzer<'r> {
                 ..
             }) => true,
             Some(ast::Stmt::Expr {
-                expr: ast::Expr::Call { callee, .. },
+                expr: ast::Expr::Call {
+                    callee, generic, ..
+                },
                 ..
-            }) => self.builtin_function(&callee.name).is_none_or(|func| {
-                matches!(
-                    func.kind,
-                    BuiltinFunctionKind::Log(_)
-                        | BuiltinFunctionKind::Alert
-                        | BuiltinFunctionKind::RuntimeErrorFn
-                        | BuiltinFunctionKind::Order(_)
-                )
-            }),
+            }) => self
+                .builtin_function(&callee.name, *generic)
+                .is_none_or(|func| {
+                    matches!(
+                        func.kind,
+                        BuiltinFunctionKind::Log(_)
+                            | BuiltinFunctionKind::Alert
+                            | BuiltinFunctionKind::RuntimeErrorFn
+                            | BuiltinFunctionKind::Order(_)
+                    )
+                }),
             Some(ast::Stmt::If(branch)) => {
                 self.block_has_statement_tail(&branch.then_branch)
                     || branch

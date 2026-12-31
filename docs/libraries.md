@@ -49,7 +49,8 @@ An import alias can be `math`, `ta` or another built-in namespace. A function or
 method that the library exports then takes the place of the built-in with the
 same name, and every other name of the namespace stays the built-in. The
 replacement is decided during analysis, so the compiled program is the same as
-with any other alias. The exact rules are in
+with any other alias. The one exception is `math`: under that alias, no `math.*`
+call is calculated at compile time. The exact rules are in
 [language support](language-support.md#grammar).
 
 ### Imported object types and enums

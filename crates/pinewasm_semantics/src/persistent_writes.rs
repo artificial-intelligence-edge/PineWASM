@@ -344,10 +344,10 @@ impl<'r, 'p> Scan<'r, 'p> {
         }
     }
 
-    fn builtin_function(&self, name: &str) -> Option<&'r BuiltinFunction> {
+    fn builtin_function(&self, name: &str, generic: bool) -> Option<&'r BuiltinFunction> {
         self.registry
             .lookup_function(name)
-            .filter(|_| !(self.library_call)(name))
+            .filter(|_| generic || !(self.library_call)(name))
     }
 
     fn program(&mut self, program: &ast::Program) {
@@ -1032,13 +1032,14 @@ impl<'r, 'p> Scan<'r, 'p> {
                 callee,
                 args,
                 type_args,
+                generic,
                 ..
             } => {
                 self.args(args);
                 // Bare cast dispatch precedes user-function/type fallback.
                 // Casts are pure, but their arguments still need the scan above.
                 let builtin_cast = type_args.is_empty() && is_cast_name(&callee.name);
-                if !builtin_cast && self.builtin_function(&callee.name).is_none() {
+                if !builtin_cast && self.builtin_function(&callee.name, *generic).is_none() {
                     self.read(&callee.name);
                     self.unknown_effect();
                 }
@@ -1268,9 +1269,14 @@ impl<'r, 'p> Scan<'r, 'p> {
                 (known != Some(false) && self.dynamic_expr(then_e, depth + 1))
                     || (known != Some(true) && self.dynamic_expr(else_e, depth + 1))
             }
-            ast::Expr::Call { callee, args, .. } => {
+            ast::Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
                 let intrinsic =
-                    self.builtin_function(&callee.name)
+                    self.builtin_function(&callee.name, *generic)
                         .is_some_and(|f| match &f.kind {
                             BuiltinFunctionKind::Pure(pure) => {
                                 matches!(pure, PureFunc::MathRandom | PureFunc::StrFormatTime)

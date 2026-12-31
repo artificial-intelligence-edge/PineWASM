@@ -1,6 +1,6 @@
 use crate::{lex, lex_with_source_id, parse, parse_with_source_id, MAX_SOURCE_LEN, MAX_TOKENS};
 use pinewasm_span::{has_errors, SourceId, Span};
-use pinewasm_syntax::{dump_program, TokenKind};
+use pinewasm_syntax::{dump_program, Expr, Item, Stmt, TokenKind};
 use pretty_assertions::assert_eq;
 
 const CORE_EXAMPLE: &str = "//@version=6\nindicator(\"Example\")\nx = close - close[1]\nplot(x)\n";
@@ -2083,6 +2083,29 @@ fn parse_generic_constructor_rewrites_to_typed_name() {
     );
     let dump = dump_program(&result.program);
     assert!(dump.contains("Call `array.new_float`"), "{dump}");
+}
+
+/// The node says whether the source has type arguments, as the name does not tell.
+#[test]
+fn a_call_with_type_arguments_is_marked_generic() {
+    for (source, expected) in [
+        ("array.new<float>(0)\n", true),
+        ("map.new<string, float>()\n", true),
+        ("array.new<line>(0)\n", true),
+        ("array.new_float(0)\n", false),
+        ("array.new_line(0)\n", false),
+    ] {
+        let result = parse(source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let [Item::Stmt(Stmt::Expr {
+            expr: Expr::Call { generic, .. },
+            ..
+        })] = result.program.items.as_slice()
+        else {
+            panic!("{source}: not one call");
+        };
+        assert_eq!(*generic, expected, "{source}");
+    }
 }
 
 #[test]

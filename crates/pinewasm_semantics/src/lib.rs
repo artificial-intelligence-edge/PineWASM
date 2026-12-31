@@ -1231,7 +1231,7 @@ impl<'r> Analyzer<'r> {
                 {
                     return Some(format!("@lib{unit}.{member}"));
                 }
-                return None;
+                return self.names_built_in_point(name).then(|| name.to_string());
             }
         }
         if let Some(frame) = self.lib_ctx.last() {
@@ -1252,6 +1252,19 @@ impl<'r> Analyzer<'r> {
             }
         }
         self.types.contains_key(name).then(|| name.to_string())
+    }
+
+    /// Whether `name` is the built-in type `chart.point`, the only one with a dot. A
+    /// library under the alias `chart` replaces it only with a type or enum of its own.
+    pub(crate) fn names_built_in_point(&self, name: &str) -> bool {
+        let exports_point = |unit: usize| {
+            let unit = &self.libs.units[unit];
+            let point = |exported: bool, name: &ast::Ident| exported && name.name == "point";
+            unit.types.iter().any(|ty| point(ty.exported, &ty.name))
+                || unit.enums.iter().any(|ty| point(ty.exported, &ty.name))
+        };
+        name == DrawKind::Point.type_name()
+            && !self.resolve_alias("chart").is_some_and(exports_point)
     }
 
     /// Resolve enum names with the same namespace and export rules as objects.
@@ -2086,7 +2099,7 @@ impl<'r> Analyzer<'r> {
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
         self.persistent_write_plan =
             persistent_writes::summarize(program, self.registry, &|name| {
-                self.library_call(name).is_some()
+                self.library_call(name, false).is_some()
             });
         if let Some(v) = &program.version {
             match v.version.cmp(&6) {

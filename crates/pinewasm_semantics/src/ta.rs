@@ -1129,6 +1129,7 @@ impl<'r> Analyzer<'r> {
                 })
                 .collect(),
             type_args: Vec::new(),
+            generic: false,
             span,
         };
         let binary = |op: ast::BinaryOp, lhs: ast::Expr, rhs: ast::Expr| ast::Expr::Binary {

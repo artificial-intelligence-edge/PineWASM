@@ -161,8 +161,9 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 span,
-            } => self.analyze_call_expr(callee, args, type_args, *span, allow_tuple),
+            } => self.analyze_call_expr(callee, args, type_args, *generic, *span, allow_tuple),
             ast::Expr::MethodCall {
                 receiver,
                 method,
@@ -1717,7 +1718,7 @@ impl<'r> Analyzer<'r> {
         if callee.name != "ta.valuewhen"
             || cond_hir.qualifier != Qualifier::Const
             || !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
-            || self.library_call(&callee.name).is_some()
+            || self.library_call(&callee.name, false).is_some()
         {
             return None;
         }

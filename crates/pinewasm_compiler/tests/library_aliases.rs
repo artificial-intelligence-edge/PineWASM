@@ -329,6 +329,134 @@ fn arguments_keep_their_order() {
     );
 }
 
+/// `array.new<float>()` is no call of `new_float`, and scripts cannot even write
+/// `matrix.new_float()` or `map.new_string_float()`.
+#[test]
+fn a_constructor_with_type_arguments_is_always_the_built_in() {
+    check(
+        "array",
+        "export new_float(int n, float v) => array.from(v * 7)\nexport new_int(int n) => 1\nexport new(int n) => 1",
+        "type P\n    float q\na = array.new<float>(2, 1.0)\nplot(a.sum())\nplot(array.new_float(2, 1.0).sum())\n\
+         var b = array.new<int>(3, 7)\nplot(b.size())\nf() => array.new<int>(4, 7)\nplot(f().size())\n\
+         [c] = array.new<float>(5)\n[d] = array.new<P>(6)\nplot(c.size() * 10 + d.size())",
+        &[2.0, 7.0, 3.0, 4.0, 56.0],
+    );
+    check(
+        "matrix",
+        "export new_int(int n) => n",
+        "plot(matrix.new<int>(2, 3, 1).columns())",
+        &[3.0],
+    );
+    check(
+        "map",
+        "export new_string_float() => 5",
+        "m = map.new<string, float>()\nm.put(\"a\", 4.0)\nplot(m.get(\"a\"))",
+        &[4.0],
+    );
+    // The argument that changes the array comes after the one that reads it.
+    check(
+        "array",
+        "export new_int(int n, int v) => array.from(1)",
+        "a = array.from(1.0, 2.0)\ng() =>\n    a.push(1.0)\n    a.size()\nb = array.new<int>(a.size(), g())\nplot(b.size() * 10 + b.get(0))",
+        &[23.0],
+    );
+}
+
+#[test]
+fn a_built_in_that_is_not_exported_can_be_destructured() {
+    let exports = [library("M", "export twice(float x) => x * 2")];
+    let source = script(INDICATOR, "ta", "[a] = ta.sma(close, 2)\nplot(a)");
+    let average = vec![None, Some(1.5), Some(2.5), Some(3.5)];
+    assert_eq!(plots(&run_script(&source, &exports)), [average]);
+    // The only fault here is the tuple of `f`.
+    let nested = "f() => [close, open]\n[a, b] = request.security_lower_tf(syminfo.tickerid, \"1\", f())\nplot(1)";
+    let found = errors("request", "export twice(float x) => x * 2", nested);
+    assert!(found.iter().all(|e| e.starts_with("E0225")), "{found:?}");
+}
+
+/// A library that exports no `point` leaves the built-in type alone.
+#[test]
+fn the_type_chart_point_stays_reachable() {
+    let body = "type Q\n    chart.point p\nf(chart.point p) => p.price\nmethod g(chart.point p) => p.price * 10\n\
+                chart.point p = chart.point.new(1, 2, 3.0)\narray<chart.point> a = array.new<chart.point>()\na.push(p)\n\
+                q = Q.new(p)\nplot(f(p) + p.g())\nplot(a.first().price + q.p.price)";
+    check(
+        "chart",
+        "export twice(float x) => x * 2",
+        body,
+        &[33.0, 6.0],
+    );
+    let private = "type point\n    float v\nexport twice(float x) => x * 2";
+    check("chart", private, body, &[33.0, 6.0]);
+    check(
+        "chart",
+        "export type point\n    float v",
+        "chart.point p = chart.point.new(7.0)\nplot(p.v)",
+        &[7.0],
+    );
+    check(
+        "chart",
+        "export enum point\n    a\n    b",
+        "chart.point p = chart.point.b\nplot(p == chart.point.b ? 1 : 0)",
+        &[1.0],
+    );
+}
+
+/// As with any alias, a variable or a type of the script comes before the library.
+#[test]
+fn a_variable_or_type_with_the_name_of_the_alias_comes_first() {
+    check(
+        "ta",
+        "export max(float x = 50) => x",
+        "f(array<float> ta) => ta.max()\nplot(f(array.from(1.0, 2.0)))\nplot(ta.max())\nta = array.from(3.0, 4.0)\nplot(ta.max())",
+        &[2.0, 50.0, 4.0],
+    );
+    check(
+        "line",
+        "export get_y1(float x = 50) => x",
+        "line = line.new(0, 1.0, 1, 2.0)\nplot(line.get_y1())",
+        &[1.0],
+    );
+    // A number has no built-in methods, so only a method of the script comes first.
+    check(
+        "math",
+        "export abs(float x = 1) => x * 3\nexport sign(float x = 1) => x * 5",
+        "method abs(int x) => x * 1000\nmath = 3\nplot(math.abs())\nplot(math.sign())",
+        &[3000.0, 5.0],
+    );
+    // The method changes the array after the operand before it has read the size.
+    check(
+        "array",
+        "export insert(int i = 0, float x = 0) => x",
+        "array = array.from(1.0, 2.0)\nb = array\ng() =>\n    b.push(9.0)\n    7.0\narray.insert(b.size(), g())\nplot(b.get(2))",
+        &[7.0],
+    );
+    check(
+        "ticker",
+        "export new(float x) => x * 2\nexport copy(float x) => x * 2",
+        "type ticker\n    float a\nt = ticker.new(3.0)\nplot(t.a)\nplot(ticker.copy(t).a)",
+        &[3.0, 3.0],
+    );
+}
+
+#[test]
+fn a_method_call_on_a_built_in_value_does_not_go_through_the_alias() {
+    check(
+        "math",
+        MATH,
+        "method half(float x) => x / 2\nplot(math.pi.half())\nplot(math.pi.half() - (math.pi).half())",
+        &[std::f64::consts::FRAC_PI_2, 0.0],
+    );
+    // The library's enum comes before the constant `strategy.direction.long`.
+    check_in(
+        "strategy(\"T\")",
+        "strategy",
+        "export enum direction\n    long\nexport method code(direction d) => 4",
+        "plot(strategy.direction.long.code())",
+        &[4.0],
+    );
+}
+
 #[test]
 fn namespaces_with_their_own_dispatch_are_replaced_too() {
     for namespace in ["line", "label", "box", "table", "linefill", "polyline"] {
@@ -496,17 +624,21 @@ fn the_name_of_the_alias_does_not_change_the_program() {
         ("math", count, "var n = 2\nif @.abs() == 3\n    n := 3\nplot(ta.sma(close, n))"),
         ("str", "export length(string s) => 100\nexport tostring(float x) => \"abcd\"", "plot(@.length(\"a\"))\nplot(str.pos(\"xabcd\", @.tostring(1)))"),
         ("color", "export new(float x) => x * 2\nexport rgb(float x) => x * 3", "plot(@.new(2) + @.rgb(2), color = color.red)"),
+        ("array", "export new_float(int n) => 1\nexport push(float x) => 1", "a = array.new<float>(2, close)\nvar b = array.new<int>(3)\nplot(a.sum() + b.size() + @.push(1))\nm = map.new<string, float>()\nm.put(\"a\", 1)\nfor [k, v] in m\n    c = array.new<float>(1, v)\n    c.clear()"),
+        ("ta", "export max(float x = 5) => x", "@ = array.from(1.0, 2.0)\ng() =>\n    @.push(9.0)\n    1.0\nplot(@.max() + g() * @.max())"),
         ("timeframe", "export change(string s) => 5", "plot(@.change(\"D\"))\nplot(timeframe.multiplier)"),
         ("array", "export from(float a, float b) => array.from(a, b, 5.0)", "plot(@.from(1.0, 2.0).size())\nplot(@.from(1.0, 2.0).sum())"),
     ] {
-        let neutral = "q".repeat(alias.len());
-        let [replaced, neutral] = [alias, neutral.as_str()].map(|alias| {
-            let source = script(INDICATOR, alias, &body.replace("@.", &format!("{alias}.")));
+        let name = "q".repeat(alias.len());
+        let [replaced, neutral] = [alias, name.as_str()].map(|alias| {
+            let source = script(INDICATOR, alias, &body.replace('@', alias));
             let libraries = [library("M", exports)];
             let compiled = compile_with_libraries(&source, &libraries, CompileOptions::default());
             assert!(compiled.success, "{source}\n{:?}", compiled.diagnostics);
             serde_json::to_string(&compiled.program).expect("a program")
         });
+        // A variable with the name of the alias keeps its name.
+        let neutral = neutral.replace(&format!("\"{name}\""), &format!("\"{alias}\""));
         assert_eq!(replaced, neutral, "{alias}: {body}");
     }
     // Both refuse the same scripts.

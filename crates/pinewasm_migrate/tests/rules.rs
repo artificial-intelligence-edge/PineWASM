@@ -1334,6 +1334,8 @@ fn calls_that_no_rewrite_touches_need_no_library_review() {
         "{:?}",
         result.findings
     );
+    // A constructor with type arguments is always the built-in.
+    untouched_text("//@version=5\nindicator(\"t\")\nimport me/M/1 as array\ny = close > open and array.new<float>(2).size() > 1\nplotshape(y)\n");
     // The same rewrite of the built-in, without an import.
     let plain = "//@version=5\nindicator(\"t\")\nplot(math.max(5, 2) / 2)\n";
     let result = migrate(plain, &MigrationOptions::default());

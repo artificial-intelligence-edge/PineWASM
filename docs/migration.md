@@ -184,9 +184,14 @@ behavior:
 An import alias can be the name of a built-in namespace. A function that the
 library exports then takes the place of the built-in with that name. The
 converter does not read the library, so it converts such a call as if it were the
-built-in, and reports D-14 when a rewrite changes the call or relies on its type.
-If the library exports the function, check that rewrite by hand. Rule E1 treats
-the call like any other call through an import alias: it must run on every bar.
+built-in, and reports D-14 when the rewritten text contains the call. If the
+library exports the function, check that rewrite by hand. Rule E1 treats the call
+like any other call through an import alias: it must run on every bar.
+
+There is no D-14 where the result goes through a variable or a function first.
+After `x = math.max(5, 2)`, the converter takes `x` for an integer and writes
+`x / 2` as `int(x / 2)`. If the library exports `max` and returns another type,
+also check the rewrites of code that uses `x`.
 
 A nested request through a nullary wrapper can change which symbol's values
 are requested after conversion. Calling that wrapper from a direct global

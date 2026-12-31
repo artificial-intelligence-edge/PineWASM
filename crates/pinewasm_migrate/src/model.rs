@@ -389,8 +389,13 @@ impl<'p> Model<'p> {
             return;
         }
         match expr {
-            Expr::Call { callee, args, .. } => {
-                if self.call_must_evaluate(&callee.name, args.first().map(|a| &a.value)) {
+            Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
+                if self.call_must_evaluate(&callee.name, *generic, args.first().map(|a| &a.value)) {
                     *found = true;
                     return;
                 }
@@ -462,18 +467,21 @@ impl<'p> Model<'p> {
     }
 
     /// Whether `name` is a built-in that an imported library may replace: an import
-    /// alias is the name of its namespace. The library's source is not known here.
-    pub(crate) fn may_call_library(&self, name: &str) -> bool {
-        name.split_once('.')
-            .is_some_and(|(head, _)| self.imports.contains(head))
+    /// alias is the name of its namespace. The library's source is not known here. A
+    /// `generic` call (`array.new<float>()`) always means the built-in.
+    pub(crate) fn may_call_library(&self, name: &str, generic: bool) -> bool {
+        !generic
+            && name
+                .split_once('.')
+                .is_some_and(|(head, _)| self.imports.contains(head))
             && builtins::is_known_function(name)
     }
 
-    fn call_must_evaluate(&self, name: &str, first_arg: Option<&Expr>) -> bool {
+    fn call_must_evaluate(&self, name: &str, generic: bool, first_arg: Option<&Expr>) -> bool {
         if let Some(facts) = self.fn_facts.get(name) {
             return facts.must_evaluate;
         }
-        if self.may_call_library(name) {
+        if self.may_call_library(name, generic) {
             return true;
         }
         if builtins::is_known_function(name) {
@@ -615,7 +623,9 @@ impl<'p> Model<'p> {
     fn expr_facts(&self, expr: &Expr, facts: &mut FnFacts) {
         match expr {
             Expr::History { .. } => facts.must_evaluate = true,
-            Expr::Call { callee, .. } => {
+            Expr::Call {
+                callee, generic, ..
+            } => {
                 let name = callee.name.as_str();
                 if name.starts_with("request.") {
                     facts.requests = true;
@@ -623,7 +633,7 @@ impl<'p> Model<'p> {
                 } else if let Some(f) = self.fn_facts.get(name) {
                     facts.must_evaluate |= f.must_evaluate;
                     facts.requests |= f.requests;
-                } else if self.may_call_library(name) {
+                } else if self.may_call_library(name, *generic) {
                     facts.must_evaluate = true;
                 } else if builtins::is_known_function(name) {
                     facts.must_evaluate |= builtins::effect(name) != Effect::Pure;

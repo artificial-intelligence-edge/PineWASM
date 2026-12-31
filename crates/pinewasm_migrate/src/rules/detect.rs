@@ -76,8 +76,11 @@ impl Detector<'_, '_> {
 
     fn expr(&mut self, expr: &Expr) {
         self.boolean_tuple_na(expr);
-        if let Expr::Call { callee, .. } = expr {
-            if self.model.may_call_library(&callee.name) {
+        if let Expr::Call {
+            callee, generic, ..
+        } = expr
+        {
+            if self.model.may_call_library(&callee.name, *generic) {
                 self.library_calls.push(callee.clone());
             }
         }
