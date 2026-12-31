@@ -8925,7 +8925,6 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
             realtime: Some(RealtimeSim {
                 ticks: vec![Tick {
                     trading_day: Some(9_999),
-                    time_now: None,
                     ..tick(1, 2.5, true)
                 }],
             }),
@@ -8966,7 +8965,6 @@ fn realtime_trading_day_rejects_a_backward_appended_identity() {
             realtime: Some(RealtimeSim {
                 ticks: vec![Tick {
                     trading_day: Some(1_000),
-                    time_now: None,
                     ..tick(1, 2.0, true)
                 }],
             }),

@@ -716,9 +716,10 @@ other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
 refuses a request without it; every other module ignores the field. Send the
 timeframe of the bars being evaluated with every request: the same module
-serves each dataset it is evaluated on. A request carries no clock: `timenow` is
-always the close of the last bar, and a `timeNow` field has no effect. Bar times must be safe integer
-milliseconds in a JSON request, as they must in binary input. See
+serves each dataset it is evaluated on. Bar times must be safe integer
+milliseconds in a JSON request, as they must in binary input. A request carries
+no clock: `timenow` is always the close of the last bar, and a `timeNow` field
+has no effect. See
 [the chart timeframe in the AOT guide](aot.md#the-chart-timeframe-and-fixed-timezone-calendars).
 
 A module that groups bars into higher-timeframe buckets (a same-symbol

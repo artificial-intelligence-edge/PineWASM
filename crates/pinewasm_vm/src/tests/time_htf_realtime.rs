@@ -434,7 +434,6 @@ fn a_tick_that_brings_a_trading_day_materializes_the_lane() {
     let host_day = days[history] * DAY;
     let outcome = session.advance(&[Tick {
         trading_day: Some(host_day),
-        time_now: None,
         ..west_daily_tick(&days, history, 1.0, true)
     }]);
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
@@ -464,7 +463,6 @@ fn only_a_tick_that_brings_a_trading_day_reserves_the_history_lane() {
         let before = session.vm.bytes_reserved;
         let outcome = session.advance(&[Tick {
             trading_day,
-            time_now: None,
             ..west_daily_tick(&days, history, 1.0, true)
         }]);
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
@@ -488,7 +486,6 @@ fn a_tick_that_brings_a_trading_day_to_an_empty_history_keeps_it() {
     let host_day = days[0] * DAY;
     let tick = Tick {
         trading_day: Some(host_day),
-        time_now: None,
         ..west_daily_tick(&days, 0, 1.0, true)
     };
 
