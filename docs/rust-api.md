@@ -710,6 +710,8 @@ field VmProfile::span_start
 field VmProfile::units
 method BuiltinSeries::chart_bars_only
 method BuiltinSeries::current_read_qualifier
+method BuiltinSeries::has_extended_history
+method BuiltinSeries::history_limit
 method BuiltinSeries::is_bool
 method BuiltinSeries::is_input
 method BuiltinSeries::is_input_source
