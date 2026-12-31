@@ -230,6 +230,8 @@ fn a_closed_trade_counts_its_row_sample_texts_and_alert() {
 /// times, not once for each trade or entry. A book 16 times as large takes
 /// about 16 times as long. It would take 256 times as long with one pass for
 /// each part, so the bound leaves much room for a busy machine.
+/// It needs a clock, so it runs only with the `std` feature.
+#[cfg(feature = "std")]
 #[test]
 #[cfg_attr(miri, ignore = "measures time")]
 fn an_order_call_goes_through_a_large_book_only_a_few_times() {
@@ -269,7 +271,7 @@ fn an_order_call_goes_through_a_large_book_only_a_few_times() {
     let every: &dyn Fn(&mut Broker) = &|broker| stop_exit(broker, "X", None, None);
     let cancel: &dyn Fn(&mut Broker) = &|broker| broker.cancel("none");
     let size: &dyn Fn(&mut Broker) = &|broker| {
-        std::hint::black_box(now(broker));
+        core::hint::black_box(now(broker));
     };
     for (what, call) in [("exit", every), ("cancel", cancel), ("size", size)] {
         let (small, large) = (time(500, call), time(8_000, call));
