@@ -2144,6 +2144,11 @@ fn history_may_reach_write(
                         {
                             read_only = matches!(func, F::ArraySlice);
                         }
+                        // A pure function such as `na` or `str.tostring` only
+                        // reads its arguments. `nz` can give one back.
+                        CsilInstr::CallPure { func, .. } => {
+                            read_only = matches!(func, PureFunc::Nz);
+                        }
                         _ => return true,
                     }
                 }

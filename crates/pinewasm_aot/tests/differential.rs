@@ -73,6 +73,9 @@ fn historical_collection_reads_allow_independent_writes() {
         "    b = a[1].copy()\n    b.push(9)\n    n := b.size()",
         "    b = a[1]\n    a.push(bar_index)\n    for i = 0 to b.size() - 1\n        n += b.get(i)",
         "    b = bar_index % 2 == 0 ? a[1] : a\n    a.push(bar_index)\n    n := b.size() + b.last()",
+        "    b = a[3]\n    a.push(bar_index)\n    n := na(b) ? -1 : b.size()",
+        "    b = a[1]\n    a.push(bar_index)\n    n := str.length(str.tostring(b))",
+        "    b = a[1]\n    a.push(bar_index)\n    if bar_index % 4 == 0\n        log.info(\"{0}\", str.tostring(b))\n    n := na(b) ? 0 : 1",
     ] {
         let source = format!("//@version=6\nindicator(\"Read\")\nvar a = array.from(0)\nint n = 0\nif bar_index > 0\n{body}\nplot(n)\nplot(a.size())\n");
         let program = compile_csil(&source);
