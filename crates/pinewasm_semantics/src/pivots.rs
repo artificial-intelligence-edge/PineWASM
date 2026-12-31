@@ -174,7 +174,9 @@ impl Analyzer<'_> {
         }
         let (fixed, newer) = match folded {
             IntArgument::Fixed(value, input) => (Some((value, input)), newer),
-            IntArgument::Runtime(_) => (None, Some("is read each time that it runs")),
+            IntArgument::Runtime(_) | IntArgument::OnCall(..) => {
+                (None, Some("is read each time that it runs"))
+            }
             // The value is reported as no legal width. A `:=` may still change
             // it, and then the second analysis reports nothing. So the call
             // goes on here as it does there, with a width read at run time.

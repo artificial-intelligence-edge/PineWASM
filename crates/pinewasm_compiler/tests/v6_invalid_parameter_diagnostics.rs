@@ -285,8 +285,8 @@ fn wrong_type_is_e0205() {
             span_text: "\"x\"",
             anchor: "",
             code: "E0219",
-            message: "invalid `ta.linreg` argument `offset`: must be an int literal",
-            label: "this argument is fixed at compile time",
+            message: "invalid `ta.linreg` argument `offset`: must be an int, found string",
+            label: "this argument is fixed for the run",
         },
         // Any int can be a pivot width.
         Case {

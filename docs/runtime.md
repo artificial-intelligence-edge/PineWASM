@@ -284,7 +284,11 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   state** for recursive/O(1) functions (`ta.ema`/`ta.rma` seed-then-
   recurse accumulators, `ta.cum`'s running total, `ta.crossover`'s
   previous operands, ...). Ring storage is planned and charged against the
-  run's memory limit before allocation. `ta.highest`, `ta.lowest`,
+  run's memory limit before allocation. A site that reads its length when it runs
+  gets its window on its first call, charged for that length and for one rollback
+  copy. A window that a live tick rolls back and makes again is charged once
+  (`memory_follows_the_real_length`,
+  `a_window_made_again_on_every_tick_is_charged_once`). `ta.highest`, `ta.lowest`,
   `ta.highestbars`, and `ta.lowestbars` use a bounded monotonic candidate
   cache for lengths of at least 32. Its 24 indices fit inside the existing
   state allocation. For a bar offset or a fixed pivot, each value also needs
@@ -2263,7 +2267,10 @@ selector.
   resolve `input.source` and `input.int` length overrides once per run before
   resampling, including lengths calculated from int inputs (`n * 2`,
   `a + b`, `math.max(n, 1)`, an alias or helper parameter) and the length of
-  `ta.atr` (a negated input, `ta.atr(-n)`, keeps the default, with `W0010`). A
+  `ta.atr`. An expression with any other calculated length, such as `n / 2`, runs
+  as a [program](#requested-expressions-that-run-as-programs), which follows the
+  inputs too. In the end of a `for`, or in a loop that changes what the
+  expression reads, it cannot, and keeps the default, with `W0010`. A
   request for another symbol reads a host series chosen by a fixed selector,
   so a calculated length there keeps the value the defaults give and the
   compiler reports `W0010`. A symbol that the run works out can be either: the
@@ -2693,7 +2700,7 @@ constant lengths is rewritten. On the chart's own symbol the other forms run as
 [programs](#requested-expressions-that-run-as-programs): input lengths, a
 chart-level `ta.macd` component read through a request, and a helper that
 destructures or returns the tuple. A request for another symbol cannot take
-input lengths (`E0244`). For either symbol, a length that divides, rounds or casts
+input lengths (`E0244`). There, a length that divides, rounds or casts
 an input is rewritten like a constant and keeps the value that the input's default
 gives, with `W0010`.
 
@@ -2852,8 +2859,12 @@ values that the same code plots on a chart of that timeframe
 - **Lengths.** A `ta.*` length follows the chosen inputs as on the chart. One that
   is checked when its call runs is checked there, so an input of 0 can turn off
   `n > 0 ? ta.sma(close, n) : close`, also as the default, and a call that is
-  reached with an illegal length stops the script
-  (`every_guarded_length_skips_and_follows_in_a_request`,
+  reached with an illegal length stops the script. An expression that a tree can
+  hold runs as a program as well if the tree would keep a length at the value of
+  the inputs' defaults, such as `ta.rsi(close, n / 2)`. A standalone module refuses
+  it then, as it does every program
+  (`a_request_for_the_charts_symbol_follows_the_input`,
+  `a_request_that_a_loop_repeats_keeps_the_default`, `every_guarded_length_skips_and_follows_in_a_request`,
   `a_program_reads_a_calculated_length_when_the_call_runs`).
 - **The result.** A float, an int or a bool, or a tuple of them. An int keeps the
   fraction of an `int / int`, as it does on the chart. An int travels as a float,

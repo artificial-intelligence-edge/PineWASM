@@ -367,25 +367,22 @@ fn an_illegal_literal_is_refused_for_every_function() {
     }
 }
 
-/// A calculation that the program cannot carry is checked at the input
-/// defaults, so the guard does not help an illegal one. The same forms
-/// compile where the function reads its length when the call runs.
+/// `ta.sma` and `ta.change` check a calculation that the program cannot carry
+/// at the input defaults, so the guard does not help an illegal one. The same
+/// forms compile where the function reads its length when the call runs.
 #[test]
 fn an_illegal_default_without_a_carried_calculation_is_refused() {
     const EVERY: &[&str] = &[
         "rsi", "wma", "sma", "ema", "rma", "hma", "vwma", "highest", "median", "change",
     ];
-    const FIXED: &[&str] = &["rsi", "wma", "rma", "hma", "change"];
+    const FIXED: &[&str] = &["change"];
+    const SLOTS: &[&str] = &["sma", "change"];
     let long = format!("ta.F(close, n{})", " + n".repeat(20));
     let helper = "f(series int l) =>\n    ta.F(close, l)\n";
     for (prelude, call, refused) in [
-        (helper, "f(n * 2)", EVERY.to_vec()),
+        (helper, "f(n * 2)", SLOTS.to_vec()),
         (helper, "f(n)", vec![]),
-        (
-            "",
-            long.as_str(),
-            EVERY.iter().copied().filter(|f| *f != "ema").collect(),
-        ),
+        ("", long.as_str(), SLOTS.to_vec()),
         ("", "ta.F(close, n / 2)", FIXED.to_vec()),
         ("", "ta.F(close, math.round(n * 0.5))", FIXED.to_vec()),
         ("", "ta.F(close, int(n * 1.0))", FIXED.to_vec()),

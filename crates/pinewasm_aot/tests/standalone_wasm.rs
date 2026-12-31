@@ -2481,6 +2481,68 @@ fn runtime_ta_parameters_follow_each_evaluation() {
     resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
 }
 
+/// A window that is sized when its call runs refuses a module only where the
+/// signal needs it.
+#[test]
+fn a_window_sized_on_call_outside_the_signal_leaves_the_module_buildable() {
+    let script = |signal: &str| {
+        format!(
+            "indicator(\"Drawn\")\nn = input.int(6, \"N\")\nd = ta.stdev(close, n / 2)\n\
+             plot({signal} ? 1 : -1, \"Signal\")\nplot(d, \"Drawn\")\n"
+        )
+    };
+    let bars = spaced_walk(120, 3_600_000, false);
+    let source = script("ta.sma(close, 3) > close");
+    let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect("builds");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let signals = posture_of(&wasm, &bars);
+    assert!(signals.len() > 5, "{} signals", signals.len());
+    assert_same_signals(&signals, &vm_posture(&source, 0, &bars, "60"), &source);
+    for (source, slice) in [(source, false), (script("d > 1"), true)] {
+        assert!(
+            matches!(
+                compile_standalone_wasm_sliced(&source, 0, slice),
+                Err(AotError::UnsupportedOpcode(ref reason)) if reason.starts_with("CallTa")
+            ),
+            "{source}"
+        );
+    }
+}
+
+/// The same for a length that sizes no window.
+#[test]
+fn runtime_ta_lengths_follow_each_evaluation() {
+    let script = |n: &str| {
+        format!(
+            "indicator(\"p\")\nn = {n}\nr = ta.rsi(close, n / 2)\nb = ta.rma(close, n / 2)\n\
+             [m, s, h] = ta.macd(close, n / 2, n * 5 / 2, 4)\n\
+             plot(r > 50 and close > b or h > 0 ? 1 : -1)\n"
+        )
+    };
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let mut resident =
+        StandaloneWasm::new(&compile_standalone_wasm(&script("input.int(6, \"N\")")));
+    let mut seen = std::collections::BTreeSet::new();
+    for value in ["6", "20", "3", "6"] {
+        let params = format!("\"params\":{{\"n\":{value}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(value)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literal evaluates");
+        assert_eq!(signals(&actual), signals(&expected), "{value}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 3, "the length matters");
+    let illegal = resident.evaluate(&wire("\"params\":{\"n\":1},", &bars));
+    assert!(illegal.unwrap_err().contains("out of range"));
+    resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
+}
+
 #[test]
 fn input_backed_history_does_not_reserve_maximum_rings_for_unrelated_slots() {
     // An indicator with hundreds of temporaries and two adjustable

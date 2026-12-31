@@ -5336,6 +5336,73 @@ fn runtime_ta_parameters_match_the_interpreter() {
     }
 }
 
+/// The functions that keep no window read a calculated length in native code.
+#[test]
+fn runtime_lengths_without_a_window_match_the_interpreter() {
+    let source = "indicator(\"P\")\nn = input.int(7)\nk = n / 3\n\
+        plot(ta.rma(close, n / 2))\nplot(ta.rsi(close, n / 2))\nplot(ta.atr(k))\n\
+        plot(ta.tsi(close, n / 2, k * 2))\nplot(ta.kcw(close, n / 2, 2))\n\
+        [m, s, h] = ta.macd(close, n / 2, n * 9 / 5, k)\nplot(m)\nplot(s)\nplot(h)\n\
+        [c, ku, kl] = ta.kc(close, n / 2, 2, false)\nplot(c)\nplot(ku)\nplot(kl)\n\
+        [p, q, x] = ta.dmi(n / 2, k)\nplot(p)\nplot(q)\nplot(x)\n\
+        [t, d] = ta.supertrend(2, n / 2)\nplot(t)\nplot(d)\n";
+    let program = compile_csil(source);
+    assert!(program
+        .ta_states
+        .iter()
+        .all(|call| call.runtime_params != 0));
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    for bars in [1, 6, 120] {
+        differential(source, &synthetic_data(bars));
+    }
+}
+
+/// A length that sizes a window when the call runs uses the hosted interpreter
+/// in a module, and keeps a standalone module refused with the reason.
+#[test]
+fn a_window_sized_on_call_uses_hosted_wasm() {
+    for call in [
+        "ta.stdev(close, n / 2)",
+        "ta.wma(close, n / 2)",
+        "ta.hma(close, n / 2)",
+        "ta.valuewhen(close > open, close, n / 2)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator(\"W\")\nn = input.int(6)\nplot({call})\n"
+        ));
+        let refused = |error: &AotError| {
+            matches!(error, AotError::UnsupportedOpcode(reason)
+                if reason.starts_with("CallTa") && reason.contains("when the call runs"))
+        };
+        assert!(refused(&compile_program(&program).unwrap_err()), "{call}");
+        let artifact = compile_program_to_wasm(&program).expect("uses the hosted VM");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::InterpreterHosted
+        );
+        let data = synthetic_data(40);
+        for selected in [6, 14] {
+            let options = RunOptions {
+                inputs: [(0, pinewasm_hir::InputValue::Int(selected))].into(),
+                ..RunOptions::default()
+            };
+            let expected = run(&program, &data, &options);
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+            let actual = execute_hosted_wrapper(&artifact, &program, &data, &options);
+            assert_eq!(actual.plots, expected.plots, "{call}");
+        }
+        let standalone = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+        );
+        assert!(refused(&standalone.unwrap_err()), "{call}");
+    }
+}
+
 // ---- fallback classification -------------------------------------------------
 
 #[test]

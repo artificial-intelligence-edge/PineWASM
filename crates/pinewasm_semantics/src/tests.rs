@@ -4571,12 +4571,13 @@ fn a_length_calculated_from_an_input_follows_it_without_w0010() {
 #[test]
 fn a_calculated_length_without_a_formula_warns_w0010_where_it_stays_fixed() {
     // A constant beyond 2^53 - 1 cannot be carried exactly to every host, so
-    // these lengths keep the value the input defaults give.
+    // `ta.sma` keeps the value the input defaults give. The others read such a
+    // length when they run.
     let source = "//@version=6\nindicator(\"Fixed lengths\")\nn = input.int(10, \"N\")\nm = n + 9007199254740992 - 9007199254740992\nplot(ta.sma(close, n + 9007199254740992 - 9007199254740991))\nplot(ta.rsi(close, m * 2))\nplot(ta.highest(high, m + 2))\nplot(math.sum(close, m - 1))\n";
     let (_, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
     let warnings = w0010_warnings(&diagnostics);
-    assert_eq!(warnings.len(), 4, "{diagnostics:?}");
+    assert_eq!(warnings.len(), 1, "{diagnostics:?}");
     assert_eq!(warnings[0].severity, Severity::Warning);
     assert_eq!(
         warnings[0].message,
@@ -4588,25 +4589,6 @@ fn a_calculated_length_without_a_formula_warns_w0010_where_it_stays_fixed() {
         "n + 9007199254740992 - 9007199254740991",
         5,
         20,
-    );
-    assert_eq!(
-        warnings[1].message,
-        "`ta.rsi` argument `length` is calculated from an input, so this call keeps the value the input defaults give (20)"
-    );
-    assert_diagnostic_source(source, warnings[1], "m * 2", 6, 20);
-    assert!(
-        warnings[2]
-            .message
-            .starts_with("`ta.highest` argument `length`")
-            && warnings[2].message.ends_with("(12)"),
-        "{diagnostics:?}"
-    );
-    assert!(
-        warnings[3]
-            .message
-            .starts_with("`math.sum` argument `length`")
-            && warnings[3].message.ends_with("(9)"),
-        "{diagnostics:?}"
     );
 }
 
@@ -4666,13 +4648,16 @@ fn a_request_keeps_a_calculated_ema_length_and_warns_w0010_once() {
 #[test]
 fn a_request_w0010_says_why_the_length_keeps_its_default() {
     // Another symbol: the host series is chosen before the run. The chart's
-    // own symbol: a length too long for a formula cannot be recalculated.
+    // own symbol: a program recalculates a length too long for a formula.
     let long = format!("n{}", " + 1".repeat(17));
     for (symbol, reason) in [
-        ("\"MARKET:ACME\"", "a request for another symbol"),
-        ("syminfo.tickerid", "this request cannot recalculate"),
+        ("\"MARKET:ACME\"", Some("a request for another symbol")),
+        ("syminfo.tickerid", None),
         // A symbol that can be the chart's or another: neither recalculates it.
-        ("input.symbol(\"\")", "this request cannot recalculate"),
+        (
+            "input.symbol(\"\")",
+            Some("this request cannot recalculate"),
+        ),
     ] {
         let source = format!(
             "//@version=6\nindicator(\"Request length\")\nn = input.int(10, \"N\")\nplot(request.security({symbol}, \"D\", ta.ema(close, {long})))\n"
@@ -4680,7 +4665,12 @@ fn a_request_w0010_says_why_the_length_keeps_its_default() {
         let (_, diagnostics) = check(&source);
         assert!(!has_errors(&diagnostics), "{symbol}: {diagnostics:?}");
         let warnings = w0010_warnings(&diagnostics);
-        assert_eq!(warnings.len(), 1, "{symbol}: {diagnostics:?}");
+        assert_eq!(
+            warnings.len(),
+            usize::from(reason.is_some()),
+            "{symbol}: {diagnostics:?}"
+        );
+        let Some(reason) = reason else { continue };
         assert!(
             warnings[0]
                 .labels
@@ -4693,26 +4683,14 @@ fn a_request_w0010_says_why_the_length_keeps_its_default() {
 }
 
 #[test]
-fn a_series_helper_parameter_keeps_the_fixed_ema_length_and_warns_w0010() {
-    // A `series int` parameter is not a `simple int`, so a calculated
-    // argument cannot become a run-time `ta.ema` length there. The call keeps
-    // compiling with the value the argument has at compile time.
+fn a_series_helper_parameter_passes_a_calculated_ema_length_on() {
+    // A `series int` parameter is not a `simple int`, but this argument has one
+    // value for the run, which the engine call reads.
     let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
     let (dump, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
     assert!(!dump.contains("TaCallDynamic ta.ema"), "{dump}");
-    // One warning for each value: the second `f(n + 1)` adds nothing.
-    let warnings = w0010_warnings(&diagnostics);
-    assert_eq!(warnings.len(), 2, "{diagnostics:?}");
-    assert!(warnings[0].message.ends_with("(11)"), "{diagnostics:?}");
-    assert!(warnings[1].message.ends_with("(20)"), "{diagnostics:?}");
-    for warning in &warnings {
-        assert!(
-            warning.message.starts_with("`ta.ema` argument `length`"),
-            "{diagnostics:?}"
-        );
-        assert_diagnostic_source(source, warning, "len", 4, 36);
-    }
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
     // A literal or a direct input through the same parameter has one meaning.
     for call in ["f(6)", "f(n)"] {
@@ -4776,14 +4754,18 @@ fn a_requested_program_is_reported_and_declared_once() {
         diagnostics.into_iter().filter_map(|d| d.code).collect()
     };
     let request = |what: &str| format!("plot(request.security(syminfo.tickerid, \"60\", {what}))");
-    // The length of `ta.rsi` keeps the default's, here as on the chart.
-    let fixed = "math.abs(ta.rsi(close, n / 2))";
+    // The width keeps the default's, here as on the chart.
+    let fixed = "math.abs(ta.pivothigh(close, n / 2, 1))";
     assert_eq!(codes(&format!("plot({fixed})")), ["W0010"]);
     assert_eq!(codes(&request(fixed)), ["W0010"]);
-    // A tree keeps a length that a program reads.
-    let read = "math.abs(ta.sma(close, nz(n + 1)))";
-    assert!(codes(&request(read)).is_empty());
-    assert_eq!(codes(&request("ta.sma(close, nz(n + 1))")), ["W0010"]);
+    // A program reads a length that a tree would keep at the default's.
+    for read in [
+        "math.abs(ta.sma(close, nz(n + 1)))",
+        "ta.sma(close, nz(n + 1))",
+        "ta.rsi(close, n / 2)",
+    ] {
+        assert!(codes(&request(read)).is_empty(), "{read}");
+    }
     // Errors of either analysis: an unknown name, a literal out of range, a
     // stateful call in a loop and in the condition of one.
     assert_eq!(codes(&request("nz(clsoe)")), ["E0201"]);
@@ -11117,18 +11099,15 @@ fn wma_with_a_series_length_lowers_to_the_run_time_window() {
 
 #[test]
 fn wma_compile_time_lengths_keep_the_engine_call() {
-    for (source, warning) in [
-        ("plot(ta.wma(close, 3))", None),
-        ("n = 3\nplot(ta.wma(close, n))", None),
+    for source in [
+        "plot(ta.wma(close, 3))",
+        "n = 3\nplot(ta.wma(close, n))",
         // A length calculated from an input follows it through a formula.
-        ("len = input.int(4)\nplot(ta.wma(close, len * 2))", None),
-        // A division folds at the input default.
-        (
-            "len = input.int(4)\nplot(ta.wma(close, int(len / 2)))",
-            Some("W0010"),
-        ),
-        ("plot(ta.wma(close, input.int(3)))", None),
-        ("len = input.int(3)\nplot(ta.wma(close, len))", None),
+        "len = input.int(4)\nplot(ta.wma(close, len * 2))",
+        // The call reads any other one, into a window of its own size.
+        "len = input.int(4)\nplot(ta.wma(close, int(len / 2)))",
+        "plot(ta.wma(close, input.int(3)))",
+        "len = input.int(3)\nplot(ta.wma(close, len))",
     ] {
         let parsed = parse(&format!("indicator(\"TA\")\n{source}\n"));
         let result = analyze(&parsed.program);
@@ -11138,7 +11117,7 @@ fn wma_compile_time_lengths_keep_the_engine_call() {
             .iter()
             .filter_map(|d| d.code.as_deref())
             .collect();
-        assert_eq!(codes, warning.into_iter().collect::<Vec<_>>(), "{source}");
+        assert!(codes.is_empty(), "{source}: {codes:?}");
         assert!(dump.contains("CallTaState"), "{source}: {dump}");
         assert!(!dump.contains("TaCallDynamic"), "{source}: {dump}");
         assert_eq!(result.hir.ta_states.len(), 1, "{source}");
@@ -11146,7 +11125,7 @@ fn wma_compile_time_lengths_keep_the_engine_call() {
 }
 
 #[test]
-fn only_wma_takes_a_run_time_length_among_fixed_window_functions() {
+fn only_wma_takes_a_changing_length_among_fixed_window_functions() {
     for call in [
         "ta.hma(close, bar_index % 3 + 2)",
         "ta.rma(close, bar_index % 3 + 2)",
@@ -11154,16 +11133,18 @@ fn only_wma_takes_a_run_time_length_among_fixed_window_functions() {
         let (_, diagnostics) = check(&format!("indicator(\"TA\")\nplot({call})\n"));
         assert_eq!(error_codes(&diagnostics), vec!["E0219"], "{call}");
         assert!(
-            diagnostics[0].message.contains("must be an int literal"),
+            diagnostics[0].message.contains("must be a simple int"),
             "{call}: {diagnostics:?}"
         );
     }
-    // A float length is still rejected with today's messages.
+    // A float length is rejected.
     let (_, diagnostics) =
         check("indicator(\"TA\")\nn = bar_index\nplot(ta.wma(close, n * 0.5))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     assert!(
-        diagnostics[0].message.contains("must be an int literal"),
+        diagnostics[0]
+            .message
+            .contains("must be an int, found float"),
         "{diagnostics:?}"
     );
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.wma(close, 3.5))\n");

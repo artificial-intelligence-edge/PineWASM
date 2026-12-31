@@ -53,10 +53,10 @@ pub(crate) struct IntArgumentMode {
     /// that has a value takes it, and no fixed use is recorded: `pivots.rs`
     /// decides on the finished script whether it is fixed.
     pub(crate) pivot_width: bool,
-    /// A `simple` int that the call can read each time it runs
-    /// (`ta.linreg`'s offset). An argument with no compile-time value, or with
-    /// one that only the input defaults give, takes that route. It is still a
-    /// fixed use: a `simple` value does not change between bars.
+    /// A `simple` int that the call can read when it runs. An argument with no
+    /// compile-time value, or with one that only the input defaults give, takes
+    /// that route ([`IntArgument::OnCall`]). It is still a fixed use: a
+    /// `simple` value does not change between bars.
     pub(crate) simple_runtime: bool,
 }
 
@@ -86,6 +86,10 @@ pub(crate) enum IntArgument {
     Rejected,
     /// An int argument with no compile-time value, evaluated every bar.
     Runtime(HirExpr),
+    /// An int that the call reads when it runs and that does not change
+    /// between bars, with the value the input defaults give, if they give a
+    /// legal one.
+    OnCall(HirExpr, Option<i64>),
 }
 
 /// The outcome of [`Analyzer::build_ta_engine_call`].
@@ -478,6 +482,7 @@ impl<'r> Analyzer<'r> {
                 false,
             ),
             TaParamInput::Default(value) => {
+                self.request_keeps_default.set(true);
                 self.warn_fixed_at_input_default(func, param, value, span);
                 return;
             }
@@ -831,6 +836,11 @@ impl<'r> Analyzer<'r> {
                                     value as u32,
                                     Some(TaParamInput::formula(ops, on_call)),
                                 ));
+                            }
+                            if allow_dynamic && self.ast_folds_through_call(arg) {
+                                // The chart reads this length when the call
+                                // runs, and so does a requested program.
+                                self.request_keeps_default.set(true);
                             }
                             self.warn_fixed_at_input_default(
                                 func.name,
@@ -1946,6 +1956,9 @@ impl<'r> Analyzer<'r> {
         let mut runtime_length: Option<HirExpr> = None;
         // The parameters the call reads each time it runs, by row.
         let mut run_parameters: Vec<(u32, HirExpr)> = Vec::new();
+        // A call written in a request, for the tree of the chart's own symbol
+        // or for the host, has no run-time length.
+        let length_on_call = !self.in_request_expression;
         let mut ok = true;
         for (param, arg) in sig.iter().zip(aligned) {
             match param.kind {
@@ -2033,8 +2046,7 @@ impl<'r> Analyzer<'r> {
                                     && ta.validates_chart_input_length_on_call()
                                     && !self.in_request_expression,
                                 pivot_width: false,
-                                simple_runtime: param.name == "offset"
-                                    && param.max_qualifier == Qualifier::Simple,
+                                simple_runtime: length_on_call || param.name == "offset",
                             },
                         ) {
                             IntArgument::Fixed(v, param_input) => {
@@ -2053,8 +2065,26 @@ impl<'r> Analyzer<'r> {
                                 }
                                 params.push(v);
                             }
-                            IntArgument::Runtime(offset) if param.name == "offset" => {
-                                run_parameters.push((params.len() as u32, whole_part(offset)));
+                            IntArgument::OnCall(value, default) => {
+                                let row = params.len() as u32;
+                                let target = pinewasm_hir::TaInputTarget::State {
+                                    state: self.ta_states.len() as u32,
+                                    param: row,
+                                };
+                                // The number of a state that a request took
+                                // back is used again, so an entry of that one
+                                // must go.
+                                self.input_default_lengths.remove(&target);
+                                if let Some(default) = default {
+                                    self.input_default_lengths.insert(target, default);
+                                    let site = crate::TaInputSite {
+                                        span: arg.span(),
+                                        func: func.name,
+                                        param: param.name,
+                                    };
+                                    self.ta_input_sites.insert(target, site);
+                                }
+                                run_parameters.push((row, whole_part(value)));
                                 params.push(min);
                             }
                             IntArgument::Runtime(length) => runtime_length = Some(length),
@@ -2232,7 +2262,7 @@ impl<'r> Analyzer<'r> {
             codes::E0219,
             format!("invalid `{func_name}` argument `{param_name}`: {reason}"),
             span,
-            "this argument is fixed at compile time",
+            "this argument is fixed for the run",
         );
     }
 
@@ -2526,7 +2556,7 @@ impl<'r> Analyzer<'r> {
             IntArgumentMode::default(),
         ) {
             IntArgument::Fixed(value, binding) => Some((value, binding)),
-            IntArgument::Rejected | IntArgument::Runtime(_) => None,
+            IntArgument::Rejected | IntArgument::Runtime(_) | IntArgument::OnCall(..) => None,
         }
     }
 
@@ -2557,9 +2587,11 @@ impl<'r> Analyzer<'r> {
     /// value (a literal, a known binding, a value folded from input defaults,
     /// or a selected input) always gives [`IntArgument::Fixed`]. A value
     /// calculated from int inputs that [`Self::default_derived_formula`] can
-    /// express follows them through a formula. Only when `allow_runtime` or
-    /// `pivot_width` holds and an int-typed argument has no compile-time value
-    /// does it give [`IntArgument::Runtime`] instead of `E0219`.
+    /// express follows them through a formula. With `simple_runtime`, any other
+    /// value that the inputs change gives [`IntArgument::OnCall`]. Only when
+    /// `allow_runtime` or `pivot_width` holds and an int-typed argument has no
+    /// compile-time value does it give [`IntArgument::Runtime`]. A `simple`
+    /// one with `simple_runtime` alone gives [`IntArgument::OnCall`].
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_int_argument(
@@ -2588,7 +2620,10 @@ impl<'r> Analyzer<'r> {
         // kept for a run-time route.
         let mut unknown: Option<HirExpr> = None;
         let mut deferred: Option<HirExpr> = None;
+        // The analyzed argument when only the input defaults give its value,
+        // kept for a call that reads it.
         let mut simple_runtime: Option<HirExpr> = None;
+        let mut wrong_type: Option<String> = None;
         let (value, binding) = match literal {
             ast::Expr::Int { value, .. } => (apply_sign(*value, negated), None),
             ast::Expr::Float { value, .. } if mode.pivot_width => {
@@ -2682,6 +2717,8 @@ impl<'r> Analyzer<'r> {
                 // value is fixed even where the fold gives `na` or leaves the
                 // int range; such a length is rejected, not deferred.
                 let fixed_calculation = foldable && self.hir_operands_known(&hir);
+                let na_by_default =
+                    fixed_calculation && folded.is_none() && self.reads_input_default(&hir);
                 let value = match binding {
                     Some((input, negated)) => match self.inputs.get(input as usize) {
                         Some(decl) => match decl.defval {
@@ -2721,9 +2758,12 @@ impl<'r> Analyzer<'r> {
                 if uses_input_default && matches!(known_int, Some((_, true))) {
                     formula_source = Some((arg, hir.qualifier <= Qualifier::Simple));
                 }
-                if mode.simple_runtime && uses_input_default {
+                if mode.simple_runtime && (uses_input_default || na_by_default) {
                     // Without a formula, the call can still follow the input.
                     simple_runtime = Some(hir.clone());
+                }
+                if mode.simple_runtime && hir.ty != Type::Int {
+                    wrong_type = Some(hir.ty.describe());
                 }
                 if allow_runtime {
                     deferred = Some(hir);
@@ -2743,11 +2783,14 @@ impl<'r> Analyzer<'r> {
             }
             return IntArgument::Fixed(min, Some(TaParamInput::FormulaOnCall(ops)));
         }
-        if value.is_some_and(|value| !(min..=max).contains(&value)) {
+        if value.is_none_or(|value| !(min..=max).contains(&value)) {
             // Only the input defaults are out of range: the call checks the
             // value the selected inputs give.
             if let Some(hir) = simple_runtime {
-                return self.simple_runtime_int(func_name, param_name, hir, negated, arg.span());
+                if allow_runtime {
+                    self.defer_temporal_fixedness_at(&hir, func_name, param_name, arg.span());
+                }
+                return IntArgument::OnCall(Self::signed_length(hir, negated, arg.span()), None);
             }
         }
         let error = match value {
@@ -2769,12 +2812,9 @@ impl<'r> Analyzer<'r> {
                         return IntArgument::Fixed(v, Some(TaParamInput::formula(ops, on_call)));
                     }
                     if let Some(hir) = simple_runtime {
-                        return self.simple_runtime_int(
-                            func_name,
-                            param_name,
-                            hir,
-                            negated,
-                            arg.span(),
+                        return IntArgument::OnCall(
+                            Self::signed_length(hir, negated, arg.span()),
+                            Some(v),
                         );
                     }
                     return IntArgument::Fixed(v, Some(TaParamInput::Default(v)));
@@ -2786,20 +2826,19 @@ impl<'r> Analyzer<'r> {
             }
             None if matches!(literal, ast::Expr::Int { .. }) => format!("must be at least {min}"),
             None => {
-                if mode.simple_runtime {
-                    if let Some(hir) = unknown {
-                        return self.simple_runtime_int(
-                            func_name,
-                            param_name,
-                            hir,
-                            negated,
-                            arg.span(),
-                        );
+                if let Some(hir) = unknown {
+                    let series = hir.qualifier > Qualifier::Simple;
+                    let hir = Self::signed_length(hir, negated, arg.span());
+                    if allow_runtime || mode.pivot_width {
+                        return IntArgument::Runtime(hir);
                     }
-                } else if let Some(hir) = unknown {
-                    return IntArgument::Runtime(Self::signed_length(hir, negated, arg.span()));
-                }
-                if mode.pivot_width {
+                    if !series {
+                        return IntArgument::OnCall(hir, None);
+                    }
+                    "must be a simple int, found series int".to_owned()
+                } else if let Some(found) = wrong_type {
+                    format!("must be an int, found {found}")
+                } else if mode.pivot_width || mode.simple_runtime {
                     "must be an int, found na".to_string()
                 } else {
                     "must be an int literal".to_string()
@@ -2811,27 +2850,6 @@ impl<'r> Analyzer<'r> {
         }
         self.e0219(func_name, param_name, error, arg.span());
         IntArgument::Rejected
-    }
-
-    /// A `simple` int that the call reads each time it runs.
-    fn simple_runtime_int(
-        &mut self,
-        func_name: &str,
-        param_name: &str,
-        hir: HirExpr,
-        negated: bool,
-        span: Span,
-    ) -> IntArgument {
-        if hir.qualifier > Qualifier::Simple {
-            self.e0219(
-                func_name,
-                param_name,
-                "must be a simple int, found series int".to_owned(),
-                span,
-            );
-            return IntArgument::Rejected;
-        }
-        IntArgument::Runtime(Self::signed_length(hir, negated, span))
     }
 
     /// An analyzed int length with the minus that

@@ -3273,6 +3273,9 @@ struct Vm {
     /// One engine state per `ta_states` declaration (`CALL_TA` call site),
     /// over the shared cell region their ring buffers index into.
     ta_state: ta::TaStates,
+    /// Per `CALL_TA` site that sizes its window when it runs: the most bytes
+    /// charged for it. Not rolled back.
+    ta_window_bytes: Vec<usize>,
     /// Invalid run-constant lengths reported only when their call executes.
     invalid_ta_calls: ta_input_install::InvalidCalls,
     /// Runtime-simple EMA lengths share the TA engine's smoothing primitive,
@@ -5714,6 +5717,7 @@ fn vm_preallocation_bytes_for_rings(
     )?;
 
     bytes = bytes.checked_add(ta_bytes)?;
+    bytes = bytes.checked_add(ta::TaStates::sized_header_bytes(&program.ta_states)?)?;
     if options.profile {
         let instructions = program.main().code.len();
         add_product(
@@ -6193,6 +6197,7 @@ impl Vm {
             // One engine state per ta_states declaration; a site's state
             // advances only when its CALL_TA instruction executes.
             ta_state: ta::TaStates::new(&program.ta_states),
+            ta_window_bytes: Vec::new(),
             invalid_ta_calls,
             dynamic_ema: vec![None; program.series_slots.len()],
             sma: sma::States::new(program, run_cells),
@@ -14860,6 +14865,77 @@ impl Vm {
         Ok(())
     }
 
+    /// Make the window of a TA call that reads its length when it runs ready
+    /// for this execution, and charge the call.
+    ///
+    /// The first call allocates the window for the length it reads. On a live
+    /// bar the rollback before the next tick takes the window away, so a later
+    /// tick can allocate it again. Its memory was charged then, and only what
+    /// a longer window adds is charged again.
+    #[inline(never)]
+    fn prepare_ta_window(
+        &mut self,
+        state: u32,
+        decl: &pinewasm_hir::TaStateDecl,
+        budget: &mut u64,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let read = decl.runtime_params.count_ones() as usize;
+        let Some(base) = self.stack.len().checked_sub(read) else {
+            return Err(self.fail(
+                RuntimeErrorKind::StackUnderflow,
+                "operand stack underflow (validator should have rejected this program)".into(),
+                pc,
+            ));
+        };
+        let call = match ta::CallParams::read(decl, &self.stack[base..]) {
+            Ok(call) => call,
+            Err(error) => return Err(self.refused_ta_param(decl, error, pc)),
+        };
+        // One unit was already charged at dispatch.
+        let work = decl.func.engine_cost(call.as_slice()).saturating_sub(1);
+        if let Some(size) = self.ta_state.window_size(state) {
+            if call.as_slice().first() != Some(&size) {
+                return Err(self.fail(
+                    RuntimeErrorKind::InvalidTaLength,
+                    format!(
+                        "{} {} changed during the run",
+                        decl.func.name(),
+                        decl.runtime_param_name(0).unwrap_or("length")
+                    ),
+                    pc,
+                ));
+            }
+            self.charge_instructions(budget, work, pc)?;
+            self.profile_extra(pc, work);
+            self.ta_state.set_beside_window(state, decl, &call);
+            return Ok(());
+        }
+        let sized = pinewasm_hir::TaStateDecl {
+            func: decl.func,
+            params: call.as_slice().to_vec(),
+            runtime_params: 0,
+        };
+        let work = work.saturating_add(ta::window_cells(&sized));
+        self.charge_instructions(budget, work, pc)?;
+        self.profile_extra(pc, work);
+        // The window, and its copy for the rollback of a live bar.
+        let bytes = ta::TaStates::allocation_bytes(std::slice::from_ref(&sized))
+            .and_then(|bytes| bytes.checked_mul(2))
+            .unwrap_or(usize::MAX);
+        let index = state as usize;
+        if self.ta_window_bytes.len() <= index {
+            self.ta_window_bytes.resize(index + 1, 0);
+        }
+        let more = bytes.saturating_sub(self.ta_window_bytes[index]);
+        if more > 0 {
+            self.reserve_vm_bytes(more, pc)?;
+            self.ta_window_bytes[index] = bytes;
+        }
+        self.ta_state.size_window(state, &sized);
+        Ok(())
+    }
+
     /// The error of a reached call whose calculated parameter is refused.
     #[cold]
     #[inline(never)]
@@ -15697,12 +15773,17 @@ impl Vm {
                 if let Some(binding) = self.invalid_ta_calls.state(*state).copied() {
                     return Err(self.invalid_ta_length(program, &binding, pc));
                 }
-                // Honest metering: window-rescanning functions cost
-                // their window length in total (one unit was already
-                // charged at dispatch); O(1) functions cost 1.
-                let extra = decl.func.engine_cost(&decl.params).saturating_sub(1);
-                self.charge_instructions(budget, extra, pc)?;
-                self.profile_extra(pc, extra);
+                let sizes_window = decl.sizes_window_on_call();
+                if sizes_window {
+                    self.prepare_ta_window(*state, decl, budget, pc)?;
+                } else {
+                    // Honest metering: window-rescanning functions cost
+                    // their window length in total (one unit was already
+                    // charged at dispatch); O(1) functions cost 1.
+                    let extra = decl.func.engine_cost(&decl.params).saturating_sub(1);
+                    self.charge_instructions(budget, extra, pc)?;
+                    self.profile_extra(pc, extra);
+                }
 
                 let operands = decl.func.engine_operand_count();
                 let arity = decl.operand_count();
@@ -15718,7 +15799,7 @@ impl Vm {
                 // The TA bridge only borrows them, so avoid moving them
                 // through an initialized Value buffer on every call.
                 let base = self.stack.len() - arity;
-                if decl.runtime_params != 0 {
+                if decl.runtime_params != 0 && !sizes_window {
                     if let Err(error) = self.ta_state.install_runtime_params(
                         *state,
                         decl,
@@ -17870,6 +17951,8 @@ impl Vm {
             visual_colors: std::mem::take(&mut st.visual_colors),
             fill_colors: std::mem::take(&mut st.fill_colors),
             ta_state: std::mem::take(&mut st.ta_state),
+            // A module does not run a call that sizes its window.
+            ta_window_bytes: Vec::new(),
             // Native CALL_TA instructions perform their check in the module.
             invalid_ta_calls: ta_input_install::InvalidCalls::default(),
             dynamic_ema: std::mem::take(&mut st.dynamic_ema),

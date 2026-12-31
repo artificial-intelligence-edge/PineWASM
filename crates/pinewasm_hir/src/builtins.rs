@@ -1065,7 +1065,8 @@ pub struct TaStateDecl {
     /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
     /// parameter order, above the operands of the function. The entry in
     /// `params` is then only a legal placeholder. Zero when every parameter
-    /// is fixed for the run.
+    /// is fixed for the run. For one that sizes the state, see
+    /// [`Self::sizes_window_on_call`].
     #[serde(default, skip_serializing_if = "no_runtime_params")]
     pub runtime_params: u8,
 }
@@ -1077,10 +1078,25 @@ fn no_runtime_params(mask: &u8) -> bool {
 
 impl TaStateDecl {
     /// The Pine name of parameter `param` when a call of this function may
-    /// read it each time it runs. The engine uses these numbers only in the
-    /// step itself. A length, which sizes the state, is never among them.
+    /// read it each time it runs: every number except the widths of a pivot,
+    /// which have an instruction of their own.
     pub fn runtime_param_name(&self, param: u32) -> Option<&'static str> {
         Some(match (self.func, param) {
+            (TaFunc::Tsi, 0) => "short_length",
+            (TaFunc::Tsi, 1) => "long_length",
+            (TaFunc::Macd, 0) => "fastlen",
+            (TaFunc::Macd, 1) => "slowlen",
+            (TaFunc::Macd, 2) => "siglen",
+            (TaFunc::Dmi, 0) => "diLength",
+            (TaFunc::Dmi, 1) => "adxSmoothing",
+            (TaFunc::Supertrend, 1) => "atrPeriod",
+            (
+                TaFunc::ValueWhen
+                | TaFunc::ValueWhenInt
+                | TaFunc::ValueWhenBool
+                | TaFunc::ValueWhenColor,
+                0,
+            ) => "occurrence",
             (TaFunc::Bb | TaFunc::Bbw | TaFunc::Kc | TaFunc::Kcw, 1) => "mult",
             (TaFunc::Supertrend, 0) => "factor",
             (TaFunc::Alma | TaFunc::Linreg, 1) => "offset",
@@ -1091,8 +1107,21 @@ impl TaStateDecl {
             (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
                 "percentage"
             }
+            (func, 0) if matches!(func.engine_param_rule(0), Some(TaParamRule::Length { .. })) => {
+                "length"
+            }
             _ => return None,
         })
+    }
+
+    /// Whether the call reads a number that sizes the state it keeps. Its
+    /// window is then allocated when the call first runs, and the number
+    /// cannot change afterwards.
+    pub fn sizes_window_on_call(&self) -> bool {
+        // Every function that keeps a window sizes it with its first parameter.
+        self.runtime_params & 1 != 0
+            && pinewasm_ta::Decl::new(self.func, &self.params)
+                .is_some_and(|decl| pinewasm_ta::cells_for(&decl) > 0)
     }
 
     /// The parameters read on each call, in the order `CALL_TA` takes them.
@@ -3400,5 +3429,50 @@ mod ta_formula_tests {
             vec![2, 0]
         );
         assert_eq!(ta_formula_first_input(&[Const(1), Input(4), Add]), Some(4));
+    }
+
+    /// Every number has a name, except the widths of a pivot. The first
+    /// parameter, and no other, sizes the window of a function that keeps one.
+    #[test]
+    fn a_call_can_read_every_number_and_the_first_sizes_the_window() {
+        for func in TaFunc::ALL {
+            let pivot = matches!(func, TaFunc::PivotHigh | TaFunc::PivotLow);
+            let rules = func.engine_param_rules();
+            let with = |row: usize, value: i64| {
+                let mut params = vec![2; rules.len()];
+                params[row] = value;
+                TaStateDecl {
+                    func,
+                    params,
+                    runtime_params: 1 << row,
+                }
+            };
+            let cells = |decl: &TaStateDecl| {
+                pinewasm_ta::cells_for(&pinewasm_ta::Decl::new(func, &decl.params).unwrap())
+            };
+            for (row, rule) in rules.iter().enumerate() {
+                let decl = with(row, 2);
+                let named = decl.runtime_param_name(row as u32).is_some();
+                let timeframe = func == TaFunc::TimeframeChange;
+                assert_eq!(
+                    named,
+                    *rule != TaParamRule::Bool01 && !pivot && !timeframe,
+                    "{func:?} {row}"
+                );
+                if pivot {
+                    continue;
+                }
+                let sizes = cells(&with(row, 9)) != cells(&decl);
+                assert_eq!(decl.sizes_window_on_call(), sizes, "{func:?} {row}");
+                assert!(!sizes || row == 0, "{func:?} {row}");
+            }
+            let past_the_end = TaStateDecl {
+                func,
+                params: vec![2; rules.len()],
+                runtime_params: 0,
+            };
+            assert_eq!(past_the_end.runtime_param_name(rules.len() as u32), None);
+            assert!(!past_the_end.sizes_window_on_call());
+        }
     }
 }

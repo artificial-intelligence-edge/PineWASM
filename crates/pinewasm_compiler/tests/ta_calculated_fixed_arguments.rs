@@ -4,12 +4,12 @@
 //!
 //! A value built from literals, constant variables, parameters bound to such
 //! values, variables that hold a numeric input, `+ - * / %` and a short list
-//! of pure built-ins folds to the number it computes. A number that is not a
-//! length is read on each call instead (`runtime_ta_parameters.rs`). Any other
-//! length keeps reporting `E0219`, except a `ta.wma` length, which takes the run-time
-//! length form when it has no compile-time value. The refusal tests below
-//! therefore check `ta.rma` and that the same `ta.wma` length is read
-//! at run time.
+//! of pure built-ins folds to the number it computes. The call reads every
+//! other `simple` number (`runtime_ta_parameters.rs`, `runtime_ta_lengths.rs`).
+//! A length that changes between bars is `E0219`, except a `ta.wma` length. That
+//! one takes the run-time length form when it has no compile-time value. The
+//! tests below therefore check `ta.rma` and that the same `ta.wma` length is
+//! read at run time.
 
 use pinewasm_compiler::{
     compile_and_run_with_libraries, compile_with_libraries, CompileOptions, CompileResult,
@@ -70,13 +70,6 @@ fn run(main: &str, library: Option<&str>) -> RunResult {
 
 fn errors(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
     diagnostics.iter().filter(|d| d.is_error()).collect()
-}
-
-fn warnings_with_code<'a>(diagnostics: &'a [Diagnostic], code: &str) -> Vec<&'a Diagnostic> {
-    diagnostics
-        .iter()
-        .filter(|d| !d.is_error() && d.code.as_deref() == Some(code))
-        .collect()
 }
 
 /// Compiles with no errors, and every `ta.wma` call site reads its length at
@@ -159,20 +152,6 @@ fn assert_single_error(main: &str, library: Option<&str>, code: &str, needles: &
             "{main}\nmissing {needle:?} in {errors:?}"
         );
     }
-}
-
-/// Compiles with exactly one `W0010` that names `value`, and no other
-/// diagnostic.
-fn assert_single_input_default_warning(main: &str, library: Option<&str>, value: &str) {
-    let compiled = compile(main, library);
-    assert!(compiled.success, "{main}\n{:?}", compiled.diagnostics);
-    let warnings = warnings_with_code(&compiled.diagnostics, "W0010");
-    assert_eq!(warnings.len(), 1, "{main}\n{:?}", compiled.diagnostics);
-    assert_eq!(compiled.diagnostics.len(), 1, "{:?}", compiled.diagnostics);
-    assert!(
-        warnings[0].message.contains(&format!("({value})")),
-        "{main}\n{warnings:?}"
-    );
 }
 
 const LENGTH_EXPRESSIONS: [&str; 7] = [
@@ -396,6 +375,9 @@ const EFFECTS: &str = "var values = array.from(1, 2, 3)\n\
                        effect_int() =>\n    array.pop(values)\n    10\n\
                        effect() =>\n    array.pop(values)\n    0.85\n";
 
+const COUNTED: &str = "var values = array.new<int>()\n\
+                       effect_int() =>\n    array.push(values, 1)\n    10\n";
+
 const PUSHES: &str = "var values = array.new<int>()\n\
                       effect() =>\n    array.push(values, 1)\n    0.85\n";
 
@@ -415,29 +397,20 @@ fn calls_with_side_effects_are_never_folded() {
         &script(&format!("{EFFECTS}plot(ta.wma(close, effect_int() / 2))")),
         None,
     );
+    // The call reads the result, after its effects.
     for func in ["hma", "rma"] {
-        assert_single_error(
-            &script(&format!("{EFFECTS}plot(ta.{func}(close, effect_int()))")),
-            None,
-            "E0219",
-            &["length"],
-        );
-        assert_single_error(
-            &script(&format!(
-                "{EFFECTS}h = effect_int()\nplot(ta.{func}(close, h))"
-            )),
-            None,
-            "E0219",
-            &["length"],
-        );
+        for (length, literal) in [("effect_int()", 10), ("effect_int() / 2", 5)] {
+            for (setup, length) in [(String::new(), length), (format!("h = {length}\n"), "h")] {
+                assert_pairs_equal(
+                    &script(&format!(
+                        "{COUNTED}{setup}plot(ta.{func}(close, {length}))\nplot(ta.{func}(close, {literal}))\n\
+                         plot(array.size(values))\nplot(bar_index + 1)"
+                    )),
+                    None,
+                );
+            }
+        }
     }
-    assert_single_error(
-        &script(&format!("{EFFECTS}plot(ta.rma(close, effect_int() / 2))")),
-        None,
-        "E0219",
-        &["length"],
-    );
-    // A number that is not a length is read by the call, after its effects.
     assert_pairs_equal(
         &script(&format!(
             "{PUSHES}o = effect()\nplot(ta.alma(close, 9, o, 6))\nplot(ta.alma(close, 9, 0.85, 6))\n\
@@ -457,26 +430,20 @@ fn calls_with_side_effects_are_not_folded_through_parameters() {
             &importer(&format!("{EFFECTS}plot(c.w(close, {argument}))")),
             Some(helper),
         );
-        let main = importer(&format!("{EFFECTS}plot(c.f(close, {argument}))"));
-        let compiled = compile(&main, Some(helper));
-        assert!(!compiled.success, "{main}");
-        let found = errors(&compiled.diagnostics);
-        assert!(
-            found.iter().all(|e| e.code.as_deref() == Some("E0219"))
-                && found.iter().any(|e| e.message.contains("`length`")),
-            "{main}\n{found:?}"
+        let literal = if argument.ends_with('2') { 10 } else { 5 };
+        let checks = format!(
+            "plot(ta.rma(close, {literal}))\nplot(array.size(values))\nplot(bar_index + 1)"
         );
-        let local = script(&format!(
-            "{EFFECTS}f(series float s, simple int n) =>\n    ta.rma(s, n / 2)\n\
-             plot(f(close, {argument}))"
-        ));
-        let compiled = compile(&local, None);
-        assert!(!compiled.success, "{local}");
-        let found = errors(&compiled.diagnostics);
-        assert!(
-            found.iter().all(|e| e.code.as_deref() == Some("E0219"))
-                && found.iter().any(|e| e.message.contains("`length`")),
-            "{local}\n{found:?}"
+        assert_pairs_equal(
+            &importer(&format!("{COUNTED}plot(c.f(close, {argument}))\n{checks}")),
+            Some(helper),
+        );
+        assert_pairs_equal(
+            &script(&format!(
+                "{COUNTED}f(series float s, simple int n) =>\n    ta.rma(s, n / 2)\n\
+                 plot(f(close, {argument}))\n{checks}"
+            )),
+            None,
         );
     }
     assert_pairs_equal(
@@ -514,21 +481,18 @@ fn series_float_parameters_never_fold_into_fixed_float_arguments() {
 }
 
 #[test]
-fn values_calculated_from_an_input_variable_keep_the_default_with_w0010() {
-    assert_single_input_default_warning(
-        &script("x = input.int(20)\nplot(ta.rma(close, x / 2))"),
+fn values_calculated_from_an_input_variable_are_read_by_the_call() {
+    assert_pairs_equal(
+        &script("x = input.int(20)\nplot(ta.rma(close, x / 2))\nplot(ta.rma(close, 10))"),
         None,
-        "10",
     );
-    assert_single_input_default_warning(
-        &importer("x = input.int(20)\nplot(c.g(close, x))"),
+    assert_pairs_equal(
+        &importer("x = input.int(20)\nplot(c.g(close, x))\nplot(ta.rma(close, 10))"),
         Some("export g(series float s, simple int n) =>\n    ta.rma(s, n / 2)\n"),
-        "10",
     );
-    assert_single_input_default_warning(
-        &script("x = input.int(20)\nh = x / 2\nplot(ta.hma(close, h))"),
+    assert_pairs_equal(
+        &script("x = input.int(20)\nh = x / 2\nplot(ta.hma(close, h))\nplot(ta.hma(close, 10))"),
         None,
-        "10",
     );
 }
 
@@ -590,15 +554,13 @@ fn direct_inputs_and_inline_input_calls_are_unchanged() {
     for length in ["input.int(20) / 2", "input.int(20) + 1"] {
         assert_runtime_wma(&script(&format!("plot(ta.wma(close, {length}))")), None);
     }
-    for body in [
-        "plot(ta.rma(close, input.int(20) / 2))",
-        "plot(ta.rma(close, input.int(20) + 1))",
-    ] {
-        let compiled = compile(&script(body), None);
-        let errors = errors(&compiled.diagnostics);
-        assert_eq!(errors.len(), 1, "{body}\n{errors:?}");
-        assert_eq!(errors[0].code.as_deref(), Some("E0219"), "{body}");
-    }
+    assert_pairs_equal(
+        &script(
+            "plot(ta.rma(close, input.int(20) / 2))\nplot(ta.rma(close, 10))\n\
+             plot(ta.rma(close, input.int(20) + 1))\nplot(ta.rma(close, 21))",
+        ),
+        None,
+    );
     assert_pairs_equal(
         &script(
             "o = input.bool(true)\n\
@@ -658,12 +620,20 @@ fn reassignment_forms(name: &str, replacement: &str) -> Vec<String> {
 
 #[test]
 fn reassignment_before_the_call_clears_a_folded_value() {
-    for form in reassignment_forms("n", "20") {
+    // The first five forms write a value that is the same on every bar, which
+    // the call reads. The others write in a loop or under a condition that
+    // changes, so the variable is `series`.
+    let written = [20, 11, 9, 20, 5];
+    for (index, form) in reassignment_forms("n", "20").iter().enumerate() {
         assert_runtime_wma(
             &script(&format!("n = 20 / 2\n{form}plot(ta.wma(close, n))")),
             None,
         );
         let main = script(&format!("n = 20 / 2\n{form}plot(ta.rma(close, n))"));
+        if let Some(value) = written.get(index) {
+            assert_pairs_equal(&format!("{main}\nplot(ta.rma(close, {value}))"), None);
+            continue;
+        }
         let compiled = compile(&main, None);
         assert!(!compiled.success, "{main}");
         assert!(
@@ -674,9 +644,6 @@ fn reassignment_before_the_call_clears_a_folded_value() {
             compiled.diagnostics
         );
     }
-    // The first five forms write a value that is the same on every bar, which
-    // the call reads. The others write in a loop or under a condition that
-    // changes, so the variable is `series`.
     let written = [
         "2.0",
         "1.7 / 2 + 1",
@@ -743,8 +710,11 @@ fn persistent_and_alias_sources() {
             None,
         );
     }
-    // An alias taken after a reassignment is not fixed.
-    assert_not_fixed(&script("n = 20 / 2\nn := 4\nh = n\nplot(ta.rma(close, h))"));
+    // An alias taken after a reassignment is not folded.
+    assert_pairs_equal(
+        &script("n = 20 / 2\nn := 4\nh = n\nplot(ta.rma(close, h))\nplot(ta.rma(close, 4))"),
+        None,
+    );
     assert_runtime_wma(
         &script("n = 20 / 2\nn := 4\nh = n\nplot(ta.wma(close, h))"),
         None,
@@ -800,11 +770,11 @@ fn loop_bodies_reject_stateful_calls_for_int_and_float_sources() {
 #[test]
 fn tuple_destructuring_does_not_fold() {
     let prefix = "f() =>\n    [20 / 2, 0.85]\n[n, o] = f()\n";
-    assert_single_error(
-        &script(&format!("{prefix}plot(ta.rma(close, n))")),
+    assert_pairs_equal(
+        &script(&format!(
+            "{prefix}plot(ta.rma(close, n))\nplot(ta.rma(close, 10))"
+        )),
         None,
-        "E0219",
-        &["length"],
     );
     assert_runtime_wma(&script(&format!("{prefix}plot(ta.wma(close, n))")), None);
     assert_pairs_equal(
@@ -817,8 +787,13 @@ fn tuple_destructuring_does_not_fold() {
 
 #[test]
 fn helper_locals_that_change_do_not_fold() {
+    assert_pairs_equal(
+        &script(
+            "f(series float s, simple int n) =>\n    m = n / 2\n    m += 1\n    ta.rma(s, m)\nplot(f(close, 20))\nplot(ta.rma(close, 11))",
+        ),
+        None,
+    );
     for change in [
-        "m += 1",
         "for i = 0 to 2\n        m := m + 1",
         "if close > open\n        0\n    else\n        m := 3",
     ] {

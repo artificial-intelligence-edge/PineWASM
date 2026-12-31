@@ -2735,6 +2735,54 @@ fn runtime_ta_parameters_match_the_interpreter() {
     }
 }
 
+/// The same for a length that sizes no window. One module serves every
+/// selection, and hands an illegal one back at the call.
+#[test]
+fn runtime_ta_lengths_match_the_interpreter() {
+    let calls = [
+        ("a = ta.rma(close, n / 2)", "a"),
+        ("a = ta.rsi(close, n / 2)", "a"),
+        ("a = ta.atr(n / 2)", "a"),
+        ("a = ta.tsi(close, n / 2, n / 3)", "a"),
+        ("a = ta.kcw(close, n / 2, 2)", "a"),
+        (
+            "[a, b, c] = ta.macd(close, n / 3, n / 2, timeframe.multiplier + 2)",
+            "a + b * 2 + c * 3",
+        ),
+        ("[a, b, c] = ta.kc(close, n / 2, 2)", "a + b * 2 + c * 3"),
+        ("[a, b, c] = ta.dmi(n / 2, n / 3)", "a + b * 2 + c * 3"),
+        ("[a, b] = ta.supertrend(2, n / 2)", "a + b"),
+    ];
+    for (call, value) in calls {
+        let source =
+            format!("//@version=6\nindicator(\"P\")\nn = input.int(7)\n{call}\nplot({value})\n");
+        let program = compile_csil(&source);
+        assert_ne!(program.ta_states[0].runtime_params, 0, "{call}");
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{call}");
+        for (selected, agreement) in [
+            (7, Agreement::Finished),
+            (12, Agreement::Finished),
+            (40, Agreement::Finished),
+            (0, Agreement::HandedBack),
+            (600_002, Agreement::HandedBack),
+        ] {
+            let options = RunOptions {
+                inputs: [(0, pinewasm_hir::InputValue::Int(selected))].into(),
+                ..RunOptions::default()
+            };
+            let data = synthetic_data(90);
+            let reference = run(&program, &data, &options);
+            let chart = run_chart(&module, &program, &data, &options);
+            assert_eq!(
+                assert_agrees(&reference, &chart, &source),
+                agreement,
+                "{call} {selected}"
+            );
+        }
+    }
+}
+
 /// A parameter out of range stops the interpreter at its call. The module
 /// hands that run back, and also one whose `ta.supertrend` factor is `na`,
 /// which the interpreter finishes.
