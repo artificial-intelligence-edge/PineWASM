@@ -11,7 +11,7 @@
 
 use pinewasm_compiler::{
     compile, compile_and_run, compile_with_libraries, CompileOptions, Diagnostic, InputValue,
-    MarketData, RunOptions,
+    MarketData, RunOptions, Value,
 };
 
 /// The codes and messages of the errors of `body`, an indicator without its
@@ -402,4 +402,139 @@ fn the_checks_follow_values_through_functions_and_libraries() {
         let refused = |d: &Diagnostic| d.code.as_deref() == Some("E0206");
         assert_eq!(result.diagnostics.iter().any(refused), !accepted, "{freq}");
     }
+}
+
+/// A variable that a block declares starts again whenever the block runs. The
+/// condition around that block does not decide which value the variable has.
+#[test]
+fn a_local_variable_does_not_take_the_condition_around_its_block() {
+    let pick = "pick(string s) =>\n    r = alert.freq_all\n    if s == \"Bar\"\n        r := alert.freq_once_per_bar\n    r\n";
+    for body in [
+        &format!("{pick}if close > 1\n    alert(\"m\", pick(input.string(\"Bar\")))"),
+        &format!("{pick}if close > 1\n    alert(\"m\", pick(\"Bar\"))"),
+        "on = input.bool(true)\nif close > 1\n    f = alert.freq_all\n    if on\n        f := alert.freq_once_per_bar\n    alert(\"m\", f)",
+        "if close > 1\n    f = alert.freq_all\n    f := alert.freq_once_per_bar\n    alert(\"m\", f)",
+        "switch\n    close > 1 =>\n        f = alert.freq_all\n        f := alert.freq_once_per_bar\n        alert(\"m\", f)",
+        "for i = 0 to 0\n    if close > 1\n        f = alert.freq_all\n        f := alert.freq_once_per_bar\n        alert(\"m\", f)",
+        "x = if close > 1\n    f = alert.freq_all\n    f := alert.freq_once_per_bar\n    alert(\"m\", f)\n    1\nelse\n    2",
+    ] {
+        assert_accepted(body);
+        let source = format!("//@version=6\nindicator(\"Q\")\n{body}\nplot(close)\n");
+        let result = compile_and_run(
+            &source,
+            &market(&[1.0, 2.0, 1.0, 3.0]),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        let events: Vec<_> = result
+            .alerts
+            .iter()
+            .map(|event| (event.bar, event.freq.as_str()))
+            .collect();
+        let once = "alert.freq_once_per_bar";
+        assert_eq!(events, [(1, once), (3, once)], "{body}");
+    }
+    assert_accepted(
+        "if close > 1\n    flag = true\n    flag := false\n    x = request.economic(\"US\", \"GDP\", ignore_invalid_symbol = flag)",
+    );
+}
+
+/// The same rule serves every argument with a fixed qualifier.
+#[test]
+fn a_length_set_in_the_block_of_its_call_is_fixed() {
+    let plot = |set: &str| {
+        let source = format!(
+            "//@version=6\nindicator(\"Q\")\nlong = input.bool(true)\nx = 0.0\nif close > 1\n{set}    x := ta.ema(close, n)\nplot(x)\n"
+        );
+        let result = compile_and_run(
+            &source,
+            &market(&[1.0, 2.0, 4.0, 3.0, 7.0, 5.0]),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(result.runtime_errors.is_empty(), "{set}");
+        result.plots.first().expect("compiles").values.clone()
+    };
+    // The bars with a price above 1: a mean of three, then a factor of 1/2.
+    let expected = [0.0, f64::NAN, f64::NAN, 3.0, 5.0, 5.0].map(|value: f64| {
+        if value.is_nan() {
+            Value::Na
+        } else {
+            Value::Float(value)
+        }
+    });
+    for set in [
+        "    n = 3\n",
+        "    n = 2\n    n := 3\n",
+        "    n = 2\n    if long\n        n := 3\n",
+    ] {
+        assert_eq!(plot(set), expected, "{set}");
+    }
+}
+
+/// What decides the write itself still counts.
+#[test]
+fn a_local_variable_takes_the_conditions_inside_its_block() {
+    let refused = |body: &str| assert_refused(body, "alert", "freq", "input", "series");
+    refused("if close > 1\n    f = alert.freq_all\n    if close > 2\n        f := alert.freq_once_per_bar\n    alert(\"m\", f)");
+    refused(
+        "if close > 1\n    f = alert.freq_all\n    f := str.tostring(close)\n    alert(\"m\", f)",
+    );
+    refused("if close > 1\n    f = alert.freq_all\n    for i = 0 to 1\n        f := alert.freq_once_per_bar\n    alert(\"m\", f)");
+    // `on` is true only for the first pass, or for the first bar.
+    let choose = "    f = alert.freq_all\n    if on\n        f := alert.freq_once_per_bar\n    alert(\"m\", f)\n    on := false";
+    refused(&format!("on = true\nfor i = 0 to 1\n{choose}"));
+    refused(&format!("var on = true\nif close > 1\n{choose}"));
+    refused(&format!("if close > 1\n    var on = true\n{choose}"));
+    assert_eq!(
+        errors(&format!(
+            "send() =>\n    var on = true\n{choose}\n    1\nif close > 1\n    send()"
+        )),
+        ["E0252: cannot prove that this persistent value is fixed for `alert` argument `freq`"]
+    );
+}
+
+/// The next pass of a loop reads what a later statement of the loop assigns.
+#[test]
+fn a_value_that_changes_later_in_the_loop_is_refused() {
+    let send = "send(string s) =>\n    alert(\"m\", s)\n    0\n";
+    for value in [
+        "str.tostring(close)",
+        "alert.freq_once_per_bar",
+        "input.string(\"alert.freq_once_per_bar\")",
+    ] {
+        for body in [
+            format!("for i = 0 to 1\n    alert(\"m\", f)\n    f := {value}"),
+            format!("for v in array.from(1, 2)\n    alert(\"m\", f)\n    f := {value}"),
+            format!("n = 0\nwhile n < 2\n    alert(\"m\", f)\n    f := {value}\n    n += 1"),
+            format!("for i = 0 to 1\n    alert(\"m\", f)\n    if close > 1\n        f := {value}"),
+            format!(
+                "for i = 0 to 1\n    for j = 0 to 1\n        alert(\"m\", f)\n    f := {value}"
+            ),
+            format!("for i = 0 to 1\n    g = f\n    x = send(g)\n    f := {value}"),
+        ] {
+            assert_refused(
+                &format!("{send}f = alert.freq_all\n{body}"),
+                "alert",
+                "freq",
+                "input",
+                "series",
+            );
+        }
+    }
+    for (name, required, _) in REQUESTS {
+        let call = format!("request.{name}");
+        for value in ["close > 1", "false"] {
+            assert_refused(
+                &format!("flag = true\nfor i = 0 to 1\n    x = {call}({required}, ignore_invalid_symbol = flag)\n    flag := {value}"),
+                &call,
+                "ignore_invalid_symbol",
+                "input",
+                "series",
+            );
+        }
+    }
+    // A loop that changes something else, and a copy from before the loop.
+    assert_accepted("f = input.string(\"alert.freq_all\")\nn = 0\nfor i = 0 to 1\n    alert(\"m\", f)\n    n += 1");
+    assert_accepted("f = alert.freq_all\ng = f\nfor i = 0 to 1\n    alert(\"m\", g)\n    f := alert.freq_once_per_bar");
 }

@@ -2132,7 +2132,7 @@ impl<'r> Analyzer<'r> {
             self.note_sources(temp_id, names);
             self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths
-                .insert(temp_id, self.assignment_controls.len());
+                .insert(temp_id, (self.assignment_controls.len(), self.branch_depth));
             self.arrow_inline_parameters.insert(temp_id);
             // The temp adopts the argument's qualifier (parameters take the
             // join of their argument qualifiers).

@@ -2139,7 +2139,7 @@ impl<'r> Analyzer<'r> {
             self.check_scope_variable_limit(&name.name, name.span);
         }
         self.assignment_declaration_depths
-            .insert(id, self.assignment_controls.len());
+            .insert(id, (self.assignment_controls.len(), self.branch_depth));
         if let Some(qualifier) = declared_qualifier {
             self.declared_qualifiers
                 .insert(id, (qualifier, self.branch_depth));
@@ -2396,11 +2396,11 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        let control_depth = self
+        let (control_depth, declared_branch_depth) = self
             .assignment_declaration_depths
             .get(&symbol_id)
             .copied()
-            .unwrap_or(0);
+            .unwrap_or_default();
         let control_qualifier = self
             .assignment_controls
             .iter()
@@ -2491,7 +2491,19 @@ impl<'r> Analyzer<'r> {
         // Series-controlled writes remain time-dependent. Persistent slots
         // use their measured lexical floor: a stable write-only prefix can be
         // simple, while carried/unknown flows retain the Series safeguard.
-        let in_branch_scope = self.in_conditional_branch();
+        // A series branch around the declaration does not count: the variable
+        // starts again whenever that branch runs. A persistent variable does
+        // not start again, and in a loop that changes a variable from before
+        // it, a condition can still differ between two passes.
+        let starts_again = {
+            let symbol = &self.symbols[symbol_id.0 as usize];
+            !symbol.persistent && !symbol.varip && !self.in_a_loop_with_changes()
+        };
+        let in_branch_scope = if starts_again {
+            self.branch_depth > declared_branch_depth
+        } else {
+            self.in_conditional_branch()
+        };
         let persistence_floor = {
             let symbol = &self.symbols[symbol_id.0 as usize];
             (symbol.persistent || symbol.varip).then(|| {
@@ -2920,7 +2932,7 @@ impl<'r> Analyzer<'r> {
             self.check_scope_variable_limit(&name.name, name.span);
         }
         self.assignment_declaration_depths
-            .insert(id, self.assignment_controls.len());
+            .insert(id, (self.assignment_controls.len(), self.branch_depth));
         self.note_sources(id, names);
         id
     }

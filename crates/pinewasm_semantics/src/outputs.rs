@@ -500,19 +500,31 @@ impl<'r> Analyzer<'r> {
         value: &HirExpr,
         span: Span,
     ) -> bool {
-        self.defer_temporal_fixedness_at(value, callee, param, span);
-        if value.qualifier <= max_qualifier {
+        // The qualifier does not know yet what a later statement of a loop
+        // assigns. The next pass reads that value, as after a series write.
+        let found = if self.loop_changes_value(value) {
+            Qualifier::Series
+        } else {
+            value.qualifier
+        };
+        if found <= max_qualifier {
+            self.defer_temporal_fixedness_at(value, callee, param, span);
             return true;
         }
+        let article = if max_qualifier == Qualifier::Input {
+            "an"
+        } else {
+            "a"
+        };
         self.error(
             codes::E0206,
             format!(
                 "`{callee}` argument `{param}` must be {} or weaker, found {}",
                 max_qualifier.describe(),
-                value.qualifier.describe()
+                found.describe()
             ),
             span,
-            format!("expected a {} value", max_qualifier.describe()),
+            format!("expected {article} {} value", max_qualifier.describe()),
         );
         false
     }

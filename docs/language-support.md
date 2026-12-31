@@ -1271,7 +1271,12 @@ variable:
 - **Qualifier rule**: reassignment joins the current qualifier, the value's
   qualifier, and conditions controlling writes outside the variable's own
   declaration scope. Input/simple controls retain that strength; series
-  controls retain `series` and their intermittent-call warnings.
+  controls retain `series` and their intermittent-call warnings. A condition
+  around the block that declares the variable does not count, because the
+  variable starts again whenever that block runs. There are two exceptions. A
+  persistent variable takes that condition too. So does a variable in a loop
+  that assigns to a variable from before the loop: every `:=` there gives
+  `series`.
 - For inferred persistent value scalars (`var`/`varip`), active independent
   stable writes before every read have a minimum `simple` qualifier.
   Source-identified carried reads, history, series values and series controls
@@ -3223,7 +3228,9 @@ passing a value above that maximum is `E0206`. For example, the `title` and
 an input. The `freq` of `alert()` must be `input` or weaker, and so must
 `ignore_invalid_symbol` in every `request.*()` function that has it except
 `request.security_lower_tf()`, where it may be `series`. The `message` of
-`alert()` may be `series`. The UDT producer is pinned by
+`alert()` may be `series`. For these arguments, a variable that a later
+statement of the same loop assigns counts as `series` too, because the next
+pass reads the new value. The UDT producer is pinned by
 [`udt_field_reads_are_series_qualified`](../crates/pinewasm_semantics/src/tests.rs);
 the field-history rule by
 [`field_history_is_rejected_only_when_written_on_the_field`](../crates/pinewasm_semantics/src/tests.rs).
