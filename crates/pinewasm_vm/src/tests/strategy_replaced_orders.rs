@@ -123,15 +123,15 @@ fn a_new_level_does_not_stop_an_active_trail() {
 #[test]
 fn a_trail_starts_again_after_a_call_without_one() {
     assert_eq!(exit_fills(&long(TRAIL, &PAUSE)), [(4, 107.0)], "control");
+    // The trail starts at 105 on bar 5, so its stop is 102.
+    let mut bars = PAUSE.to_vec();
+    bars.push((105.0, 105.0, 101.0, 101.0));
     for exits in [
         "if bar_index == 3\n    strategy.exit(\"X\", \"L\", stop=50)\nelse\n    strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=300)\n",
         "strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=bar_index == 3 ? na : 300)\n",
         "strategy.exit(\"X\", \"L\", stop=50, trail_price=bar_index == 3 ? na : 101, trail_offset=300)\n",
     ] {
-        // The trail starts at 105 on bar 5, so its stop is 102.
-        let outcome = long(exits, &PAUSE);
-        assert_eq!(exit_fills(&outcome), [], "{exits}");
-        assert_eq!(outcome.position.size, 1.0, "{exits}");
+        assert_eq!(exit_fills(&long(exits, &bars)), [(6, 102.0)], "{exits}");
     }
 }
 
@@ -169,12 +169,16 @@ fn the_last_exit_call_of_a_calculation_decides_about_the_trail() {
     ] {
         assert_eq!(exit_fills(&long(&exits, &RISE)), [(3, 107.0)], "{exits}");
     }
-    let outcome = long(
-        &format!("{TRAIL}strategy.exit(\"X\", \"L\", stop=50)\n"),
-        &RISE,
-    );
-    assert_eq!(exit_fills(&outcome), [], "the last call has no trail");
-    assert_eq!(outcome.position.size, 1.0);
+    for last in [
+        // This call has no trail.
+        "strategy.exit(\"X\", \"L\", stop=50)\n",
+        // This call is for another entry and takes the exit from this trade.
+        "strategy.exit(\"X\", \"S\", trail_points=100, trail_offset=300)\n",
+    ] {
+        let outcome = long(&format!("{TRAIL}{last}"), &RISE);
+        assert_eq!(exit_fills(&outcome), [], "{last}");
+        assert_eq!(outcome.position.size, 1.0, "{last}");
+    }
 }
 
 #[test]
@@ -308,10 +312,45 @@ fn a_changed_or_new_stop_limit_order_must_reach_its_stop() {
         "strategy.entry(\"L\", strategy.long, qty=1, stop=bar_index == 0 ? 105 : 110, limit=bar_index == 0 ? 103 : 111)\n",
         // A plain limit order between two stop-limit orders.
         "strategy.entry(\"L\", strategy.long, qty=1, stop=bar_index == 1 ? na : 105, limit=bar_index == 1 ? 90 : 103)\n",
-        // A cancelled order, and one that changed its side.
-        "strategy.cancel(\"L\")\nstrategy.entry(\"L\", strategy.long, qty=1, stop=105, limit=103)\n",
+        // An order that changed its side.
         "strategy.entry(\"L\", strategy.short, qty=1, stop=50, limit=60)\nstrategy.entry(\"L\", strategy.long, qty=1, stop=105, limit=103)\n",
     ] {
         assert_eq!(entry_fill(body, &PULLBACK), None, "{body}");
     }
+    // A cancelled order. The plain limit order shows that the order placed
+    // after the cancel does wait on bar 2.
+    for cancel in ["strategy.cancel(\"L\")", "strategy.cancel_all()"] {
+        for (stop, fill) in [("", Some((2, 103.0))), ("stop=105, ", None)] {
+            let body = format!(
+                "if strategy.position_size == 0\n    {cancel}\n    strategy.order(\"L\", strategy.long, qty=1, {stop}limit=103)\n"
+            );
+            assert_eq!(entry_fill(&body, &PULLBACK), fill, "{body}");
+        }
+    }
+}
+
+/// Below the pyramiding limit, `strategy.entry` with the id of a waiting entry
+/// places another order. At the limit it changes the last one.
+#[test]
+fn stop_limit_entries_below_the_pyramiding_limit_are_separate_orders() {
+    let mut bars = vec![PULLBACK[0]; 2];
+    bars.extend(PULLBACK);
+    let position = |pyramiding: u32, call: &str, bars: &[Bar]| {
+        let props = format!(", pyramiding={pyramiding}");
+        let body = format!("if strategy.position_size == 0\n    {call}\n");
+        run_body(&props, &body, bars).position
+    };
+    // Three calls come before the stop is reached. All orders stay activated.
+    let entry = "strategy.entry(\"L\", strategy.long, stop=105, limit=103)";
+    for (pyramiding, size) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
+        let position = position(pyramiding, entry, &bars);
+        assert_eq!((position.size, position.avg_price), (size, 103.0));
+    }
+    // `strategy.order` always changes the waiting order.
+    let order = entry.replace("entry", "order");
+    assert_eq!(position(3, &order, &bars).size, 1.0);
+    // The call on bar 1 does not give its limit to the order from bar 0.
+    let entry = "strategy.entry(\"L\", strategy.long, stop=105, limit=bar_index == 0 ? 90 : 103)";
+    assert_eq!(position(1, entry, &PULLBACK).size, 1.0);
+    assert_eq!(position(2, entry, &PULLBACK).size, 0.0);
 }

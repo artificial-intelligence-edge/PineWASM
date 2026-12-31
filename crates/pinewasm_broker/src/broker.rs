@@ -27,9 +27,9 @@
 //! * **Both a limit and a stop on the same entry/order** create a stop-limit
 //!   order: crossing the stop activates its limit, which fills only when the
 //!   remaining path reaches the limit at that price or better.
-//! * **A repeated call** with the same id modifies the waiting order. An
-//!   activated trailing stop keeps its best price, and an activated stop-limit
-//!   order stays activated while its stop is the same.
+//! * **A repeated call** that modifies a waiting order keeps what the order has
+//!   reached. An activated trailing stop keeps its best price, and an activated
+//!   stop-limit order stays activated while its stop is the same.
 //! * **Slippage**: `slippage` ticks × `mintick` are added adversely to market
 //!   and stop fills (worse for the filling side), not to limit-only fills.
 //! * **Commission**: `percent` (of fill notional), `cash_per_contract`, or

@@ -1531,14 +1531,23 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   stop-limit order: crossing the stop activates a limit that can fill later on
   the same bar or a subsequent bar (**verified**:
   `stop_limit_activates_before_limit_and_persists_across_bars`).
-  A repeated call with the same id and direction changes the waiting order. An
-  activated order stays activated while its stop is the same, and a new limit
-  counts at once. A new stop must be reached itself (**assumed**). The order
-  starts again after `strategy.cancel`, or when a call has another direction
-  or no stop and limit pair (**verified**:
+  When a repeated call changes a waiting order, an activated order stays
+  activated while its stop is the same, and a new limit counts at once. A new
+  stop must be reached itself. Of several calls in one calculation, the last
+  one decides. So the order starts again when a calculation leaves it with
+  another stop or without a stop and limit pair. `strategy.cancel` and a call
+  in the other direction always start it again (**assumed**; tests:
   `a_repeated_stop_limit_order_stays_activated`,
   `a_changed_limit_uses_the_activated_stop`,
   `a_changed_or_new_stop_limit_order_must_reach_its_stop`).
+- `strategy.order` with the id of a waiting order changes that order.
+  `strategy.entry` does the same while the open and waiting entries in its
+  direction have reached the pyramiding limit. Below the limit, a call in a
+  later calculation places another order with the same id, and the earlier
+  order keeps its own prices. With `pyramiding=2`, a script that repeats a
+  stop-limit entry on every bar can therefore fill two entries (**verified**:
+  `pyramiding_three_same_id_generations_coexist_and_cancel_removes_all`,
+  `stop_limit_entries_below_the_pyramiding_limit_are_separate_orders`).
 - `strategy.exit` supports trailing exits using `trail_price` or `trail_points`
   for activation plus `trail_offset` for the ratcheting stop (**verified**:
   `strategy_exit_uses_profit_loss_and_trailing_comments_and_alerts`,
@@ -1560,8 +1569,10 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   - The trail ends when a calculation of the script leaves the exit without
     one, for example with an `na` offset. A later call starts a new trail
     (`a_trail_starts_again_after_a_call_without_one`).
-  - Of several calls in one calculation, the last one that reaches the trade
-    decides (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
+  - Of several calls with one id in a calculation, the last one decides. If it
+    reaches the trade and has a trail, the best price is kept, whatever the
+    earlier calls said. If it names another entry, it removes the exit from
+    this trade (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
 
   `strategy.cancel`, `strategy.cancel_all` and a fill also end the trail, and
   another exit id has its own (`a_cancelled_trail_starts_again`,
