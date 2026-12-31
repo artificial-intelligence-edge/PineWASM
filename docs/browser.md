@@ -687,6 +687,13 @@ serves each dataset it is evaluated on. Bar times must be safe integer
 milliseconds in a JSON request, as they must in binary input. See
 [the chart timeframe in the AOT guide](aot.md#the-chart-timeframe-and-fixed-timezone-calendars).
 
+A module that calls `timestamp()` with numeric fields and no timezone argument
+reads them on the exchange clock, so its result depends on the request's
+`timezone` string. The call alone does not list `"timezone"` in
+`required_fields`, because the field is optional there: without it the module
+uses UTC and reports no error. Send `syminfo.timezone` with every request to
+such a module.
+
 A module that groups bars into higher-timeframe buckets (a same-symbol
 `request.security`, or a served `time(timeframe)` or `timeframe.change`) also
 lists `"timeframe"`, `"timezone"` and `"session_hours"`: the chart
