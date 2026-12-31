@@ -5828,6 +5828,63 @@ fn trade_results_are_the_same_document_over_every_input_transport() {
     assert_eq!(int(&serde_json::from_slice(&half).unwrap(), "bars"), 120);
 }
 
+/// A standalone module keeps orders waiting over missing prices as the
+/// interpreter does. A bar whose position changes needs a close, so the orders
+/// here fill on bars that have one.
+#[test]
+fn orders_wait_for_a_price_in_a_standalone_module() {
+    let na = f64::NAN;
+    let gap = (na, na, na, na);
+    let first = (10.0, 11.0, 9.5, 10.0);
+    let bound_exit = "if bar_index == 2\n    strategy.entry('L', strategy.long)\n    \
+                      strategy.exit('X', 'L', limit = 10)\n";
+    let close = "if bar_index == 0\n    strategy.entry('L', strategy.long)\n\
+                 if bar_index == 2\n    strategy.close('L')\n";
+    for (body, bar, expected) in [
+        (close, gap, (1, 10.0, 4, 11.0)),
+        (close, (na, 12.0, 8.5, 9.0), (1, 10.0, 3, 8.5)),
+        (bound_exit, (na, 12.0, 8.5, 9.0), (3, 8.5, 3, 10.0)),
+        (bound_exit, gap, (4, 11.0, 4, 11.0)),
+    ] {
+        let source = format!(
+            "//@version=6\nstrategy('G', initial_capital = 1000)\n{body}\
+             plot(strategy.equity)\n"
+        );
+        let bars: Vec<Bar> = [first, first, first, bar, (11.0, 12.0, 8.5, 11.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (open, high, low, close))| Bar {
+                time: BAR0_TIME + i as i64 * MS_PER_DAY,
+                open,
+                high,
+                low,
+                close,
+                volume: 1.0,
+            })
+            .collect();
+        let mut data = market_data(&bars);
+        data.mintick = 0.01;
+        let expected_run = run(&compile_csil(&source), &data, &RunOptions::default());
+        assert!(expected_run.errors.is_empty(), "{:?}", expected_run.errors);
+        let trades: Vec<_> = expected_run
+            .strategy
+            .as_ref()
+            .expect("strategy")
+            .trades
+            .iter()
+            .map(|t| (t.entry_bar, t.entry_price, t.exit_bar, t.exit_price))
+            .collect();
+        assert_eq!(trades, [expected], "{body}");
+        let metadata = "{\"version\":1,\"params\":{},\"mintick\":0.01,\"mincontract\":1,\
+                        \"pointvalue\":1,\"include_results\":true}";
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate_bytes(&binary_packet(&bars, metadata))
+            .expect("full results");
+        let actual: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_full_strategy_results(&actual, &expected_run);
+    }
+}
+
 #[test]
 fn trade_results_name_the_request_and_account_currencies() {
     let bars = synthetic_bars();

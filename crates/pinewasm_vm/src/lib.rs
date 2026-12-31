@@ -16474,7 +16474,8 @@ impl Vm {
             self.data.volume[bar],
         );
         // Visit the extreme nearer the open first (PineWASM path model).
-        let high_first = (high - open).abs() <= (open - low).abs();
+        // Without an open, the low comes first.
+        let high_first = open.is_finite() && (high - open).abs() <= (open - low).abs();
         let path = if high_first {
             [open, high, low, close]
         } else {
@@ -16635,7 +16636,11 @@ impl Vm {
                     }
                 }
             }
-            previous_price = price;
+            // Nothing trades at a missing price: the next move starts from the
+            // last known one.
+            if price.is_finite() {
+                previous_price = price;
+            }
         }
 
         self.data.high[bar] = high;

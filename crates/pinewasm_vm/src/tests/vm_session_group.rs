@@ -4,6 +4,7 @@
 
 mod calendar_sweeps;
 mod fill_recalculation;
+mod missing_prices;
 mod random_rollback;
 mod request_memos;
 mod resample_extremes;
