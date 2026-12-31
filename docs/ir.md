@@ -164,10 +164,11 @@ name resolution, type checking, and qualifier checking, and produces a
   order**, one per call site. Compile-time const parameters (window
   lengths, `ta.alma`'s offset/sigma as `f64` bit patterns, boolean flags
   as 0/1, `ta.valuewhen`'s occurrence, `ta.linreg`'s offset) are baked
-  into the declaration's `params`; only the runtime source operands
-  (numeric sources coerced to float, bool conditions for
-  `ta.barssince`/`ta.valuewhen`) remain as argument expressions. No hidden
-  slot is allocated for these fixed engine calls.
+  into the declaration's `params`; the runtime source operands (numeric
+  sources coerced to float, bool conditions for `ta.barssince`/`ta.valuewhen`)
+  and the [parameters read on each call](#ta-parameters-read-on-each-call)
+  remain as argument expressions. No hidden slot is allocated for these fixed
+  engine calls.
   A runtime offset on `ta.change`, `ta.mom` or `ta.roc` instead lowers from
   `TaCallDynamic` to `StoreUserSeriesCurrent` and `WindowStatisticDynamic`.
   Change reads the slot's chart history. For an int or Boolean source that
@@ -314,9 +315,10 @@ explicit. Lowering is infallible: it requires an error-free
   which takes its arguments in evaluation order and defines one result;
   the `na` literal is an ordinary `Const` with value `na`. Engine-backed
   stateful calls become `CallTa { dsts, state, args }` (`call_ta` in
-  dumps), consuming only the runtime source operands and defining
-  `dsts.len()` results — one for a scalar call, or the tuple's arity for a
-  tuple-returning one (three for `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for
+  dumps), consuming the runtime source operands and the parameters read on
+  each call, and defining `dsts.len()` results — one for a scalar call, or the
+  tuple's arity for a tuple-returning one (three for
+  `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for
   `ta.supertrend`); `MirMetadata` carries the `ta_states` declaration table through to
   CSIL. A **tuple destructuring** declaration (`[a, b, c] = ta.macd(...)`)
   lowers to one multi-result `CallTa` followed by one
@@ -628,16 +630,23 @@ column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
-algorithm for matrices that are symmetric within rounding. For other square matrices the VM uses
+algorithm for matrices whose mirrored cells differ by at most `1e-9` times the
+largest cell, or by at most `1e-9` while that is no more than a thousandth of
+the largest cell. For other square matrices the VM uses
 shifted real QR. In addition to the initial cell scan, an order-`n` matrix
 costs `n³` for reduction, `n²` for each QR step (at most 96 between
 deflations) and `n³` for back substitution and residual checks when the
 script asks for eigenvectors. Complex pairs, unresolved blocks and invalid
-vectors produce a matrix dimension error. The VM computes `matrix.pinv` with a
-one-sided Jacobi SVD. It charges the cell count for the scan and the cell
-count times the smaller dimension for each sweep and the final product.
-The limit is 64 sweeps. Missing or non-finite cells, nonconvergence and
-non-finite output produce `MatrixSingular`. In-place
+vectors produce a matrix dimension error, unless all mirrored cells differ by
+at most `1e-9`. Such a matrix then uses the Jacobi algorithm. For a nonsingular square matrix, `matrix.pinv`
+returns the result of `matrix.inv`. For other matrices the VM uses a
+one-sided Jacobi SVD, first with columns (rows of a wide matrix) of unit
+length. If that or the rank test shows a lower rank, an SVD of the matrix as given
+produces the result. The VM charges the cell count for the scan. One unit of
+work is the cell count times the smaller dimension. The VM charges one unit
+each for the inverse, the check of the inverse, the rank test, each sweep and
+each final product. The limit is 64 sweeps for each SVD. Missing or non-finite
+cells, nonconvergence and non-finite output produce `MatrixSingular`. In-place
 `matrix.sort`, numeric type-preserving overloads, and the
 broader numerical algorithms remain deferred, along with the `matrix.fill`
 invalid-range runtime errors (see the coverage matrix).
@@ -716,9 +725,12 @@ dedups once per bar PER CALL SITE, keyed by the `ALERT` instruction's pc
 appends an event only when `condition` is true (freq `once_per_bar_close`). All
 three push nothing. Logs survive rollback. On an open realtime bar, fired
 alerts and their once-per-site markers survive later updates. Close-only calls
-wait for confirmation. Replacing a committed bar restores its alert mark.
-**Metering:** `LOG` costs `argc` units; `ALERT`/`ALERT_CONDITION` cost 1 unit
-each.
+wait for confirmation, and a further calculation on the closing tick replaces
+them. Replacing a committed bar restores its alert mark.
+**Metering:** `LOG` costs `argc` units. When an argument is an array, it also
+costs the length in bytes of the format and of the finished message, and each
+use of an array in the format costs its element count times (1 + the length of
+its number pattern). `ALERT`/`ALERT_CONDITION` cost 1 unit each.
 
 The **pivot-point levels** opcode (PPL, `ta.pivot_point_levels(type, anchor)`)
 is the single `READ_PIVOT_LEVELS { system, anchor_seconds }` op.
@@ -1146,7 +1158,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `F64_REM` | — | 2→1 | Float remainder; the result takes the sign of the dividend; `x % 0` is NaN, which becomes `na`. |
 | `F64_NEG` | — | 1→1 | Float negation; `na` yields `na`. |
 | `CMP_GT` / `CMP_GE` / `CMP_LT` / `CMP_LE` | — | 2→1 | Numeric comparison pushing a bool; any `na` operand yields `na`. Int-int compares exactly as i64, float-float as f64; a mixed pair promotes the int side (defense in depth — the type checker coerces statically, so compiled programs never mix). Non-numeric operands are a `TypeMismatch` runtime error. |
-| `CMP_EQ` / `CMP_NE` | — | 2→1 | Equality over matching runtime types (bool, int, float, or string; int equality is exact i64); any `na` operand yields `na`; mismatched types are a `TypeMismatch` runtime error (statically rejected where knowable — mixed int/float equality is promoted to float at compile time). |
+| `CMP_EQ` / `CMP_NE` | — | 2→1 | Equality over matching runtime types (bool, int, float, string, color, or two line or label IDs; int equality is exact i64); any `na` operand, and a deleted drawing, yields `false`; mismatched types are a `TypeMismatch` runtime error (statically rejected where knowable — mixed int/float equality is promoted to float at compile time). |
 | `BOOL_AND` / `BOOL_OR` | — | 2→1 | Kleene three-valued logic over `na`: `false and _ = false`, `true or _ = true`, otherwise `na` when an operand is `na`. The opcode itself pops two already-evaluated operands; source-level `and`/`or` short-circuit because lowering brackets the rhs with `DUP` + `JUMP_IF_EXACT_*` (see below), so the combine only runs when the lhs did not decide alone. |
 | `BOOL_NOT` | — | 1→1 | Boolean negation; `na` yields `na`. |
 | `JUMP target` | instruction index | 0→0 | Unconditional jump. |
@@ -1168,7 +1180,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `SET_CELL attrs` | cell-attribute list | (3+N)→0 (+1 `na`) | Pop N attribute values (last on top), then `row`, `column`, then the table handle; write each attribute of the cell at `(column, row)` of the out-of-line grid. `na` receiver → `NaFieldAccess`; out-of-range coordinate → `CollectionIndexOutOfBounds`. **Metering:** costs N units (min 1). |
 | `CLEAR_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; remove every cell in the inclusive range. `na`/out-of-range as above. **Metering:** costs 1 unit. |
 | `MERGE_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; mark every cell in the span merged. `na`/out-of-range as above. **Metering:** costs 1 unit. |
-| `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. |
+| `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. When an argument is an array, it also costs the length in bytes of the format and of the finished message, and each use of an array in the format costs its element count times (1 + the length of its number pattern). |
 | `ALERT` | — | 2→0 | Pop `freq` then `message`; append an `AlertEvent` honoring the `alert.freq_*` firing rules (once-per-bar dedup is per call site, keyed by pc). **Metering:** costs 1 unit. |
 | `ALERT_CONDITION` | — | 3→0 | Pop `message`, `title`, then a bool `condition`; append an `AlertEvent` (freq `once_per_bar_close`) only when `condition` is true. **Metering:** costs 1 unit. |
 | `ORDER kind` | order-primitive kind | k→0 | Pop the primitive's fixed operand layout (`k = kind.operand_count()`, slot order — the last slot is on top), and place the order with the run's broker emulator. Pushes nothing. **Metering:** costs 1 unit. |

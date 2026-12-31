@@ -339,8 +339,8 @@ use format::{
 #[cfg(test)]
 use format::{format_number, format_pattern, format_pattern_int};
 use linalg::{
-    identity_matrix, jacobi_eigen, lu_determinant, lu_inverse, matmul, matrix_predicate,
-    matrix_rank, pseudoinverse, symmetric_part,
+    eigenpairs, identity_matrix, lu_determinant, lu_inverse, matmul, matrix_predicate, matrix_rank,
+    pseudoinverse,
 };
 use session::{
     civil_from_epoch_ms, format_time_string, pine_timeframe_from_seconds, timeframe_parts,
@@ -3471,7 +3471,8 @@ struct Vm {
     logs: Vec<LogEntry>,
     /// The recorded alert event stream, in creation order. Appended by
     /// the `Alert` and `AlertCondition` ops. Replacing a committed bar
-    /// restores its original mark. Updates to the open bar keep all events.
+    /// restores its original mark. Updates to the open bar keep all events,
+    /// except the close-only ones that `closing_alerts` lists.
     alerts: Vec<AlertEvent>,
     /// The program counters of the once-per-bar `alert()` call sites that have
     /// already fired on the current bar, keyed by instruction offset (each
@@ -3481,6 +3482,11 @@ struct Vm {
     /// while two distinct `alert()`
     /// calls each fire. Reset at each bar's start.
     alert_fired_sites: HashSet<usize>,
+    /// The close-only alerts of the current calculation of a closing realtime
+    /// tick: the index of each event in `alerts` and its call site. If the
+    /// script calculates again on that tick, the rollback removes them, because
+    /// only the last calculation of the bar reports close-only alerts.
+    closing_alerts: Vec<(usize, usize)>,
     /// The strategy broker emulator, present only for strategy scripts.
     /// The `Order` opcode places orders into it; the bar loop drives its fill
     /// engine and per-bar equity recording. `None` for indicator scripts.
@@ -4030,7 +4036,8 @@ pub(crate) mod vm_rollback {
 
     /// The non-cell half of [`restore_state`]: TA engines, random draws,
     /// heap, drawings and alert state. The caller holds live alert events
-    /// and their once-per-bar markers outside this restore on open ticks.
+    /// and their once-per-bar markers outside this restore while a realtime
+    /// bar is active.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_non_cell_state<T, Ta: Clone, H, D: Clone, S: Clone, A>(
         ta_state: &mut Ta,
@@ -6406,6 +6413,7 @@ impl Vm {
             logs: Vec::new(),
             alerts: Vec::new(),
             alert_fired_sites: HashSet::new(),
+            closing_alerts: Vec::new(),
             fill_recalculation_price: None,
             broker: strategy_info.as_ref().map(|strategy| {
                 Broker::new_with_symbol(
@@ -12415,20 +12423,16 @@ impl Vm {
                 if a.iter().any(|x| !x.is_finite()) {
                     return Err(self.dim_err(func, "eigendecomposition requires finite cells", pc));
                 }
-                let (values, columns) = if let Some(a) = symmetric_part(&a, rows) {
-                    jacobi_eigen(&a, rows)
-                } else {
-                    crate::linalg::real_eigen(&a, rows, vectors, |work| {
-                        self.charge_extra_work(budget, work, pc)
-                    })?
-                    .ok_or_else(|| {
-                        self.dim_err(
-                            func,
-                            "could not resolve a finite real eigendecomposition",
-                            pc,
-                        )
-                    })?
-                };
+                let (values, columns) = eigenpairs(&a, rows, vectors, |work| {
+                    self.charge_extra_work(budget, work, pc)
+                })?
+                .ok_or_else(|| {
+                    self.dim_err(
+                        func,
+                        "could not resolve a finite real eigendecomposition",
+                        pc,
+                    )
+                })?;
                 if vectors {
                     self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                     self.alloc_float_matrix(rows, cols, columns, pc)
@@ -12439,8 +12443,8 @@ impl Vm {
             F::MatrixPinv => {
                 self.check_capacity(CollectionKind::Matrix, rows * cols, pc)?;
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                // Dispatch paid for the input scan. Meter each Jacobi sweep
-                // and the final product before beginning that work.
+                // Dispatch paid for the input scan. Meter each inverse, check,
+                // rank test, Jacobi sweep and final product before it starts.
                 let work = (a.len() as u64).saturating_mul(rows.min(cols) as u64);
                 let p = pseudoinverse(&a, rows, cols, || self.charge_extra_work(budget, work, pc))?
                     .ok_or_else(|| {
@@ -17026,7 +17030,12 @@ impl Vm {
         .map_err(|error| self.heap_restore_error(bar, error))?;
         // Once a live event fires, restoring the script on the next tick
         // or after a fill must keep both the stream and its once-per-bar
-        // markers. A committed bar replacement still uses its saved mark.
+        // markers. Close-only alerts are the exception: the calculation that
+        // follows replaces them. A committed bar replacement still uses its
+        // saved mark.
+        if self.realtime_active {
+            self.drop_closing_alerts();
+        }
         let fired = self.realtime_active.then(|| {
             (
                 std::mem::take(&mut self.alerts),
@@ -17065,6 +17074,25 @@ impl Vm {
         self.seeded_draws.rewind(bar);
         self.restore_historical_aliases();
         Ok(())
+    }
+
+    /// Remove the close-only alerts of the calculation that a rollback
+    /// discards, and unmark their call sites. The other alerts keep their
+    /// order. Reads only the events since the first removed one, all of which
+    /// that calculation recorded.
+    fn drop_closing_alerts(&mut self) {
+        let Some(&(first, _)) = self.closing_alerts.first() else {
+            return;
+        };
+        let mut removed = self.closing_alerts.iter().map(|&(at, _)| at).peekable();
+        for (index, event) in (first..).zip(self.alerts.split_off(first)) {
+            if removed.next_if_eq(&index).is_none() {
+                self.alerts.push(event);
+            }
+        }
+        for (_, site) in self.closing_alerts.drain(..) {
+            self.alert_fired_sites.remove(&site);
+        }
     }
 
     /// Whether a table deletion must journal the prior-bar slot cells it
@@ -17476,6 +17504,7 @@ impl Vm {
                     // Reset alert sites on append or replacement. A later
                     // update to this open bar keeps the sites that fired.
                     self.alert_fired_sites.clear();
+                    self.closing_alerts.clear();
                     self.realtime_alias_undo.clear();
                     let snapshot = match committed_start {
                         Some(snapshot) => snapshot,
@@ -18535,6 +18564,7 @@ impl Vm {
             logs: std::mem::take(&mut st.logs),
             alerts: std::mem::take(&mut st.alerts),
             alert_fired_sites: std::mem::take(&mut st.alert_fired_sites),
+            closing_alerts: Vec::new(),
             broker: st.broker.take(),
             fill_recalculation_price: None,
             security_memo: std::mem::take(&mut st.security_memo),

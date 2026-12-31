@@ -825,8 +825,9 @@ rules of the 97 exchange time zones that charting hosts offer
 the interpreter), under every name whose data in that release is the same, 226
 in all: `America/Denver` as well as `US/Mountain`, but not `Etc/GMT`, whose
 abbreviation is not that of `Etc/UTC`. Names match without regard to ASCII case
-and to spaces around them. A module that can group bars or reads chart
-closes carries one copy of this table, about 61 KB. Other modules omit it.
+and to spaces around them. A module that can group bars, reads chart closes or
+calls the numeric `timestamp()` without a timezone carries one copy of this
+table, about 61 KB. Other modules omit it.
 The decision for each grouping lane is made when the request fills it, and
 acted on only when a site reading it executes, as in the interpreter:
 

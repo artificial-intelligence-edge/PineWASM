@@ -1356,6 +1356,9 @@ impl Vm {
             if once_per_bar {
                 self.alert_fired_sites.insert(pc);
             }
+            if self.realtime_active && freq == "alert.freq_once_per_bar_close" {
+                self.closing_alerts.push((self.alerts.len(), pc));
+            }
             self.alerts.push(AlertEvent {
                 bar: self.bar as u32,
                 message,
@@ -1400,10 +1403,12 @@ impl Vm {
                 std::mem::size_of::<AlertEvent>().saturating_add(text_bytes),
                 pc,
             )?;
-            // A strategy can recalculate more than once on the closing
-            // tick. Mark the site only after both reservations succeeded.
+            // Mark the site only after both reservations succeeded. If the
+            // strategy recalculates on the closing tick, the rollback removes
+            // the event and the mark.
             if self.realtime_active {
                 self.alert_fired_sites.insert(pc);
+                self.closing_alerts.push((self.alerts.len(), pc));
             }
             self.alerts.push(AlertEvent {
                 bar: self.bar as u32,
