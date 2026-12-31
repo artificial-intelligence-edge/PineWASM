@@ -792,11 +792,27 @@ impl<'r> Analyzer<'r> {
         expected: ConstArgType,
         arg: &ast::Expr,
     ) -> Option<InputValue> {
+        self.checked_declaration_argument(func, param, expected, arg)
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::const_declaration_argument`] for a caller that has to know why
+    /// there is no value. `Err` means that an error was reported, here or where
+    /// an alias in `arg` was declared. `Ok(None)` means that the argument is a
+    /// well-typed const that does not fold, and that nothing was reported.
+    fn checked_declaration_argument(
+        &mut self,
+        func: &str,
+        param: &str,
+        expected: ConstArgType,
+        arg: &ast::Expr,
+    ) -> Result<Option<InputValue>, ()> {
         let diagnostics = self.diagnostics.mark();
         let (value, ty, qualifier) = self.eval_const_input_expr_checked(arg);
         let analysis_failed = ty.is_error() || self.diagnostics.errors_since(diagnostics);
         if analysis_failed {
-            return None;
+            return Err(());
         }
         if !expected.accepts(&ty) {
             self.error(
@@ -809,7 +825,7 @@ impl<'r> Analyzer<'r> {
                 arg.span(),
                 format!("expected {}", expected.describe()),
             );
-            return None;
+            return Err(());
         }
         if qualifier != Qualifier::Const {
             self.error(
@@ -821,16 +837,16 @@ impl<'r> Analyzer<'r> {
                 arg.span(),
                 "expected a const value",
             );
-            return None;
+            return Err(());
         }
-        match (expected, value) {
+        Ok(match (expected, value) {
             (ConstArgType::Int, Some(InputValue::Float(value))) => {
                 let whole = value.trunc();
                 (whole >= i64::MIN as f64 && whole < i64::MAX as f64)
                     .then_some(InputValue::Int(whole as i64))
             }
             (_, value) => value,
-        }
+        })
     }
 
     /// A const-string argument to a declaration; `E0205` otherwise. Accepts a
@@ -843,25 +859,19 @@ impl<'r> Analyzer<'r> {
         param: &str,
         arg: &ast::Expr,
     ) -> Option<String> {
-        let diagnostics = self.diagnostics.mark();
-        if let Some(InputValue::String(value)) =
-            self.const_declaration_argument(func, param, ConstArgType::String, arg)
-        {
-            return Some(value);
+        match self.checked_declaration_argument(func, param, ConstArgType::String, arg) {
+            Ok(Some(InputValue::String(value))) => Some(value),
+            Ok(_) => {
+                self.error(
+                    codes::E0205,
+                    format!("`{func}` {param} must be a constant string"),
+                    arg.span(),
+                    "the compiler cannot work out this value; write the string directly",
+                );
+                None
+            }
+            Err(()) => None,
         }
-        // An alias of a broken expression has the error type, and its error was
-        // reported where the alias was declared.
-        if !self.diagnostics.errors_since(diagnostics)
-            && !self.eval_const_input_expr_checked(arg).1.is_error()
-        {
-            self.error(
-                codes::E0205,
-                format!("`{func}` {param} must be a constant string"),
-                arg.span(),
-                "the compiler cannot work out this value; write the string directly",
-            );
-        }
-        None
     }
 
     /// A const int strategy declaration argument within an inclusive range.
