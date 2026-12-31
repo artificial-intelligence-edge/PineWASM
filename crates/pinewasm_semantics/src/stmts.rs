@@ -37,6 +37,15 @@ impl ConstArgType {
     }
 }
 
+/// The values of the `format` parameter of `indicator()` and `strategy()`.
+/// `format.mintick` is not one of them: it is only for `str.tostring()`.
+const DECLARATION_FORMATS: [&str; 4] = [
+    "format.inherit",
+    "format.price",
+    "format.volume",
+    "format.percent",
+];
+
 impl<'r> Analyzer<'r> {
     /// Analyze a `library("Title", overlay?)` declaration. The title must
     /// be a constant string; the optional second argument is an `overlay`
@@ -360,8 +369,8 @@ impl<'r> Analyzer<'r> {
         for (i, slot) in bound.iter().enumerate() {
             let Some(arg) = slot else { continue };
             let (pname, pty) = &indicator_params[i.min(indicator_params.len() - 1)];
-            // Skip parameters already folded and validated above.
-            if *pty == Type::Int || pname == "title" || pname == "scale" {
+            // Skip parameters that are folded and validated on their own.
+            if *pty == Type::Int || matches!(pname.as_str(), "title" | "scale" | "format") {
                 continue;
             }
             // One diagnostic per argument: a wrong type (`E0205`) first, else
@@ -403,9 +412,8 @@ impl<'r> Analyzer<'r> {
                 Some(InputValue::String(value)) => Some(value),
                 _ => None,
             });
-        let format = named("format").and_then(|arg| match self.eval_const_input_expr(arg) {
-            Some(InputValue::String(value)) => Some(value),
-            _ => None,
+        let format = named("format").and_then(|arg| {
+            self.declaration_const_token("indicator", "format", arg, &DECLARATION_FORMATS)
         });
         let explicit_plot_zorder = named("explicit_plot_zorder")
             .and_then(|arg| match self.eval_const_input_expr(arg) {
@@ -497,7 +505,7 @@ impl<'r> Analyzer<'r> {
         }
         // Required title (parameter 0).
         let title = match bound.first().copied().flatten() {
-            Some(other) => match self.strategy_const_string("title", other) {
+            Some(other) => match self.declaration_const_string("strategy", "title", other) {
                 Some(value) => value,
                 None => return,
             },
@@ -522,23 +530,14 @@ impl<'r> Analyzer<'r> {
                 .and_then(|i| bound.get(i).copied().flatten())
         };
         let shorttitle = arg("shorttitle")
-            .and_then(|e| self.strategy_const_string("shorttitle", e))
+            .and_then(|e| self.declaration_const_string("strategy", "shorttitle", e))
             .unwrap_or_else(|| title.clone());
         let overlay = arg("overlay")
             .and_then(|e| self.strategy_const_bool("overlay", e))
             .unwrap_or(false);
         let format = arg("format")
             .and_then(|e| {
-                self.strategy_const_token(
-                    "format",
-                    e,
-                    &[
-                        "format.inherit",
-                        "format.price",
-                        "format.volume",
-                        "format.percent",
-                    ],
-                )
+                self.declaration_const_token("strategy", "format", e, &DECLARATION_FORMATS)
             })
             .unwrap_or_else(|| "format.inherit".to_string());
         let precision = arg("precision")
@@ -554,7 +553,12 @@ impl<'r> Analyzer<'r> {
                 );
                 None
             } else {
-                self.strategy_const_token("scale", e, &["scale.left", "scale.right", "scale.none"])
+                self.declaration_const_token(
+                    "strategy",
+                    "scale",
+                    e,
+                    &["scale.left", "scale.right", "scale.none"],
+                )
             }
         });
         if scale.as_deref() == Some("scale.none") && !overlay {
@@ -644,7 +648,9 @@ impl<'r> Analyzer<'r> {
             .and_then(|e| self.strategy_const_bool("process_orders_on_close", e))
             .unwrap_or(false);
         let close_entries_rule = arg("close_entries_rule")
-            .and_then(|e| self.strategy_const_token("close_entries_rule", e, &["FIFO", "ANY"]))
+            .and_then(|e| {
+                self.declaration_const_token("strategy", "close_entries_rule", e, &["FIFO", "ANY"])
+            })
             .unwrap_or_else(|| "FIFO".to_string());
         let margin_long = arg("margin_long")
             .and_then(|e| self.strategy_const_float("margin_long", e, false))
@@ -827,21 +833,26 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// A const-string argument to `strategy(...)`; `E0205` otherwise. Accepts a
+    /// A const-string argument to a declaration; `E0205` otherwise. Accepts a
     /// string literal or any expression that const-folds to a `ConstString` —
     /// so a named constant such as `currency.USD` (which folds to its ISO code
     /// `"USD"`) or `strategy.fixed` is usable wherever a raw string was.
-    pub(crate) fn strategy_const_string(&mut self, param: &str, arg: &ast::Expr) -> Option<String> {
+    pub(crate) fn declaration_const_string(
+        &mut self,
+        func: &str,
+        param: &str,
+        arg: &ast::Expr,
+    ) -> Option<String> {
         let diagnostics = self.diagnostics.mark();
         if let Some(InputValue::String(value)) =
-            self.const_declaration_argument("strategy", param, ConstArgType::String, arg)
+            self.const_declaration_argument(func, param, ConstArgType::String, arg)
         {
             return Some(value);
         }
         if !self.diagnostics.errors_since(diagnostics) {
             self.error(
                 codes::E0205,
-                format!("`strategy` {param} must be a constant string"),
+                format!("`{func}` {param} must be a constant string"),
                 arg.span(),
                 "expected a const string expression",
             );
@@ -985,7 +996,7 @@ impl<'r> Analyzer<'r> {
         arg: &ast::Expr,
         allowed: &[&str],
     ) -> Option<String> {
-        let raw = self.strategy_const_string(param, arg)?;
+        let raw = self.declaration_const_string("strategy", param, arg)?;
         // A `strategy.<tail>` / `strategy.commission.<tail>` token normalizes to
         // its final segment; a bare string passes through unchanged.
         let value = raw
@@ -1009,18 +1020,19 @@ impl<'r> Analyzer<'r> {
     /// A const string restricted to exact token spellings. Unlike
     /// `strategy_const_enum`, this intentionally retains namespaces and case
     /// (`format.price`, `scale.right`, `FIFO`, `ANY`).
-    pub(crate) fn strategy_const_token(
+    pub(crate) fn declaration_const_token(
         &mut self,
+        func: &str,
         param: &str,
         arg: &ast::Expr,
         allowed: &[&str],
     ) -> Option<String> {
-        let value = self.strategy_const_string(param, arg)?;
+        let value = self.declaration_const_string(func, param, arg)?;
         if allowed.contains(&value.as_str()) {
             Some(value)
         } else {
             self.e0219(
-                "strategy",
+                func,
                 param,
                 format!("must be one of {allowed:?}, found {value:?}"),
                 arg.span(),
@@ -1039,7 +1051,7 @@ impl<'r> Analyzer<'r> {
             "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB",
             "TND", "TRY", "TWD", "USD", "USDT", "VES", "VND", "ZAR",
         ];
-        let value = self.strategy_const_string("currency", arg)?;
+        let value = self.declaration_const_string("strategy", "currency", arg)?;
         if CODES.contains(&value.as_str()) {
             Some(value)
         } else {

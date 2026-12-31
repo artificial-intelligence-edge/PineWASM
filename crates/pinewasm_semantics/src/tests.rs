@@ -5038,7 +5038,7 @@ fn indicator_display_params_value_assert_accept_and_reject() {
         ("shorttitle=\"S\"", "shorttitle=\"S\"", None),
         // overlay: const bool; a string is E0205.
         ("overlay=true", "overlay=true", Some("overlay=\"yes\"")),
-        // format: const string (e.g. format.percent, a string constant).
+        // format: one of the four documented format.* values.
         (
             "format=format.percent",
             "format=format.percent",
@@ -5099,6 +5099,114 @@ fn indicator_display_params_value_assert_accept_and_reject() {
             );
         }
     }
+}
+
+/// The four values that the v6 reference lists for `format` in `indicator()`
+/// and `strategy()`.
+const DOCUMENTED_FORMATS: [&str; 4] = [
+    "format.inherit",
+    "format.price",
+    "format.volume",
+    "format.percent",
+];
+
+/// Analyze `before`, then `<declaration>(<arguments>)`, then a plot. Return the
+/// error codes and messages, and the format that the declaration recorded.
+fn declared_format(
+    declaration: &str,
+    before: &str,
+    arguments: &str,
+) -> (Vec<(String, String)>, Option<String>) {
+    let result = analyze_src(&format!(
+        "{before}{declaration}({arguments})\nplot(close)\n"
+    ));
+    let errors = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+        .collect();
+    let format = match declaration {
+        "indicator" => result.hir.indicator.and_then(|info| info.format),
+        _ => result.hir.strategy.map(|info| info.format),
+    };
+    (errors, format)
+}
+
+#[test]
+fn declaration_format_accepts_only_the_documented_values() {
+    for declaration in ["indicator", "strategy"] {
+        for value in DOCUMENTED_FORMATS {
+            // By name, by position, through an alias, as the same text, and
+            // through an expression with a constant value.
+            for (before, arguments) in [
+                (String::new(), format!("\"I\", format={value}")),
+                (String::new(), format!("\"I\", \"S\", false, {value}")),
+                (format!("F = {value}\n"), "\"I\", format=F".to_string()),
+                (String::new(), format!("\"I\", format=\"{value}\"")),
+                (
+                    String::new(),
+                    format!("\"I\", format=1 > 2 ? format.mintick : ({value})"),
+                ),
+            ] {
+                let (errors, format) = declared_format(declaration, &before, &arguments);
+                assert!(errors.is_empty(), "{declaration}({arguments}): {errors:?}");
+                assert_eq!(format.as_deref(), Some(value), "{declaration}({arguments})");
+            }
+        }
+
+        // `format.mintick` is only for `str.tostring()`.
+        for (before, arguments, found) in [
+            ("", "\"I\", format=\"zzz\"", "zzz"),
+            ("", "\"I\", format=format.mintick", "format.mintick"),
+            ("", "\"I\", \"S\", false, \"zzz\"", "zzz"),
+            ("F = \"zz\" + \"z\"\n", "\"I\", format=F", "zzz"),
+            ("", "\"I\", format=\"\"", ""),
+            ("", "\"I\", format=\"price\"", "price"),
+            ("", "\"I\", format=\"Format.Price\"", "Format.Price"),
+            ("", "\"I\", format=\"format.price \"", "format.price "),
+            ("", "\"I\", format=\"#.##\"", "#.##"),
+        ] {
+            let (errors, _) = declared_format(declaration, before, arguments);
+            assert_eq!(
+                errors,
+                [(
+                    "E0219".to_string(),
+                    format!(
+                        "invalid `{declaration}` argument `format`: must be one of \
+                         {DOCUMENTED_FORMATS:?}, found {found:?}"
+                    )
+                )],
+                "{declaration}({arguments})"
+            );
+        }
+    }
+}
+
+#[test]
+fn declaration_format_reports_a_wrong_kind_of_value_once() {
+    for declaration in ["indicator", "strategy"] {
+        for (value, code) in [
+            ("1", "E0205"),
+            ("true", "E0205"),
+            ("1.5", "E0205"),
+            ("input.string(\"format.price\")", "E0206"),
+            ("str.tostring(close)", "E0206"),
+            ("format.unknown", "E0201"),
+            ("na", "E0220"),
+        ] {
+            let (errors, _) = declared_format(declaration, "", &format!("\"I\", format={value}"));
+            let codes: Vec<_> = errors.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [code], "{declaration}(format={value}): {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn an_indicator_without_a_format_records_none() {
+    let (errors, format) = declared_format("indicator", "", "\"I\"");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(format, None);
 }
 
 #[test]
