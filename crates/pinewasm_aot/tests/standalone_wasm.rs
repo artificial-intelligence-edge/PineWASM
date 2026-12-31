@@ -2304,6 +2304,47 @@ fn a_ta_backed_artifact_evaluates_through_the_whole_standalone_wasm_sequence() {
     assert_same_signals(&got, &expected, "ta posture");
 }
 
+/// A `ta.*` field default advances on every bar in a standalone module, also when
+/// `T.new()` runs only on some bars. The expected values are added up here.
+#[test]
+fn a_ta_field_default_advances_on_every_bar_in_a_standalone_module() {
+    let closes = [10.0, 12.0, 11.0, 9.0, 8.0, 9.0, 10.0, 11.0, 12.0, 11.0];
+    let bars: Vec<Bar> = closes
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| bar(1_700_000_000_000 + i as i64 * 60_000, 10.0, close))
+        .collect();
+    let mut volume = 0.0;
+    let mut expected = vec![0.0];
+    for i in 1..closes.len() {
+        volume += if closes[i] > closes[i - 1] {
+            100.0
+        } else {
+            -100.0
+        };
+        expected.push(if i % 2 == 1 { volume } else { 0.0 });
+    }
+    let script = "indicator(\"D\")\ntype T\n    float v = ta.obv\nfloat x = 0\n\
+         if bar_index % 2 == 1\n    x := T.new().v\n";
+    let standalone = compile_standalone_program(&compile_csil(&format!("{script}plot(x)\n")))
+        .expect("standalone");
+    assert_eq!(run_standalone_plot0(&standalone.wasm, &bars), expected);
+
+    let sides: Vec<f64> = expected
+        .iter()
+        .map(|&v| f64::from(i8::from(v > 0.0) - i8::from(v < 0.0)))
+        .collect();
+    let posture = format!("{script}plot(x > 0 ? 1 : x < 0 ? -1 : 0)\n");
+    let mut module = StandaloneWasm::new(&compile_standalone_wasm(&posture));
+    let expected = edge_detect(&sides, &bars);
+    assert!(expected.len() >= 3, "{expected:?}");
+    // The second evaluation starts from fresh state.
+    for run in ["first run", "second run"] {
+        let out = module.evaluate(&wire_v1(&bars)).expect("evaluate succeeds");
+        assert_same_signals(&signals(&out), &expected, run);
+    }
+}
+
 #[test]
 fn a_resident_instance_resets_the_ta_engine_between_evaluations() {
     // The resident-instance statelessness rule, aimed at this state. A TA site

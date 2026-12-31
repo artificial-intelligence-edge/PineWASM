@@ -1866,6 +1866,24 @@ fn strategies_match_the_interpreter() {
     }
 }
 
+/// Built-in variables as field defaults, read by constructions in a branch and a loop.
+#[test]
+fn built_in_field_defaults_match_the_interpreter_in_linked_charts() {
+    let numbers = "float x = na\nif bar_index % 3 == 1\n    x := T.new().v\nplot(x)\nfloat total = 0\nfor i = 0 to 2\n    total += T.new().v\nplot(total)\n";
+    let boxes = "if bar_index % 3 == 1\n    box.new(bar_index, high, bar_index + 1, low)\nplot(T.new().v.size())\n";
+    let orders = format!("if bar_index == 2\n    strategy.entry(\"L\", strategy.long)\n{numbers}");
+    for (kind, default, constructions) in [
+        ("indicator", "float v = ta.obv", numbers),
+        ("indicator", "float v = ta.tr", numbers),
+        ("strategy", "float v = strategy.equity", orders.as_str()),
+        ("indicator", "array<box> v = box.all", boxes),
+    ] {
+        let source =
+            format!("//@version=6\n{kind}(\"Defaults\")\ntype T\n    {default}\n{constructions}");
+        assert_source_matches(&source, &RunOptions::default(), &[0, 1, 64]);
+    }
+}
+
 /// A close of a whole lot leaves nothing open in a linked chart module.
 #[test]
 fn whole_lots_close_like_the_interpreters() {

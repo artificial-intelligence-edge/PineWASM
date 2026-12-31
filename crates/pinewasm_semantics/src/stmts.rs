@@ -1379,10 +1379,12 @@ impl<'r> Analyzer<'r> {
                 let Some(field_ty) = self.resolve_field_type(&field.ty, &decl.name.name) else {
                     continue;
                 };
-                // Analyze and coerce the optional default. Defaults are const
-                // expressions evaluated at construction; analyze in the global
-                // scope. A UDT/collection-typed default may only be `na` (there
-                // is no literal for those at declaration time).
+                // Analyze and coerce the optional default in the global scope. It
+                // is a literal, a constant, an enum member or a built-in variable
+                // (`Self::is_field_default_shape`). Each construction reads it; a
+                // `ta.*` variable is stored ahead of the script for that. A field
+                // of a user-defined type can only default to `na`, and so can a
+                // collection, except for a list of drawings such as `box.all`.
                 let default = field
                     .default
                     .as_ref()
