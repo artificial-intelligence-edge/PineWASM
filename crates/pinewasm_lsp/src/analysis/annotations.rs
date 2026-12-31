@@ -71,6 +71,18 @@ impl Documentation {
         }
     }
 
+    /// Whether the script declares a method `name` for receivers of type `owner`.
+    pub(super) fn has_method(&self, symbols: &[LocalSymbol], owner: &str, name: &str) -> bool {
+        symbols.iter().any(|s| {
+            s.kind == Kind::Method
+                && s.name == name
+                && self
+                    .receivers
+                    .get(&s.span.start)
+                    .is_some_and(|receiver| receiver == owner)
+        })
+    }
+
     fn bind<'a>(
         &mut self,
         mut block: Block<'a>,

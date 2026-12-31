@@ -17,7 +17,9 @@ use std::sync::OnceLock;
 
 use crate::text::LineIndex;
 
+mod accessors;
 mod annotations;
+pub(crate) use accessors::overloads;
 
 pub const LANGUAGE_ID: &str = "pine";
 pub const SERVER_NAME: &str = "pinewasm";
@@ -543,15 +545,63 @@ impl DocumentAnalysis {
             .trim_start()
             .starts_with('(');
         let item = if called {
-            language_function(name).or_else(|| language_item(name))
+            // In `ln.get_y1()`, the receiver `ln` is a variable of the script.
+            // Only the member is the builtin.
+            let on_receiver = language_function(name).is_none()
+                && self
+                    .identifier_at(byte_offset)
+                    .is_some_and(|(_, part)| part.start == span.start);
+            self.callable_at(name, span.start)
+                .filter(|_| !on_receiver)
+                .or_else(|| language_item(name))
         } else {
             language_item(name)
         }?;
         Some((item, span))
     }
 
+    fn drawing_methods(&self, receiver: &str, start: u32) -> &'static [LanguageItem] {
+        // In `line.`, a drawing namespace wins over a variable of that name.
+        if !accessors::methods(receiver).is_empty() {
+            return &[];
+        }
+        let Some(symbol) = self.resolve_local(receiver, start) else {
+            return &[];
+        };
+        if matches!(
+            symbol.kind,
+            LocalSymbolKind::Variable | LocalSymbolKind::Parameter
+        ) {
+            accessors::methods(&symbol.detail)
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn callable_at(&self, name: &str, start: u32) -> Option<&'static LanguageItem> {
+        language_function(name).or_else(|| {
+            let (receiver, member) = name.split_once('.')?;
+            let method = self
+                .drawing_methods(receiver, start)
+                .iter()
+                .find(|item| item.name == member)?;
+            // A method of the script wins over the builtin of the same name.
+            let own = self.resolve_local(receiver, start).is_some_and(|owner| {
+                self.documentation
+                    .has_method(&self.symbols, &owner.detail, member)
+            });
+            (!own).then_some(method)
+        })
+    }
+
     pub fn completion_items(&self, byte_offset: u32) -> Vec<CompletionCandidate<'_>> {
         let namespace = completion_namespace(&self.source, byte_offset as usize);
+        if let (Some(ns), Some((_, span))) = (&namespace, self.dotted_name_at(byte_offset)) {
+            let methods = self.drawing_methods(ns, span.start);
+            if !methods.is_empty() {
+                return methods.iter().map(CompletionCandidate::Builtin).collect();
+            }
+        }
         let mut output = Vec::new();
         let mut seen = HashSet::new();
 
@@ -744,6 +794,7 @@ fn build_language_items() -> Vec<LanguageItem> {
     for function in registry.functions() {
         items.push(function_item(function));
     }
+    accessors::extend(&mut items);
     for constant in registry.constants() {
         items.push(LanguageItem {
             name: constant.name.to_string(),
@@ -761,8 +812,10 @@ fn build_language_items() -> Vec<LanguageItem> {
 
     let mut namespaces = HashSet::new();
     for item in &items {
-        if let Some((namespace, _)) = item.name.split_once('.') {
+        let mut name = item.name.as_str();
+        while let Some((namespace, _)) = name.rsplit_once('.') {
             namespaces.insert(namespace.to_string());
+            name = namespace;
         }
     }
     for namespace in namespaces {
@@ -835,6 +888,10 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
     } else {
         function.ret.describe()
     };
+    callable(function.name, parameters, &result)
+}
+
+fn callable(name: &str, parameters: Vec<ParameterInfo>, result: &str) -> LanguageItem {
     let rendered = parameters
         .iter()
         .map(|parameter| {
@@ -846,14 +903,14 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let signature = format!("{}({rendered}) -> {}", function.name, result);
+    let signature = format!("{name}({rendered}) -> {result}");
     let insert_text = if parameters.is_empty() {
-        format!("{}()", function.name)
+        format!("{name}()")
     } else {
-        format!("{}(", function.name)
+        format!("{name}(")
     };
     LanguageItem {
-        name: function.name.to_string(),
+        name: name.to_string(),
         kind: LanguageItemKind::Function,
         detail: signature.clone(),
         signature: Some(signature),
@@ -1177,6 +1234,9 @@ fn collect_stmt_symbols(
                                         .receivers
                                         .insert(name.span.start, owner.to_owned());
                                 }
+                                if let Some(ty) = accessors::object_return(&callee.name) {
+                                    return ty.to_string();
+                                }
                             }
                             if *is_varip {
                                 "varip series".to_string()
@@ -1351,12 +1411,41 @@ fn is_name_byte(byte: u8) -> bool {
 
 /// Locate the innermost open call while ignoring strings and comments.
 pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
-    #[derive(Clone, Copy)]
-    struct Frame {
+    call_hint(source).map(|(call, ..)| call)
+}
+
+/// The call, start of its callee, named arguments and current name.
+type CallHint<'a> = (CallSite, u32, Vec<&'a str>, Option<&'a str>);
+
+/// A comment can precede a named argument on a continuation line.
+/// Only look at this argument's prefix, once, at its first assignment.
+fn argument_label(mut prefix: &str) -> Option<&str> {
+    loop {
+        prefix = prefix.trim();
+        if let Some(comment) = prefix.strip_prefix("//") {
+            prefix = comment.split_once(['\n', '\r'])?.1;
+        } else if let Some(comment) = prefix.strip_prefix("/*") {
+            prefix = comment.split_once("*/")?.1;
+        } else {
+            break;
+        }
+    }
+    (prefix.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then_some(prefix)
+}
+
+pub(crate) fn call_hint(source: &str) -> Option<CallHint<'_>> {
+    struct Frame<'a> {
         delimiter: u8,
         callee_start: Option<usize>,
         callee_end: Option<usize>,
         argument: usize,
+        argument_start: Option<usize>,
+        names: Vec<&'a str>,
+        active_name: Option<&'a str>,
     }
 
     let bytes = source.as_bytes();
@@ -1426,6 +1515,9 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
                     callee_start: (start < end).then_some(start),
                     callee_end: (start < end).then_some(end),
                     argument: 0,
+                    argument_start: Some(index + 1),
+                    names: Vec::new(),
+                    active_name: None,
                 });
             }
             b'[' | b'{' => stack.push(Frame {
@@ -1433,6 +1525,9 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
                 callee_start: None,
                 callee_end: None,
                 argument: 0,
+                argument_start: Some(index + 1),
+                names: Vec::new(),
+                active_name: None,
             }),
             b')' | b']' | b'}' => {
                 let expected = match byte {
@@ -1446,10 +1541,24 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
                     }
                 }
             }
+            b'=' if !matches!(next, Some(b'=' | b'>')) => {
+                if let Some(frame) = stack.last_mut().filter(|f| f.delimiter == b'(') {
+                    if let Some(label) = frame
+                        .argument_start
+                        .take()
+                        .and_then(|start| argument_label(&source[start..index]))
+                    {
+                        frame.active_name = Some(label);
+                        frame.names.push(label);
+                    }
+                }
+            }
             b',' => {
                 if let Some(frame) = stack.last_mut() {
                     if frame.delimiter == b'(' {
                         frame.argument += 1;
+                        frame.argument_start = Some(index + 1);
+                        frame.active_name = None;
                     }
                 }
             }
@@ -1458,13 +1567,18 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
         index += 1;
     }
 
-    stack.iter().rev().find_map(|frame| {
-        Some(CallSite {
-            callee: source
-                .get(frame.callee_start?..frame.callee_end?)?
-                .to_string(),
-            argument: frame.argument,
-        })
+    stack.into_iter().rev().find_map(|frame| {
+        Some((
+            CallSite {
+                callee: source
+                    .get(frame.callee_start?..frame.callee_end?)?
+                    .to_string(),
+                argument: frame.argument,
+            },
+            u32::try_from(frame.callee_start?).ok()?,
+            frame.names,
+            frame.active_name,
+        ))
     })
 }
 

@@ -559,5 +559,101 @@
         "character": 6
       }
     }
+  },
+  {
+    "name": "hover-line-getter",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Drawing\")\nline ln = na\nplot(line.get_y1(id=ln))\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 3,
+        "character": 11
+      }
+    }
+  },
+  {
+    "name": "hover-line-method",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Drawing\")\nln = line.new(0,1,1,2)\nplot(ln.get_y1())\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 3,
+        "character": 9
+      }
+    }
+  },
+  {
+    "name": "hover-line-overloads",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Drawing\")\nln = line.new(0,1,1,2)\nplot(close)\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 2,
+        "character": 6
+      }
+    }
+  },
+  {
+    "name": "hover-label-getter",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Drawing\")\nlabel mark = na\nplot(label.get_y(mark))\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 3,
+        "character": 12
+      }
+    }
+  },
+  {
+    "name": "hover-footprint-accessor",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Drawing\")\nfp = request.footprint(\"sample\")\nplot(footprint.poc(id=fp))\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 3,
+        "character": 16
+      }
+    }
+  },
+  {
+    "name": "hover-volume-row-accessor",
+    "request": {
+      "schemaVersion": 1,
+      "document": {
+        "id": "main",
+        "version": "1",
+        "source": "//@version=6\nindicator(\"Drawing\")\nfp = request.footprint(\"sample\")\nr = footprint.get_row_by_price(price=close, id=fp)\nplot(volume_row.delta(r))\n"
+      },
+      "capability": "hover",
+      "position": {
+        "line": 4,
+        "character": 17
+      }
+    }
   }
 ]
