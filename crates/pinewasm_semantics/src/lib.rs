@@ -422,7 +422,8 @@ struct Analyzer<'r> {
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
     /// The variables that the code of a library's own variables declares, for each library
-    /// that is used. It runs ahead of the script ([`Self::is_library_variable`]).
+    /// that is used, and the variables that hold field defaults. That code runs ahead of
+    /// the script ([`Self::is_library_variable`]).
     library_variables: Vec<std::ops::Range<u32>>,
     /// What the statements being analyzed change ahead of the expression being
     /// analyzed ([`Self::note_changes`]).
@@ -757,10 +758,17 @@ struct Analyzer<'r> {
     /// arena index. A library global is analyzed a single time so its slot is
     /// shared across every call site (library-scoped state).
     lib_globals: HashMap<usize, HashMap<String, SymbolId>>,
-    /// The HIR init statements of every used library's top-level globals, in the
-    /// order the globals were first touched. Prepended to the main body so a
-    /// library global's slot is initialized before any call site reads it.
+    /// The statements that run ahead of the script: those that store a `ta.*`
+    /// variable for a field default ([`Self::store_field_default`]), then the
+    /// HIR init statements of every used library's top-level globals, in the
+    /// order the globals were first touched. Prepended to the main body so that
+    /// each slot is written before any call site reads it.
     lib_global_stmts: Vec<HirStmt>,
+    /// True while the types of a strategy or a library are collected: a field
+    /// default may read a `strategy.*` variable there. A strategy's declaration is
+    /// not analyzed yet, and a library does not know which script uses it, so each
+    /// construction checks the declaration ([`Self::analyze_object_new`]).
+    strategy_field_defaults: bool,
 }
 
 /// One active function boundary on [`Analyzer::function_scope_bases`]: an
@@ -1471,6 +1479,7 @@ impl<'r> Analyzer<'r> {
             lib_ctx: Vec::new(),
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
+            strategy_field_defaults: false,
         }
     }
 
@@ -1969,7 +1978,9 @@ impl<'r> Analyzer<'r> {
         self.collect_library_functions();
         // After seeding (so built-in object receivers such as `line` resolve)
         // and before the main script's own types are collected.
+        self.strategy_field_defaults = true;
         self.collect_library_types();
+        self.strategy_field_defaults = false;
         self.qualify_library_signatures();
         self.collect_library_functions();
         self.collect_library_methods();
@@ -2067,7 +2078,12 @@ impl<'r> Analyzer<'r> {
         // Collect type declarations after enums (a field may be enum-typed) and
         // before functions/statements, so a construction or a field typed as
         // another UDT may name a type declared anywhere in the source.
+        self.strategy_field_defaults = program
+            .items
+            .iter()
+            .any(|item| matches!(item, ast::Item::Strategy(_) | ast::Item::Library(_)));
         self.collect_types(program);
+        self.strategy_field_defaults = false;
         self.collect_functions(program);
         // Register imported library functions under their `alias.name`
         // keys, so a call `alias.fn(...)` resolves through the ordinary

@@ -492,7 +492,7 @@ impl<'r> Analyzer<'r> {
             // The `strategy.*` broker-state getters require a `strategy()`
             // declaration, exactly like the order primitives (E0241). Read in an
             // indicator (or an undeclared) script, they are a compile error.
-            if series.is_strategy() && self.strategy.is_none() {
+            if series.is_strategy() && self.strategy.is_none() && !self.strategy_field_defaults {
                 self.error(
                     codes::E0241,
                     format!("`{name}` requires a `strategy(...)` declaration"),

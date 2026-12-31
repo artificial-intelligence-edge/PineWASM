@@ -1500,7 +1500,7 @@ impl<'r> Analyzer<'r> {
             return None;
         }
         if value.ty == *field_ty {
-            return Some(value);
+            return Some(self.store_field_default(value));
         }
         if *field_ty == Type::Float && value.ty == Type::Int {
             return Some(Self::coerce_int_to_float(value));
@@ -1521,6 +1521,45 @@ impl<'r> Analyzer<'r> {
             .with_label(expr.span(), format!("default is {}", value.ty.describe())),
         );
         None
+    }
+
+    /// A `ta.*` variable keeps state that has to advance once on every bar, but
+    /// `Name.new()` can run several times on a bar, in a loop or on no bar at
+    /// all. Work such a default out ahead of the script on every bar, and let
+    /// each construction read the stored value. Any other default has no state.
+    fn store_field_default(&mut self, value: HirExpr) -> HirExpr {
+        if !matches!(value.kind, HirExprKind::CallTaState { .. }) {
+            return value;
+        }
+        let (ty, span) = (value.ty.clone(), value.span);
+        let symbol = SymbolId(self.allocate_synthetic_slot(ty.clone(), span).0);
+        self.library_variables.push(symbol.0..symbol.0 + 1);
+        self.lib_global_stmts.push(HirStmt::Assign {
+            symbol,
+            value,
+            init: true,
+            span,
+        });
+        HirExpr {
+            kind: HirExprKind::ReadVar { symbol, offset: 0 },
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        }
+    }
+
+    /// The `strategy.*` variable that the field default `value` reads, if no
+    /// `strategy(...)` declaration was analyzed so far.
+    pub(crate) fn undeclared_strategy_read(&self, value: &HirExpr) -> Option<&'static str> {
+        match &value.kind {
+            HirExprKind::IntToFloat(inner) => self.undeclared_strategy_read(inner),
+            HirExprKind::ReadBuiltin { series, .. }
+                if series.is_strategy() && self.strategy.is_none() =>
+            {
+                Some(series.name())
+            }
+            _ => None,
+        }
     }
 
     /// Whether `expr` has a shape allowed as a UDT field default: a literal
@@ -1544,6 +1583,10 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Ident(ident) => {
                 self.registry.lookup_series(&ident.name).is_some()
                     || self.registry.lookup_constant(&ident.name).is_some()
+                    || self.registry.is_ta_variable(&ident.name)
+                    || ident.name.strip_suffix(".all").is_some_and(|name| {
+                        DrawKind::from_tag(name).is_some_and(DrawKind::is_registered)
+                    })
                     || ident.name.rsplit_once('.').is_some_and(|(name, member)| {
                         self.enum_type_name(name)
                             .is_some_and(|name| self.enums[&name].variant_index(member).is_some())

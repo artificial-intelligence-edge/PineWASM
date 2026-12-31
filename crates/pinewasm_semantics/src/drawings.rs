@@ -2348,6 +2348,16 @@ impl<'r> Analyzer<'r> {
                         if let HirExprKind::ConstString(text) = &default.kind {
                             self.copy_const_text(text.as_str().len(), span);
                         }
+                        if let Some(variable) = self.undeclared_strategy_read(default) {
+                            self.error(
+                                codes::E0241,
+                                format!("`{variable}` requires a `strategy(...)` declaration"),
+                                span,
+                                format!("field `{}` has this default", field_names[i]),
+                            );
+                            any_error = true;
+                            continue;
+                        }
                         default.clone()
                     }
                     // A bool field is never `na`, so an unset bool field is false.

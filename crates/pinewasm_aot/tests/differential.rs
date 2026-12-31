@@ -1715,6 +1715,25 @@ fn logical_operators_with_statements_on_the_right_match_the_interpreter() {
     }
 }
 
+/// A `ta.*` field default is worked out ahead of the script, and constructions in
+/// branches and loops read it.
+#[test]
+fn built_in_field_defaults_match_the_interpreter() {
+    let constructions = "plot(T.new().v)\nfloat x = na\nif bar_index % 3 == 1\n    x := T.new().v\nplot(x)\nfloat total = 0\nfor i = 0 to 2\n    total += T.new().v\nplot(total)\n";
+    for (kind, default) in [
+        ("indicator", "float v = ta.obv"),
+        ("indicator", "float v = ta.tr"),
+        ("indicator", "float v = ta.vwap"),
+        ("strategy", "float v = strategy.equity"),
+    ] {
+        let source =
+            format!("//@version=6\n{kind}(\"Defaults\")\ntype T\n    {default}\n{constructions}");
+        for bars in [0, 1, 17, 1025] {
+            differential_with(&source, &synthetic_data(bars), default);
+        }
+    }
+}
+
 #[test]
 fn same_position_table_replacement_uses_interpreter_hosted_aot_and_returns_drawings() {
     let source = r#"//@version=6
