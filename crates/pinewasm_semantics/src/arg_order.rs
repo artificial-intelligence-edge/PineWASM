@@ -495,14 +495,17 @@ impl<'r> Analyzer<'r> {
         self.lookup_variable(prefix).is_some() && !self.calls_user_method(prefix, method)
     }
 
-    /// `prefix.method(...)` names a user-defined method on a variable.
+    /// `prefix.method(...)` inlines a user method even when the receiver
+    /// is a built-in value with no local symbol.
     fn calls_user_method(&self, prefix: &str, method: &str) -> bool {
-        let Some(symbol) = self.lookup_variable(prefix) else {
+        let key = if let Some(symbol) = self.lookup_variable(prefix) {
+            Self::value_type_key(&self.symbols[symbol.0 as usize].ty)
+        } else if let Some(ty) = self.builtin_receiver_type(prefix) {
+            Self::value_type_key(&ty)
+        } else {
             return false;
         };
-        let ty = &self.symbols[symbol.0 as usize].ty;
-        self.find_method(&(Self::value_type_key(ty), method.to_string()))
-            .is_some()
+        self.find_method(&(key, method.to_string())).is_some()
     }
 
     /// Whether analyzing `expr` may append statements to `pending_stmts`: a
@@ -527,8 +530,9 @@ impl<'r> Analyzer<'r> {
             | ast::Expr::Bool { .. }
             | ast::Expr::Na { .. }
             | ast::Expr::Str { .. }
-            | ast::Expr::Color { .. }
-            | ast::Expr::Ident(_) => false,
+            | ast::Expr::Color { .. } => false,
+            // Capture earlier reads before a staged argument runs its setup.
+            ast::Expr::Ident(id) => self.method_arg_stmts.contains_key(&id.name),
             ast::Expr::Unary { operand, .. } => any(&[operand]),
             ast::Expr::Binary { lhs, rhs, .. } => any(&[lhs, rhs]),
             ast::Expr::Ternary {

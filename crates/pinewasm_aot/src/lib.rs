@@ -1769,7 +1769,8 @@ const UNNAMED_HOST_FEATURE: &str = "a charting-host feature";
 /// compiler lowered by what the script wrote: `timeframe.change(tf)` lowers
 /// onto `time(tf)`, whose result it stores in a slot only the lowering names
 /// (`%tfcN_bucket`, `pinewasm_semantics`, `analyze_timeframe_change`).
-fn host_site_feature_at(program: &CsilProgram, pc: usize) -> String {
+fn host_site_feature_at(program: &CsilProgram, site: &HostSiteSpec) -> String {
+    let pc = site.pc as usize;
     let code = &program.main().code;
     let Some(instr) = code.get(pc) else {
         return UNNAMED_HOST_FEATURE.to_string();
@@ -1789,6 +1790,11 @@ fn host_site_feature_at(program: &CsilProgram, pc: usize) -> String {
         if lowered {
             return "timeframe.change".to_string();
         }
+    }
+    if matches!(instr, CsilInstr::CmpEq | CsilInstr::CmpNe)
+        && site.args == [cell_tag::REF, cell_tag::REF]
+    {
+        return "drawing ID comparison (== / !=)".to_string();
     }
     host_site_feature(program, instr)
 }
@@ -1849,10 +1855,13 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::ReadSecurityLowerTf { .. } => "request.security_lower_tf".to_string(),
         I::ReadRequest { func, .. } => format!("request.{}", func.member()),
         I::ReadTimeTf { .. } => "time with a session or timeframe".to_string(),
+        I::BuildFootprintRequest => "footprint data".to_string(),
         I::ReadPivotLevels { .. } | I::CallPivotPointLevels { .. } => {
             "ta.pivot_point_levels".to_string()
         }
-        I::BuildFootprint { .. } | I::FootprintRowByPrice => "footprint data".to_string(),
+        I::BuildFootprint { .. } | I::BuildFootprintRows { .. } | I::FootprintRowByPrice => {
+            "footprint data".to_string()
+        }
         // User-defined types. `GetField`/`SetField` carry only a field index,
         // so they name the surface rather than a specific type.
         I::NewObject { type_id, .. } | I::CopyObject { type_id } => object_type(*type_id),
@@ -2006,7 +2015,7 @@ fn standalone_host_features(
     for site in &layout.host_sites {
         let pc = site.pc as usize;
         let Some(instr) = code.get(pc) else { continue };
-        let name = host_site_feature_at(program, pc);
+        let name = host_site_feature_at(program, site);
         match instr {
             // Joins the host plan only when something else already needs it.
             CsilInstr::AlertCondition => {}
@@ -2083,7 +2092,7 @@ fn strategy_host_features(
         if implicit_host_site(program, analysis, pc) {
             continue;
         }
-        let name = host_site_feature_at(program, pc);
+        let name = host_site_feature_at(program, site);
         if let Some(CsilInstr::CallCollection { func, argc }) = code.get(pc) {
             let lowers =
                 analysis::native_coll_op(*func, *argc, analysis::pushes_literal_int(code, pc, 0))
