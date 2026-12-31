@@ -786,6 +786,11 @@ type Site = Vec<Span>;
 /// the limit on expanded code.
 type Overloads = Vec<Rc<ast::FuncDef>>;
 
+/// The methods that a call on a receiver can reach, never empty: those declared
+/// on its type, then for an `int` those declared on `float`. Each set comes with
+/// the library that declares it, or `None` for the current namespace.
+type FoundMethods = Vec<(Overloads, Option<usize>)>;
+
 /// The functions of one namespace, by name.
 type FunctionTable = HashMap<String, Overloads>;
 

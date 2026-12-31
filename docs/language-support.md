@@ -399,7 +399,7 @@ Notes on the grammar:
   of its receiver type (`x.m(...)`, also off a call result) or through the alias
   with the receiver first (`alias.m(x, ...)`, where the receiver's type picks
   the method). The importer's own methods are searched first. An `int` receiver
-  with no `int` method in either place takes a `float` one. An imported
+  takes a `float` method when no `int` method can take the call. An imported
   method's body runs in the library's namespace, like an exported function's.
   A library's repeated definitions are `E0224` at the library's definition,
   whether or not the importer calls them: a second function with the same
@@ -1864,12 +1864,17 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
 - **An `int` receiver of a `float` method.** Given
   `method half(float x) => x / 2`, the calls `half(3)`, `n.half()` for an `int`
   `n`, and `bar_index.half()` widen the receiver to `float`, as a plain function
-  widens an `int` argument. A method that declares an `int` receiver always goes
-  first, also when it is imported and the `float` one is not. The receiver
-  picks between the two before the other arguments are looked at. When the
-  variable has the name of an import alias, the alias goes before the widened
-  receiver. Only `int` to `float` widens: an `array<int>` does not reach a
-  method on `array<float>`.
+  widens an `int` argument. A method that declares an `int` receiver goes
+  first, also when it is imported and the `float` one is not. The `float` one
+  is used when the `int` one cannot take the other arguments, by their number,
+  names or types. An argument whose type is not known before it is evaluated,
+  such as `ta.sma(close, 5)`, does not rule out the `int` method. When the
+  variable has the name of an import alias and the library exports a function
+  of that name, the library function is called. An exported library method
+  counts too when the call passes it a receiver. Only `int` to `float` widens:
+  an `array<int>` does not reach a method on `array<float>`.
+- **Receiver qualifier.** A qualifier before the receiver's type, as in
+  `method m(simple float x)`, is accepted, but a call is not checked against it.
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
   unknown type is `E0237`. A duplicate method signature for one receiver

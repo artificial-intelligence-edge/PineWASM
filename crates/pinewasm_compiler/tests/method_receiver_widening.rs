@@ -1,6 +1,6 @@
 //! An `int` receiver of a `float` method. The receiver is the method's first
 //! argument, so it widens as an `int` argument of a plain function does, unless
-//! a method takes the `int` itself. Expected values are written by hand.
+//! a method on `int` can take the call. Expected values are written by hand.
 
 use pinewasm_compiler::{
     compile_and_run_with_libraries, compile_with_libraries, CompileOptions, MarketData, RunOptions,
@@ -20,6 +20,12 @@ export method both(float x) => x + 0.5
 method both(int x) => x * 100
 method hidden(float x) => x / 2
 export inside(int n) => n.half() + n.both()
+export method area(int x, int y) => x * y
+export method rate(int x, int y) => x * y
+export method rate(float x) => x / 2
+export type Box
+    int k
+export method boxed(int x, Box b) => x + b.k
 export zero() => 42
 "#;
 
@@ -170,6 +176,87 @@ plot(close.scale())
 }
 
 #[test]
+fn a_float_method_takes_the_call_that_no_int_method_can_take() {
+    // By argument count, name or type, and also when the `int` method is
+    // imported. `n.kind(f())` learns the type of `f()` by evaluating it once.
+    assert_plots(
+        r"import me/L/1 as L
+method sc(int x, int y) => x * y
+method sc(float x) => x / 2
+method per(int x, string s) => 1.0
+method per(float x, float y) => x / y
+method named(int x, int a) => 1.0
+method named(float x, int b) => x / b
+method area(float x) => x / 2
+method kind(int x, string s) => 1.0
+method kind(int x, bool b) => 2.0
+method kind(float x, float y) => x / y
+method two(int x, int y) => [x, y]
+method two(float x) => [x / 2, x * 2]
+var seen = array.new<int>()
+f() =>
+    seen.push(1)
+    2.0
+n = 5
+[a, b] = n.two()
+plot(n.sc())
+plot(sc(n))
+plot(bar_index.sc())
+plot(n.per(2.0))
+plot(n.named(b = 2))
+plot(n.area())
+plot(L.rate(n))
+plot(n.kind(f()))
+plot(seen.size())
+plot(a * 100 + b)
+",
+        &[
+            [2.5; 3],
+            [2.5; 3],
+            [0.0, 0.5, 1.0],
+            [2.5; 3],
+            [2.5; 3],
+            [2.5; 3],
+            [2.5; 3],
+            [2.5; 3],
+            [1.0, 2.0, 3.0],
+            [260.0; 3],
+        ],
+    );
+}
+
+#[test]
+fn an_int_method_that_can_take_the_call_still_wins() {
+    // The `float` methods would take each of these calls too. A parameter type
+    // written with an import alias, or a library's own type, is a match.
+    assert_plots(
+        r"import me/L/1 as L
+enum Side
+    up
+method sc(int x, float y) => 1.0
+method sc(float x, float y) => 2.0
+method at(int x, L.Box b) => 1.0
+method at(float x, b) => 2.0
+method on(int x, Side s) => 1.0
+method on(float x, s) => 2.0
+method of(int x, array<int> xs) => 1.0
+method of(float x, xs) => 2.0
+method boxed(float x, b) => 2.0
+n = 5
+box1 = L.Box.new(1)
+xs = array.from(1, 2)
+plot(n.sc(2))
+plot(n.sc(ta.sma(close, 1)))
+plot(n.at(box1))
+plot(n.on(Side.up))
+plot(n.of(xs))
+plot(n.boxed(box1))
+",
+        &[[1.0; 3], [1.0; 3], [1.0; 3], [1.0; 3], [1.0; 3], [6.0; 3]],
+    );
+}
+
+#[test]
 fn an_int_receiver_reaches_a_library_method() {
     // A private `int` method is not the importer's, but the library's own
     // body calls it: inside(5) = 2.5 + 500.
@@ -271,6 +358,30 @@ fn an_import_alias_keeps_its_functions_over_a_widened_receiver() {
         "import me/L/1 as L\nmethod zero(float x) => x / 2\nL = 5\nplot(L.zero())\n",
         &[[42.0; 3]],
     );
+    // A library method takes its receiver as the first argument: 3 / 2.
+    assert_plots(
+        "import me/L/1 as L\nmethod half(float x, float y) => x + y\nL = 5\nplot(L.half(3.0))\n",
+        &[[1.5; 3]],
+    );
+}
+
+#[test]
+fn an_import_alias_without_the_function_leaves_the_receiver_widened() {
+    // The library has no `quarter`, keeps `hidden` private, and `L.half()`
+    // passes its method no receiver. So `L` is the `int` parameter here.
+    assert_plots(
+        r"import me/L/1 as L
+method quarter(float x) => x / 4
+method hidden(float x) => x + 0.5
+f(int L) => L.quarter()
+g(int L) => L.hidden()
+h(int L) => L.half()
+plot(f(5))
+plot(g(5))
+plot(h(5))
+",
+        &[[1.25; 3], [5.5; 3], [2.5; 3]],
+    );
 }
 
 #[test]
@@ -335,9 +446,9 @@ fn errors_name_the_method_that_the_receiver_reached() {
         "method f(float x) =>\n    n = 3\n    n.f()\nplot(f(1))\n",
         &[("E0224", "function `float.f` is recursive")],
     );
-    // The `int` method is chosen for its receiver, before the other arguments.
+    // When neither method can take the call, the `int` one is named.
     assert_refused(
-        "method f(int x, string s) => 1.0\nmethod f(float x, float y) => x / y\nn = 5\nplot(n.f(2.0))\n",
-        &[("E0205", "`int.f` argument `s` must be string, found float")],
+        "method f(int x, string s) => 1.0\nmethod f(float x, float y) => x / y\nn = 5\nplot(n.f(true))\n",
+        &[("E0205", "`int.f` argument `s` must be string, found bool")],
     );
 }

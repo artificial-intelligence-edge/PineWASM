@@ -86,7 +86,7 @@ impl<'r> Analyzer<'r> {
         // receivers (`Point.length()`) and user methods on collections
         // (`array<float>` receivers).
         let method_key = (Self::value_type_key(&recv_ty), method.to_string());
-        if let Some(found) = self.find_named_method(prefix, &method_key) {
+        if let Some(found) = self.find_named_method(prefix, &method_key, args) {
             return Some(self.expand_method_call(prefix, &method_key, found, args, span));
         }
 
@@ -829,8 +829,10 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         let key = (Self::value_type_key(&recv_ty), fname.to_string());
-        let found = Self::widen_receiver(&key, |key| self.exported_methods(unit, key));
-        let Some(defs) = found else {
+        let found = Self::widen_receiver(&key, |key| {
+            Some((self.exported_methods(unit, key)?, Some(unit)))
+        });
+        let Some(found) = found else {
             self.error(
                 codes::E0243,
                 format!(
@@ -845,7 +847,7 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         };
-        self.expand_method_call(&recv_name, &key, (defs, Some(unit)), rest, span)
+        self.expand_method_call(&recv_name, &key, found, rest, span)
     }
 
     /// Return the library unit's global scope, analyzing its top-level
@@ -961,7 +963,7 @@ impl<'r> Analyzer<'r> {
     /// Expand a user-defined method call `obj.f(args)`. The receiver `recv` (a variable
     /// name) is prepended as the first positional argument, the call picks one
     /// of the overloads [`Self::find_method`] returned with
-    /// [`Self::select_overload`], and that method template is inlined exactly like a plain
+    /// [`Self::select_method`], and that method template is inlined exactly like a plain
     /// function — so a method body gets fresh per-call-site state (`var`/`ta.*`)
     /// and reference semantics on the receiver object flow through the ordinary
     /// argument temp. A method imported from a library runs in that library's
@@ -970,11 +972,10 @@ impl<'r> Analyzer<'r> {
         &mut self,
         recv: &str,
         key: &(String, String),
-        found: (Overloads, Option<usize>),
+        found: FoundMethods,
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        let (defs, unit) = found;
         // Prepend the receiver as the first argument (binds the typed receiver
         // parameter). Method arguments are positional after the receiver.
         let receiver_arg = ast::CallArg {
@@ -988,6 +989,17 @@ impl<'r> Analyzer<'r> {
         let mut full_args = Vec::with_capacity(args.len() + 1);
         full_args.push(receiver_arg);
         full_args.extend_from_slice(args);
+        let (mut set, mut selected) = self.select_method(&found, &full_args);
+        if selected == Err(OverloadMiss::Ambiguous) {
+            // Overloads such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are
+            // told apart only by argument types that may not follow from the
+            // source alone (`s.add(Mesh.new())`, `s.add(f())`). Evaluate each
+            // such argument once, in order, into a hidden variable whose type
+            // is then known, and choose again.
+            full_args = self.bind_untyped_args(full_args, span);
+            (set, selected) = self.select_method(&found, &full_args);
+        }
+        let (defs, unit) = &found[set];
         // A distinct call-stack display name (`Type.method`) so a method that
         // recurses on itself is caught, without colliding with a plain function.
         // An `int` receiver may have reached a `float` method. Name that one.
@@ -996,21 +1008,11 @@ impl<'r> Analyzer<'r> {
             _ => key.0.clone(),
         };
         let display = format!("{receiver}.{}", key.1);
-        let mut selected = self.select_overload(&defs, &full_args);
-        if selected == Err(OverloadMiss::Ambiguous) {
-            // Overloads such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are
-            // told apart only by argument types that may not follow from the
-            // source alone (`s.add(Mesh.new())`, `s.add(f())`). Evaluate each
-            // such argument once, in order, into a hidden variable whose type
-            // is then known, and choose again.
-            full_args = self.bind_untyped_args(full_args, span);
-            selected = self.select_overload(&defs, &full_args);
-        }
         let def = match selected {
             Ok(index) => defs[index].clone(),
             Err(miss) => return self.overload_miss(&display, miss, &full_args[1..], span),
         };
-        match unit {
+        match *unit {
             Some(unit) => {
                 let global_scope = self.library_global_scope(unit);
                 self.expand_def_scoped(&display, &def, &full_args, span, Some((unit, global_scope)))
@@ -1046,38 +1048,113 @@ impl<'r> Analyzer<'r> {
             .collect()
     }
 
+    /// The set in `found` that a method call uses, and the overload in it. The
+    /// first set goes first. Only when none of its methods can take `args` does
+    /// the call use the next one, the `float` methods for an `int` receiver. A
+    /// call that neither can take keeps the first set's error.
+    fn select_method(
+        &mut self,
+        found: &FoundMethods,
+        args: &[ast::CallArg],
+    ) -> (usize, Result<usize, OverloadMiss>) {
+        let first = self.select_overload(&found[0].0, args);
+        let [(exact, unit), (widened, widened_unit)] = found.as_slice() else {
+            return (0, first);
+        };
+        match first {
+            Err(OverloadMiss::Ambiguous) => return (0, first),
+            Ok(index) if self.can_take(&exact[index], *unit, args) => return (0, first),
+            _ => {}
+        }
+        self.count_in_function(exact.len());
+        if exact.iter().any(|def| self.can_take(def, *unit, args)) {
+            return (0, first);
+        }
+        let second = self.select_overload(widened, args);
+        let usable = match second {
+            Ok(index) => self.can_take(&widened[index], *widened_unit, args),
+            Err(miss) => miss == OverloadMiss::Ambiguous,
+        };
+        if usable {
+            (1, second)
+        } else {
+            (0, first)
+        }
+    }
+
+    /// Whether a call with `args` can bind to `def`, a method of library `unit`
+    /// or of the current namespace. An argument whose type
+    /// [`Self::inferred_arg_type`] cannot tell counts as a match.
+    fn can_take(&mut self, def: &ast::FuncDef, unit: Option<usize>, args: &[ast::CallArg]) -> bool {
+        if !accepts_call_args(def, args) {
+            return false;
+        }
+        let types: Vec<Option<Type>> = args
+            .iter()
+            .map(|arg| self.inferred_arg_type(&arg.value))
+            .collect();
+        // The declared types are names in the method's own namespace.
+        self.lib_ctx.extend(unit.map(|unit| LibFrame { unit }));
+        let fits = args.iter().zip(&types).enumerate().all(|(i, (arg, ty))| {
+            let declared = param_for_arg(def, i, arg).and_then(|param| param.ty.as_ref());
+            let declared = declared.and_then(|ty| self.receiver_type_key(ty));
+            let (Some(declared), Some(ty)) = (declared, ty) else {
+                return true;
+            };
+            declared == Self::value_type_key(ty) || (declared == "float" && *ty == Type::Int)
+        });
+        if unit.is_some() {
+            self.lib_ctx.pop();
+        }
+        fits
+    }
+
     /// The methods (overloads) a receiver of key `key.0` calls as `key.1`. An
-    /// `int` receiver with no `int` method of that name, own or imported, takes
-    /// the `float` one, and binding the receiver widens it like any other
-    /// argument. Only the receiver itself widens, never a collection's elements.
-    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<(Overloads, Option<usize>)> {
+    /// `int` receiver takes the `float` ones when no `int` method of that name,
+    /// own or imported, can take the call, and binding the receiver widens it
+    /// like any other argument. Only the receiver itself widens, never a
+    /// collection's elements.
+    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<FoundMethods> {
         Self::widen_receiver(key, |key| self.find_exact_method(key))
     }
 
     /// [`Self::find_method`] for a receiver written as `name`. When `name` is
-    /// also an import alias, only a method on the exact type goes before the
-    /// alias, so `name.f()` keeps calling the library's `f`.
+    /// also an import alias and `name.f(args)` can mean the library's own `f`,
+    /// only a method on the exact type goes before the alias.
     pub(crate) fn find_named_method(
         &self,
         name: &str,
         key: &(String, String),
-    ) -> Option<(Overloads, Option<usize>)> {
-        if self.resolve_alias(name).is_some() {
-            self.find_exact_method(key)
+        args: &[ast::CallArg],
+    ) -> Option<FoundMethods> {
+        let calls_library = self.resolve_alias(name).is_some_and(|unit| {
+            let functions = self.lib_functions[unit].get(&key.1);
+            // An exported method needs its receiver as the first argument.
+            let has_receiver = args.first().is_some_and(|arg| arg.name.is_none());
+            let methods = self.lib_methods.get(unit).filter(|_| has_receiver);
+            let methods = methods.into_iter().flatten();
+            let methods = methods.filter(|((_, method), _)| *method == key.1);
+            let mut defs = functions.into_iter().chain(methods.map(|(_, defs)| defs));
+            defs.any(|defs| defs.iter().any(|def| def.exported))
+        });
+        if calls_library {
+            self.find_exact_method(key).map(|found| vec![found])
         } else {
             self.find_method(key)
         }
     }
 
-    /// `find` for `key`, then for a `float` receiver when `key` has an `int`.
-    fn widen_receiver<T>(
+    /// What `find` returns for `key`, then for a `float` receiver when `key`
+    /// has an `int`. `None` when neither has a method.
+    fn widen_receiver(
         key: &(String, String),
-        find: impl Fn(&(String, String)) -> Option<T>,
-    ) -> Option<T> {
-        find(key).or_else(|| {
-            let widens = key.0 == Type::Int.describe();
-            widens.then(|| find(&(Type::Float.describe(), key.1.clone())))?
-        })
+        find: impl Fn(&(String, String)) -> Option<(Overloads, Option<usize>)>,
+    ) -> Option<FoundMethods> {
+        let mut found: FoundMethods = find(key).into_iter().collect();
+        if key.0 == Type::Int.describe() {
+            found.extend(find(&(Type::Float.describe(), key.1.clone())));
+        }
+        (!found.is_empty()).then_some(found)
     }
 
     /// The methods declared for exactly `key`. The current
