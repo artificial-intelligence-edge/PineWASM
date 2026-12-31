@@ -2422,7 +2422,7 @@ context_constants_acc := context_constants_acc + (timeframe.change("1M") ? 1.0 :
 // ---------------------------------------------------------------------------
 // session.*
 // ---------------------------------------------------------------------------
-context_constants_acc := context_constants_acc + context_constants_check(session.isfirstbar == (bar_index == 0))
+context_constants_acc := context_constants_acc + context_constants_check(session.isfirstbar == (bar_index == 0 or time_tradingday != time_tradingday[1]))
 context_constants_acc := context_constants_acc + context_constants_check(session.isfirstbar_regular == session.isfirstbar)
 context_constants_acc := context_constants_acc + context_constants_check(session.islastbar_regular == session.islastbar)
 context_constants_acc := context_constants_acc + context_constants_check(session.ismarket)
