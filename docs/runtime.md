@@ -456,9 +456,10 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
   `type` (serde `kind`), `timezone` (default `"UTC"`), plus the
   additions `basecurrency`, `description`, `country`, `industry`, `sector`,
-  `root`, `prefix`, `session`, `volumetype`, `main_tickerid` (each default
-  `""`); and numerics `minmove` (default `1`), `pricescale` (default `100`),
-  `pointvalue`/`mincontract` (default `1.0`). `mintick` lives on `MarketData`
+  `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
+  `session` (default `"regular"`); and numerics `minmove` (default `1`),
+  `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
   surface (`employees`, `shareholders`, `shares_outstanding_float`/`_total`,
@@ -1049,8 +1050,11 @@ message names the limit. **Verified** end-to-end by the tests in
 errors; a panic is a defect, not part of the public contract. Collection
 operations raise three `RuntimeErrorKind`s: `CollectionIndexOutOfBounds`
 (an out-of-range `array.get`/`set`/`insert`/`remove`/`slice`/`fill` index, or
-`first`/`last`/`pop`/`shift` on an empty array; `get`/`set`/`remove` count a
-negative index from the end, so only an index outside `[-size, size)` fails), `CollectionLimitExceeded` (above), and `NaMethodReceiver` (calling a
+`first`/`last`/`pop`/`shift` on an empty array). The numeric index range for
+`get`/`set`/`remove` is `[-size, size)`. For `insert` it is `[-size, size]`
+because `size` appends. All four resolve negative indices before mutation.
+The other two kinds are `CollectionLimitExceeded` (above) and
+`NaMethodReceiver` (calling a
 method on an `na` array **or** `na` map — an unassigned collection variable is
 `na`; `map.*` has no index errors, but a lookup on an `na` map is this error).
 Each is a structured error that aborts the run at that bar (`bars_executed`
@@ -1780,12 +1784,11 @@ the script through indexed accessor functions:
   **enforced** at session boundaries. Once consecutive losing sessions reach the
   limit, future entries are halted for the rest of the run. **Verified:**
   `strategy_risk_max_cons_loss_days_permanently_halts_after_limit`.
-- `//@strategy_alert_message=<text>` is a compiler-annotation directive parsed
-  like `//@version` (a first-on-line `//@…` token that survives comment
-  stripping) and stored as `StrategyInfo.alert_message` metadata (last one wins;
-  empty when absent). It sets the strategy's default alert message — display-only
-  in this headless VM. **Verified:**
-  `strategy_alert_message_annotation_is_parsed_into_metadata`.
+- `//@strategy_alert_message <text>` sets the strategy's default message
+  in `StrategyInfo.alert_message`. It must appear on its own line. A tab
+  or `=` can also separate the message from the name. The last annotation
+  wins. The field is empty if none is present. The interpreter stores the
+  text, including any placeholders, for the host to display.
 - `strategy.convert_to_account(value)` / `strategy.convert_to_symbol(value)` are
   currency-conversion interfaces. They are the **identity** unless a host rate
   table supplies a `currency_rate/<from>/<to>` entry (the same host-data pattern
@@ -2070,10 +2073,10 @@ realtime bar when a segment exists, else the last historical bar), `ishistory`
 / `isrealtime` (committed bar vs. the open realtime bar), `isconfirmed` (the
 closing execution of a bar — every historical bar, or a realtime bar's
 `is_bar_close` tick), `isnew` (the first execution of a bar), and
-`islastconfirmedhistory` (the last historical bar once a realtime segment
-exists; **assumed** false for a history-only run — there is no realtime
-frontier). With a realtime segment the last historical bar is
-`islastconfirmedhistory`, not `islast` — the realtime frontier owns `islast`.
+`islastconfirmedhistory` (the last historical bar). In a history-only run,
+both `islast` and `islastconfirmedhistory` are true on the final bar.
+When realtime ticks follow, `islastconfirmedhistory` marks the historical
+bar just before them and `islast` marks the realtime bar.
 
 **Determinism.** The realtime path is as deterministic as the historical one:
 the same tick script produces byte-identical `RunOutcome`s, and `math.random`
