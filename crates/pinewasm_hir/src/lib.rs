@@ -3998,7 +3998,7 @@ pub const MAX_BARS_BACK_LIMIT: u32 = 5_000;
 /// [`BuiltinSeries::has_extended_history`] keep.
 pub const EXTENDED_BARS_BACK_LIMIT: u32 = 10_000;
 
-/// Default historical-buffer ceiling used for Pine-style `max_bars_back`.
+/// The history buffer that a run starts with when the script asks for no more.
 pub fn default_max_bars_back() -> u32 {
     500
 }

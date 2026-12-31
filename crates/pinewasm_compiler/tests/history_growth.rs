@@ -426,6 +426,26 @@ fn a_run_that_starts_again_shares_its_instruction_limit() {
     );
 }
 
+/// The limit of text begins anew: the strings of an earlier start do not count.
+#[test]
+fn a_run_that_starts_again_does_not_count_its_earlier_text() {
+    let body = "x = str.tostring(close * 2)\nplot(str.tonumber(x[bar_index]))";
+    let grown = script("", body);
+    let declared = script(", max_bars_back = 2047", body);
+    let data = bars(1_100);
+    let run = |source: &str, limit: usize| {
+        let options = RunOptions {
+            max_string_bytes_per_run: limit,
+            ..RunOptions::default()
+        };
+        run_with(source, &data, &options)
+    };
+    let limit = least(|limit| run(&declared, limit).runtime_errors.is_empty());
+    assert_plots(&grown, &run(&grown, limit), |_| Some(200.0));
+    let error = &run(&grown, limit - 1).runtime_errors[0];
+    assert_eq!(error.kind, RuntimeErrorKind::StringLimitExceeded);
+}
+
 #[test]
 fn a_larger_buffer_stays_within_the_memory_limit() {
     let data = bars(3_000);
@@ -630,6 +650,42 @@ fn a_request_reads_as_far_back_as_the_chart() {
         .collect();
     // The first requested bar closes with chart bar 1, 0 and 2.
     assert_eq!(values, [Some(202.0), Some(200.0), Some(204.0)]);
+}
+
+/// The tree of a requested expression reads a constant offset without a limit.
+/// The same offset from an input, or in a program, stops at the limit.
+#[test]
+fn a_constant_name_in_a_requested_expression_has_no_limit() {
+    let data = bars(10_050);
+    for (series, limit, value) in [
+        ("close", 10_000, 100.0),
+        ("volume", 5_000, 1.0),
+        ("(close * 2)", 5_000, 200.0),
+    ] {
+        let past = limit + 1;
+        let read = request(&format!("{series}[n]"));
+        for constant in [format!("{past}"), format!("{limit} + 1")] {
+            let source = script("", &format!("n = {constant}\nplot({read})"));
+            let run = run_with(&source, &data, &RunOptions::default());
+            assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+            let factor = if series == "(close * 2)" { 2.0 } else { 1.0 };
+            assert_plots(&source, &run, |bar| {
+                (bar.checked_sub(past)).map(|back| value + factor * back as f64)
+            });
+        }
+        let program = format!(
+            "n = {past}\nf() =>\n    x = 0.0\n    x := {series}[n]\n    x\nplot({})",
+            request("f()")
+        );
+        for body in [format!("n = input.int({past})\nplot({read})"), program] {
+            let source = script("", &body);
+            let run = run_with(&source, &data, &RunOptions::default());
+            let message = &run.runtime_errors[0].message;
+            let expected =
+                format!("history offset {past} exceeds the max_bars_back limit of {limit}");
+            assert!(message.ends_with(&expected), "{source}\n{message}");
+        }
+    }
 }
 
 /// A program that starts again has on the chart's bar what it would have with

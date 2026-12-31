@@ -2353,7 +2353,7 @@ fn slot_rings(program: &CsilProgram, slot_count: usize) -> Result<Vec<u32>, AotE
         };
         bound_depths[slot as usize] = bound_depths[slot as usize].max(depth);
     }
-    // A history ceiling permits reads; it does not require retaining every
+    // The history buffer of the script permits reads; it does not require retaining every
     // temporary in an inlined helper function for that many bars.
     let mut own_depths = Vec::with_capacity(program.series_slots.len());
     for slot in &program.series_slots {

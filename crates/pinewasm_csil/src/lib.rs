@@ -419,7 +419,8 @@ pub struct ProgramMetadata {
     #[serde(default, skip_serializing_if = "DrawingCaps::is_empty")]
     pub drawing_caps: DrawingCaps,
     /// The history buffer that slots read at a dynamic offset start with. A
-    /// historical run that needs more starts again with a larger one. Defaults to `default_max_bars_back()` when the field is absent.
+    /// historical run that needs more starts again with a larger one. Defaults
+    /// to `default_max_bars_back()` when the field is absent.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
 }
@@ -529,9 +530,10 @@ impl CsilProgram {
     /// * `max_bars_back`, but only when the program reads a slot at a
     ///   *dynamic* offset (`ReadUserSlotDynamic`). It caps every such read:
     ///   one past it stops the bars, and a historical run starts again with a
-    ///   larger value, so nothing beyond it is observable. A program with no dynamic slot read
-    ///   cannot observe `max_bars_back` through slot history at all, so it
-    ///   does not pay for it: slots of such programs keep only the minimum ring.
+    ///   larger value, so nothing beyond it is observable. A program with no
+    ///   dynamic slot read cannot observe `max_bars_back` through slot history
+    ///   at all, so it does not pay for it: slots of such programs keep only
+    ///   the minimum ring.
     /// * literal `ReadUserSlot { offset }`, which is not checked at runtime
     ///   because the offset is a compile-time constant.
     /// * `WindowMean { length }` reserves `length - 1` past cells. Runtime

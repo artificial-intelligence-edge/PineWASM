@@ -1777,7 +1777,8 @@ pub struct RunOptions {
     /// Cumulative bytes reserved for runtime-created scalar strings and regex
     /// pattern storage. Exceeding the limit aborts the run with a structured
     /// [`RuntimeErrorKind::StringLimitExceeded`] error. The counter never
-    /// decreases: this bounds allocation churn as well as live memory.
+    /// decreases: this bounds allocation churn as well as live memory. A run
+    /// that starts again with larger history buffers begins this count anew.
     #[serde(default = "default_max_string_bytes_per_run")]
     pub max_string_bytes_per_run: usize,
     /// Deterministic logical bytes reserved for metered VM-owned slot rings,
@@ -3635,7 +3636,8 @@ struct Vm {
     /// `regex_memo`. Compiled automata have separate builder size limits.
     regex_memo_bytes: usize,
     /// Cumulative runtime string bytes reserved during this run. This is an
-    /// allocation-churn bound, so bytes are intentionally never returned.
+    /// allocation-churn bound, so bytes are intentionally never returned,
+    /// except those of a request program that starts again for more history.
     string_bytes_allocated: usize,
     /// Predictable preallocation plus cumulative dynamic VM-owned table/event
     /// reservations. Like the string counter this never decreases. The

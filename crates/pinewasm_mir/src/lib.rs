@@ -702,8 +702,7 @@ pub struct MirMetadata {
     /// eviction limits. Defaults to all-`None`.
     #[serde(default)]
     pub drawing_caps: DrawingCaps,
-    /// Effective historical-buffer ceiling used by dynamic history-offset
-    /// runtime checks.
+    /// The history buffer that slots read at a dynamic offset start with.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// Definition of each user series slot, indexed by slot.

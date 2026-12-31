@@ -300,8 +300,9 @@ struct Analyzer<'r> {
     declared_max_bars_back: Option<u32>,
     /// The deepest history that one series is known to need: the largest
     /// top-level `max_bars_back(source, n)` call or (settled at the end of
-    /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
-    /// offset, 0 without either. It raises the ceiling and never lowers it.
+    /// analysis, see [`Self::check_max_bars_back_offsets`]) constant history
+    /// offset, 0 without either. It raises the buffer that a run starts with
+    /// and never lowers it.
     requested_max_bars_back: u32,
     /// Every literal history offset seen during analysis, and every other
     /// constant one that a buffer can hold, paired with its
