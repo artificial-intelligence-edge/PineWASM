@@ -1383,6 +1383,10 @@ pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
             expr: lhs,
             offset: rhs,
             ..
+        }
+        | HirExprKind::LimitRequest {
+            bars: lhs,
+            read: rhs,
         } => {
             visitor(lhs);
             visitor(rhs);
@@ -1527,6 +1531,10 @@ pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut
             expr: lhs,
             offset: rhs,
             ..
+        }
+        | HirExprKind::LimitRequest {
+            bars: lhs,
+            read: rhs,
         } => {
             visitor(lhs);
             visitor(rhs);

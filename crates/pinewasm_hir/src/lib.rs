@@ -3500,6 +3500,14 @@ pub enum HirExprKind {
         program: u32,
         output: u32,
     },
+    /// `read`, a [`HirExprKind::ReadRequestProgram`] or
+    /// [`HirExprKind::ReadLowerTfProgram`], of a request with a `calc_bars_count`:
+    /// `bars` is evaluated first, and the program runs over at most that many of the
+    /// last requested bars of the history. Zero is all of them.
+    LimitRequest {
+        bars: Box<HirExpr>,
+        read: Box<HirExpr>,
+    },
     /// `ta.pivot_point_levels(type, anchor)`. Builds a fresh
     /// `array<float>` of pivot levels for the `system` from the PRIOR completed
     /// `anchor_seconds`-period High/Low/Close (via the same resample machinery
@@ -4685,6 +4693,11 @@ fn dump_expr_kind(
         }
         HirExprKind::ReadLowerTfProgram { program, output } => {
             let _ = writeln!(out, "ReadLowerTfProgram {program}.{output} : {ty}");
+        }
+        HirExprKind::LimitRequest { bars, read } => {
+            let _ = writeln!(out, "LimitRequest : {ty}");
+            dump_expr(out, program, bars, depth + 1, annotate);
+            dump_expr(out, program, read, depth + 1, annotate);
         }
         HirExprKind::ReadPivotLevels {
             system,

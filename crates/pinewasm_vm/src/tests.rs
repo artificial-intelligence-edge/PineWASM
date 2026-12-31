@@ -9448,6 +9448,8 @@ mod exchange_timezones;
 mod lower_tf_runs;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
+#[path = "tests/request_limits.rs"]
+mod request_limits;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
 #[path = "tests/request_selectors.rs"]

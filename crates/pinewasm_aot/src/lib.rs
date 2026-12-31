@@ -1868,6 +1868,7 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::Alert => "alert".to_string(),
         I::AlertCondition => "alertcondition".to_string(),
         I::RuntimeError => "runtime.error".to_string(),
+        I::LimitRequest { .. } => "a request with calc_bars_count".to_string(),
         // No opcode outside the set above is marked a host site today
         // (`analysis::Typer`), and `strategy_host_features_are_named_in_pine`
         // pins the ones a script can actually reach. A future one lands here

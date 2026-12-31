@@ -273,6 +273,7 @@ mod loop_bound;
 mod math_chain;
 mod numeric_call;
 mod numeric_stack;
+mod request_limit;
 mod request_program;
 mod request_selector;
 mod session;
@@ -3424,6 +3425,8 @@ struct Vm {
     /// The values of the `request.security_lower_tf` expressions that are programs of
     /// their own.
     intrabar_memo: request_program::IntrabarMemo,
+    /// How many bars the requests with a `calc_bars_count` read.
+    request_limits: request_limit::RequestLimits,
     /// The request programs that have run, shared by their runs.
     request_programs: HashMap<u32, request_program::SharedProgram>,
     /// While live ticks can follow: the engine of each request program, kept so
@@ -6272,6 +6275,7 @@ impl Vm {
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: HashMap::new(),
             intrabar_memo: request_program::IntrabarMemo::default(),
+            request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -7116,8 +7120,10 @@ impl Vm {
         self.request_program_memo.clear();
         self.request_memo.used = 0;
         self.request_memo.idle = self.live_security.next_tick();
+        self.request_limits.forget_first_reads(self.bar);
         let intrabars = &self.intrabar_memo;
-        (self.request_runs).forget_first_reads(self.bar, |program| intrabars.holds(program));
+        (self.request_runs)
+            .forget_first_reads(self.bar, |read| intrabars.holds(read.program, read.limit));
     }
 
     /// Strategies that recalculate on every historical tick have only the
@@ -15416,6 +15422,9 @@ impl Vm {
             CsilInstr::ReadLowerTfProgram { program, output } => {
                 self.read_lower_tf_program(*program, *output, pc, budget)?;
             }
+            CsilInstr::LimitRequest { expression } => {
+                self.exec_limit_request(*expression, pc)?;
+            }
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,
@@ -17463,6 +17472,7 @@ pub(crate) struct AotVmState {
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
     intrabar_memo: request_program::IntrabarMemo,
+    request_limits: request_limit::RequestLimits,
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
@@ -17680,6 +17690,7 @@ impl AotVmState {
             security_expr_memo: HashMap::new(),
             request_program_memo: HashMap::new(),
             intrabar_memo: request_program::IntrabarMemo::default(),
+            request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
             request_timeframes: HashMap::new(),
@@ -17907,6 +17918,7 @@ impl Vm {
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: std::mem::take(&mut st.request_program_memo),
             intrabar_memo: std::mem::take(&mut st.intrabar_memo),
+            request_limits: std::mem::take(&mut st.request_limits),
             request_programs: std::mem::take(&mut st.request_programs),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -17964,6 +17976,7 @@ impl Vm {
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
         st.request_program_memo = std::mem::take(&mut self.request_program_memo);
         st.intrabar_memo = std::mem::take(&mut self.intrabar_memo);
+        st.request_limits = std::mem::take(&mut self.request_limits);
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);

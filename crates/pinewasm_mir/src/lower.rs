@@ -1439,6 +1439,17 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
                 }
                 kernel::lower_expr(self, st, result)
             }
+            HirExprKind::LimitRequest { bars, read } => {
+                let bars = kernel::lower_expr(self, st, bars);
+                kernel::emit(
+                    st,
+                    MirInstr::LimitRequest {
+                        bars,
+                        span: expr.span,
+                    },
+                );
+                kernel::lower_expr(self, st, read)
+            }
             HirExprKind::TaCallDynamic {
                 func,
                 slot,

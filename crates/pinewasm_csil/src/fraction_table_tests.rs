@@ -115,6 +115,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
             target: 0,
         },
         I::PlotF64 { plot_slot: 0 },
+        I::LimitRequest { expression: 0 },
         I::RuntimeError,
         I::PlotStyledF64 {
             plot_slot: 0,
@@ -209,7 +210,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
 
 /// The number of `CsilInstr` variants that pop at least one value: the arms
 /// of `expected_instr` other than its last one. Raise it with a new arm.
-const OPERAND_TAKING_VARIANTS: usize = 61;
+const OPERAND_TAKING_VARIANTS: usize = 62;
 
 /// The expected description of each opcode. Exhaustive: a new opcode needs
 /// an arm, and one that pops a value needs a sample above.
@@ -220,6 +221,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::WindowMeanDynamic { .. }
         | I::WindowExtremumDynamic { .. }
         | I::WindowStatisticDynamic { .. } => "1:Other[0]",
+        I::LimitRequest { .. } => "1:Other[0]",
         I::EmaSimpleDynamic { .. } => "2:Other[1]",
         // Both pivot lengths are whole.
         I::WindowPivotDynamic { .. } => "2:Other[0,1]",

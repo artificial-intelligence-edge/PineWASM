@@ -1236,6 +1236,9 @@ fn liveness(
                 designated = true;
                 work.push(pc);
             }
+            // It can stop the run, and its count can hold for a read elsewhere. The
+            // read after it takes the count, so neither goes without the other.
+            CsilInstr::LimitRequest { .. } => work.extend([pc, pc + 1]),
             _ if is_node(instr) && !erasable(program, instr) => work.push(pc),
             _ => {}
         }

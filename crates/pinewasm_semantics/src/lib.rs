@@ -578,6 +578,8 @@ struct Analyzer<'r> {
     /// How many of them were for requests that a loop refused
     /// ([`MAX_REFUSED_EXPRESSIONS`]).
     refused_expressions: usize,
+    /// Whether a `calc_bars_count` is analyzed ahead of its turn, to see if it is zero.
+    looking_at_a_count: bool,
     /// User-defined functions, keyed by name. Each name holds its overloads
     /// in declaration order (Pine lets definitions share a name when their
     /// parameter counts or types differ); a call picks one with
@@ -1431,6 +1433,7 @@ impl<'r> Analyzer<'r> {
             color_search_left: usize::MAX,
             analyzed_expressions: 0,
             refused_expressions: 0,
+            looking_at_a_count: false,
             functions: HashMap::new(),
             evaluated_defaults: HashSet::new(),
             call_stack: Vec::new(),

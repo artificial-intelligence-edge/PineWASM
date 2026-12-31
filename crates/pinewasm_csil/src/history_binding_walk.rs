@@ -730,6 +730,7 @@ mod tests {
             | I::PlotStyledF64 { .. }
             | I::VisualColor { .. }
             | I::FillColor { .. }
+            | I::LimitRequest { .. }
             | I::RuntimeError
             | I::NewObject { .. }
             | I::CopyObject { .. }

@@ -611,6 +611,96 @@ fn validator_rejects_what_lower_timeframe_bars_do_not_have() {
     assert!(!refused, "{errors:?}");
 }
 
+/// Three requests with a count for two expressions, one of them written twice, and one
+/// request of the same expression without a count ahead of them.
+fn limited_program() -> CsilProgram {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"Limits\")\nn = input.int(4)\nf() =>\n    var float t = 0\n    t += close\n    t\ng() =>\n    var float other = 0\n    other += close\n    other\nr(x, bars) => request.security(syminfo.tickerid, \"W\", x, calc_bars_count = bars)\nplot(r(f(), 0))\nplot(r(high, n))\nplot(r(f(), n))\nplot(r(g(), 7))\nx = request.security_lower_tf(syminfo.tickerid, \"5\", f(), calc_bars_count = n / 3)\nplot(x.size())\n",
+    );
+    assert_eq!(program.request_programs.len(), 5);
+    program
+}
+
+/// The number of each expression with a count, and the program that is read with it.
+fn limits(program: &CsilProgram) -> Vec<(u32, u32)> {
+    let code = program.functions[0].code.windows(2);
+    code.filter_map(|pair| match pair {
+        [CsilInstr::LimitRequest { expression }, CsilInstr::ReadRequestProgram { program, .. }
+        | CsilInstr::ReadLowerTfProgram { program, .. }] => Some((*expression, *program)),
+        _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn requests_with_a_count_name_their_expression_and_need_no_newer_abi() {
+    let program = limited_program();
+    validate(&program).expect("a valid program");
+    // Program 0 has no count, so it does not stand for the expression that it shares.
+    assert_eq!(limits(&program), [(1, 1), (2, 2), (2, 3), (4, 4)]);
+    let abi = program.header.runtime_abi_version;
+    assert_eq!(abi, crate::REQUEST_PROGRAM_ABI_VERSION);
+    let json = serde_json::to_string(&program).expect("json");
+    let loaded: CsilProgram = serde_json::from_str(&json).expect("the program again");
+    assert_eq!(loaded, program);
+    let text = dump_csil(&program);
+    assert_eq!(text.matches("LIMIT_REQUEST 2").count(), 2, "{text}");
+    // A reader from before this instruction does not know its name.
+    let older = json.replace("LimitRequest", "LimitRequest2");
+    let error = serde_json::from_str::<CsilProgram>(&older).expect_err("an unknown name");
+    assert!(error.to_string().contains("unknown variant"), "{error}");
+}
+
+#[test]
+fn validator_rejects_a_count_that_belongs_to_no_read() {
+    type Change = fn(&mut Vec<CsilInstr>, usize);
+    let cases: [(&str, Change); 5] = [
+        ("LIMIT_REQUEST without the read", |code, at| {
+            code[at + 1] = CsilInstr::PushF64(crate::F64Bits::new(1.0));
+        }),
+        (
+            "LIMIT_REQUEST 9 before a read of request program 1",
+            |code, at| {
+                code[at] = CsilInstr::LimitRequest { expression: 9 };
+            },
+        ),
+        (
+            "LIMIT_REQUEST 4 before a read of request program 1",
+            |code, at| {
+                code[at] = CsilInstr::LimitRequest { expression: 4 };
+            },
+        ),
+        // The operand of the count.
+        ("must be Int, found Bool", |code, at| {
+            code[at - 1] = CsilInstr::PushBool(true);
+        }),
+        ("stack", |code, at| code[at] = CsilInstr::PushNa),
+    ];
+    for (expected, change) in cases {
+        let mut program = limited_program();
+        let function = &mut program.functions[0];
+        function.budget_reference = None;
+        let is_limit = |instr: &CsilInstr| matches!(instr, CsilInstr::LimitRequest { .. });
+        let at = function.code.iter().position(is_limit).expect("a count");
+        change(&mut function.code, at);
+        let errors = validate(&program).expect_err(expected);
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        let named = errors.iter().any(|error| error.contains(expected));
+        assert!(named, "expected {expected:?}, got {errors:?}");
+    }
+    // Inside a request program there is no request to limit.
+    let mut program = limited_program();
+    program.request_programs[0].program.functions[0].code[0] =
+        CsilInstr::LimitRequest { expression: 0 };
+    let errors = validate(&program).expect_err("a count in a request program");
+    let named = |error: &crate::ValidationError| {
+        error
+            .to_string()
+            .contains("may not contain LIMIT_REQUEST 0")
+    };
+    assert!(errors.iter().any(named), "{errors:?}");
+}
+
 /// A request program gets no room that a script does not have, and nothing that
 /// would reach past its own plots.
 #[test]

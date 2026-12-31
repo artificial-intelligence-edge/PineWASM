@@ -2915,6 +2915,38 @@ fn a_display_array_of_requested_values_does_not_refuse_the_module() {
     }
 }
 
+/// A request with a count needs a host, and the refusal names it. The slice keeps one that
+/// only display code reads: its count can decide what another request reads, and it can
+/// stop the run.
+#[test]
+fn a_request_with_a_count_needs_a_host() {
+    let request = |count: &str| format!("request.security(syminfo.tickerid, \"1W\", close{count})");
+    let shown = |count: &str| {
+        format!(
+            "indicator(\"COUNT\")\nplot({}, \"Shown\")\nplot(close > open ? 1 : -1, \"Signal\")\n",
+            request(count)
+        )
+    };
+    assert!(compile_standalone_wasm_sliced(&shown(""), 1, true).is_ok());
+    let read = format!(
+        "indicator(\"COUNT\")\nplot(close > {} ? 1 : -1, \"Signal\")\n",
+        request(", calc_bars_count = 5")
+    );
+    for (source, signal) in [(shown(", calc_bars_count = 5"), 1), (read, 0)] {
+        let error = compile_standalone_wasm_sliced(&source, signal, true)
+            .expect_err("the count needs a host");
+        assert!(
+            matches!(error, AotError::StandaloneWasmNotStandalone(_)),
+            "got {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("request.security: its expression runs as a program"),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_scalar_read_from_an_object_does_not_tie_it_to_a_drawing() {
     // The label takes a float out of the settings object the signal also

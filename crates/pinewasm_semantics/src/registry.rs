@@ -1993,7 +1993,7 @@ fn security_params() -> Vec<ParamSpec> {
             false,
         ),
         declared_param("currency", Type::String, Qualifier::Const, false),
-        declared_param("calc_bars_count", Type::Int, Qualifier::Const, false),
+        declared_param("calc_bars_count", Type::Int, Qualifier::Simple, false),
     ]
 }
 
@@ -2015,7 +2015,7 @@ fn security_lower_tf_params() -> Vec<ParamSpec> {
             Qualifier::Series,
             false,
         ),
-        declared_param("calc_bars_count", Type::Int, Qualifier::Series, false),
+        declared_param("calc_bars_count", Type::Int, Qualifier::Simple, false),
     ]
 }
 

@@ -4,7 +4,7 @@
 
 use crate::registry::{request_param_signature, RequestParamKind};
 use crate::request_prefix::ReplacedOrigins;
-use crate::request_program::{program_after_steps, Asked, Newer, Refusal, MERGED};
+use crate::request_program::{program_after_steps, Asked, Newer, Refusal, LIMITED, MERGED};
 use crate::request_selector::{RequestSymbol, Unworkable};
 use crate::temporal_fixedness::visit_expr;
 use crate::*;
@@ -1141,9 +1141,14 @@ impl<'r> Analyzer<'r> {
         //
         // For the chart's own symbol, an expression that the tree cannot hold
         // becomes a program of its own (`request_program.rs`).
+        let count_arg = bound.get(7).copied().flatten();
+        // Only the VM runs a program. Any other request with a count is refused below.
+        let limited =
+            evaluator == Evaluator::Chart && !dynamic && !self.asks_for_all_bars(count_arg);
         let before = self.diagnostics.mark();
         let older = !dynamic && self.newer_calls.len() == newer;
-        let requested = self.analyze_requested(expression_arg, span, shape, evaluator, older);
+        let requested =
+            self.analyze_requested(expression_arg, span, shape, evaluator, older, limited);
         if evaluator == Evaluator::Either {
             for diagnostic in self.diagnostics.kept_since_mut(before) {
                 if diagnostic.code.as_deref() == Some(codes::E0244) {
@@ -1246,32 +1251,29 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // --- calc_bars_count: const int history cap --------------------------
-        // A positive cap asks for fewer historical bars than the feed provides.
-        // The runtime always evaluates the whole feed, so honoring it would
-        // require truncating history; accept the "no limit" value
-        // and reject the rest instead of ignoring it.
-        if let Some(arg) = bound.get(7).copied().flatten() {
-            let hir = self.analyze_expr_expecting(arg, Some(&Type::Int));
-            if !hir.ty.is_error() {
-                self.defer_temporal_fixedness_at(
-                    &hir,
-                    "request.security",
-                    "calc_bars_count",
+        // --- calc_bars_count: how many requested bars the expression sees -----
+        let limit = match self.request_bar_count("request.security", count_arg) {
+            Ok(limit) => limit,
+            Err(()) => {
+                ok = false;
+                None
+            }
+        };
+        if let (Some(_), Some(arg)) = (&limit, count_arg) {
+            let cause = match evaluator {
+                _ if dynamic => Some("a symbol or timeframe that is read each time the call runs"),
+                Evaluator::Host => Some("another symbol"),
+                Evaluator::Either => Some("a symbol that the run works out"),
+                Evaluator::Chart | Evaluator::Intrabars(_) => None,
+            };
+            if let Some(cause) = cause {
+                self.error(
+                    codes::E0242,
+                    format!("`request.security` cannot use `calc_bars_count` with {cause}"),
                     arg.span(),
+                    "omit it or pass `0`, or request `syminfo.tickerid` on a timeframe that is fixed for the run",
                 );
-                match &hir.kind {
-                    HirExprKind::ConstInt(0) => {}
-                    _ => {
-                        self.error(
-                            codes::E0242,
-                            "`request.security` `calc_bars_count` is not supported",
-                            arg.span(),
-                            "omit it or pass `0` (the runtime evaluates the whole feed)",
-                        );
-                        ok = false;
-                    }
-                }
+                ok = false;
             }
         }
 
@@ -1354,19 +1356,23 @@ impl<'r> Analyzer<'r> {
         }
         let mut results = Vec::with_capacity(result_types.len());
         if let Some(program) = program {
-            results.extend((0..).zip(&result_types).map(|(output, ty)| HirExpr {
-                kind: HirExprKind::ReadRequestProgram {
-                    program,
-                    output,
-                    htf_seconds,
-                    timeframe_expr: timeframe_expr.clone(),
-                    calendar_months,
-                    gaps_on,
-                    lookahead_on,
-                },
-                ty: ty.clone(),
-                qualifier: Qualifier::Series,
-                span,
+            let limit = self.shared_bar_count(limit, result_types.len());
+            results.extend((0..).zip(&result_types).map(|(output, ty)| {
+                let read = HirExpr {
+                    kind: HirExprKind::ReadRequestProgram {
+                        program,
+                        output,
+                        htf_seconds,
+                        timeframe_expr: timeframe_expr.clone(),
+                        calendar_months,
+                        gaps_on,
+                        lookahead_on,
+                    },
+                    ty: ty.clone(),
+                    qualifier: Qualifier::Series,
+                    span,
+                };
+                Self::limited_read(read, limit.as_ref())
             }));
         }
         // The host's name for a series: how the script gives the symbol and the
@@ -1481,6 +1487,125 @@ impl<'r> Analyzer<'r> {
             }
         } else {
             results.pop().expect("scalar security expression")
+        }
+    }
+
+    /// Whether `arg`, a `calc_bars_count`, is absent or a constant zero, which asks for all
+    /// bars. A request with any other count runs as a program, so this has to be known
+    /// before its expression is analyzed. The argument is analyzed for real after that, in
+    /// the order of the call, and what this analysis adds is taken back.
+    fn asks_for_all_bars(&mut self, arg: Option<&ast::Expr>) -> bool {
+        let Some(arg) = arg else {
+            return true;
+        };
+        // A request in the count is no constant whatever its own count is. Looking at
+        // that one as well would double the work with each level.
+        if std::mem::replace(&mut self.looking_at_a_count, true) {
+            return false;
+        }
+        let before = self.request_checkpoint();
+        let (earlier, refused) = (self.earlier_changes.len(), self.refused_expressions);
+        let count = self.analyze_expr_expecting(arg, Some(&Type::Int));
+        let zero = self.constant_bar_count(&count) == Some(0);
+        self.rewind_request(&before);
+        self.earlier_changes.truncate(earlier);
+        self.refused_expressions = refused;
+        self.looking_at_a_count = false;
+        zero
+    }
+
+    /// The bars that the constant `count` asks for: its whole part, as where the run works
+    /// it out.
+    fn constant_bar_count(&self, count: &HirExpr) -> Option<i64> {
+        match self.fold_const(count).ok()? {
+            ConstValue::Int(bars) => Some(bars),
+            ConstValue::Float(bars) if count.ty == Type::Int => Some(bars.trunc() as i64),
+            _ => None,
+        }
+    }
+
+    /// How many of the last requested bars the call of `function` asks for with `arg`, its
+    /// `calc_bars_count`: `None` for all of them. `Err` after reporting a bad one.
+    fn request_bar_count(
+        &mut self,
+        function: &str,
+        arg: Option<&ast::Expr>,
+    ) -> Result<Option<HirExpr>, ()> {
+        let Some(arg) = arg else {
+            return Ok(None);
+        };
+        let mut count = self.analyze_expr_expecting(arg, Some(&Type::Int));
+        let missing = matches!(count.kind, HirExprKind::ConstNa);
+        if count.ty.is_error() && !missing {
+            return Err(());
+        }
+        if count.ty != Type::Int && !missing {
+            self.error(
+                codes::E0205,
+                format!(
+                    "`{function}` argument `calc_bars_count` must be int, found {}",
+                    count.ty.describe()
+                ),
+                arg.span(),
+                "expected int",
+            );
+            return Err(());
+        }
+        self.defer_temporal_fixedness_at(&count, function, "calc_bars_count", arg.span());
+        let bars = self.constant_bar_count(&count);
+        let reason = if missing {
+            "must be a number of bars, found na".to_owned()
+        } else if count.qualifier > Qualifier::Simple {
+            format!(
+                "must be a simple int, found {} int",
+                count.qualifier.describe()
+            )
+        } else if let Some(bars) = bars.filter(|bars| *bars < 0) {
+            format!("must be 0 or more, found {bars}")
+        } else {
+            if let Some(bars) = bars {
+                count.kind = HirExprKind::ConstInt(bars);
+            }
+            return Ok((bars != Some(0)).then_some(count));
+        };
+        self.error(
+            codes::E0219,
+            format!("invalid `{function}` argument `calc_bars_count`: {reason}"),
+            arg.span(),
+            "pass how many bars to read, as a value that is fixed for the run",
+        );
+        Err(())
+    }
+
+    /// `count` for the `reads` values of one request, which all state it: worked out once.
+    fn shared_bar_count(&mut self, count: Option<HirExpr>, reads: usize) -> Option<HirExpr> {
+        let count = count?;
+        let plain = matches!(
+            count.kind,
+            HirExprKind::ConstInt(_)
+                | HirExprKind::ReadInput { .. }
+                | HirExprKind::ReadVar { offset: 0, .. }
+        );
+        Some(if plain || reads < 2 {
+            count
+        } else {
+            self.capture_into_slot(count)
+        })
+    }
+
+    /// `read`, a read of a request program, over the last `limit` bars.
+    fn limited_read(read: HirExpr, limit: Option<&HirExpr>) -> HirExpr {
+        let Some(limit) = limit else {
+            return read;
+        };
+        HirExpr {
+            ty: read.ty.clone(),
+            qualifier: read.qualifier,
+            span: read.span,
+            kind: HirExprKind::LimitRequest {
+                bars: Box::new(limit.clone()),
+                read: Box::new(read),
+            },
         }
     }
 
@@ -1629,6 +1754,8 @@ impl<'r> Analyzer<'r> {
     /// where no stateful construct (`E0222`) stands in the loop's body, and read what it
     /// depends on as it was before the loop. Those requests stay as they are, if published
     /// versions take the symbol and the timeframe too (`older`), and the merge modes.
+    ///
+    /// A request that states how many bars it reads (`limited`) is always a program.
     fn analyze_requested(
         &mut self,
         expression_arg: &ast::Expr,
@@ -1636,6 +1763,7 @@ impl<'r> Analyzer<'r> {
         shape: RequestShape,
         evaluator: Evaluator<'_>,
         older: bool,
+        limited: bool,
     ) -> Option<RequestedExpression> {
         let intrabars = match evaluator {
             Evaluator::Intrabars(feed) => Some(feed),
@@ -1662,7 +1790,7 @@ impl<'r> Analyzer<'r> {
         // The second analysis there finds what the first one learned.
         let external = matches!(evaluator, Evaluator::Host | Evaluator::Either);
         let site = self.site(expression_arg.span());
-        let known = !external && !nested && self.program_sites.contains(&site);
+        let known = !external && !nested && (limited || self.program_sites.contains(&site));
         let requested = if intrabars.is_some() {
             self.analyze_requested_program(expression_arg, span, shape, intrabars)
         } else if known {
@@ -1686,7 +1814,10 @@ impl<'r> Analyzer<'r> {
             // A library that is first used here has its requests analyzed again, and the
             // errors of those that a loop refused are gone.
             self.refused_expressions = refused;
-            self.program_sites.insert(site);
+            // Another call of the same function can leave the count out.
+            if !limited {
+                self.program_sites.insert(site);
+            }
             self.analyze_requested_program(expression_arg, span, shape, None)
         };
         self.inside_request = nested;
@@ -1713,16 +1844,28 @@ impl<'r> Analyzer<'r> {
             self.rewind_request(&before);
             self.refused_expressions += self.analyzed_expressions - analyzed;
             self.diagnostics.extend(errors);
-            let after_steps = intrabars.is_none() && self.request_expansion.script_is_spent();
+            let after_steps =
+                intrabars.is_none() && !limited && self.request_expansion.script_is_spent();
+            let mark = self.diagnostics.mark();
             self.refuse_request_program(asked, expression_arg.span(), refusal, after_steps);
+            if limited {
+                for error in self.diagnostics.kept_since_mut(mark) {
+                    error.notes.push(LIMITED.into());
+                }
+            }
             return None;
         }
         let mut requested = requested?;
         if !as_published && requested.ok {
-            self.newer_calls.push(Newer::Expression {
-                asked,
-                span: expression_arg.span(),
-                after_steps: intrabars.is_none() && self.request_expansion.script_is_spent(),
+            let span = expression_arg.span();
+            self.newer_calls.push(if limited {
+                Newer::Limited { asked, span }
+            } else {
+                Newer::Expression {
+                    asked,
+                    span,
+                    after_steps: intrabars.is_none() && self.request_expansion.script_is_spent(),
+                }
             });
         }
         requested.changed = changed;
@@ -3166,7 +3309,7 @@ impl<'r> Analyzer<'r> {
             args,
         )?;
         // symbol, timeframe, expression are required; the remaining
-        // parameters include the runtime guard and three host controls.
+        // parameters include the runtime guard, the count and two host controls.
         if bound[..3].iter().any(Option::is_none) || !overflow.is_empty() {
             self.error(
                 codes::E0204,
@@ -3272,9 +3415,16 @@ impl<'r> Analyzer<'r> {
         let price_array = Type::Array(Box::new(Type::Float));
         let mut reads: Vec<(HirExprKind, Type)> = Vec::new();
         let mut tuple_result = false;
-        if let Some((prices, tuple)) = self.plain_prices(expression_arg, shape) {
-            tuple_result = tuple;
-            reads.extend(prices.into_iter().map(|price| {
+        let program_reads = |program: u32, types: Vec<Type>| {
+            (0..).zip(types).map(move |(output, ty)| {
+                let read = HirExprKind::ReadLowerTfProgram { program, output };
+                (read, Type::Array(Box::new(ty)))
+            })
+        };
+        let plain = self.plain_prices(expression_arg, shape);
+        if let Some((prices, tuple)) = &plain {
+            tuple_result = *tuple;
+            reads.extend(prices.iter().map(|&price| {
                 let selector = feed.key(price);
                 let read = HirExprKind::ReadSecurityLowerTf { selector };
                 (read, price_array.clone())
@@ -3283,7 +3433,8 @@ impl<'r> Analyzer<'r> {
             // The bars of the program are not those of the loop's end around the call.
             let ends = std::mem::take(&mut self.for_ends);
             let evaluator = Evaluator::Intrabars(&feed);
-            let requested = self.analyze_requested(expression_arg, span, shape, evaluator, false);
+            let requested =
+                self.analyze_requested(expression_arg, span, shape, evaluator, false, false);
             self.for_ends = ends;
             match requested {
                 Some(RequestedExpression {
@@ -3294,10 +3445,7 @@ impl<'r> Analyzer<'r> {
                     ..
                 }) => {
                     tuple_result = tuple;
-                    reads.extend((0..).zip(types).map(|(output, ty)| {
-                        let read = HirExprKind::ReadLowerTfProgram { program, output };
-                        (read, Type::Array(Box::new(ty)))
-                    }));
+                    reads.extend(program_reads(program, types));
                 }
                 _ => ok = false,
             }
@@ -3307,7 +3455,6 @@ impl<'r> Analyzer<'r> {
             (3usize, Type::Bool),
             (4usize, Type::String),
             (5usize, Type::Bool),
-            (6usize, Type::Int),
         ] {
             let Some(arg) = bound[index] else { continue };
             let hir = if index == 5 {
@@ -3339,6 +3486,33 @@ impl<'r> Analyzer<'r> {
             }
         }
 
+        let limit = match self.request_bar_count("request.security_lower_tf", bound[6]) {
+            Ok(limit) => limit,
+            Err(()) => {
+                ok = false;
+                None
+            }
+        };
+        // With a count, prices are a program too: one window for all of them. Code of a
+        // function around them stays on the chart, as without a count.
+        if let (true, Some(_), Some((prices, _))) = (ok, &limit, plain) {
+            let types = vec![Type::Float; prices.len()];
+            let values = prices.into_iter().map(|series| HirExpr {
+                kind: HirExprKind::ReadBuiltin { series, offset: 0 },
+                ty: Type::Float,
+                qualifier: Qualifier::Series,
+                span: expression_arg.span(),
+            });
+            let (start, span) = (self.pending_stmts.len(), expression_arg.span());
+            let program =
+                self.hold_request_program(start, values.collect(), span, Some(feed.clone()));
+            reads = program_reads(program?, types).collect();
+            self.newer_calls.push(Newer::Limited {
+                asked: Asked::LowerTf,
+                span,
+            });
+        }
+
         // Charge every copy of the host key, including each tuple element.
         if !ok
             || !reads
@@ -3347,6 +3521,7 @@ impl<'r> Analyzer<'r> {
         {
             return None;
         }
+        let limit = self.shared_bar_count(limit, reads.len());
         let higher = self.lower_tf_guard(tf_hir, timeframe.as_str(), ignore, span);
         Some(IntrabarValues {
             tuple_result,
@@ -3359,6 +3534,7 @@ impl<'r> Analyzer<'r> {
                         qualifier: Qualifier::Series,
                         span,
                     };
+                    let read = Self::limited_read(read, limit.as_ref());
                     // Only a suppressed request can reach the higher branch. It
                     // returns a missing handle without reading or allocating an array.
                     let Some(higher) = &higher else { return read };

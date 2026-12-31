@@ -357,6 +357,7 @@ fn lower_mir_with_outcome(
         });
     }
     crate::fraction::mark_requested_fractions(&mut ctx.code, &request_programs);
+    crate::request_limits::number_expressions(&mut ctx.code, &request_programs);
 
     // An int that may hold a fraction (Pine Script® `int / int`) reaches an
     // integer-only consumer as its whole part; see `fraction.rs`. This runs
@@ -1763,6 +1764,7 @@ impl LowerCtx {
             | MirInstr::Alert { .. }
             | MirInstr::AlertCondition { .. }
             | MirInstr::Order { .. }
+            | MirInstr::LimitRequest { .. }
             | MirInstr::Discard { .. } => Ok(()),
         }
     }
@@ -2070,6 +2072,11 @@ impl LowerCtx {
                     span,
                 );
                 self.push_value(*dst);
+            }
+            MirInstr::LimitRequest { bars, .. } => {
+                self.pop_value(*bars, span)?;
+                // Set once the programs are lowered.
+                self.emit(CsilInstr::LimitRequest { expression: 0 }, span);
             }
             MirInstr::ReadPivotLevels {
                 dst,

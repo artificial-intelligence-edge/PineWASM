@@ -180,6 +180,8 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowStatisticDynamic { .. }
         | CsilInstr::WindowPivotDynamic { .. } => true,
+        // How many bars a request reads.
+        CsilInstr::LimitRequest { .. } => true,
         // (source, length): the source is a float.
         CsilInstr::EmaSimpleDynamic { .. } => operand == 1,
 

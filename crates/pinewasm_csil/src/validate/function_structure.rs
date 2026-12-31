@@ -1656,6 +1656,7 @@ mod tests {
                 fill_slot: 0,
                 color_count: 0,
             },
+            CsilInstr::LimitRequest { expression: 0 },
             CsilInstr::RuntimeError,
             CsilInstr::NewObject {
                 type_id: 0,
@@ -1702,7 +1703,7 @@ mod tests {
         empty.inputs.clear();
         empty.object_types.clear();
         let cases = every_opcode();
-        assert_eq!(cases.len(), 81);
+        assert_eq!(cases.len(), 82);
         for program in [&p, &empty] {
             for len in [0, 1, 3] {
                 for instr in &cases {
@@ -1818,7 +1819,7 @@ mod tests {
         empty_tables.inputs.clear();
         empty_tables.object_types.clear();
         let opcodes = every_opcode();
-        assert_eq!(opcodes.len(), 81);
+        assert_eq!(opcodes.len(), 82);
         for base in [&p, &empty_tables] {
             let mut bodies: Vec<Vec<CsilInstr>> =
                 opcodes.iter().cloned().map(|i| vec![i]).collect();

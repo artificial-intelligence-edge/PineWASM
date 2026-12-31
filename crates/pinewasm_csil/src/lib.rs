@@ -20,6 +20,7 @@ mod plot_table;
 mod proof_branch_view;
 mod proof_literal;
 mod proof_scalar_view;
+mod request_limits;
 mod request_selectors;
 mod ta_inputs;
 mod text;
@@ -1221,6 +1222,17 @@ pub enum CsilInstr {
         program: u32,
         output: u32,
     },
+
+    /// Pop an int, the `calc_bars_count` of a request. The next instruction is the
+    /// `ReadRequestProgram` or `ReadLowerTfProgram` that it applies to: the program runs
+    /// over at most that many of the last requested bars of the history, and zero is all
+    /// of them. Of the reads that name the same `expression` and timeframe, the first one
+    /// to run with a count above zero decides for all. `expression` is the first request
+    /// program with the same code. A count that is negative or `na` stops the run.
+    /// Metering: 1 unit.
+    LimitRequest {
+        expression: u32,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1317,6 +1329,7 @@ impl CsilInstr {
             | CsilInstr::JumpIfFalse { .. }
             | CsilInstr::JumpIfExact { .. }
             | CsilInstr::PlotF64 { .. }
+            | CsilInstr::LimitRequest { .. }
             | CsilInstr::RuntimeError => Fixed { pops: 1, pushes: 0 },
             CsilInstr::PlotStyledF64 { color_count, .. } => Payload {
                 pops: 1 + usize::from(*color_count),
