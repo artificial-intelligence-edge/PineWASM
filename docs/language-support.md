@@ -761,6 +761,8 @@ positions are inferable:
 - **A builtin function argument** — `na` adopts the parameter's declared
   type (float for the numeric parameters of `plot`, `ta.*`, and the
   `math.*`/`nz` family): `plot(na)` is a float `na`; `nz(na)` is `0.0`.
+  The object of a drawing function works the same way: `line.delete(na)`
+  deletes an `na` line, which does nothing.
 - **A binary operand whose sibling types** — `na` adopts the other
   operand's type: `close + na` is float, `1 + na` is int (value `na`),
   `s == na` compares strings when `s` is a string. The logical operators
@@ -2126,8 +2128,11 @@ creations/mutations/deletions.
   `table.merge_cells` bind named arguments by their parameter names
   (`table_id` on table members, `id` elsewhere); an unknown or repeated name is
   `E0228`, and a named `table.clear` call that leaves `start_column` or
-  `start_row` unbound is `E0204`. A getter/setter/delete
-  on an `na` object is a structured **runtime** error (never a panic).
+  `start_row` unbound is `E0204`. A setter or a table-cell function on an
+  `na` object is a structured **runtime** error, `NaFieldAccess` (never a
+  panic). A getter on one returns `na`, and `delete` on one does nothing. A
+  bare `na` as the object follows the same rules as a variable that holds
+  `na`.
 
 See `tests/compile-pass/drawings.pine`.
 
