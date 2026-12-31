@@ -3081,7 +3081,8 @@ elements use `(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in 
 and `sort_indices(id, order)` returns a new `array<int>` sorting permutation;
 `order.ascending` (0) / `order.descending` (1) pick the direction and `na`
 elements sort last (assumed). A non-numeric receiver for any of these is
-`E0235`.
+`E0235`, except that the two sorts also take a string array and an array of a
+user-defined type (below).
 
 **Statistics, percentiles, and binary search.** These receiver-first operations
 complete the numeric `array.*` surface:
@@ -3092,12 +3093,13 @@ complete the numeric `array.*` surface:
 | `array.percentrank(id, index)` | `float` | Percentile rank of the element at `index`: `100 ·` (fraction of the *other* non-`na` elements that are `≤` it). Out-of-range `index` is a structured error; a lone non-`na` element → `na`. (Denominator assumed.) |
 | `array.percentile_nearest_rank(id, percentage)` | `float` | The value at the given `percentage` (0–100) using the nearest-rank method: sort ascending, take ordinal rank `ceil(percentage/100 · n)`. `0` → min, `100` → max. |
 | `array.percentile_linear_interpolation(id, percentage)` | `float` | The value at `percentage` (0–100), linearly interpolating between the two nearest ranks at position `percentage/100 · (n − 1)`. (Position assumed.) |
-| `array.binary_search(id, val)` | `int` | Index of `val` in the **ascending-sorted** receiver, or `-1` if absent (never a negative index — the not-found convention). |
-| `array.binary_search_leftmost(id, val)` | `int` | Leftmost matching index, or (if absent) the index just left of the insertion point, clamped to `0` (see the array search tests). Always valid for a non-empty array. |
-| `array.binary_search_rightmost(id, val)` | `int` | Rightmost matching index, or (if absent) the index just right of the insertion point, clamped to `size − 1`. Always valid for a non-empty array. |
+| `array.binary_search(id, val[, sort_field])` | `int` | Index of `val` in the **ascending-sorted** receiver, or `-1` if absent (never a negative index — the not-found convention). |
+| `array.binary_search_leftmost(id, val[, sort_field])` | `int` | Leftmost matching index, or (if absent) the index just left of the insertion point, clamped to `0` (see the array search tests). Always valid for a non-empty array. |
+| `array.binary_search_rightmost(id, val[, sort_field])` | `int` | Rightmost matching index, or (if absent) the index just right of the insertion point, clamped to `size − 1`. Always valid for a non-empty array. |
 
-The percentile/percentrank family and the binary-search variants require a
-numeric receiver (`E0235`); the `percentage` argument coerces int → float. The
+The percentile/percentrank family requires a numeric receiver (`E0235`), and so do
+the binary-search variants unless the array is of a user-defined type (below);
+the `percentage` argument coerces int → float. The
 binary-search functions assume the receiver is already sorted ascending (a
 precondition the caller must satisfy). `array.every(id)` and `array.some(id)`
 take no callback: they reduce a bool or numeric array to `bool`. For numeric
@@ -3108,6 +3110,33 @@ rejected with `E0235`. The contract is pinned by
 [`array_every_and_some_over_numeric_arrays_treat_zero_and_na_as_false`](../crates/pinewasm_vm/src/tests.rs),
 and
 [`array_every_takes_no_callback_argument`](../crates/pinewasm_semantics/src/tests.rs).
+
+**Arrays of user-defined types.** `array.sort`, `array.sort_indices` and the
+`array.binary_search` functions also take an array of objects of a type that the
+script or a library declares. They compare one int, float or string field of each
+object ([sorting](https://www.tradingview.com/pine-script-docs/language/arrays/#sorting-arrays-of-user-defined-types),
+[searching](https://www.tradingview.com/pine-script-docs/release-notes/)). `sort_field` names the field: a
+const int is its index, with 0 for the first declared field and as the default, and
+a const string is its name. An unknown field, a field of another type and an
+argument that is not const are `E0234`, with the rules of `matrix.sort`. A
+`sort_field` for any other array is `E0235`. An enum field cannot be compared, and
+arrays of drawings, `chart.point` and other built-in objects cannot be sorted.
+
+- A sort moves the references in the array. The objects do not change.
+- A missing field value or an empty string counts as the greatest value: last in
+  ascending order and first in descending order.
+- `val` of a search has the type of the field, and an int is accepted for a float
+  field. The array must be in ascending order of the same field.
+- An `na` object is a `NaFieldAccess` runtime error for all five functions.
+- Each call costs the number of elements, as for the other arrays.
+
+The manual does not settle these points, and PineWASM assumes them. Objects with
+equal values keep their order, in both directions. A search for `na` or for an empty
+string matches nothing and returns `-1`. A search reports an `na` object wherever it
+is in the array
+([`sorts_by_int_float_and_string_fields_in_both_orders`](../crates/pinewasm_compiler/tests/sort_fields.rs),
+[`searches_an_array_that_is_sorted_by_the_field`](../crates/pinewasm_compiler/tests/sort_fields.rs),
+[`a_missing_object_or_array_is_an_error`](../crates/pinewasm_compiler/tests/sort_fields.rs)).
 
 Reference-typed constructors are implemented for
 `array.new_line`/`new_label`/`new_box`/`new_table`/`new_linefill` (and through

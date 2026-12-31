@@ -5650,7 +5650,21 @@ impl<'p> TypeInference<'p> {
                 // default. `operand_reqs` is top-of-stack first, matching
                 // the pop order.
                 let reqs = func.operand_reqs(*argc);
-                let elem = self.elem_facts.site_elem.get(&pc).copied();
+                // A search over objects compares `val` with a field, so `val`
+                // has the field's type and not the element type.
+                let searches_field = *argc == 3
+                    && matches!(
+                        func,
+                        pinewasm_csil::CollectionFunc::ArrayBinarySearch
+                            | pinewasm_csil::CollectionFunc::ArrayBinarySearchLeftmost
+                            | pinewasm_csil::CollectionFunc::ArrayBinarySearchRightmost
+                    );
+                let elem = self
+                    .elem_facts
+                    .site_elem
+                    .get(&pc)
+                    .copied()
+                    .filter(|_| !searches_field);
                 // A proven map's element operands: `put` takes (key, value),
                 // top value first; `get`/`contains`/`remove` take the key.
                 // The host coerces a typed operand exactly as the

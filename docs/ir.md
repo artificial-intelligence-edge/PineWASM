@@ -486,6 +486,11 @@ and return `float` regardless of element type (an `array<int>` sum is a float);
 `variance`/`stdev` use the population
 form (denominator `n`); `sort`/`sort_indices` order `na` elements last
 and take an `order.ascending` (0) / `order.descending` (1) argument.
+Over an array of user-defined objects, `sort`/`sort_indices` have a third operand
+and `binary_search`/`binary_search_leftmost`/`binary_search_rightmost` have a third
+operand after the searched value: the index of the field that they compare. An array
+of plain values never has it, so its calls keep two operands. An `na` object raises
+`NaFieldAccess`.
 The boolean reductions `array.every`/`array.some` also reduce over every element
 (linear cost) but return `bool`, not a callback result; they take no
 function argument. An element counts as "true" when it is a `true` bool or a
