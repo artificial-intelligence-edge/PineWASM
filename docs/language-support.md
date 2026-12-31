@@ -689,6 +689,9 @@ three fractional digits. For example, `str.format("{0}", 1234.56789)`
 returns `"1,234.568"`. A negative number that rounds to zero keeps its sign,
 so `{0}` with `-0.0001` gives `"-0"`. Use `str.tostring` for its separate
 numeric defaults, which round to eight digits and never give `"-0"`.
+A `number` pattern that has no `0` before the point and requires a digit after
+it prints no leading zero: `str.format("{0,number,#.00}", 0.25)` gives `".25"`.
+`str.tostring(0.25, "#.00")` gives `"0.25"`.
 The formatter also supports `number` patterns, English `date` and `time`
 fields in UTC for integer milliseconds, and `choice` fields with up to
 16 levels of nesting. A `{` that does not open a valid field is literal text,
