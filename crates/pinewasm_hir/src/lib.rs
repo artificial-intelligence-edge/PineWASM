@@ -1243,7 +1243,8 @@ pub enum CurrencyOperand {
     /// The currency is the last operand.
     Given,
     /// The currency is the last operand, and the identifiers are the same whenever
-    /// the call runs.
+    /// the call runs. A live bar can then read a supplied series that no historical
+    /// bar read, and a missing one without a currency is `na`.
     GivenForFixedIdentifiers,
 }
 

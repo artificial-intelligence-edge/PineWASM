@@ -1027,9 +1027,10 @@ does not know. It consumes the strings that name the data, pushed in parameter o
 one gives `na` instead of an error. `currency` is `absent`, which a serialized program
 leaves out, `given`, or `given_for_fixed_identifiers`. With the last two the currency is a
 string on top of the others, and the function must be one with a currency. The last one
-says that the identifiers are the same whenever the call runs, so that a live bar can read
-a supplied series that no historical bar read. The instruction joins the strings to the key that `READ_REQUEST`
-has for the same constants, and returns a float or `na`. The [runtime
+says that the identifiers are the same whenever the call runs. A live bar can then read
+a supplied series that no historical bar read, and a missing series without a currency is
+`na` there. The instruction joins the strings to the key that `READ_REQUEST` has for the
+same constants, and returns a float or `na`. The [runtime
 contract](runtime.md#identifiers-read-on-each-execution) covers discovery and the
 limits.
 

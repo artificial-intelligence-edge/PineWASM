@@ -3133,9 +3133,10 @@ together, in historical first-use order and each one once, with `supplied = fals
 for a series that `request_data` does not have. Supply it under that name and [run
 the program again](browser.md#supplying-named-series-on-demand). A call with a fixed
 name is not listed, unless the name has a
-[currency](#currency-of-dividends-earnings-and-financials). A run lists at most 4,096 names, and a name takes at most 64
-KiB. More of either stops the run with `Unsupported`, and the memory limit of the
-run counts each name.
+[currency](#currency-of-dividends-earnings-and-financials). A run lists at most 4,096
+names, and a name that a call puts together takes at most 64 KiB. More of either stops
+the run with `Unsupported`. The memory limit of the run counts each name, and is the only
+limit on the length of a fixed one.
 
 **Realtime.** A live bar can read any name that a scalar request read on a historical
 bar, whether a call put it together or has fixed identifiers
@@ -3203,7 +3204,9 @@ known only in the run and is `na` or no code stops the run at that call with
 `Unsupported`, also when `ignore_invalid_symbol` is true, which is about the symbol
 (`a_computed_currency_that_is_no_code_stops_the_run`). The chart's own `syminfo.currency`
 is valid even if the list does not have it, such as `"GBX"`. For another symbol it must
-not be empty or have a slash.
+not be empty or have a slash. Written as a constant, such a text is still `E0219`,
+because the compiler does not know the chart. Pass `syminfo.currency` instead
+(`an_unlisted_currency_of_the_chart_is_accepted`).
 
 **The host must supply `syminfo.currency`.** It is `""` by default. Then
 `currency = currency.USD` on the chart's symbol cannot be seen as the chart's own currency
@@ -3218,26 +3221,29 @@ currency of another symbol, and a script that names no currency must not lose it
 
 **Discovery.** `RunResult::requested_data` lists every name with a currency that a
 historical bar reads, also when all arguments are constants
-(`names_are_listed_once_and_in_order`). A plain name follows the rule for
-[identifiers](#identifiers-read-on-each-execution).
+(`names_are_listed_once_and_in_order`). A plain name is listed when the call puts it
+together in the run: when an [identifier](#identifiers-read-on-each-execution) or the
+currency is known only then, or when a call with a constant currency or
+`syminfo.currency` has a written symbol and a slash in one of its identifiers.
 
 **Realtime.** A call whose identifiers are fixed can run for the first time on a live
-bar. It reads a series that the host supplied. A series with a currency that the host did
-not supply stops the run with `Unsupported`, because a live bar cannot list it. So does a
-missing series whose currency is known only in the run
-(`a_live_bar_reads_supplied_data_and_stops_without_it`). A call with an identifier
-that is known only in the run keeps the [rule for
+bar. It reads a series that the host supplied. A `currency/...` series that the host did
+not supply stops the run with `Unsupported`, because a live bar cannot list it
+(`a_live_bar_reads_supplied_data_and_stops_without_it`). A missing plain series is `na`, as
+without the argument (`a_live_bar_reads_a_missing_plain_series_as_na`). So is a missing
+`currency/...` series that a historical bar asked for, because it is in the list. A call
+with an identifier that is known only in the run keeps the [rule for
 those](#identifiers-read-on-each-execution).
 
 **Without dynamic requests.** A currency that can change from bar to bar is `E0242`. One
 that is fixed for the run, such as an `input.string()`, is accepted.
 
 A constant currency and `syminfo.currency` work on the compiled chart routes when the
-identifiers are fixed too. Those routes report no `requested_data`. A currency from an input or a calculation needs the interpreter, and so
-does a currency on a written symbol when the symbol or another identifier has a slash.
-Every program that names a currency needs runtime ABI 8, except where the argument
-changes nothing: `currency.NONE`, and `syminfo.currency` on `syminfo.tickerid` or
-`syminfo.ticker`.
+identifiers are fixed too. Those routes report no `requested_data`. A currency from an
+input or a calculation needs the interpreter, and so does a currency on a written symbol
+when the symbol or another identifier has a slash. Every program that names a currency
+needs runtime ABI 8, except where the argument changes nothing: `currency.NONE`, and
+`syminfo.currency` on `syminfo.tickerid` or `syminfo.ticker`.
 
 These points are *assumed*: that codes are compared as they are, that a wrong currency
 stops the run whatever `ignore_invalid_symbol` says, the meaning of the omitted argument

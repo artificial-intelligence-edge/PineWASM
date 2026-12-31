@@ -196,7 +196,8 @@ bar counts, optional realtime traces, and timing data. It includes
 [`requestedFeeds`](#supplying-feeds-on-demand) when the script runs a
 per-execution price request, and
 [`requestedData`](#supplying-named-series-on-demand) when another request names its
-data while the script runs or asks for a currency. A language-level `na` is serialized as `null`.
+data while the script runs or asks for a currency. A language-level `na` is serialized as
+`null`.
 
 ## Wire rules
 
@@ -400,8 +401,8 @@ that change while the script runs](runtime.md#identifiers-read-on-each-execution
 name is a key of `market.requestData`, the same one that constant identifiers
 give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The interpreter reads a
 missing one as `na` and reports it in `result.requestedData`, as `{ name, supplied }`. The
-field is absent when no call named its data in the run or asked for a currency. Supply one number for each
-chart bar under that name and run the same program again:
+field is absent when no call named its data in the run or asked for a currency. Supply one
+number for each chart bar under that name and run the same program again:
 
 ```ts
 const result = runProgram(program, { ...chart, requestData });
@@ -417,7 +418,9 @@ than its function has identifiers: one that [holds a
 slash](runtime.md#identifiers-read-on-each-execution) can stand for other identifiers as
 well. A host that does not read
 `requestedData` sees the same `na` values as for a constant name that it does not
-supply. Requests with constant identifiers are listed only if they ask for a currency.
+supply. Requests with constant identifiers are listed only if they have a `currency`: always
+when they read a `currency/...` name, and with a plain name when [the interpreter works the
+name out](runtime.md#currency-of-dividends-earnings-and-financials).
 
 ### Series in a currency
 

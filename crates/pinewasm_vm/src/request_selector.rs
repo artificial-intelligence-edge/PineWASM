@@ -429,9 +429,12 @@ impl Vm {
         let sample = series.and_then(|series| series.get(self.bar).copied());
         if !self.request_feeds.named_data.contains(&name) {
             let supplied = series.is_some();
-            let fixed = currency == CurrencyOperand::GivenForFixedIdentifiers;
             if self.realtime_active {
-                self.check_live_name(func, &name, supplied && fixed, pc, budget)?;
+                // A missing plain series is `na` for fixed identifiers, as for the
+                // same call without a currency.
+                let allowed = currency == CurrencyOperand::GivenForFixedIdentifiers
+                    && (supplied || qualifies.is_none());
+                self.check_live_name(func, &name, allowed, pc, budget)?;
             } else {
                 self.list_requested_data(func, name, supplied, pc)?;
             }

@@ -75,8 +75,10 @@ pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
 `MarketData::request_feeds` and call `run_program` again. Both collections
 default to empty on deserialization. Rust callers that spell out every field
 in a struct literal must add the new fields. For [identifiers read on each
-execution](runtime.md#identifiers-read-on-each-execution), `RunResult::requested_data`
-names the missing entries of `MarketData::request_data` in the same way.
+execution](runtime.md#identifiers-read-on-each-execution) and for [requests in a
+currency](runtime.md#currency-of-dividends-earnings-and-financials),
+`RunResult::requested_data` names the missing entries of `MarketData::request_data` in the
+same way.
 
 <details>
 <summary>Exact supported compiler-root item manifest</summary>

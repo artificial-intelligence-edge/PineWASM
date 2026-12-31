@@ -152,15 +152,7 @@ fn a_missing_currency_is_na_and_never_another_series() {
 #[test]
 fn no_currency_and_the_charts_own_keep_the_program() {
     for (symbol, currencies) in [
-        (
-            "'X:Y'",
-            &[
-                "currency.NONE",
-                "'NONE'",
-                "none",
-                "bar_index[0] < 0 ? none : none",
-            ][..3],
-        ),
+        ("'X:Y'", &["currency.NONE", "'NONE'", "none"][..]),
         (
             "syminfo.tickerid",
             &["currency.NONE", "syminfo.currency", "own"],
@@ -192,6 +184,22 @@ fn no_currency_and_the_charts_own_keep_the_program() {
         "f(c) => request.financial(syminfo.tickerid, 'REV', 'FQ', currency = c)\nplot(f(syminfo.currency))",
     );
     assert_eq!(selectors(&program), ["financial_chart_tickerid/REV/FQ"]);
+}
+
+#[test]
+fn a_computed_none_reads_the_plain_series() {
+    let data = market(&[
+        ("financial/X:Y/REV/FQ", 1.0),
+        ("currency/NONE/financial/X:Y/REV/FQ", 2.0),
+        ("currency/USD/financial/X:Y/REV/FQ", 3.0),
+    ]);
+    for currency in ["late('NONE')", "late(none)", "input.string('NONE')"] {
+        let body = format!(
+            "{LATE}none = currency.NONE\nplot(request.financial('X:Y', 'REV', 'FQ', currency = {currency}))"
+        );
+        assert!(is_dynamic(&script(&body)), "{body}");
+        assert_eq!(plotted(&body, &data), values(1.0), "{body}");
+    }
 }
 
 #[test]
@@ -554,6 +562,16 @@ fn an_unlisted_currency_of_the_chart_is_accepted() {
             }
         }
     }
+    // The text of the chart's currency: an input can hold it, but the compiler does
+    // not know the chart that a constant would be right for.
+    data.syminfo.currency = "GBX".into();
+    let program = plot("syminfo.tickerid", "input.string('GBX')");
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert_eq!(floats(&outcome.plots[0].values), values(1.0));
+    let source =
+        format!("{HEAD}plot(request.financial(syminfo.tickerid, 'REV', 'FQ', currency = 'GBX'))\n");
+    assert_eq!(security_error_codes(&source), ["E0219"]);
+    data.syminfo.currency = String::new();
     // The omitted argument names no currency, so it needs none from the chart.
     let program = script("plot(request.financial('NASDAQ:AAPL', 'REV', 'FQ'))");
     let outcome = run(&program, &data, &RunOptions::default());
@@ -802,6 +820,52 @@ fn a_live_bar_reads_supplied_data_and_stops_without_it() {
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
 }
 
+/// A plain name with fixed identifiers is `na` when it is missing, as the same call
+/// without a currency gives, however the compiler reads the call.
+#[test]
+fn a_live_bar_reads_a_missing_plain_series_as_na() {
+    let first_live = |symbol: &str, currency: &str| {
+        format!("{LATE}plot(barstate.isrealtime ? request.financial({symbol}, 'REV', 'FQ'{currency}) : 0)")
+    };
+    // The second symbol has a slash, so a constant currency is an operand too.
+    for (ticker, slash) in [("AAPL", false), ("A/B", true)] {
+        let mut data = market(&[]);
+        data.syminfo.tickerid = format!("NASDAQ:{ticker}");
+        data.syminfo.ticker = ticker.into();
+        let written = format!("'NASDAQ:{ticker}'");
+        assert_eq!(
+            is_dynamic(&script(&first_live(&written, ", currency = 'USD'"))),
+            slash
+        );
+        for symbol in [&written, "syminfo.tickerid"] {
+            for currency in [
+                "",
+                ", currency = 'USD'",
+                ", currency = syminfo.currency",
+                ", currency = input.string('USD')",
+                ", currency = late('USD')",
+                ", currency = late('NONE')",
+            ] {
+                let body = first_live(symbol, currency);
+                let outcome = live(&body, &data);
+                assert!(outcome.errors.is_empty(), "{body}: {:?}", outcome.errors);
+                assert_eq!(floats(&outcome.plots[0].values)[5], None, "{body}");
+                assert!(outcome.requested_data.is_empty(), "{body}");
+            }
+            // The series in another currency is new to the app.
+            for currency in [", currency = 'EUR'", ", currency = late('EUR')"] {
+                let outcome = live(&first_live(symbol, currency), &data);
+                let name = format!("`currency/EUR/financial/NASDAQ:{ticker}/REV/FQ`");
+                stops(&outcome, 5, &["realtime", &name]);
+            }
+        }
+    }
+    // An identifier that is known only in the run keeps the rule for those.
+    let body = first_live("late('NASDAQ:AAPL')", ", currency = 'USD'");
+    let outcome = live(&body, &market(&[]));
+    stops(&outcome, 5, &["`financial/NASDAQ:AAPL/REV/FQ`"]);
+}
+
 #[test]
 fn the_length_and_the_number_of_names_are_limited() {
     let limit = pinewasm_hir::MAX_REQUEST_KEY_BYTES;
@@ -818,6 +882,12 @@ fn the_length_and_the_number_of_names_are_limited() {
         assert_eq!(outcome.requested_data[0].name.len(), limit);
         stops(&at(room + 1, currency), 0, &["65536 bytes"]);
     }
+    // A fixed name is not put together in the run. Only the memory limit counts it.
+    let symbol = "x".repeat(limit);
+    let body = format!("plot(request.financial('{symbol}', 'B', 'C', currency = 'EUR'))");
+    let outcome = executed(&body, &market(&[]));
+    let name = format!("currency/EUR/financial/{symbol}/B/C");
+    assert_eq!(names(&outcome), [(&*name, false)]);
     let body = "for i = 0 to LAST\n    request.financial(str.tostring(i), 'B', 'C', currency = currency.EUR)\nplot(request.financial('A', 'B', 'C', currency = currency.EUR))";
     let at = |last: &str| {
         run(

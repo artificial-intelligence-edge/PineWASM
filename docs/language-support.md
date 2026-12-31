@@ -3416,7 +3416,10 @@ The current high-level boundaries are:
   for one unmodified OHLCV or derived price. The host can supply named bars
   and [rerun with any missing feeds](browser.md#supplying-feeds-on-demand).
   `request.financial` and the other scalar requests accept [changing
-  identifiers](runtime.md#identifiers-read-on-each-execution) in the same way.
+  identifiers](runtime.md#identifiers-read-on-each-execution) in the same way. Dividends,
+  earnings and financials in [another
+  currency](runtime.md#currency-of-dividends-earnings-and-financials) read a series of their
+  own, which the host supplies.
   External requests, `request.security_lower_tf` and `request.seed` are host-data interfaces with
   explicit `na`/empty defaults. Time/session functions, calendar values,
   `syminfo.*`, and `timeframe.*` are substantially implemented, with exact

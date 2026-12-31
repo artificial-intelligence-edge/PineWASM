@@ -445,9 +445,11 @@ pub struct MarketData {
     pub syminfo: SymInfo,
     /// Optional per-run host tables backing the scalar `request.*` interfaces
     /// (`request.dividends/splits/earnings/financial/economic/
-    /// currency_rate`). Keyed by the request's compile-time selector (e.g.
-    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`); the
-    /// value is a per-bar float series. A missing key (the default: an empty
+    /// currency_rate`). Keyed by the name that the run looks up, with the chart's
+    /// symbol and currency in it where the request asks for them (e.g.
+    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`, or
+    /// `"currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ"` for a request in a
+    /// currency); the value is a per-bar float series. A missing key (the default: an empty
     /// map) makes the interface return `na` every bar, so the language surface
     /// is complete without the VM needing a second data feed. A present series
     /// shorter than the bar count reads `na` on the uncovered bars.
