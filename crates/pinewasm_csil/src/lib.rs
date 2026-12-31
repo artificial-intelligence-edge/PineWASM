@@ -67,7 +67,7 @@ pub use pinewasm_mir::SlotDef;
 /// Magic identifying a CSIL program.
 pub const CSIL_MAGIC: &str = "CSIL";
 pub const MAX_BARS_BACK_DEFAULT: u32 = 500;
-pub const MAX_BARS_BACK_LIMIT: u32 = 5000;
+pub use pinewasm_hir::MAX_BARS_BACK_LIMIT;
 /// Bytecode format version. Version 1 defines the int/float numeric tower:
 /// `PushI64`, the checked integer opcodes (`IntAdd`..`IntNeg`), `F64Rem`,
 /// `IntToF64`, and `ReadBuiltin` (`BarIndex` pushes an int). Version 1 also

@@ -412,7 +412,8 @@ else:               value = series[target_index]
   bar), an offset beyond the available history, or an `na` offset reads
   `na` (never a panic) — see `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC`
   in docs/ir.md. A non-negative dynamic offset greater than the effective
-  `max_bars_back` ceiling raises `HistoryBufferLimitExceeded`; a dynamic offset
+  `max_bars_back` ceiling (10,000 for `open`, `high`, `low`, `close` and `time`
+  when that ceiling is 5000) raises `HistoryBufferLimitExceeded`; a dynamic offset
   within the ceiling but before bar 0 still reads `na`.
   **Verified by** `dynamic_history_offset_reads_the_correct_historical_bar`,
   `dynamic_history_offset_beyond_history_is_na`,
@@ -2216,10 +2217,12 @@ stands for the buffer. The semantic analyzer settles it as the largest of:
 - the `max_bars_back=N` argument of `indicator()` or `strategy()`, or `500`
   without one;
 - every top-level `max_bars_back(source, N)` call;
-- every literal history offset in the script, up to the hard limit of `5000`.
+- every literal history offset in the script; one deeper than `5000`, which only
+  the five series below allow, counts as `5000`.
 
-`N` must be in `1..=5000` (`E0219` otherwise); `strategy()` also takes `0`, which
-declares nothing. In a call, `N` is the least that `source` needs, so it can
+`N` in a declaration must be in `0..=5000` (`E0219` otherwise). It is the least
+history to keep, so `0` declares nothing and leaves the default. In a call, `N`
+must be in `1..=5000`, and it is the least that `source` needs, so it can
 raise the ceiling but never lower it: in a script that declares no limit,
 `max_bars_back(x, 10)` leaves every series at `500` (**verified** by
 `a_small_max_bars_back_call_limits_no_series`).
@@ -2229,11 +2232,31 @@ end-of-program pass**, as the declarations are (a `max_bars_back` call may
 legally appear _after_ the offsets it covers). A literal offset therefore never needs a declaration: `close[501]`
 in a script that declares nothing compiles, and raises the ceiling to `501`,
 exactly as `max_bars_back=501` would. Only a literal offset past the hard
-limit, which no buffer holds, is rejected, with **`E0233`**.
+limit of its series, which no buffer holds, is rejected, with **`E0233`**.
+
+**Hard limits.** Most series keep at most 5000 bars. `open`, `high`, `low`,
+`close` and `time` keep 10,000, the five that the
+[Pine manual](https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back)
+names (**verified** by `crates/pinewasm_compiler/tests/extended_history.rs`).
+The longer history belongs to the built-in itself: a variable or a parameter
+that holds `close`, and a calculation such as `(close * 2)[5001]`, keep 5000.
+These reads take the bars of the run, not a buffer of their own, so they add no
+memory. Two points are **assumed**, because the manual does not settle them:
+
+- Its list of series is open-ended ("like open, high, low, close, and time"). Any
+  other built-in, such as `volume`, `hl2` or `time_close`, keeps 5000.
+- No declaration can ask for more than 5000 bars. A ceiling of 5000 therefore
+  asks for all the history there is, and an offset computed at run time may then
+  reach 10,000 bars back on the five series. Below 5000, the ceiling bounds them
+  like any other series. A literal such as `close[10000]` also sets the ceiling
+  to 5000.
+
+In a requested expression, a variable that only copies one of the five is read
+as that built-in when its offset comes from an input.
 
 Dynamic series/simple-`int` offsets are checked at runtime against the same
-ceiling: negative, `na`, or before-bar-0 offsets read `na`, but a non-negative
-offset greater than the effective ceiling raises `HistoryBufferLimitExceeded`.
+ceiling, or 10,000 as above: negative, `na`, or before-bar-0 offsets read `na`, but a non-negative
+offset greater than that limit raises `HistoryBufferLimitExceeded`.
 This is where a declaration matters. The compiler cannot see how far a
 computed offset will reach, so a script that needs more than the default, or
 more than its deepest literal offset, says so with `max_bars_back`.
@@ -2245,7 +2268,7 @@ the user-slot ring capacity. It is `E0212` in expression position and `E0214`
 inside a function body (a script-global setting cannot be per-instantiation),
 mirroring `plot`.
 
-Consequently a _literal_ offset past 5000 bars fails to compile (`E0233`),
+Consequently a _literal_ offset past the hard limit fails to compile (`E0233`),
 while a too-deep _dynamic_ offset fails at runtime with
 `HistoryBufferLimitExceeded`. Offsets within the ceiling that merely ask for a
 bar before the feed starts still read `na`.

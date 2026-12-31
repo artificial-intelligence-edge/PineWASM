@@ -7405,19 +7405,25 @@ impl Vm {
         vm_ops::history_offset(&value)
     }
 
-    fn check_dynamic_history_offset(&self, offset: u64, pc: usize) -> Result<u32, RuntimeError> {
-        let limit = self.program.metadata.max_bars_back;
+    /// `source` is the built-in series the offset reads, if it reads one.
+    fn check_dynamic_history_offset(
+        &self,
+        source: Option<BuiltinSeries>,
+        offset: u64,
+        pc: usize,
+    ) -> Result<u32, RuntimeError> {
+        let max_bars_back = self.program.metadata.max_bars_back;
+        let limit = source.map_or(max_bars_back, |source| source.history_limit(max_bars_back));
         match vm_ops::dynamic_offset_limit(offset, limit) {
             Some(offset) => Ok(offset),
-            None => Err(self.dynamic_history_too_deep(offset, pc)),
+            None => Err(self.dynamic_history_too_deep(offset, limit, pc)),
         }
     }
 
-    /// The structured error of a dynamic history offset above
-    /// `max_bars_back`.
+    /// The structured error of a dynamic history offset above `limit`, the
+    /// most the series it reads allows.
     #[cold]
-    fn dynamic_history_too_deep(&self, offset: u64, pc: usize) -> RuntimeError {
-        let limit = self.program.metadata.max_bars_back;
+    fn dynamic_history_too_deep(&self, offset: u64, limit: u32, pc: usize) -> RuntimeError {
         self.fail(
             RuntimeErrorKind::HistoryBufferLimitExceeded,
             format!("history offset {offset} exceeds the max_bars_back limit of {limit}"),
@@ -8539,7 +8545,11 @@ impl Vm {
                 let Some(selected) = Self::runtime_history_offset(value) else {
                     return Ok(HtfExpr::Const(f64::NAN));
                 };
-                let offset = self.check_dynamic_history_offset(selected, pc)?;
+                let series = match source.as_ref() {
+                    HtfExpr::Source(series) => Some(*series),
+                    _ => None,
+                };
+                let offset = self.check_dynamic_history_offset(series, selected, pc)?;
                 Ok(HtfExpr::History {
                     history_slot: *history_slot,
                     offset,
@@ -15804,7 +15814,7 @@ impl Vm {
                     *slot as usize,
                 ) {
                     Ok(cell) => cell.unwrap_or(Value::Na),
-                    Err(offset) => return Err(self.dynamic_history_too_deep(offset, pc)),
+                    Err(offset) => return Err(self.dynamic_history_too_deep(offset, limit, pc)),
                 };
                 self.push(value, pc)?;
             }

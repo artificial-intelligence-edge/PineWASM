@@ -3136,8 +3136,15 @@ impl<'r> Analyzer<'r> {
                 // analyzed so that it is final regardless of source order.
                 // Only recorded on a resolved target, so a broken reference
                 // does not also cascade `E0233`.
-                self.max_bars_back_offsets
-                    .push((offset_value, offset.span()));
+                let extended = matches!(
+                    base.kind,
+                    HirExprKind::ReadBuiltin { series, .. } if series.has_extended_history()
+                );
+                self.max_bars_back_offsets.push(HistoryOffset {
+                    offset: offset_value,
+                    span: offset.span(),
+                    extended,
+                });
                 HirExpr {
                     span,
                     qualifier: Qualifier::Series,
@@ -3173,8 +3180,11 @@ impl<'r> Analyzer<'r> {
                 );
                 // Record the (valid) literal offset for the ceiling — see
                 // the ident branch above.
-                self.max_bars_back_offsets
-                    .push((offset_value, offset.span()));
+                self.max_bars_back_offsets.push(HistoryOffset {
+                    offset: offset_value,
+                    span: offset.span(),
+                    extended: false,
+                });
                 let ty = target_hir.ty.clone();
                 let slot = self.allocate_synthetic_slot(ty.clone(), span);
                 HirExpr {

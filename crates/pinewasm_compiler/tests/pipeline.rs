@@ -1479,11 +1479,11 @@ fn max_bars_back_function_call_compiles_runs_and_is_a_noop() {
 
 #[test]
 fn history_offset_beyond_max_bars_back_blocks_compilation_e0233() {
-    // 5000 bars is the most a history buffer holds: no declaration reaches a
-    // deeper literal offset.
+    // 5000 bars is the most the history buffer of most series holds: no
+    // declaration reaches a deeper literal offset.
     for source in [
-        "//@version=6\nindicator(\"Ex\")\nplot(close[5001])\n",
-        "//@version=6\nindicator(\"Ex\", max_bars_back=5000)\nplot(close[5001])\n",
+        "//@version=6\nindicator(\"Ex\")\nplot(volume[5001])\n",
+        "//@version=6\nindicator(\"Ex\", max_bars_back=5000)\nplot(volume[5001])\n",
     ] {
         let result = compile(source, CompileOptions::default());
         assert!(!result.success);

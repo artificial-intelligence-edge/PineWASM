@@ -264,8 +264,11 @@ impl<'r> Analyzer<'r> {
         };
         // Optional `max_bars_back=N`. It requests a history ceiling of `N`
         // bars (see `check_max_bars_back_offsets`); the buffer is capped at
-        // `MAX_BARS_BACK_LIMIT`, so it is validated to that range.
-        let max_bars_back = const_int_at(self, "max_bars_back", 1, MAX_BARS_BACK_LIMIT as i64);
+        // `MAX_BARS_BACK_LIMIT`, so it is validated to that range. The value
+        // is the least history to keep, so zero asks for nothing and leaves
+        // the default, as in `strategy`.
+        let max_bars_back = const_int_at(self, "max_bars_back", 0, MAX_BARS_BACK_LIMIT as i64)
+            .filter(|&bars| bars > 0);
         // Lines, labels, and boxes may disable retention with a zero cap.
         // Polylines have their own range of 1..=100.
         let max_lines_count = const_int_at(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);

@@ -3981,6 +3981,14 @@ impl HirStmt {
     }
 }
 
+/// The most bars of history that a series keeps, and the largest
+/// `max_bars_back` that a script may ask for.
+pub const MAX_BARS_BACK_LIMIT: u32 = 5_000;
+
+/// The most bars of history that the built-in series of
+/// [`BuiltinSeries::has_extended_history`] keep.
+pub const EXTENDED_BARS_BACK_LIMIT: u32 = 10_000;
+
 /// Default historical-buffer ceiling used for Pine-style `max_bars_back`.
 pub fn default_max_bars_back() -> u32 {
     500

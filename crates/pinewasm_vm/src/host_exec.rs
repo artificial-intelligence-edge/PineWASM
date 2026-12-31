@@ -238,7 +238,7 @@ impl Vm {
         let offset = self.pop(pc)?;
         let value = match Self::runtime_history_offset(offset) {
             Some(offset) => {
-                let offset = self.check_dynamic_history_offset(offset, pc)?;
+                let offset = self.check_dynamic_history_offset(Some(source), offset, pc)?;
                 self.read_builtin(source, offset)
             }
             _ => Value::Na,

@@ -5610,6 +5610,30 @@ fn history_limit_error_matches_interpreter() {
 }
 
 #[test]
+fn deep_history_matches_interpreter() {
+    // `close` keeps 10,000 bars and `volume` 5,000.
+    let source = |body: &str| format!("indicator(\"D\", max_bars_back = 5000)\n{body}\n");
+    for bars in [4_000, 10_020] {
+        differential(
+            &source("plot(close[5001])\nplot(close[10000])\nplot(close[bar_index < 10010 ? 1 : 10000])\nplot(volume[bar_index < 10010 ? 1 : 5000])"),
+            &synthetic_data(bars),
+        );
+    }
+    for (series, offset) in [("close", 10_001), ("volume", 5_001)] {
+        let program = compile_csil(&source(&format!(
+            "plot({series}[bar_index < 10 ? 1 : {offset}])"
+        )));
+        let data = synthetic_data(16);
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert_eq!(outcome.errors[0].bar_index, Some(10));
+        let aot = compile_program(&program).unwrap();
+        let aot_run = run_aot(&aot, &program, &data, &RunOptions::default());
+        assert_eq!(aot_run.status, status::HISTORY_LIMIT, "{series}");
+        assert_eq!(aot_run.err_bar, 10, "{series}");
+    }
+}
+
+#[test]
 fn runtime_ta_parameters_match_the_interpreter() {
     let source = "indicator(\"P\")\nx = input.float(2.0)\n\
         [m, u, l] = ta.bb(close, 5, x / 2)\nplot(m)\nplot(u)\nplot(l)\n\

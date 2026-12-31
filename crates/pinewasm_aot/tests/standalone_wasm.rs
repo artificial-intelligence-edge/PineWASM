@@ -2442,6 +2442,34 @@ fn ta_length_sweeps_reuse_one_standalone_wasm_instance_and_match_changed_default
     }
 }
 
+/// `close` answers 10,000 bars back in a standalone module and `volume` 5,000.
+#[test]
+fn deep_history_reads_the_right_bar_or_stops() {
+    let bars: Vec<_> = (0..10_004)
+        .map(|i| {
+            let close = 100.0 + f64::from(i);
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let read = |series: &str, offset: u32| format!("{series}[bar_index < 10002 ? 0 : {offset}]");
+    let script = |value: &str| format!("indicator(\"deep\", max_bars_back=5000)\nplot({value})\n");
+    let signal = |series: &str, offset: u32| {
+        let source = script(&format!("{} > 0 ? 1 : -1", read(series, offset)));
+        StandaloneWasm::new(&compile_standalone_wasm(&source)).evaluate(&wire_v1(&bars))
+    };
+    for offset in [5_001, 10_000] {
+        let program = compile_csil(&script(&read("close", offset)));
+        let module = compile_standalone_program(&program).unwrap();
+        let plot = run_standalone_plot0(&module.wasm, &bars);
+        assert_eq!(plot[10_003], 100.0 + f64::from(10_003 - offset));
+        signal("close", offset).expect("within the history of `close`");
+    }
+    for (series, offset) in [("close", 10_001), ("volume", 5_001)] {
+        let error = signal(series, offset).unwrap_err();
+        assert!(error.contains("history buffer limit exceeded"), "{error}");
+    }
+}
+
 /// A standalone module reads a calculated `ta.*` parameter from the parameters
 /// of each evaluation, and fails an evaluation whose value is out of range.
 #[test]
