@@ -2009,7 +2009,7 @@ fn hoisted_library_initializers_keep_their_own_request_and_loop_controls() {
 library("ContextInit")
 initialize() =>
     for i = 0 to 1
-        held = ta.sma(close, 2)
+        held = ta.ema(close, 2)
     close
 retainedRequest = initialize()
 unusedPrivateReader() => retainedRequest

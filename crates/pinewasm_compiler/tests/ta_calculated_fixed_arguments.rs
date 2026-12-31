@@ -726,10 +726,10 @@ fn persistent_and_alias_sources() {
 #[test]
 fn loop_bodies_reject_stateful_calls_for_int_and_float_sources() {
     let sources = [
-        "n = 10\ns = 0.0\nfor i = 0 to 2\n    s += ta.wma(close, n)\n    n := 20\nplot(s)",
-        "n = 10\ns = 0.0\nfor i = 0 to 2\n    s += ta.wma(close, n / 2)\n    n := 20\nplot(s)",
-        "n = 10\ns = 0.0\nk = 0\nwhile k < 2\n    s += ta.wma(close, n / 2)\n    n += 1\n    k += 1\nplot(s)",
-        "f(int k) =>\n    ta.wma(close, k)\nn = 10\ns = 0.0\nfor i = 0 to 2\n    s += f(n / 2)\n    n := 20\nplot(s)",
+        "n = 10\ns = 0.0\nfor i = 0 to 2\n    s += ta.rma(close, n)\n    n := 20\nplot(s)",
+        "n = 10\ns = 0.0\nfor i = 0 to 2\n    s += ta.rma(close, n / 2)\n    n := 20\nplot(s)",
+        "n = 10\ns = 0.0\nk = 0\nwhile k < 2\n    s += ta.rma(close, n / 2)\n    n += 1\n    k += 1\nplot(s)",
+        "f(int k) =>\n    ta.rma(close, k)\nn = 10\ns = 0.0\nfor i = 0 to 2\n    s += f(n / 2)\n    n := 20\nplot(s)",
         "o = 0.85\ns = 0.0\nfor i = 0 to 2\n    s += ta.alma(close, 9, o, 6)\n    o := 0.5\nplot(s)",
         "o = 0.85\ns = 0.0\nfor i = 0 to 2\n    s += ta.alma(close, 9, o / 2, 6)\n    o := 0.5\nplot(s)",
         "o = 0.85\ns = 0.0\nk = 0\nwhile k < 2\n    s += ta.alma(close, 9, o / 2, 6)\n    o += 1\n    k += 1\nplot(s)",

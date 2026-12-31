@@ -1536,19 +1536,71 @@ loop-carried variable is path/time-dependent). This matches the
 branch-local behavior of `if` statements; the precise loop-local history
 semantics are **assumed**.
 
-**Stateful loop calls remain a frontend restriction.** Calling a
-stateful `ta.*` function, including `ta.pivot_point_levels`, **or** materializing compound history
-(`(expr)[n]`, a `ta.obv`-family bare name) inside a loop body is a compile
-error (**`E0222`**). The SMA storage supports repeated same-bar replacement, but the compiler still rejects the source-level SMA loop
-form. Other stateful loop combinations are not covered by tests. The same
-constructs are accepted at global scope or inside an `if` branch, and in the
-expression of a `request.security` call, which runs on the requested bars and
-not in the loop. That expression cannot depend on what the loop changes
-([Requests in loops](runtime.md#requests-in-loops)). See
+<a id="stateful-calls-in-a-loop-body"></a>
+
+**Stateful calls in a loop body.** The Pine manual gives two rules. A call
+written in a loop has [one scope with one history](https://www.tradingview.com/pine-script-docs/language/user-defined-functions/#function-scopes),
+which every iteration uses. And a history
+[holds one value for each bar](https://www.tradingview.com/pine-script-docs/language/execution-model/#time-series-in-scopes),
+not one for each iteration. So these can run in a loop:
+
+- the history of an expression, `(close + i)[1]`
+  ([`the_history_of_an_expression_holds_one_value_per_bar`](../crates/pinewasm_compiler/tests/loop_state.rs)),
+- `ta.sma`, `ta.wma`, `ta.highest` and `ta.lowest`, also with a length that the
+  loop changes, and `ta.change` with a length that stays the same
+  ([`a_loop_repeats_a_window_without_advancing_it`](../crates/pinewasm_compiler/tests/loop_state.rs),
+  [`a_length_can_follow_the_loop`](../crates/pinewasm_compiler/tests/loop_state.rs),
+  [`a_length_that_the_loop_changes_is_read_in_every_iteration`](../crates/pinewasm_compiler/tests/loop_state.rs)).
+
+Each iteration uses its own value for the current bar and the stored values of
+the bars before it. The example plots the same value as `ta.sma(close, 2)` above
+the loop:
+
+```pine
+float x = na
+for i = 0 to 1
+    x := ta.sma(close, 2)
+plot(x)
+```
+
+The manual does not say which iteration's value a bar keeps. PineWASM keeps the
+value of the last one that ran the call, as for a variable that the loop
+declares (**assumed**;
+[`past_bars_keep_the_value_of_their_last_iteration`](../crates/pinewasm_compiler/tests/loop_state.rs)).
+A bar on which the loop does not run the call records nothing, as in an `if`
+branch
+([`a_bar_on_which_the_loop_does_not_run_records_nothing`](../crates/pinewasm_compiler/tests/loop_state.rs)).
+Each such call warns `W0004`.
+
+In a loop, `ta.wma`, `ta.highest` and `ta.lowest` read their length each time
+they run, also when it is constant. This has three effects:
+
+- A length calculated from an input, such as `ta.wma(close, n / 2)`, follows the
+  selected input. Outside a loop that call keeps the input default (`W0010`).
+- An illegal length from an input stops the run where the call runs. The message
+  does not name the input.
+- Each call reserves a window for the whole run (up to 100,000 bars), not for its
+  length. A script with hundreds of these calls in loops can reach the memory
+  limit of the run. A constant `ta.sma` length in a loop does not have this cost.
+
+A `var` in a function that the loop calls is not a history. It advances in every
+iteration
+([`a_function_called_in_a_loop_has_one_scope`](../crates/pinewasm_compiler/tests/loop_state.rs)).
+
+Every other stateful call in a loop body is a compile error (**`E0222`**):
+`ta.ema`, `ta.rsi`, `ta.cum`, `ta.obv`, `ta.barssince`, `ta.pivothigh`,
+`ta.pivot_point_levels`, `timeframe.change`, `math.sum`, `fixnan` and the rest
+of the [engine-backed built-ins](#engine-backed-stateful-built-ins--fixnan-mathsum-and-the-ta-batch).
+Their state advances when they run, so a loop would count one bar several times
+([`a_call_whose_state_advances_on_every_run_is_refused`](../crates/pinewasm_compiler/tests/loop_state.rs)).
+Call them before the loop. They are accepted at global scope, inside an `if`
+branch, and in the expression of a `request.security` call, which runs on the
+requested bars and not in the loop. That expression cannot depend on what the
+loop changes ([Requests in loops](runtime.md#requests-in-loops)). See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
 
 A `while` condition is tested before every iteration, so a stateful call in it
-must not run for every check. Some conditions need statements of their own, for
+must not run for every check, whichever call it is. Some conditions need statements of their own, for
 example those that call a user method, a built-in method on an object's field,
 `timeframe.change`, or a user function with a parameter or more than one line. In
 such a condition, a stateful call or compound history runs once per bar, before
@@ -2443,8 +2495,7 @@ present-observation history, so growth can use observations from before a
 long missing run. These finite cases are covered by the
 [source-observation regressions](../crates/pinewasm_compiler/tests/sma_missing_observations.rs).
 `length` is required. Repeated execution on the same bar replaces that bar's
-current observation, but source-level stateful calls inside loops remain
-`E0222`; the repeated-call storage test uses validated shared-slot bytecode.
+current observation, so [a loop can repeat the call](#stateful-calls-in-a-loop-body).
 
 Shared rules:
 
@@ -3493,7 +3544,7 @@ assignment.
 | E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths other than pivot widths, values the program computes as `na`, and out-of-range values are rejected. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead, if it is an input itself or a calculation the program carries: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na`, or out of range without a carried calculation, is still `E0219`. Other structurally fixed parameters retain their callee-specific literal/range rules, including offsets, pivot widths written as constants, ALMA parameters, multipliers, percentages, SAR parameters, and boolean flags; each of them also accepts a calculated fixed value. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
-| E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful `ta.*` call or compound-history materialization inside a `for`/`while` body, or among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
+| E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful call other than [those that keep one value per bar](#stateful-calls-in-a-loop-body) inside a `for`/`while` body, or a stateful call among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (all calls and objects together expand to more than 1 048 576 nodes, or to a program that is too large to check, see [Instantiation-size guard](#functions-user-defined)), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (anywhere but a destructuring RHS or a function body's last statement), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
@@ -3529,7 +3580,7 @@ assignment.
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. |
 | W0003 | warning | `//@version=` value above 6 (treated as 6) |
-| W0004 | warning | Series-materializing construct (a materialized history site or a stateful builtin call site — slot-based or engine-backed) that does not execute on every bar. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
+| W0004 | warning | Series-materializing construct (a materialized history site or a stateful builtin call site — slot-based or engine-backed) that does not execute on every bar. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
 | W0006 | warning | A variable shadows a built-in variable |
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
@@ -3755,12 +3806,11 @@ status.
     and
     [`ta_vwap_band_overload_returns_weighted_population_sigma_bands`](../crates/pinewasm_vm/src/tests.rs).
 
-19. **Stateful `ta.*` calls and compound-history materialization are
-    forbidden inside loop bodies (`E0222`).** A `ta.*` call or a
-    `(expr)[n]`/`ta.obv`-family history site owns per-call-site state (hidden
-    slots, ring buffers) that assumes it executes once per bar; a `for`/
-    `while` body would advance it several times per bar, so PineWASM rejects
-    it outright rather than producing an ill-defined result. The same applies
+19. **A loop body can repeat only the stateful calls that keep one value per
+    bar.** The [list](#stateful-calls-in-a-loop-body) has the history of an
+    expression, `ta.sma`, `ta.wma`, `ta.change`, `ta.highest` and `ta.lowest`.
+    Any other stateful call would advance several times per bar, so PineWASM
+    rejects it (`E0222`). The same applies
     to a stateful call among the statements that a `while` condition must run
     for every check, and to a `ta.*` call in the end of a `for` that cannot be worked
     out again, such as an EMA whose source changes in the loop. The
@@ -3768,7 +3818,7 @@ status.
     once for each requested bar ([Requests in loops](runtime.md#requests-in-loops)).
     Pinned by
     [`stateful_ta_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs),
-    [`compound_history_in_a_loop_body_is_e0222`](../crates/pinewasm_semantics/src/tests.rs),
+    [`state_with_one_value_per_bar_in_a_loop_body_is_w0004`](../crates/pinewasm_semantics/src/tests.rs),
     [`a_stateful_call_that_would_run_for_every_check_is_e0222`](../crates/pinewasm_compiler/tests/while_condition.rs)
     and
     [`an_invariant_call_runs_once_per_bar_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs).

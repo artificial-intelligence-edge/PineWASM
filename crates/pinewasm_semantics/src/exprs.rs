@@ -415,9 +415,7 @@ impl<'r> Analyzer<'r> {
                     if offset == 0 {
                         return value;
                     }
-                    if self.reject_stateful_in_loop("history of an expression", ident.span) {
-                        return self.error_expr(ident.span);
-                    }
+                    self.note_stateful("history of an expression", ident.span);
                     self.warn_if_not_executed_every_bar(
                         "history of an expression",
                         "the hidden series backing this history",
@@ -543,9 +541,7 @@ impl<'r> Analyzer<'r> {
             // A literal host representation is not a historical read. Store
             // the context value once per executed bar so positive offsets
             // retain warmup/missing values, as the dynamic history path does.
-            if self.reject_stateful_in_loop("history of an expression", ident.span) {
-                return self.error_expr(ident.span);
-            }
+            self.note_stateful("history of an expression", ident.span);
             self.warn_if_not_executed_every_bar(
                 "history of an expression",
                 "the hidden series backing this history",
@@ -3076,11 +3072,9 @@ impl<'r> Analyzer<'r> {
                     return self.error_expr(span);
                 }
                 // Compound-history materialization allocates a per-site hidden
-                // slot that is stored once per bar; a loop would store it
-                // multiple times per bar. Strict compile error (E0222).
-                if self.reject_stateful_in_loop("history of an expression", span) {
-                    return self.error_expr(span);
-                }
+                // slot with one cell per bar; in a loop, the last iteration's
+                // value stays in the cell.
+                self.note_stateful("history of an expression", span);
                 self.warn_if_not_executed_every_bar(
                     "history of an expression",
                     "the hidden series backing this history",
@@ -3184,12 +3178,10 @@ impl<'r> Analyzer<'r> {
             }
             _ => {
                 // Compound target: materialize into a hidden slot, then read
-                // it at the dynamic offset. Same store-once-per-bar contract
-                // as the literal compound path, so the same loop/branch
-                // guards apply.
-                if self.reject_stateful_in_loop("history of an expression", span) {
-                    return self.error_expr(span);
-                }
+                // it at the dynamic offset. Same one-cell-per-bar contract
+                // as the literal compound path, so the same branch
+                // guard applies.
+                self.note_stateful("history of an expression", span);
                 self.warn_if_not_executed_every_bar(
                     "history of an expression",
                     "the hidden series backing this history",

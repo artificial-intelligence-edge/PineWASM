@@ -531,9 +531,9 @@ struct Analyzer<'r> {
     /// hoisted statements unguarded, so the output renders on every bar.
     initializer_outputs: usize,
     /// Depth of enclosing loop bodies. `break`/`continue` are valid only when
-    /// this is > 0 (`E0223` otherwise), and stateful `ta.*` calls / compound
-    /// history materialization inside a loop body are a compile error
-    /// (`E0222`): per-call-site state assumes once-per-bar execution.
+    /// this is > 0 (`E0223` otherwise). A stateful call inside a loop body is a
+    /// compile error (`E0222`) unless it keeps one value per bar, which a later
+    /// iteration replaces (`note_stateful`).
     loop_depth: u32,
     /// How `E0222` names each stateful construct accepted outside a loop body,
     /// by its span. A `while` condition and the end of a `for` are no loop body

@@ -3765,9 +3765,9 @@ impl<'r> Analyzer<'r> {
     /// The start and step determine the counter's type; a float end bound does
     /// not widen an int counter.
     /// A nonpositive numeric step compiles and fails when the loop executes.
-    /// Stateful `ta.*` calls and compound-history materialization inside the
-    /// body are `E0222` (strict divergence: per-call-site state assumes
-    /// once-per-bar execution).
+    /// A stateful call inside the body is `E0222` when each iteration would
+    /// advance its state. The calls that keep one value per bar are accepted
+    /// (see `note_stateful`).
     pub(crate) fn analyze_for(&mut self, for_stmt: &ast::ForStmt) -> Option<HirStmt> {
         self.analyze_for_inner(for_stmt, None)
     }
@@ -4564,8 +4564,7 @@ impl<'r> Analyzer<'r> {
     /// ```
     ///
     /// `continue` in the body then starts with the hoisted statements again.
-    /// Stateful `ta.*` calls / compound history in the body are `E0222`,
-    /// exactly as in `for`.
+    /// The body accepts the same stateful calls as that of a `for`.
     pub(crate) fn analyze_while(
         &mut self,
         while_stmt: &ast::WhileStmt,

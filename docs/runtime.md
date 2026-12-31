@@ -3011,7 +3011,7 @@ leaves out a request that only display code reads, unless the expression can rai
 A [per-execution price](#prices-selected-on-each-execution) can read a different
 symbol or timeframe on each pass. With fixed selectors, a requested expression
 runs once for each requested bar, so every pass gets the same values. The expression can
-hold what a loop itself cannot (`E0222`), such as a `ta.*` call: a request of
+hold what a loop itself cannot (`E0222`), such as `ta.ema`, and any other `ta.*` call: a request of
 `ta.sma(close, 5)` in a loop is accepted, as on TradingView, and has the values that it
 has outside of the loop (`a_loop_can_request_what_it_does_not_change`).
 
@@ -3062,8 +3062,8 @@ for i = 1 to 3
 - **The end of a `for`.** It holds only requests that published versions accept there: those
   of a float or a bool that the [tree](#compound-sub-expressions) holds. Any other request is
   refused (`E0244`), written in the end or in a function that the end calls: one that runs as
-  a program, one of an int, one that stands in a second loop and holds what a loop
-  cannot (`E0222`), such as a `ta.*` call or the history of a calculation
+  a program, one of an int, one that stands in a second loop and holds a stateful
+  call, such as a `ta.*` call or the history of a calculation
   (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
   whose symbol the run works out. So is one with [a symbol or a timeframe that
   only the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) (`E0242`),
@@ -3082,8 +3082,8 @@ for i = 1 to 3
   although they depend on something that the loop changes, because published versions
   accept them. On every pass they use its value from before the loop, and not the present
   one. In the body of a loop these are expressions that the
-  [tree](#compound-sub-expressions) holds and that contain nothing that a loop cannot
-  hold (`E0222`), such as `close * k`, `close[k]` or `src`, where `k` or `src` changes below
+  [tree](#compound-sub-expressions) holds and that contain no `ta.*` call and no
+  history of a calculation, such as `close * k`, `close[k]` or `src`, where `k` or `src` changes below
   the call. In the end of a `for` they are all that it holds, `ta.sma(close, length)` too.
   Requests for another symbol are no different
   (`older_requests_keep_the_values_from_before_the_loop`). A request of an int is not one of
