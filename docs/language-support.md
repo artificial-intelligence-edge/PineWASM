@@ -708,11 +708,24 @@ separator splits into characters; consecutive/trailing separators yield
 empty-string elements — assumed, pinned by test), riding `CALL_COLLECTION` like
 `array.from`. `str.format_time(time, format, timezone) → string` formats an
 epoch-ms int against the time axis + timezone handling (fixed offsets and
-IANA names). It writes these tokens: `yy` (two-digit
-year) and `yyyy`, `M`/`MM`, `d`/`dd`, `H`/`HH`, `h`/`hh` (12-hour, 1 to 12),
-`m`/`mm`, `s`/`ss`, `a` (`AM`/`PM`), an `S` run (milliseconds, zero-padded to
-the run's length) and `Z` (`+HHmm`), plus single-quoted literal spans; other
-field letters pass through. The `format.mintick`,
+IANA names). Omitted arguments use the ISO pattern and exchange time zone.
+The formatter evaluates the offset and name at the supplied instant.
+
+| Fields | Meaning |
+| --- | --- |
+| `G`, `y`, `Y` | Era, year, ISO week-year. Two year letters keep two digits. |
+| `M`, `L`, `d`, `D` | Month, day of month and day of year. Three month letters select an English abbreviation and four select the full name. |
+| `E`, `u`, `w`, `W`, `F` | English weekday, Monday-based weekday number, ISO week, Sunday-based calendar row and weekday occurrence in the month. |
+| `H`, `k`, `h`, `K`, `a` | Hours starting at 0 or 1 on a 24-hour or 12-hour clock, and AM or PM. |
+| `m`, `s`, `S` | Minutes, seconds and milliseconds. Numeric runs set the minimum width. |
+| `Z`, `X`, `XX`, `XXX` | Numeric offset and ISO offset forms. ISO forms use `Z` for zero. |
+| `z`, `zzzz` | Abbreviation and English display name. Where no name is available, use the short name or a GMT offset. |
+
+Single quotes protect literal text and doubled quotes write an apostrophe.
+Unrecognized fields and `X` runs longer than three remain literal. English
+zone names and calendar week rules can differ across locales.
+
+The `format.mintick`,
 `format.percent`, `format.volume`, and `format.inherit` display constants are
 usable as `str.tostring`'s format argument.
 

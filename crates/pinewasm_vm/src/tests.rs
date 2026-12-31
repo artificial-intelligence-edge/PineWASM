@@ -7404,11 +7404,62 @@ fn str_format_time_honors_fixed_offset_timezone() {
         ),
         Some(1.0)
     );
-    // An unsupported token (EEE) passes through literally.
+    // Weekday names follow the local civil date. Unknown fields remain literal.
     assert_eq!(
-        str_eq_check("str.format_time(0, \"yyyy EEE\")", "1970 EEE"),
+        str_eq_check("str.format_time(0, \"yyyy EEE qqq\")", "1970 Thu qqq"),
         Some(1.0)
     );
+}
+
+#[test]
+fn str_format_time_resolves_the_local_date_and_name_at_the_instant() {
+    for (epoch, pattern, id, expected) in [
+        (
+            0,
+            "EEEE, MMMM d yyyy HH:mm z",
+            "America/New_York",
+            "Wednesday, December 31 1969 19:00 EST",
+        ),
+        (
+            0,
+            "G yyyy D u F w W k K h a X XX XXX",
+            "UTC",
+            "AD 1970 1 4 1 1 1 24 0 12 AM Z Z Z",
+        ),
+        (
+            -1,
+            "yyyy-MM-dd HH:mm:ss.SSS Z XXX",
+            "UTC+5:30",
+            "1970-01-01 05:29:59.999 +0530 +05:30",
+        ),
+        (
+            1_710_053_999_000_i64,
+            "HH:mm:ss z zzzz",
+            "America/New_York",
+            "01:59:59 EST Eastern Standard Time",
+        ),
+        (
+            1_710_054_000_000,
+            "HH:mm:ss z zzzz",
+            "America/New_York",
+            "03:00:00 EDT Eastern Daylight Time",
+        ),
+        (
+            1_609_459_200_000,
+            "yyyy YYYY-ww EEEE",
+            "Etc/UTC",
+            "2021 2020-53 Friday",
+        ),
+        (
+            0,
+            "'day:' EEE 'o''clock' '' 🕛",
+            "UTC",
+            "day: Thu o'clock ' 🕛",
+        ),
+    ] {
+        let call = format!(r#"str.format_time({epoch}, "{pattern}", "{id}")"#);
+        assert_eq!(str_eq_check(&call, expected), Some(1.0), "{call}");
+    }
 }
 
 #[test]

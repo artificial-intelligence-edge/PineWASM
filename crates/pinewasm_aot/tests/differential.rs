@@ -2991,6 +2991,22 @@ fn matrix_optional_bounds_match_the_vm_after_mutation() {
 }
 
 #[test]
+fn time_format_fields_track_the_instant_in_hosted_wasm() {
+    let source = r#"//@version=6
+indicator("Zone names")
+t = 1710053999000 + bar_index * 1000
+s = str.format_time(t, "EEE MMM d HH:mm z", "America/New_York")
+plot(s == "Sun Mar 10 01:59 EST" ? 1 : s == "Sun Mar 10 03:00 EDT" ? 2 : 0)
+plot(str.length(str.format_time(t, "YYYY-ww Z XXX zzzz", "Australia/Sydney")))
+"#;
+    differential_with(
+        source,
+        &synthetic_data(4),
+        "format_time across spring transition",
+    );
+}
+
+#[test]
 fn matrix_vector_products_preserve_integer_precision_and_float_promotion() {
     let source = "indicator(\"Column vector\")\n\
                   m = matrix.new<int>(1, 2, 9007199254740992)\n\
