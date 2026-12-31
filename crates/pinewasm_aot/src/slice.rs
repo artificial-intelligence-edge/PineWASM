@@ -317,6 +317,7 @@ fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
         | CsilInstr::ReadSecurityExpr { .. }
         | CsilInstr::ReadRequest { .. }
         | CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRequest
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::CallPivotPointLevels { .. }
