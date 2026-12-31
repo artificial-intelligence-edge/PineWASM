@@ -794,7 +794,14 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   `const` `tf` is passed to `time` as a literal; any other is evaluated on
   every execution. Bucketing by `floor(time_ms / (tf_seconds × 1000))` is not used
   for this call.
-  With no argument, `timeframe.in_seconds()` measures the chart timeframe.
+  With no argument, `timeframe.in_seconds()` measures the chart timeframe, or
+  inside a request the requested one. An empty string, or one of spaces alone,
+  measures the same timeframe (**assumed**, from the meaning that `time("")`
+  has: `an_empty_timeframe_in_seconds_is_the_charts`,
+  `an_empty_timeframe_in_seconds_is_the_requested_one_in_a_request`). So
+  `timeframe.in_seconds(input.timeframe(""))` is the length of the chart
+  timeframe until the user selects another one. A constant empty string is
+  compiled as the omitted argument, so its result is `simple int`.
 - **`timestamp(...)`** is a `CALL_PURE` builtin with two overloads,
   selected by the first argument's type, or by the argument names in a named
   call: `timestamp(year, month, day, hour = 0, minute = 0, second = 0)` (UTC)
@@ -2452,7 +2459,9 @@ text reads (`a_worked_out_timeframe_reads_what_the_literal_reads`), with one
 difference on the chart's own symbol. `na`, `""`, and a timeframe that uses a
 property of the chart and names the chart's own, such as
 `timeframe.from_seconds(timeframe.in_seconds())` or a choice that gives
-`timeframe.period`, read the chart's own bars, as `timeframe.period` does. A
+`timeframe.period`, read the chart's own bars, as `timeframe.period` does.
+`timeframe.in_seconds` of a string that is empty in the run counts as a
+property of the chart here. A
 timeframe names the chart's own when it has the same length and the same calendar
 unit, as `"1D"` has on a chart `D`. A literal, an input and a choice among them
 that name the chart's period still group the bars on that timeframe's grid

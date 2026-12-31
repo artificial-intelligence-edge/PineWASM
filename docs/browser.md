@@ -419,7 +419,8 @@ run. A host puts the two strings in their places:
      `InputActiveExpression` to evaluate. A call without arguments is a property of
      the chart by its Pine name, such as `syminfo.prefix`. The other calls are
      `str.tostring`, `math.max`, `math.min`, `timeframe.in_seconds` and
-     `timeframe.from_seconds`;
+     `timeframe.from_seconds`. `timeframe.in_seconds` of an empty string is the
+     length of `MarketData.timeframe`;
    - `@basecurrency+` and the hex of a text: `syminfo.basecurrency` and that text;
    - anything else: the symbol itself.
 2. **The timeframe.** `security_chart/<symbol>/...` and
@@ -677,8 +678,9 @@ fail evaluation. They do not add a general currency or symbol-provider API.
 A request may also name the chart timeframe of its bars in a `timeframe`
 string, in Pine notation (`"240"`, `"1D"`), the value the interpreter reads
 from `MarketData.timeframe`. A module whose script reads it, through
-`timeframe.in_seconds()`, `timeframe.multiplier`, a `timeframe.is*` predicate
-other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
+`timeframe.in_seconds()` or `timeframe.in_seconds` of a string that can be
+empty, `timeframe.multiplier`, a `timeframe.is*` predicate other than
+`timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
 `time(timeframe)` or `timeframe.change`, lists
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
 refuses a request without it; every other module ignores the field. Send the

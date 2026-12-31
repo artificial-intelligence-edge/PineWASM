@@ -13912,9 +13912,14 @@ impl Vm {
                 }),
                 None => Value::Na,
             },
-            // timeframe.in_seconds(tf): na argument propagates to na.
+            // timeframe.in_seconds(tf): na argument propagates to na. An
+            // empty one is the timeframe that the omitted argument reads: the
+            // chart's, or inside a request the requested one.
             PureFunc::TimeframeInSeconds => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
+                Some(s) if s.trim().is_empty() => {
+                    Value::Int(pine_timeframe_in_seconds(&self.data.timeframe))
+                }
                 Some(s) => {
                     // The default argument is the trimmed chart period.
                     if s != self.data.timeframe.trim() {

@@ -17,9 +17,9 @@ use std::{
 use pinewasm_csil::{CsilInstr, InputActiveExpr, InputValue};
 use pinewasm_hir::{
     request_tree::{
-        is_exact_input, is_worked_out, request_tree_is_constant, request_tree_reads_chart,
-        RequestCall, BASE_CURRENCY_PREFIX, INPUT_TREE_PREFIX, MAX_REQUEST_TREE_DEPTH,
-        RUN_TREE_PREFIX,
+        is_exact_input, is_worked_out, request_tree_is_constant, request_tree_measured_timeframes,
+        request_tree_reads_chart, RequestCall, BASE_CURRENCY_PREFIX, INPUT_TREE_PREFIX,
+        MAX_REQUEST_TREE_DEPTH, RUN_TREE_PREFIX,
     },
     InputActiveBinaryOp, InputActiveUnaryOp, MAX_INPUT_ACTIVE_STRING_BYTES,
 };
@@ -518,10 +518,27 @@ impl Vm {
                 self.check_script_timeframe(text, pc)?;
             }
         }
-        let is_charts = text.as_deref().is_none_or(|text| {
-            request_tree_reads_chart(&tree) && bars(text) == bars(&self.data.timeframe)
-        });
+        let is_charts = match text.as_deref() {
+            None => true,
+            Some(text) => {
+                bars(text) == bars(&self.data.timeframe)
+                    && (request_tree_reads_chart(&tree) || self.measures_chart(&tree, pc))
+            }
+        };
         Ok(WorkedOutTimeframe { text, is_charts })
+    }
+
+    /// Whether `tree` holds a `timeframe.in_seconds` of an empty string, which
+    /// measures the chart's timeframe as the call without an argument does.
+    fn measures_chart(&mut self, tree: &InputActiveExpr, pc: usize) -> bool {
+        request_tree_measured_timeframes(tree)
+            .into_iter()
+            .any(|timeframe| {
+                matches!(
+                    self.worked_out_value(timeframe, pc),
+                    Ok(Value::String(text)) if text.trim().is_empty()
+                )
+            })
     }
 
     /// The string that the tree in `encoded` gives, or `None` for `na`, and the tree.

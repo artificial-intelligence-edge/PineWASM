@@ -196,6 +196,34 @@ pub fn request_tree_is_constant(tree: &InputActiveExpr) -> bool {
     })
 }
 
+/// The timeframes whose lengths `tree` measures: the argument of each
+/// `timeframe.in_seconds` in it. One that is empty in the run measures the
+/// chart's own timeframe.
+pub fn request_tree_measured_timeframes(tree: &InputActiveExpr) -> Vec<&InputActiveExpr> {
+    let mut measured = Vec::new();
+    let mut pending = vec![tree];
+    while let Some(part) = pending.pop() {
+        match part {
+            InputActiveExpr::Value { .. } | InputActiveExpr::Na | InputActiveExpr::Input { .. } => {
+            }
+            InputActiveExpr::Unary { operand, .. } => pending.push(operand),
+            InputActiveExpr::Binary { lhs, rhs, .. } => pending.extend([&**lhs, &**rhs]),
+            InputActiveExpr::Ternary {
+                condition,
+                when_true,
+                when_false,
+            } => pending.extend([&**condition, &**when_true, &**when_false]),
+            InputActiveExpr::Call { function, args } => {
+                if function == PureFunc::TimeframeInSeconds.name() {
+                    measured.extend(args);
+                }
+                pending.extend(args);
+            }
+        }
+    }
+    measured
+}
+
 /// Whether `part` is a property of the chart: a call without arguments.
 fn is_property(part: &InputActiveExpr) -> bool {
     matches!(part, InputActiveExpr::Call { args, .. } if args.is_empty())

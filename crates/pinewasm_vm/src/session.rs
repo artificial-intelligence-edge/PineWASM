@@ -19,7 +19,9 @@ pub const PINE_MONTH_SECONDS: i64 = 2_628_003;
 
 /// What Pine's `timeframe.in_seconds` returns for `tf`: [`timeframe_in_seconds`],
 /// except that a month is [`PINE_MONTH_SECONDS`]. Request comparisons
-/// keep the 30-day month of [`timeframe_in_seconds`].
+/// keep the 30-day month of [`timeframe_in_seconds`]. The call reads an empty
+/// string as the chart's timeframe before it comes here, so only an empty
+/// chart timeframe gets the nominal day.
 pub fn pine_timeframe_in_seconds(tf: &str) -> i64 {
     let bytes = tf.trim().as_bytes();
     match bytes.split_last() {

@@ -1345,6 +1345,77 @@ fn timeframe_in_seconds_of_a_known_string_matches_the_interpreter() {
     }
 }
 
+/// An empty string measures the chart's timeframe, so a module in which one can
+/// reach the call needs the request's timeframe.
+#[test]
+fn timeframe_in_seconds_of_an_empty_string_is_the_charts() {
+    let source = concat!(
+        "strategy(\"Empty timeframe\", initial_capital = 100000)\n",
+        "chosen = input.timeframe(\"\", \"Chosen\", options = [\"\", \"1W\"])\n",
+        "plot(timeframe.in_seconds(chosen), \"input\")\n",
+        "plot(timeframe.in_seconds(\"\"), \"literal\")\n",
+        "plot(timeframe.in_seconds(close > open ? \"\" : \"  \"), \"choice\")\n",
+        "plot(timeframe.in_seconds(close > open ? \"\" : na), \"or na\")\n",
+        "if timeframe.in_seconds(chosen) > 90000 and close > open\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if close < open\n",
+        "    strategy.close(\"L\")\n",
+    );
+    let bars = walk(200, JAN_2024, HOUR);
+    for module_type in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, module_type)
+            .unwrap_or_else(|error| panic!("{module_type:?}: {error:?}"));
+        for (chart, seconds) in [
+            ("30S", 30.0),
+            ("60", 3_600.0),
+            ("D", 86_400.0),
+            ("1W", 604_800.0),
+            ("1M", 2_628_003.0),
+            ("3M", 7_884_009.0),
+        ] {
+            assert_matches_interpreter(source, &wasm, &bars, chart);
+            let fields = format!("\"timeframe\":\"{chart}\",\"include_results\":true,");
+            let out = evaluate(&wasm, request(&bars, &fields).as_bytes()).expect("evaluates");
+            let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+            for plot in 0..3 {
+                for value in out["plots"][plot].as_array().expect("plot lane") {
+                    assert_eq!(value.as_f64(), Some(seconds), "{chart}, plot {plot}");
+                }
+            }
+        }
+    }
+
+    // Only a string that can be empty needs the timeframe.
+    for (argument, needed) in [
+        ("close > open ? \"\" : \"D\"", true),
+        ("close > open ? \"60\" : \"D\"", false),
+    ] {
+        let source = format!(
+            "strategy(\"Needed\")\nif timeframe.in_seconds({argument}) > 60 and close > open\n    strategy.entry(\"L\", strategy.long)\n"
+        );
+        let wasm = build(&source).expect("compiles");
+        let capabilities = custom_section(&wasm, "pinewasm_capabilities").expect("capabilities");
+        assert_eq!(
+            capabilities.get("required_fields"),
+            needed.then(|| serde_json::json!(["timeframe"])).as_ref(),
+            "{argument}"
+        );
+        let out = evaluate(&wasm, request(&bars, "").as_bytes());
+        if needed {
+            let error = out.expect_err("needs the timeframe");
+            assert!(
+                error.contains("missing required field: timeframe"),
+                "{error}"
+            );
+        } else {
+            out.expect("needs no timeframe");
+        }
+    }
+}
+
 #[test]
 fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
     // A free timeframe input the caller holds at a fixed value.
@@ -1358,7 +1429,7 @@ fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
         "    strategy.close(\"L\")\n",
     );
     let bars = walk(200, JAN_2024, HOUR);
-    for held in ["240", "D", " 15 ", "2W", "x"] {
+    for held in ["240", "D", " 15 ", "2W", "x", "", "   "] {
         let wasm = compile_standalone_wasm_program_with_config(
             &compile_csil(source),
             &StandaloneWasmOptions {
@@ -1372,7 +1443,7 @@ fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
             },
         )
         .unwrap_or_else(|error| panic!("{held:?}: {error:?}"));
-        for chart in ["60", "D"] {
+        for chart in ["60", "D", "1M"] {
             let mut data = market_data(&bars, chart);
             data.syminfo.timezone = "UTC".to_string();
             let mut options = RunOptions::default();

@@ -3148,12 +3148,23 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        if pure == PureFunc::TimeframeInSeconds
-            && checked
+        if pure == PureFunc::TimeframeInSeconds {
+            if checked
                 .first()
                 .is_some_and(|arg| !self.check_const_timeframe(func.name, arg))
-        {
-            return self.error_expr(span);
+            {
+                return self.error_expr(span);
+            }
+            // A constant "" is the omitted timeframe, whose default is filled
+            // in below. The VM reads any other string that turns out empty
+            // the same way.
+            if checked
+                .first()
+                .and_then(|arg| self.const_timeframe(arg))
+                .is_some_and(|text| text.trim().is_empty())
+            {
+                checked.clear();
+            }
         }
 
         // Result rule: decide the result type, coerce int arguments where

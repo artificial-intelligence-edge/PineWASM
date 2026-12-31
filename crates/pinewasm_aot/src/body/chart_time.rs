@@ -18,11 +18,12 @@
 //! known now; for `timeframe.in_seconds` of the chart's period it is the
 //! trimmed timeframe's, which the runtime leaves in the fourth cell; and for
 //! `timeframe.in_seconds` of a string known when the module is built it is
-//! that string's, picked by its handle with the result.
+//! that string's, picked by its handle with the result. An empty one has the
+//! result of the chart's period.
 
 use super::{mem_f64, mem_i64, BodyEmitter, Loc, NA_I64, NA_STR};
 use crate::analysis::{host_builtin_vty, VTy};
-use crate::projection::{ChartSite, TimestampZone};
+use crate::projection::{ChartSite, TimeframeLength, TimestampZone};
 use crate::AotError;
 use pinewasm_hir::BuiltinSeries;
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
@@ -91,6 +92,39 @@ impl BodyEmitter<'_, '_> {
                 align: 3,
                 memory_index: 0,
             }));
+    }
+
+    /// Push what `timeframe.in_seconds` returns for the chart's own period.
+    /// Overwrites `ti0`.
+    fn push_period_seconds(&mut self) {
+        let l = self.ctx.locals;
+        // A monthly chart counts `PINE_MONTH_SECONDS` a month,
+        // saturating as the interpreter does; any other chart its
+        // nominal length.
+        let month = crate::projection::PINE_MONTH_SECONDS;
+        self.timeframe_cell(FLAGS);
+        self.f
+            .instruction(&I::I64Const(
+                timeframe_flag(BuiltinSeries::TimeframeIsmonthly).expect("a flag"),
+            ))
+            .instruction(&I::I64And)
+            .instruction(&I::I64Eqz)
+            .instruction(&I::If(BlockType::Result(ValType::I64)));
+        self.timeframe_cell(SECONDS);
+        self.f.instruction(&I::Else);
+        self.timeframe_cell(MULTIPLIER);
+        self.f
+            .instruction(&I::LocalTee(l.ti0))
+            .instruction(&I::I64Const(i64::MAX / month))
+            .instruction(&I::I64GtS)
+            .instruction(&I::If(BlockType::Result(ValType::I64)))
+            .instruction(&I::I64Const(i64::MAX))
+            .instruction(&I::Else)
+            .instruction(&I::LocalGet(l.ti0))
+            .instruction(&I::I64Const(month))
+            .instruction(&I::I64Mul)
+            .instruction(&I::End)
+            .instruction(&I::End);
     }
 
     /// The served builtin read at `pc` of the bar in `t32a`: one value of
@@ -186,33 +220,7 @@ impl BodyEmitter<'_, '_> {
                 self.emit_budget_charge_local(pc as u32);
                 // The `timeframe.period` placeholder.
                 self.discard_top();
-                // A monthly chart counts `PINE_MONTH_SECONDS` a month,
-                // saturating as the interpreter does; any other chart its
-                // nominal length.
-                let month = crate::projection::PINE_MONTH_SECONDS;
-                self.timeframe_cell(FLAGS);
-                self.f
-                    .instruction(&I::I64Const(
-                        timeframe_flag(BuiltinSeries::TimeframeIsmonthly).expect("a flag"),
-                    ))
-                    .instruction(&I::I64And)
-                    .instruction(&I::I64Eqz)
-                    .instruction(&I::If(BlockType::Result(ValType::I64)));
-                self.timeframe_cell(SECONDS);
-                self.f.instruction(&I::Else);
-                self.timeframe_cell(MULTIPLIER);
-                self.f
-                    .instruction(&I::LocalTee(l.ti0))
-                    .instruction(&I::I64Const(i64::MAX / month))
-                    .instruction(&I::I64GtS)
-                    .instruction(&I::If(BlockType::Result(ValType::I64)))
-                    .instruction(&I::I64Const(i64::MAX))
-                    .instruction(&I::Else)
-                    .instruction(&I::LocalGet(l.ti0))
-                    .instruction(&I::I64Const(month))
-                    .instruction(&I::I64Mul)
-                    .instruction(&I::End)
-                    .instruction(&I::End);
+                self.push_period_seconds();
                 self.pushed(VTy::I64);
             }
             ChartSite::StringSeconds => {
@@ -244,17 +252,23 @@ impl BodyEmitter<'_, '_> {
                         .instruction(&I::I32Const(result.handle as i32))
                         .instruction(&I::I32Eq)
                         .instruction(&I::If(BlockType::Empty));
-                    if let Some(seconds) = result.seconds {
-                        self.f
-                            .instruction(&I::I64Const(seconds))
-                            .instruction(&I::LocalSet(l.ti0))
-                            .instruction(&I::I64Const(result.extra as i64))
-                            .instruction(&I::LocalSet(l.ti3));
-                    } else {
-                        // The frozen runtime has a single unavailable-timeframe
-                        // status. Do not include a held input in a diagnostic.
-                        self.err_exit(crate::status::SECURITY_TIMEFRAME_UNAVAILABLE, pc as u32);
+                    match result.length {
+                        TimeframeLength::Seconds(seconds) => {
+                            self.f.instruction(&I::I64Const(seconds));
+                        }
+                        TimeframeLength::Chart => self.push_period_seconds(),
+                        TimeframeLength::Malformed => {
+                            // The frozen runtime has a single unavailable-timeframe
+                            // status. Do not include a held input in a diagnostic.
+                            self.err_exit(crate::status::SECURITY_TIMEFRAME_UNAVAILABLE, pc as u32);
+                            self.f.instruction(&I::End);
+                            continue;
+                        }
                     }
+                    self.f
+                        .instruction(&I::LocalSet(l.ti0))
+                        .instruction(&I::I64Const(result.extra as i64))
+                        .instruction(&I::LocalSet(l.ti3));
                     self.f.instruction(&I::End);
                 }
                 // A stored result is at least one second, so `ti0` is still

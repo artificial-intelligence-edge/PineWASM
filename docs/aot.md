@@ -714,7 +714,8 @@ alike. The module then answers these reads itself:
   (`timeframe.isticks` is always false, as in the interpreter, and needs no
   timeframe);
 - `timeframe.in_seconds()`, and `timeframe.in_seconds(timeframe.period)` or
-  `timeframe.in_seconds(timeframe.main_period)` written out;
+  `timeframe.in_seconds(timeframe.main_period)` written out, or
+  `timeframe.in_seconds("")`;
 - `time_close`, computed on the exchange clock, and `timenow`, the last
   bar's `time_close`. Weekly and monthly bars end with their period's last
   session, or where the next bar opens around the clock and without a session.
@@ -762,7 +763,9 @@ comparison with a string the build cannot know, such as `syminfo.ticker`,
 concatenation, and any `str.*` call.
 
 `timeframe.in_seconds(tf)` of a string known when the module is built is
-answered too, and needs no request timeframe. That holds when every value
+answered too, and needs no request timeframe unless `tf` can be empty: an
+empty string measures the chart timeframe, so the module then lists and
+requires the field. The module answers the call when every value
 `tf` can take is a literal, an option of a text input with an `options=`
 list, a held text input (below), `na`, or a choice between them, as in
 `timeframe.in_seconds(close > open ? "30S" : "3D")`. The module carries each

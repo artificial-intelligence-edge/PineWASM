@@ -597,7 +597,7 @@ fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
     let request = |timeframe: &str| {
         plot(
             &format!(
-                "u = input.bool(false)\nplot(request.security(syminfo.tickerid, {timeframe}, close))"
+                "u = input.bool(false)\nblank = input.timeframe(\"\")\nmonth = input.timeframe(\"1M\")\nplot(request.security(syminfo.tickerid, {timeframe}, close))"
             ),
             &monthly,
         )
@@ -609,9 +609,17 @@ fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
         request("timeframe.from_seconds(timeframe.in_seconds(\"1M\"))"),
         grouped
     );
+    assert_eq!(
+        request("timeframe.from_seconds(timeframe.in_seconds(month))"),
+        grouped
+    );
     for timeframe in [
         "u ? \"12M\" : timeframe.period",
         "timeframe.from_seconds(timeframe.in_seconds())",
+        "timeframe.from_seconds(timeframe.in_seconds(\"\"))",
+        "timeframe.from_seconds(timeframe.in_seconds(blank))",
+        "timeframe.from_seconds(timeframe.in_seconds(u ? \"1D\" : blank))",
+        "timeframe.from_seconds(math.max(timeframe.in_seconds(blank), 60) * 1)",
         "timeframe.main_period",
         "timeframe.ismonthly ? \"M\" : \"1D\"",
         "timeframe.ismonthly ? \"\" : \"1D\"",

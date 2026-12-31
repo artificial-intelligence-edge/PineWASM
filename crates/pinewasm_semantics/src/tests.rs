@@ -8469,6 +8469,23 @@ fn timeframe_values_are_simple_until_history_is_read() {
     }
 }
 
+/// A constant empty timeframe is the omitted argument, so its length is as
+/// fixed as the chart's timeframe is, and no constant.
+#[test]
+fn a_constant_empty_timeframe_is_the_omitted_argument() {
+    let source = "indicator(\"Empty timeframe\")\nomitted = timeframe.in_seconds()\nempty = timeframe.in_seconds(\"\")\nblank = timeframe.in_seconds(timeframe = \" \")\nday = timeframe.in_seconds(\"1D\")\nplot(omitted + empty + blank + day)\n";
+    let (dump, diagnostics) = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for expected in [
+        "symbol 0 `omitted`: simple int",
+        "symbol 1 `empty`: simple int",
+        "symbol 2 `blank`: simple int",
+        "symbol 3 `day`: const int",
+    ] {
+        assert!(dump.contains(expected), "missing {expected} in {dump}");
+    }
+}
+
 #[test]
 fn dividends_earnings_future_series_resolve_as_typed_builtin_series() {
     use pinewasm_hir::Type;

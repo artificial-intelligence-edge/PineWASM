@@ -3465,18 +3465,27 @@ impl<'r> Analyzer<'r> {
     /// Check known operands now. A host override, a series or a persistent
     /// value is checked when the call actually uses its string.
     pub(crate) fn check_const_timeframe(&mut self, name: &str, expr: &HirExpr) -> bool {
-        if expr.ty == Type::String
-            && expr.qualifier == Qualifier::Const
-            && !self.temporal_dependencies(expr)
-        {
-            if let Ok(ConstValue::String(text)) = self.fold_const(expr) {
-                if let Err(message) = pinewasm_hir::check_script_timeframe(text.as_str()) {
-                    self.e0219(name, "timeframe", message, expr.span);
-                    return false;
-                }
+        if let Some(text) = self.const_timeframe(expr) {
+            if let Err(message) = pinewasm_hir::check_script_timeframe(&text) {
+                self.e0219(name, "timeframe", message, expr.span);
+                return false;
             }
         }
         true
+    }
+
+    /// The text of a timeframe argument that is known when the script compiles.
+    pub(crate) fn const_timeframe(&self, expr: &HirExpr) -> Option<String> {
+        if expr.ty != Type::String
+            || expr.qualifier != Qualifier::Const
+            || self.temporal_dependencies(expr)
+        {
+            return None;
+        }
+        match self.fold_const(expr) {
+            Ok(ConstValue::String(text)) => Some(text.as_str().to_owned()),
+            _ => None,
+        }
     }
 
     pub(crate) fn analyze_time_string_arg(
