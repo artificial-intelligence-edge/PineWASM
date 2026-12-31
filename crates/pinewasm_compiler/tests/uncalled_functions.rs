@@ -580,6 +580,60 @@ fn a_method_that_calls_the_built_in_method_of_its_name_is_left_to_a_call() {
     assert_eq!(linked(main, &[&source]), []);
 }
 
+/// A method can be called like a function. A function or an output of the same
+/// name is then not the only thing that the call can mean.
+#[test]
+fn a_call_that_can_mean_a_method_of_the_script_is_left_to_a_call() {
+    let methods = "type P\n    int v\nmethod tw(float x) => x * 2\n";
+    let mut cases: Vec<String> = [
+        "tw(float x, int n) => tw(x) * n",
+        "tw(string s) => tw(str.tonumber(s))",
+        "g(float x) => tw(x)\ntw(float x, int n) => g(x) * n",
+    ]
+    .map(String::from)
+    .into();
+    for name in [
+        "plot",
+        "hline",
+        "fill",
+        "bgcolor",
+        "barcolor",
+        "plotshape",
+        "plotchar",
+        "plotarrow",
+        "plotbar",
+        "plotcandle",
+        "alertcondition",
+        "indicator",
+        "strategy",
+        "library",
+    ] {
+        cases.push(format!("method {name}(P p) => p.v\ng(P p) => {name}(p)"));
+    }
+    for case in cases {
+        let definitions = format!("{methods}{case}");
+        silent(&definitions);
+        let source = library(&format!("{definitions}\nexport ok(int x) => x"));
+        let main = "import P/L1/1 as l\nplot(l.ok(1))";
+        assert_eq!(linked(main, &[&source]), [], "{case}");
+    }
+    // The arguments are still read.
+    refused(
+        "type P\n    int v\nmethod fill(P p, int x) => p.v + x\ng(P p) => fill(p, «nosuch»)",
+        &[NOSUCH],
+    );
+    // A method of another name changes nothing, and neither does one of a
+    // library, which is called through the alias.
+    let output = ("E0254", "Cannot use \"fill\" in local scope");
+    refused(&format!("{methods}g(P p) => «fill(p)»"), &[output]);
+    let source = library("export type Q\n    int v\nexport method fill(Q q) => q.v");
+    let body = "import P/L1/1 as l\ng(l.Q q) => «fill(q)»";
+    let (_, places) = marked(0, &script(body));
+    let (plain, _) = marked(0, body);
+    let found = linked(&plain, &[&source]);
+    assert_eq!(errors(&found), at_places(&[output], &places, body));
+}
+
 /// `close.m()` is refused in a body that a call reaches. A method `m` exists,
 /// so its name is no unknown one.
 #[test]

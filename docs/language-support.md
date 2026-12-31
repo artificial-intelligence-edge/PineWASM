@@ -1718,11 +1718,16 @@ These names are not reported:
   when some method has that name;
 - a member of a variable that is named like a type, an enum or a drawing
   namespace, or of an import that is named like a drawing namespace;
+- an output, `indicator` or recursion through a function in a call `name(...)`,
+  when the same script or library also has a method `name`. A method can be
+  called like a function, so the call can mean the method;
 - names under the alias of a library that was not supplied. When a script or a
   library compiled on its own has such an import, the import is `E0243`.
 
-A body that a call reaches can still be refused for the first two, and for a
-method that calls the built-in method of its own name.
+A body that a call reaches can still be refused for the first two. It is also
+refused for a method that calls the built-in method of its own name, and where
+`name(...)` means a method but an output, `indicator` or a function has that
+name too.
 
 This covers functions and methods, those that only another uncalled function
 calls, and every function of a linked library, whether or not it is exported
@@ -1743,6 +1748,7 @@ the function is called
 [`an_unknown_value_in_an_uncalled_function_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`recursion_among_uncalled_functions_is_an_error`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`a_method_that_calls_the_built_in_method_of_its_name_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
+[`a_call_that_can_mean_a_method_of_the_script_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`a_method_of_a_built_in_value_is_left_to_a_call`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`the_names_of_a_library_that_was_not_supplied_are_not_reported`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),
 [`a_library_is_checked_whether_or_not_its_functions_are_used`](../crates/pinewasm_compiler/tests/uncalled_functions.rs),

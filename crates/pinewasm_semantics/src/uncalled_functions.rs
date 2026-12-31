@@ -18,7 +18,9 @@
 //! arguments and declared types. Where a name could be legal the walk is
 //! silent, so it refuses no body that a call could accept. A call refuses some
 //! names that are legal in Pine, such as a method on `close` and a method that
-//! calls the built-in one of its own name. The walk is silent there too.
+//! calls the built-in one of its own name. A call also reads `m(x)` as
+//! the function or the output `m` where a method `m` can be meant. The walk is
+//! silent there too.
 //!
 //! The walk only reads the analysis and adds errors to it, so it changes nothing
 //! in a script that compiles. No list of the script or of a library is searched
@@ -750,8 +752,11 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 return;
             }
         }
+        // A method can be called like a function, so this may be a call of one.
+        let own_method = self.names.methods.contains(name);
         if let Some(function) = analyzer.registry.lookup_function(name) {
             match function.kind {
+                _ if own_method => {}
                 BuiltinFunctionKind::Plot
                 | BuiltinFunctionKind::Display(_)
                 | BuiltinFunctionKind::AlertCondition => {
@@ -793,10 +798,12 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             }
         }
         if let Some(defs) = analyzer.current_functions().get(name) {
-            self.edge(defs, span);
+            if !own_method {
+                self.edge(defs, span);
+            }
             return;
         }
-        if self.names.methods.contains(name) {
+        if own_method {
             if let Some(ast::CallArg {
                 name: None,
                 value: ast::Expr::Ident(receiver),
