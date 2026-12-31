@@ -2783,7 +2783,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 | `math.min(v0, v1, ...)` / `math.max(v0, v1, ...)` | int when **all** args are int, else float | 2–10 arguments; any `na` argument → `na`. |
 | `math.avg(v0, v1, ...)` | float | 2–10 arguments. |
 | `math.todegrees(x)` / `math.toradians(x)` | float | |
-| `math.random(min = 0, max = 1, seed?)` | float | Uniform in `[min, max)` (*assumed*: the bound's openness is not pinned by tests), drawn from the VM's deterministic per-run PRNG — see [`runtime.md`](runtime.md) for the determinism contract. `seed` must be an int. |
+| `math.random(min = 0, max = 1, seed?)` | float | Uniform in `[min, max)` (*assumed*: the bound's openness is not pinned by tests), drawn from the VM's deterministic per-run PRNG. `seed` must be an int. A call without it uses the app's `randomSeed` run option, or a fixed built-in seed — see [`runtime.md`](runtime.md#mathrandom-determinism) for the determinism contract. |
 | `math.round_to_mintick(x)` | float | Rounds to the nearest multiple of the market data's `mintick` (default 0.01; see [`runtime.md`](runtime.md) and [`browser.md`](browser.md)). |
 
 `math.sum(source, length)` is **windowed state**, not a pure function; it
@@ -3531,9 +3531,10 @@ status.
     [`runtime_ta_input_lengths_match_recompiled_defaults_and_vm`](../crates/pinewasm_aot/tests/differential.rs),
     and [`ta_length_sweeps_reuse_one_standalone_wasm_instance_and_match_changed_defaults`](../crates/pinewasm_aot/tests/standalone_wasm.rs).
 15. **`math.random` is deterministic per run** — the VM owns a fixed
-    counter-based PRNG (splitmix64) keyed by the optional `seed` argument
-    (a fixed default seed when omitted), so identical inputs always
-    reproduce identical draws. See
+    counter-based PRNG (splitmix64) keyed by the optional `seed` argument.
+    A call without it uses the app's `randomSeed` run option, or a fixed
+    built-in seed. The same program, data and options always reproduce the
+    same draws, and an app gets others with a new `randomSeed`. See
     [`runtime.md`](runtime.md#mathrandom-determinism).
 16. **Explicit type annotations provide an expected type for `na`.** Scalar/color, `array<T>`, drawing, UDT, and enum annotations are
     implemented, so declarations such as `float x = na`, `Point p = na`, and

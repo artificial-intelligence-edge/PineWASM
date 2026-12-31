@@ -1744,6 +1744,14 @@ pub struct RunOptions {
     /// instruction.
     #[serde(default)]
     pub profile: bool,
+    /// Seed for the `math.random` calls that pass no `seed` argument. `None`
+    /// uses a fixed built-in seed, so every run of a program gives the same
+    /// numbers. Pass a new value for each run to get other numbers, and the
+    /// same value again to repeat a run. Every `i64` is a valid seed. A call
+    /// with a `seed` argument keeps its own numbers. Do not use the numbers
+    /// for security: they are predictable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub random_seed: Option<i64>,
     /// Host overrides for `input.*` declarations, keyed by the input **id**
     /// (its index in `CsilProgram::inputs`). An override replaces the declared
     /// default for that input for the whole run; an id with no entry uses the
@@ -1811,6 +1819,7 @@ impl Default for RunOptions {
             realtime: None,
             realtime_trace: false,
             profile: false,
+            random_seed: None,
             inputs: HashMap::new(),
             external_sources: HashMap::new(),
             strategy: StrategyRunOverrides::default(),
@@ -3302,8 +3311,9 @@ struct Vm {
     /// local per-bar counter this is never reset at a bar or realtime-tick
     /// boundary.
     instructions_remaining: u64,
-    /// Draw count for the default seed. Its scalar checkpoint is part of
-    /// the existing bar-start snapshot. Other keys have their own undo log.
+    /// Draw count shared by the calls that pass no seed and the calls that
+    /// pass the built-in one. Its scalar checkpoint is part of the existing
+    /// bar-start snapshot. Other keys have their own undo log.
     random_draws: u64,
     seeded_draws: random_streams::SeededDraws,
     // ---- realtime / barstate driver state -----------------------------
@@ -3806,7 +3816,7 @@ pub(crate) mod vm_rollback {
         pub(crate) cells: CellSnapshot<T>,
         /// A clone of every ta engine state.
         pub(crate) ta_state: Ta,
-        /// Draw counter for the default random seed.
+        /// Draw counter of `math.random` calls without a seed.
         pub(crate) random_draws: u64,
         /// The bar-start heap. Restore overlays mutations to preexisting
         /// objects reachable from `varip` roots and remaps only reachable
@@ -4955,7 +4965,8 @@ pub(crate) mod vm_window {
 
 type RealtimeDriverState = vm_tick::TickDriver<StateSnapshot>;
 
-/// Seed key used by `math.random` calls that pass no seed argument.
+/// Seed of the `math.random` calls that pass no seed argument, when the host
+/// gives no [`RunOptions::random_seed`].
 const DEFAULT_RANDOM_SEED: u64 = 0x5EED_5EED_5EED_5EED;
 
 /// The [`ElemType`] a scalar runtime value belongs to, for `array.from`'s
@@ -13547,13 +13558,15 @@ impl Vm {
                     _ => Value::Na,
                 }
             }
-            // Each seed advances only when its call has three present inputs.
+            // A seed advances only when no argument of its call is `na`.
             PureFunc::MathRandom => {
                 let min = self.pure_num(func, &args[0], pc)?;
                 let max = self.pure_num(func, &args[1], pc)?;
+                // An omitted seed selects the run's stream. An `na` seed is a
+                // missing argument.
                 let seed = match args.get(2) {
-                    None => Some(DEFAULT_RANDOM_SEED),
-                    Some(Value::Na | Value::DisplacedTable(_)) => None,
+                    None => None,
+                    Some(Value::Na | Value::DisplacedTable(_)) => return Ok(Value::Na),
                     Some(Value::Int(s)) => Some(u64::from_ne_bytes(s.to_ne_bytes())),
                     Some(other) => {
                         return Err(self.fail(
@@ -13566,9 +13579,9 @@ impl Vm {
                         ))
                     }
                 };
-                match (min, max, seed) {
-                    (Some(lo), Some(hi), Some(key)) => {
-                        let draw = self.random_draw(key, pc)?;
+                match (min, max) {
+                    (Some(lo), Some(hi)) => {
+                        let draw = self.random_draw(seed, pc)?;
                         // Top 53 bits → uniform in [0, 1).
                         let unit = (draw >> 11) as f64 / (1u64 << 53) as f64;
                         Value::from_f64(lo + unit * (hi - lo))

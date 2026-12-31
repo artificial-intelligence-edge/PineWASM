@@ -185,10 +185,33 @@ snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
-realtime simulation, input overrides, external source lanes, and strategy
-overrides. Defaults are applied when the object is `null` or `undefined`.
+realtime simulation, the seed of random numbers, input overrides, external
+source lanes, and strategy overrides. Defaults are applied when the object is `null` or `undefined`.
 The authoritative field definitions and defaults live in
 `crates/pinewasm_vm/src/lib.rs`.
+
+By default every run of a program gives the same `math.random` numbers. Pass a
+new `randomSeed` on each run to get other numbers:
+
+```ts
+const [randomSeed] = crypto.getRandomValues(new BigInt64Array(1));
+const result = runProgram(program, marketData, { randomSeed });
+```
+
+- The value is a safe integer or a signed 64-bit `bigint`. Leave it out, or pass
+  `null`, for the default numbers.
+- The same seed repeats the run. The result does not report the seed, so keep
+  the value to repeat a run later.
+- Choose the seed once for a run. Pass the same options again when you rebuild
+  an incremental session, or when you run a declined chart module on the
+  interpreter. A new seed there changes the numbers of bars that the user has
+  already seen.
+- The seed changes only the calls without a `seed` argument. See
+  [`math.random` determinism](runtime.md#mathrandom-determinism).
+- A linked chart module contains the VM of the package that compiled it. A
+  stored module from an older package may not know `randomSeed`, and then it
+  ignores the option without an error. Compile stored modules again.
+- The numbers are predictable. Do not use them for security.
 
 `RunResult` contains compile diagnostics, structured runtime errors, plot and
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,

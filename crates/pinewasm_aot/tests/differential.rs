@@ -16416,6 +16416,57 @@ fn ordered_collection_helpers_in_loop_headers_match_the_interpreter() {
     }
 }
 
+/// A hosted module draws the numbers of the run seed, and a reset of its host
+/// starts the same stream again. The literals are the draws of seed -7 and of
+/// the built-in seed, calculated outside of the VM.
+#[test]
+fn a_run_seed_holds_across_host_calls_and_reset() {
+    let data = synthetic_data(3);
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Run seed")
+plot(math.random())
+plot(math.random(0, 1, 7))
+plot(math.random(0, 1, 6840227782638526189))
+"#,
+    );
+    let aot = compile_program_to_wasm(&program).expect("a hosted module");
+    assert!(aot.layout.imports_vm);
+    let own_seed = vec![0.3898297483912715, 0.01678829452815611, 0.9007606806068834];
+    let built_in = vec![0.8873841623658728, 0.6732346945342899, 0.038619089123365424];
+    for (random_seed, unseeded) in [
+        (
+            Some(-7),
+            vec![0.4223342175278125, 0.9070014883393078, 0.5659100917825678],
+        ),
+        (
+            None,
+            vec![0.9843323055455528, 0.1529925589376323, 0.6354193672586647],
+        ),
+    ] {
+        let options = RunOptions {
+            random_seed,
+            ..RunOptions::default()
+        };
+        let outcome = run(&program, &data, &options);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let mut host = fresh_vm_host(&aot, &program, &data, &options);
+        for round in ["fresh", "reset"] {
+            let context = format!("run seed {random_seed:?}, {round} host");
+            let (aot_run, used) = run_aot_with_host(&aot, &program, &data, &options, host);
+            assert_eq!(aot_run.status, status::OK, "{context}");
+            assert_eq!(
+                aot_run.plots,
+                [unseeded.clone(), own_seed.clone(), built_in.clone()],
+                "{context}"
+            );
+            assert_outcomes_match(&outcome, &aot_run, data.bars(), &context);
+            host = used;
+            host.as_mut().expect("a host").reset();
+        }
+    }
+}
+
 #[test]
 fn interleaved_random_seeds_keep_their_positions_across_host_calls() {
     let data = synthetic_data(65);
