@@ -586,74 +586,42 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(ident.span);
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
-            // Variable-style stateful builtins (`ta.obv`, `ta.vwap`, ...):
-            // an engine function with an **empty** signature is referenced
-            // as a bare name and desugars to a zero-operand call site.
-            // History (`ta.obv[1]`) materializes the call into a hidden
-            // series slot, like any compound history target.
-            if let BuiltinFunctionKind::Ta(ta) = func.kind {
-                // A bare engine variable desugars to a call site. Two shapes
-                // qualify: an **empty** engine signature (`ta.obv`/`ta.vwap`)
-                // desugars to a zero-arg call; and `ta.tr`,
-                // whose bare variable form equals `ta.tr(false)`; the
-                // `handle_na` argument is synthesized as `false`. History (`ta.obv[1]`) materializes the call into a
-                // hidden series slot, like any compound history target.
-                // `ta.vwap` (bare variable) is the cumulative-from-bar-0 form:
-                // its registry signature is the FUNCTION form, so it does not
-                // match the empty-signature rule below. Desugar it directly to
-                // a zero-operand `Vwap` call site (no anchor param).
-                if ta == TaFunc::Vwap {
-                    let call = self.build_bare_vwap_call(func, ident.span);
-                    if offset == 0 || call.ty.is_error() {
-                        return call;
-                    }
-                    let ty = call.ty.clone();
-                    let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                    return HirExpr {
-                        kind: HirExprKind::MaterializeHistory {
-                            slot,
-                            expr: Box::new(call),
-                            offset,
-                        },
-                        ty,
-                        qualifier: Qualifier::Series,
-                        span: ident.span,
-                    };
-                }
-                let bare_args: Option<Vec<ast::CallArg>> =
-                    if func.ta_engine.as_ref().is_some_and(std::vec::Vec::is_empty) {
-                        Some(Vec::new())
-                    } else if ta == TaFunc::Tr {
-                        Some(vec![ast::CallArg {
+            if let Some(ta) = func.variable_ta() {
+                // Bare `ta.tr` means `ta.tr(false)`. Other variable forms
+                // have no operands, including VWAP accumulated from bar 0.
+                let call = if ta == TaFunc::Vwap {
+                    self.build_bare_vwap_call(func, ident.span)
+                } else {
+                    let bare_args = if ta == TaFunc::Tr {
+                        vec![ast::CallArg {
                             name: None,
                             value: ast::Expr::Bool {
                                 value: false,
                                 span: ident.span,
                             },
                             span: ident.span,
-                        }])
+                        }]
                     } else {
-                        None
+                        Vec::new()
                     };
-                if let Some(bare_args) = bare_args {
                     let func = func.clone();
-                    let call = self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span);
-                    if offset == 0 || call.ty.is_error() {
-                        return call;
-                    }
-                    let ty = call.ty.clone();
-                    let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                    return HirExpr {
-                        kind: HirExprKind::MaterializeHistory {
-                            slot,
-                            expr: Box::new(call),
-                            offset,
-                        },
-                        ty,
-                        qualifier: Qualifier::Series,
-                        span: ident.span,
-                    };
+                    self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span)
+                };
+                if offset == 0 || call.ty.is_error() {
+                    return call;
                 }
+                let ty = call.ty.clone();
+                let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
+                return HirExpr {
+                    kind: HirExprKind::MaterializeHistory {
+                        slot,
+                        expr: Box::new(call),
+                        offset,
+                    },
+                    ty,
+                    qualifier: Qualifier::Series,
+                    span: ident.span,
+                };
             }
             self.error(
                 codes::E0216,
@@ -1306,6 +1274,20 @@ impl<'r> Analyzer<'r> {
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
         let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
+        // A literal would acquire the drawing type from its sibling.
+        // Keep the distinction between that spelling and a typed missing ID.
+        if (lhs_na || rhs_na)
+            && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+            && matches!(first.ty, Type::Object(_))
+        {
+            self.error(
+                codes::E0207,
+                "cannot compare an object directly with the `na` literal",
+                second_e.span(),
+                "use `na(value)` to test whether an ID is missing",
+            );
+            return self.error_expr(span);
+        }
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
         // operator these must run only when the short-circuit does not skip the
@@ -1420,9 +1402,14 @@ impl<'r> Analyzer<'r> {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => both_numeric.then_some(Type::Bool),
             BinOp::Eq | BinOp::Ne => {
                 // Same-type equality over int/float/bool/string/color and over
-                // matching enum types; mixed numeric equality promotes the int
-                // side. Two distinct enum types never compare (nominal typing).
+                // matching enum types. Only line and label IDs have reference
+                // equality, and the two IDs must be of the same drawing kind.
+                let drawing_ids = lhs_hir.ty == rhs_hir.ty
+                    && matches!(&lhs_hir.ty, Type::Object(name)
+                        if matches!(DrawKind::from_cast_name(name),
+                            Some(DrawKind::Line | DrawKind::Label)));
                 if both_numeric
+                    || drawing_ids
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(

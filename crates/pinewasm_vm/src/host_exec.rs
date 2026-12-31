@@ -11,7 +11,6 @@
 //! has already charged the 1-unit dispatch cost; methods charge only their
 //! documented extras.
 
-use crate::format::format_placeholders;
 use crate::{
     timeframe_from_seconds, AlertEvent, DrawingRegistry, LogEntry, RuntimeError, RuntimeErrorKind,
     SecurityReadSpec, TableCell, Vm, INLINE_CALL_ARGS, MAX_STRING_LEN,
@@ -101,7 +100,7 @@ impl Vm {
             CsilInstr::SetCell { attrs } => self.exec_set_cell(attrs, pc),
             CsilInstr::ClearCells => self.exec_clear_cells(pc),
             CsilInstr::MergeCells => self.exec_merge_cells(pc, budget),
-            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc),
+            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc, budget),
             CsilInstr::Alert => self.exec_alert(pc),
             CsilInstr::AlertCondition => self.exec_alert_condition(pc),
             CsilInstr::StrConcat => self.exec_str_concat(pc, budget),
@@ -280,31 +279,40 @@ impl Vm {
         let value = if n <= INLINE_CALL_ARGS {
             let mut buf: [Value; INLINE_CALL_ARGS] = std::array::from_fn(|_| Value::Na);
             self.fill_call_args(&mut buf, n);
-            let projected = self.charge_pure_string_work(func, &buf[..n], pc, budget)?;
-            let value = self.call_pure(func, &buf[..n], pc, budget)?;
-            if projected.is_none() {
-                if let Value::String(s) = &value {
-                    self.reserve_string_bytes(s.len(), pc)?;
-                }
-            }
-            value
+            self.call_pure_charged(func, &buf[..n], pc, budget)?
         } else {
             let args = self.take_call_args(n);
-            let result = self
-                .charge_pure_string_work(func, &args, pc, budget)
-                .and_then(|projected| {
-                    let value = self.call_pure(func, &args, pc, budget)?;
-                    if projected.is_none() {
-                        if let Value::String(s) = &value {
-                            self.reserve_string_bytes(s.len(), pc)?;
-                        }
-                    }
-                    Ok(value)
-                });
+            let result = self.call_pure_charged(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
         self.push(value, pc)
+    }
+
+    fn call_pure_charged(
+        &mut self,
+        func: PureFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        let projected = self.charge_pure_string_work(func, args, pc, budget)?;
+        let value = self.call_pure(func, args, pc, budget)?;
+        if let Value::String(text) = &value {
+            match projected {
+                // A wide fixed-point value or long month can exceed the
+                // estimate even for a single placeholder.
+                Some(bytes) if func == PureFunc::StrFormat => {
+                    let extra = text.len().saturating_sub(bytes);
+                    self.charge_extra_work(budget, extra as u64, pc)?;
+                    self.reserve_string_bytes(extra, pc)?;
+                }
+                Some(_) => {}
+                // `format_message` has charged the work of an array expansion.
+                None => self.reserve_string_bytes(text.len(), pc)?,
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn exec_call_pivot_point_levels(
@@ -462,14 +470,14 @@ impl Vm {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            self.call_collection(func, args, pc)?
+            self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
             if func.is_linear_cost() {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            let result = self.call_collection(func, &args, pc);
+            let result = self.call_collection_with_budget(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
@@ -1241,6 +1249,7 @@ impl Vm {
         level: LogLevel,
         argc: u8,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         // Pop the argc operands (top-first), reverse to argument
         // order (format string first), then render the message with
@@ -1262,7 +1271,12 @@ impl Vm {
             Value::Na | Value::DisplacedTable(_) => String::new(),
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
-            Value::String(f) => format_placeholders(f, subs, self.data.mintick),
+            Value::String(f) => {
+                if subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+                    self.charge_extra_work(budget, f.len() as u64, pc)?;
+                }
+                self.format_message(f, subs, pc, budget)?
+            }
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -1439,6 +1453,14 @@ impl Vm {
     pub(crate) fn exec_cmp_eq(&mut self, negate: bool, pc: usize) -> Result<(), RuntimeError> {
         let rhs = self.pop(pc)?;
         let lhs = self.pop(pc)?;
+        // Deletion or eviction leaves stale handles in aliases and history.
+        // As with na(id), consult the live list. Either missing operand makes
+        // both equality and inequality false, even for the same stale handle.
+        if matches!((&lhs, &rhs), (Value::Ref(_), Value::Ref(_)))
+            && (self.drawing_retired(&lhs) || self.drawing_retired(&rhs))
+        {
+            return self.push(Value::Bool(false), pc);
+        }
         let value = match crate::vm_ops::cmp_eq(negate, lhs.na_observation(), rhs.na_observation())
         {
             Ok(value) => value,

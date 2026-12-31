@@ -2037,10 +2037,10 @@ fn calendar_buckets(
 /// (`calendar::ChartTimeframe`). Returns 0, or −1 with the error slot set.
 ///
 /// The emitted entry point calls it after [`standalone_wasm_fill_lanes`],
-/// and only in a module whose program reads the chart timeframe. Such a
-/// program requires the request's `timeframe` string: the interpreter's
-/// `1D` default would silently mismeasure an intraday feed. Every other
-/// module ignores the field like any unknown key, and carries none of this.
+/// and only in a module whose program reads the chart timeframe. When
+/// `required` is zero, only `isticks` needs this data and a missing field
+/// gives the daily default. All other timeframe reads need an explicit
+/// value to avoid silently mismeasuring an intraday feed.
 ///
 /// The interpreter refuses market data whose timeframe has no millisecond
 /// length, or puts some bar's nominal close (`open + length`) outside `i64`,
@@ -2058,6 +2058,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
     json_len: usize,
     slice_end: u32,
     cell: u32,
+    required: u32,
 ) -> i32 {
     if linear_memory_range(json_ptr, json_len).is_none() {
         set_err(&[b"lane input range is outside linear memory"]);
@@ -2072,7 +2073,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
         Ok(text)
     };
     match metadata
-        .and_then(request_timeframe)
+        .and_then(|text| request_timeframe(text, required != 0))
         .and_then(|timeframe| fill_chart_timeframe(cell, timeframe, slice_end))
     {
         Ok(()) => 0,
@@ -2083,7 +2084,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
 /// The request's `timeframe`, from a walk of its top-level keys. Structure
 /// was validated by [`scan_pass`], but every shape check is repeated, as in
 /// [`fill_pass`].
-fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()> {
+fn request_timeframe(text: &[u8], required: bool) -> Result<crate::calendar::ChartTimeframe, ()> {
     let s = &mut Scan { b: text, pos: 0 };
     let mut timeframe = None;
     s.skip_ws();
@@ -2122,6 +2123,11 @@ fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()>
             break;
         }
     }
+    // Only a module that reads isticks alone can omit the field. Invalid
+    // supplied metadata has already failed the ordinary checks above.
+    if !required && timeframe.is_none() {
+        timeframe = crate::calendar::chart_timeframe(b"1D");
+    }
     timeframe.ok_or_else(|| set_err(&[b"missing required field: ", b"timeframe"]))
 }
 
@@ -2152,9 +2158,12 @@ impl Exchange {
         }
     }
 
+    /// Whether `period` is the chart's own timeframe. A chart whose text names
+    /// no timeframe, such as a tick chart, matches only a chart-relative one.
     fn matches_chart(self, period: Period) -> bool {
         match period {
             Period::Own => true,
+            _ if !self.chart.exact => false,
             Period::Fixed(seconds) => {
                 self.calendar_period().is_none() && self.chart.seconds == seconds
             }
@@ -2334,7 +2343,7 @@ fn request_exchange(text: &[u8], zones: &'static [u8]) -> Result<Exchange, ()> {
 }
 
 fn read_exchange(text: &[u8], zones: &'static [u8], required: bool) -> Result<Exchange, ()> {
-    let chart = request_timeframe(text)?;
+    let chart = request_timeframe(text, true)?;
     let field = |name: &[u8], default: &'static [u8]| match request_string_field(text, name)? {
         Some(value) => Ok(value),
         None if required => {
@@ -2367,11 +2376,18 @@ fn read_exchange(text: &[u8], zones: &'static [u8], required: bool) -> Result<Ex
 /// regard to ASCII case after surrounding whitespace is removed, as
 /// `pinewasm_tz::resolve` matches it: a fixed offset when the zone has only
 /// ever kept one. `None` for a name the table does not hold.
-///
+fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZone<'static>> {
+    let zone = pinewasm_tz::Zone::from_tzif(carried_zone_bytes(zones, name)?)?;
+    Some(match zone.constant_offset() {
+        Some(offset) => pinewasm_tz::TimeZone::Fixed(offset),
+        None => pinewasm_tz::TimeZone::Rules(zone),
+    })
+}
+
 /// The table (`pinewasm_aot::zones`): a little-endian `u32` count, then per
 /// entry a `u8` name length, the lowercase ASCII name, and the `u32` offset
 /// and `u32` length of its TZif bytes from the table's start.
-fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZone<'static>> {
+fn carried_zone_bytes<'a>(zones: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let name = name.trim().as_bytes();
     let read_u32 = |at: usize| -> Option<usize> {
         let bytes = zones.get(at..at.checked_add(4)?)?;
@@ -2386,12 +2402,7 @@ fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZon
         let data_len = read_u32(at + 5 + len)?;
         at += 9 + len;
         if entry.eq_ignore_ascii_case(name) {
-            let tzif = zones.get(data_at..data_at.checked_add(data_len)?)?;
-            let zone = pinewasm_tz::Zone::from_tzif(tzif)?;
-            return Some(match zone.constant_offset() {
-                Some(offset) => pinewasm_tz::TimeZone::Fixed(offset),
-                None => pinewasm_tz::TimeZone::Rules(zone),
-            });
+            return zones.get(data_at..data_at.checked_add(data_len)?);
         }
     }
     None
@@ -2481,6 +2492,56 @@ fn fill_chart_timeframe(
     store_i64(base + 16, timeframe.flags);
     store_i64(base + 24, timeframe.period_extra);
     Ok(())
+}
+
+/// Resolve the exchange timezone for numeric timestamps once per request.
+/// The low word is a signed offset or an address in the module's static
+/// table, the high word is 1 (fixed) or the TZif length. Zero means error.
+/// No chart timeframe or session is required to interpret calendar fields.
+///
+/// # Safety
+///
+/// `json_ptr` must refer to `json_len` readable bytes of the scanned request.
+/// The module's zone table at `zones_ptr` must be readable for `zones_len`
+/// bytes for the instance's life. Only a bounded slice of that table can
+/// supply an address to `standalone_wasm_timestamp`.
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_timestamp_zone(
+    json_ptr: *const u8,
+    json_len: usize,
+    zones_ptr: *const u8,
+    zones_len: usize,
+) -> u64 {
+    // SAFETY: the evaluator supplies the scanned request and the module's
+    // static zone table after relocation, as for chart closes.
+    let (Some(text), zones) = (unsafe {
+        (
+            request_text(json_ptr, json_len),
+            zone_table(zones_ptr, zones_len),
+        )
+    }) else {
+        return 0;
+    };
+    let Ok(name) = request_string_field(text, b"timezone")
+        .and_then(|value| utf8_field(value.unwrap_or(b"UTC"), b"timezone"))
+    else {
+        return 0;
+    };
+    if let Some(offset) = pinewasm_tz::parse_fixed(name) {
+        return (1_u64 << 32) | u64::from(u32::from_ne_bytes(offset.to_ne_bytes()));
+    }
+    if let Some(bytes) = carried_zone_bytes(zones, name) {
+        if let (Ok(ptr), Ok(len)) = (
+            u32::try_from(bytes.as_ptr().addr()),
+            u32::try_from(bytes.len()),
+        ) {
+            if len > 1 {
+                return (u64::from(len) << 32) | u64::from(ptr);
+            }
+        }
+    }
+    set_err(&[b"timestamp needs a fixed offset or a time zone the module carries"]);
+    0
 }
 
 /// Fill the private `time_close` lane. Modules without grouped requests have

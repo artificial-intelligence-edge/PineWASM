@@ -274,6 +274,48 @@ fn assert_explicit_period(feed: &Feed, timeframe: &str) {
 }
 
 #[test]
+fn a_chart_label_without_a_length_equals_no_explicit_timeframe() {
+    // Tick charts, unknown units, malformed counts and an empty label have a
+    // nominal length of one day. A daily request still groups their bars.
+    for (timeframe, requested) in [
+        ("1T", "\"D\""),
+        ("10t", "\"1D\""),
+        ("1H", "\"D\""),
+        ("", "\"D\""),
+        ("0D", "\"D\""),
+        ("+1D", "\"D\""),
+        ("x5", "\"1\""),
+    ] {
+        let step = if requested == "\"1\"" {
+            MINUTE / 4
+        } else {
+            HOUR
+        };
+        let feed = Feed {
+            times: [0, 1, 2].map(|bar| T0 + bar * step).to_vec(),
+            timeframe,
+            timezone: "UTC",
+            session: "24x7",
+        };
+        let data = feed.market_data();
+        for lane in both(&script("", requested, "on"), None, &feed, &data) {
+            assert_eq!(lane, [Some(10.0); 3], "{timeframe:?}");
+        }
+        // A chart-relative request always reads the chart's own bars.
+        assert_own_bars(&feed, &data);
+    }
+    for timeframe in ["D", "1d", " 1D ", "01D"] {
+        let feed = Feed {
+            times: [0, 1, 2].map(|bar| T0 + bar * HOUR).to_vec(),
+            timeframe,
+            timezone: "UTC",
+            session: "24x7",
+        };
+        assert_explicit_period(&feed, "D");
+    }
+}
+
+#[test]
 fn explicit_intraday_period_keeps_bars_across_both_clock_changes() {
     // New York local 00:00, 04:00 and 08:00, on each transition day in 2024.
     for times in [
