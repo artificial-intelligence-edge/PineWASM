@@ -64,14 +64,12 @@ fn core_example_hir_snapshot() {
 }
 
 #[test]
-fn loop_result_expression_reports_compiler_lowering_gap() {
-    let (_, diagnostics) = check(
-        "//@version=6\nindicator(\"Loop result\")\nvalues = array.from(1, 2)\nresult = for value in values\n    value * 2\nplot(result)\n",
+fn a_loop_used_as_a_value_resets_a_hidden_slot_before_the_loop() {
+    let (dump, diagnostics) = check(
+        "//@version=6\nindicator(\"Loop result\")\nresult = for value = 1 to 2\n    value * 2\nplot(result)\n",
     );
-    assert!(
-        error_codes(&diagnostics).contains(&"E0250"),
-        "{diagnostics:?}"
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    insta::assert_snapshot!(dump);
 }
 
 #[test]
@@ -1899,25 +1897,53 @@ fn na_literal_adopts_the_parameter_type() {
 #[test]
 fn na_literal_adopts_the_sibling_operand_type() {
     let (dump, diagnostics) =
-        check("indicator(\"L\")\na = close + na\nb = 1 + na\nc = na > close\nplot(a)\n");
+        check("indicator(\"L\")\na = close + na\nb = 1 + na\nc = na + close\nplot(a)\n");
     assert!(
         diagnostics.is_empty(),
         "unexpected diagnostics: {diagnostics:?}"
     );
     assert!(dump.contains("symbol 0 `a`: series float"), "dump:\n{dump}");
     assert!(dump.contains("symbol 1 `b`: const int"), "dump:\n{dump}");
-    assert!(dump.contains("symbol 2 `c`: series bool"), "dump:\n{dump}");
+    assert!(dump.contains("symbol 2 `c`: series float"), "dump:\n{dump}");
 }
 
 #[test]
-fn na_literal_string_equality_types() {
-    let (dump, diagnostics) =
-        check("indicator(\"L\")\ns = \"x\"\nok = s == na\nplot(ok ? 1 : 0)\n");
-    assert!(
-        diagnostics.is_empty(),
-        "unexpected diagnostics: {diagnostics:?}"
+fn comparisons_reject_a_literal_na_on_either_side() {
+    for op in ["==", "!=", "<", "<=", ">", ">="] {
+        for expr in [format!("close {op} na"), format!("((na)) {op} close")] {
+            let source = format!("//@version=6\nindicator(\"L\")\nplot({expr} ? 1 : 0)\n");
+            let (_, diagnostics) = check(&source);
+            assert_eq!(
+                error_codes(&diagnostics),
+                ["E0207"],
+                "{expr}: {diagnostics:?}"
+            );
+            let diagnostic = diagnostic_with_code(&diagnostics, "E0207");
+            let span = diagnostic.primary_span().unwrap();
+            assert_eq!(&source[span.start as usize..span.end as usize], "na");
+            assert!(diagnostic
+                .labels
+                .iter()
+                .any(|label| label.message.contains("na(value)")));
+        }
+    }
+    for expr in ["\"x\" == na", "na != na"] {
+        let (_, diagnostics) = check(&format!("indicator(\"L\")\nplot({expr} ? 1 : 0)\n"));
+        assert_eq!(error_codes(&diagnostics), ["E0207"], "{expr}");
+    }
+}
+
+#[test]
+fn typed_missing_operands_and_na_calls_remain_comparable() {
+    let (_, diagnostics) = check(
+        "//@version=6\nindicator(\"L\")\n\
+         string missing = false ? \"\" : na\n\
+         plot(\"x\" == missing ? 1 : 0)\n\
+         plot(float(na) < close ? 1 : 0)\n\
+         plot((close > open ? close : na) >= low ? 1 : 0)\n\
+         plot(na(close) == false ? 1 : 0)\n",
     );
-    assert!(dump.contains("ConstNa : const string"), "dump:\n{dump}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
@@ -2019,7 +2045,7 @@ fn annotation_with_na_initializer_types_the_variable() {
         ),
         (
             "indicator(\"A\")\nstring s = na\nplot(close)\n",
-            "ConstNa : const string",
+            "ConstString \"\" : const string",
         ),
     ] {
         let (dump, diagnostics) = check(source);
@@ -2270,14 +2296,14 @@ fn ta_engine_const_argument_violations_are_e0219() {
     // valuewhen's occurrence must be >= 0.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.valuewhen(close > 0, close, -1))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
-    // alma's sigma must be a positive number literal.
+    // alma's sigma must be positive.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.alma(close, 9, 0.85, 0))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     assert!(
         diagnostics[0].message.contains("greater than zero"),
         "diagnostics: {diagnostics:?}"
     );
-    // alma's offset must be a number literal.
+    // alma's offset must be a simple number.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.alma(close, 9, close, 6))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     // tr's handle_na must be a bool literal.
@@ -3004,7 +3030,7 @@ fn an_illegal_pivot_width_from_a_variable_is_refused() {
 
 #[test]
 fn ta_extended_batch_const_argument_violations_are_e0219() {
-    // Percentages are number literals within 0..=100.
+    // Percentages are simple numbers within 0..=100.
     let (_, diagnostics) =
         check("indicator(\"TA\")\nplot(ta.percentile_linear_interpolation(close, 5, 150))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
@@ -3019,7 +3045,7 @@ fn ta_extended_batch_const_argument_violations_are_e0219() {
         check("indicator(\"TA\")\np = bar_index\nplot(ta.percentile_nearest_rank(close, 5, p))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
-    // ta.sar's start/inc/max must be positive number literals.
+    // ta.sar's start/inc/max must be positive.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.sar(0, 0.02, 0.2))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
@@ -3209,18 +3235,20 @@ fn stateful_ta_in_a_loop_body_is_e0222() {
     // Engine-backed ta.ema inside a loop body.
     let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = ta.ema(close, 3)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
-    // Slot-based ta.sma too.
-    let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = ta.sma(close, 3)\n");
-    assert!(error_codes(&diagnostics).contains(&"E0222"));
     // A variable-style engine builtin referenced by bare name.
     let (_, diagnostics) = check("indicator(\"L\")\nwhile close > 0\n    x = ta.obv\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
 }
 
 #[test]
-fn compound_history_in_a_loop_body_is_e0222() {
-    let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = (close - open)[1]\n");
-    assert!(error_codes(&diagnostics).contains(&"E0222"));
+fn state_with_one_value_per_bar_in_a_loop_body_is_w0004() {
+    for call in ["(close - open)[1]", "ta.sma(close, 3)", "ta.change(close)"] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"L\")\nfor i = 1 to 10\n    x = {call}\n"
+        ));
+        let codes: Vec<_> = diagnostics.iter().map(|d| d.code.as_deref()).collect();
+        assert_eq!(codes, [Some("W0004")], "{call}");
+    }
 }
 
 #[test]
@@ -3238,8 +3266,7 @@ fn nested_loops_are_ok_and_break_targets_the_innermost() {
 
 #[test]
 fn plain_ta_and_history_outside_a_loop_still_work() {
-    // The E0222 strictness only applies inside loop bodies; the same
-    // constructs are fine at global scope.
+    // The rules of loop bodies do not reach global scope.
     let (_, diagnostics) =
         check("indicator(\"OK\")\nx = ta.sma(close, 3)\ny = (close - open)[1]\nplot(x)\nplot(y)\n");
     assert!(!has_errors(&diagnostics), "diagnostics: {diagnostics:?}");
@@ -6197,8 +6224,26 @@ fn matrix_structural_line_indices_must_be_int() {
 }
 
 #[test]
-fn matrix_removal_index_remains_required() {
-    for operation in ["matrix.remove_row(m)", "m.remove_col()"] {
+fn matrix_optional_indices_accept_omissions_but_reject_surplus_arguments() {
+    for operation in [
+        "matrix.remove_row(m)",
+        "m.remove_col()",
+        "m.submatrix(to_column = 1)",
+    ] {
+        let source = format!(
+            "indicator(\"M\")\nm = matrix.new<int>(1, 1, 0)\nv = {operation}\nplot(close)\n"
+        );
+        let (_, diagnostics) = check(&source);
+        assert!(diagnostics.is_empty(), "{operation}: {diagnostics:?}");
+    }
+    let (_, diagnostics) = check("indicator(\"M\")\nm = matrix.new<int>(2, 2, 0)\nm.remove_row()\nmatrix.remove_col(m)\nplot(close)\n");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for operation in [
+        "matrix.remove_row(m, 0, 1)",
+        "m.remove_col(0, 1)",
+        "m.submatrix(0, 1, 0, 1, 2)",
+        "matrix.submatrix(from_row = 0)",
+    ] {
         let source = format!(
             "indicator(\"M\")\nm = matrix.new<int>(1, 1, 0)\nv = {operation}\nplot(close)\n"
         );
@@ -8534,12 +8579,15 @@ fn context_accessors_registry() {
     use pinewasm_hir::Type;
     let registry = crate::BuiltinRegistry::standard();
     // session.regular / session.extended are const-string session tokens.
-    for member in ["session.regular", "session.extended"] {
+    for (member, value) in [
+        ("session.regular", "regular"),
+        ("session.extended", "extended"),
+    ] {
         let c = registry
             .lookup_constant(member)
             .unwrap_or_else(|| panic!("{member} not registered"));
         assert_eq!(c.ty, Type::String, "{member} must be a const string");
-        assert_eq!(c.string_value, Some(member));
+        assert_eq!(c.string_value, Some(value));
     }
     // The timeframe.*/syminfo.*/session.* variables register as builtin series
     // with the expected scalar type.
@@ -8663,7 +8711,7 @@ fn dividends_earnings_future_series_resolve_as_typed_builtin_series() {
 
 #[test]
 fn timestamp_both_overloads_analyze_and_type_as_int() {
-    // UTC overload: 3..=6 int fields, result int.
+    // Exchange timezone overload: 3..=6 int fields, result int.
     let (hir, diags) = check("indicator(\"T\")\nplot(timestamp(2021, 1, 1))\n");
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     assert!(hir.contains("CallPure"));
@@ -11765,16 +11813,23 @@ mod calculated_fixed_arguments {
         assert_eq!(analyzer.ta_known_number(&read(temp, Type::Float)), None);
     }
 
-    /// `ta_const_float` on a parsed argument: the folded value and the
-    /// number of errors it reported.
+    /// `ta_float_argument` on a parsed argument: the fixed value, if the
+    /// argument has one, and the number of errors it reported.
     fn const_float(analyzer: &mut Analyzer<'_>, source: &str) -> (Option<f64>, usize) {
         let mark = analyzer.diagnostics.mark();
-        let value = analyzer
-            .ta_const_float("ta.alma", "offset", &ast_expr(source), false)
-            .map(|(value, input)| {
+        let parameter = crate::ta::FloatParameter {
+            positive: false,
+            limit: Qualifier::Simple,
+        };
+        let argument =
+            analyzer.ta_float_argument("ta.alma", "offset", &ast_expr(source), parameter);
+        let value = match argument {
+            Some(crate::ta::FloatArgument::Fixed(value, input)) => {
                 assert_eq!(input, None);
-                value
-            });
+                Some(value)
+            }
+            _ => None,
+        };
         let errors = analyzer
             .diagnostics
             .kept_since_mut(mark)
@@ -11805,7 +11860,8 @@ mod calculated_fixed_arguments {
                 float_ok: true,
             },
         );
-        assert_eq!(const_float(&mut analyzer, "-center"), (None, 1));
+        // The int negation is left to the call, which reads the value.
+        assert_eq!(const_float(&mut analyzer, "-center"), (None, 0));
         assert_eq!(const_float(&mut analyzer, "center"), (Some(5.0), 0));
         assert_eq!(const_float(&mut analyzer, "-c"), (Some(-0.5), 0));
         assert_eq!(const_float(&mut analyzer, "-(5 / 2)"), (Some(-2.5), 0));
@@ -12060,4 +12116,31 @@ fn var_method_call_on_a_plain_variable_is_not_guarded() {
             .any(|stmt| matches!(stmt, HirStmt::If { .. })),
         "a method call on a plain variable must not be guarded"
     );
+}
+
+#[test]
+fn array_from_rejects_nested_collections_and_requires_a_type_for_na() {
+    for item in [
+        "array.from(1)",
+        "matrix.new<int>(1,1,1)",
+        "map.new<string,int>()",
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\nv = array.from({item})\nplot(close)\n"
+        ));
+        assert_eq!(
+            error_codes(&diagnostics),
+            vec!["E0234"],
+            "{item}: {diagnostics:?}"
+        );
+    }
+    for args in ["na, na", "na, true", "true, (na)"] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\nv = array.from({args})\nplot(close)\n"
+        ));
+        assert!(
+            error_codes(&diagnostics).contains(&"E0220"),
+            "{args}: {diagnostics:?}"
+        );
+    }
 }

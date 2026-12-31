@@ -1311,7 +1311,7 @@ fn if_expression_selects_branch_value() {
     assert_eq!(json, "[10.0,12.0,12.0,10.75]");
 }
 
-/// A missing `else` yields `na` of the then-branch type on unmatched bars.
+/// An unmatched numeric `if` expression without an `else` yields `na`.
 #[test]
 fn if_expression_missing_else_is_na() {
     let json =
