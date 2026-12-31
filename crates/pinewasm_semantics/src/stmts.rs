@@ -849,12 +849,16 @@ impl<'r> Analyzer<'r> {
         {
             return Some(value);
         }
-        if !self.diagnostics.errors_since(diagnostics) {
+        // An alias of a broken expression has the error type, and its error was
+        // reported where the alias was declared.
+        if !self.diagnostics.errors_since(diagnostics)
+            && !self.eval_const_input_expr_checked(arg).1.is_error()
+        {
             self.error(
                 codes::E0205,
                 format!("`{func}` {param} must be a constant string"),
                 arg.span(),
-                "expected a const string expression",
+                "the compiler cannot work out this value; write the string directly",
             );
         }
         None

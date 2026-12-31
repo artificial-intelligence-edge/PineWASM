@@ -5203,22 +5203,51 @@ fn declaration_format_reports_a_wrong_kind_of_value_once() {
 }
 
 #[test]
-fn declaration_format_from_a_block_is_an_error_and_is_not_dropped() {
-    // The compiler does not work out the result of a `switch` or `if` for a
-    // declaration. The format would be lost if the script compiled.
+fn declaration_format_from_a_broken_alias_reports_only_the_first_error() {
     for declaration in ["indicator", "strategy"] {
-        for before in [
-            "F = switch\n    true => format.price\n    => format.volume\n",
-            "F = if true\n    format.price\nelse\n    format.volume\n",
+        for (before, value, code) in [
+            ("F = format.unknown\n", "F", "E0201"),
+            ("F = format.unknown\nG = F\n", "G", "E0201"),
+            ("F = format.unknown\n", "F + \"x\"", "E0201"),
+            ("F = 1 + \"a\"\n", "F", "E0207"),
         ] {
-            let (errors, _) = declared_format(declaration, before, "\"I\", format=F");
+            let (errors, _) =
+                declared_format(declaration, before, &format!("\"I\", format={value}"));
+            let codes: Vec<_> = errors.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [code], "{declaration}: {before}{value}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn declaration_format_that_does_not_fold_is_an_error_and_is_not_dropped() {
+    // The compiler does not work out these values for a declaration. The format
+    // would be lost if the script compiled.
+    for declaration in ["indicator", "strategy"] {
+        for (before, value) in [
+            (
+                "F = switch\n    true => format.price\n    => format.volume\n",
+                "F",
+            ),
+            (
+                "F = if true\n    format.price\nelse\n    format.volume\n",
+                "F",
+            ),
+            ("F = format.price\nF := format.volume\n", "F"),
+            ("f() => [format.price, 1]\n[F, G] = f()\n", "F"),
+            ("", "string(format.price)"),
+            ("", "str.lower(\"FORMAT.PRICE\")"),
+            ("", "str.replace(\"format.pricx\", \"x\", \"e\")"),
+        ] {
+            let (errors, _) =
+                declared_format(declaration, before, &format!("\"I\", format={value}"));
             assert_eq!(
                 errors,
                 [(
                     "E0205".to_string(),
                     format!("`{declaration}` format must be a constant string")
                 )],
-                "{declaration}: {before}"
+                "{declaration}: {before}{value}"
             );
         }
     }
