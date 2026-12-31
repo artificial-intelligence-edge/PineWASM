@@ -41,7 +41,8 @@ the library and points at its `//@version=` line. A second error, `E0243`,
 marks the `import` statement. `pinewasm migrate` rewrites version 5 source
 (see [migration](migration.md)). A version above 6 compiles with warning
 `W0003`. A library without a version line counts as version 6, as a script
-does.
+does. When a library is rejected, the version of the script itself is still
+reported, so an old script with an old library shows both errors.
 
 Library source may carry `// @function`, `// @param`, and
 `// @returns` annotations above an `export`. An embedding application may use

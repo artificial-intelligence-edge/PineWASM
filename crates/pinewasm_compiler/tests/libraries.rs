@@ -2726,6 +2726,12 @@ fn an_imported_library_below_version_6_is_e0249_in_its_own_source() {
             assert!(source == 0 && text.starts_with("import me/Half/1"));
             assert!(old.message.contains("`me/Half/1`"), "{old:?}");
             assert_eq!(pointed_at(old, main, &libs), (1, line.as_str()));
+            // The advice is about the library, not about the script that imports it.
+            let advice = &old.labels[0].message;
+            assert!(
+                advice.contains("library") && !advice.contains("script"),
+                "{advice}"
+            );
         }
     }
 }
@@ -2854,5 +2860,36 @@ fn a_version_warning_of_a_library_hides_no_error() {
         assert!(!result.success && result.program.is_none());
         assert_eq!(codes_of(&result.diagnostics), ["W0003", code]);
         assert!(result.diagnostics[0].message.contains("`me/Half/1`"));
+    }
+}
+
+#[test]
+fn a_refused_library_does_not_hide_the_version_diagnostic_of_the_script() {
+    let old = half_library("//@version=5\n");
+    let broken = vec![(
+        "me/Half/1".to_owned(),
+        "//@version=6\nlibrary(\"Half\")\nexport half( => 1 / 2\n".to_owned(),
+    )];
+    for (version, code) in [(4, "E0249"), (5, "E0249"), (7, "W0003")] {
+        let line = format!("//@version={version}");
+        let main = HALF_IMPORTER.replace("//@version=6", &line);
+        for (libs, library_code) in [(&old, "E0249"), (&broken, "E0110")] {
+            let result = compile_with_libraries(&main, libs, CompileOptions::default());
+            assert!(!result.success && result.program.is_none());
+            let pointed: Vec<_> = result
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_deref().unwrap(), pointed_at(d, &main, libs)))
+                .collect();
+            assert_eq!(pointed[0], (code, (0, line.as_str())), "{pointed:?}");
+            assert_eq!(pointed[1], ("E0243", (0, "import me/Half/1 as h")));
+            assert_eq!((pointed[2].0, pointed[2].1 .0), (library_code, 1));
+            let of_script = pointed.iter().filter(|(c, at)| *c == code && at.0 == 0);
+            assert_eq!(of_script.count(), 1, "{pointed:?}");
+        }
+        // A library that is accepted changes nothing: the script is reported once.
+        let current = half_library("//@version=6\n");
+        let result = compile_with_libraries(&main, &current, CompileOptions::default());
+        assert_eq!(codes_of(&result.diagnostics), [code]);
     }
 }

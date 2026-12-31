@@ -572,6 +572,14 @@ fn compile_stages(
             libs
         }
         Err(diagnostics) => {
+            // The analyzer, which checks the script's own version, does not run.
+            // An old script often imports an old library, and both need migration.
+            result
+                .diagnostics
+                .extend(pinewasm_semantics::check_version_directive(
+                    &parsed.program,
+                    None,
+                ));
             result.diagnostics.extend(diagnostics);
             return result;
         }
