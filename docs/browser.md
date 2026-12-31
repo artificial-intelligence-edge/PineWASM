@@ -246,7 +246,8 @@ per-execution price request. A language-level `na` is serialized as `null`.
   assuming every absent value is represented by `null`.
 - Omit unused optional object properties rather than assigning JavaScript
   `undefined`. The Serde boundary rejects a present property with an
-  `undefined` value; passing an entire optional function argument as
+  `undefined` value, except where the declared type also accepts `null`: there
+  `undefined` acts as `null`. Passing an entire optional function argument as
   `undefined` remains supported.
 - Diagnostics and runtime failures are data. Malformed API arguments and
   serialization failures throw JavaScript string values; catch them as

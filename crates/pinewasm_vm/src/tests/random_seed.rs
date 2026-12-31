@@ -59,12 +59,13 @@ fn seeded(random_seed: Option<i64>) -> RunOptions {
     }
 }
 
-/// Every plot of `body` on `bars` bars, under `options`.
+/// Every plot of a run that has no errors.
 fn lanes_of(outcome: &RunOutcome) -> Vec<Vec<Option<f64>>> {
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     outcome.plots.iter().map(|p| floats(&p.values)).collect()
 }
 
+/// Every plot of `body` on `bars` bars, with this run seed.
 fn lanes(body: &str, bars: usize, random_seed: Option<i64>) -> Vec<Vec<Option<f64>>> {
     let source = format!("//@version=6\nindicator(\"Run seed\")\n{body}");
     lanes_of(&run_outcome(

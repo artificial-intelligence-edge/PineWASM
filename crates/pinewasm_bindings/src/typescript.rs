@@ -423,7 +423,10 @@ export interface StrategyRunOverrides {
   readonly calcBarsCount?: number | null;
 }
 
-/** Omit unused properties; Serde rejects a property set to JavaScript `undefined`. */
+/**
+ * Omit unused properties. Serde rejects a property set to JavaScript
+ * `undefined`, unless its type also accepts null. There it acts as null.
+ */
 export interface RunOptions {
   readonly maxInstructionsPerBar?: IntegerInput;
   readonly maxInstructionsPerRun?: IntegerInput;

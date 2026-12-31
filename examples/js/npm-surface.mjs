@@ -167,6 +167,25 @@ const inputProgram = inputCompile.program;
 expectThrow('present undefined run option', 'invalid run options', () => {
   runProgram(inputProgram, oneBar, { realtimeTrace: undefined });
 });
+// A present `undefined` acts as `null` where the declared type accepts `null`,
+// and is refused everywhere else.
+for (const option of ['maxBars', 'realtime', 'randomSeed']) {
+  const absent = runProgram(inputProgram, oneBar, {});
+  const present = runProgram(inputProgram, oneBar, { [option]: undefined });
+  assert(
+    present.runtimeErrors.length === 0 && render(present.plots) === render(absent.plots),
+    `undefined ${option} did not act as null`,
+    present,
+  );
+}
+for (const option of [
+  'maxInstructionsPerBar', 'maxInstructionsPerRun', 'maxStringBytesPerRun', 'maxVmBytesPerRun',
+  'maxStackDepth', 'maxCollectionElements', 'profile', 'inputs', 'externalSources', 'strategy',
+]) {
+  expectThrow(`undefined ${option}`, 'invalid run options', () => {
+    runProgram(inputProgram, oneBar, { [option]: undefined });
+  });
+}
 assert(
   typeof inputProgram.inputs[0]?.defval?.Int === 'bigint',
   'compiled integer metadata did not preserve its exact wire type',

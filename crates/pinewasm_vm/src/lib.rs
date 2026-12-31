@@ -3816,7 +3816,8 @@ pub(crate) mod vm_rollback {
         pub(crate) cells: CellSnapshot<T>,
         /// A clone of every ta engine state.
         pub(crate) ta_state: Ta,
-        /// Draw counter of `math.random` calls without a seed.
+        /// Draw counter shared by the `math.random` calls that pass no seed
+        /// and the calls that pass the built-in one.
         pub(crate) random_draws: u64,
         /// The bar-start heap. Restore overlays mutations to preexisting
         /// objects reachable from `varip` roots and remaps only reachable
