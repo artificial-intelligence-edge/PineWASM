@@ -456,9 +456,10 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
   `type` (serde `kind`), `timezone` (default `"UTC"`), plus the
   additions `basecurrency`, `description`, `country`, `industry`, `sector`,
-  `root`, `prefix`, `session`, `volumetype`, `main_tickerid` (each default
-  `""`); and numerics `minmove` (default `1`), `pricescale` (default `100`),
-  `pointvalue`/`mincontract` (default `1.0`). `mintick` lives on `MarketData`
+  `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
+  `session` (default `"regular"`); and numerics `minmove` (default `1`),
+  `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
   surface (`employees`, `shareholders`, `shares_outstanding_float`/`_total`,
@@ -850,7 +851,10 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
   and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
   session boundaries or extended sessions). `session.regular`/`session.extended`
-  are const-string tokens (modeled like `format.*`). `time_tradingday` is the
+  are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
+  defaults to `"regular"` when omitted. A host can supply a provider-specific
+  name. Set the trading hours separately in `syminfo.session_hours`.
+  `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,
   `timeframe_predicates_track_the_chart_timeframe`,
@@ -1046,8 +1050,11 @@ message names the limit. **Verified** end-to-end by the tests in
 errors; a panic is a defect, not part of the public contract. Collection
 operations raise three `RuntimeErrorKind`s: `CollectionIndexOutOfBounds`
 (an out-of-range `array.get`/`set`/`insert`/`remove`/`slice`/`fill` index, or
-`first`/`last`/`pop`/`shift` on an empty array; `get`/`set`/`remove` count a
-negative index from the end, so only an index outside `[-size, size)` fails), `CollectionLimitExceeded` (above), and `NaMethodReceiver` (calling a
+`first`/`last`/`pop`/`shift` on an empty array). The numeric index range for
+`get`/`set`/`remove` is `[-size, size)`. For `insert` it is `[-size, size]`
+because `size` appends. All four resolve negative indices before mutation.
+The other two kinds are `CollectionLimitExceeded` (above) and
+`NaMethodReceiver` (calling a
 method on an `na` array **or** `na` map — an unassigned collection variable is
 `na`; `map.*` has no index errors, but a lookup on an `na` map is this error).
 Each is a structured error that aborts the run at that bar (`bars_executed`
@@ -1230,27 +1237,22 @@ unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
 
 ### `math.random` determinism
 
-The VM owns one deterministic PRNG per run; it consults no clock and no
-OS entropy, so `run` stays a pure function of
-`(program, market_data, options)`:
+The VM draws from a splitmix64 sequence for each distinct seed. Each
+successful draw advances only that seed. Two calls with the same seed use
+successive values, even when a call with another seed falls between them.
+An omitted seed uses the VM's fixed default key. Missing bounds or a
+missing seed return `na` and leave all positions unchanged.
 
-- Each executed `math.random` draw is
-  `splitmix64(key)[n]` — the `n`-th output of a splitmix64 stream —
-  where `n` is a per-run draw counter (incremented once per draw that
-  produces a value) and `key` is the call's `seed` argument when given,
-  else a fixed default seed baked into the VM.
-- Same program + data + options → identical draws, byte for byte —
-  **verified by tests** `deterministic_across_runs` (which includes
-  seeded and unseeded `math.random` cases) and
-  `math_random_is_deterministic_and_in_range`.
-- The result is uniform in `[min, max)` (53-bit mantissa resolution);
-  `na` bounds or an `na` seed produce `na` (na-propagation; the counter
-  does not advance for an `na` draw).
-- **Draw sequence:** all draws
-  share one per-run counter, so adding or removing _any_ `math.random`
-  call shifts the later draws of the same run; a seeded call keys its
-  own stream but still consumes the shared counter. Determinism is the
-  contract; the draw sequence is PineWASM's own.
+A replay starts at the positions from the beginning of that bar. Each
+additional seed reserves 48 logical bytes against `max_vm_bytes_per_run`
+for its counter and rollback record. The reservation lasts for the run,
+including for keys seen only on provisional ticks. The default key uses
+the existing scalar counter.
+
+Given the same program, data and options, PineWASM reproduces the same
+sequence. It does not try to reproduce another platform's random numbers.
+See `math_random_interleaved_seeds_use_independent_positions` and
+`dynamic_seed_replay_matches_only_the_committed_prices`.
 
 ## Plots
 
@@ -1782,12 +1784,11 @@ the script through indexed accessor functions:
   **enforced** at session boundaries. Once consecutive losing sessions reach the
   limit, future entries are halted for the rest of the run. **Verified:**
   `strategy_risk_max_cons_loss_days_permanently_halts_after_limit`.
-- `//@strategy_alert_message=<text>` is a compiler-annotation directive parsed
-  like `//@version` (a first-on-line `//@…` token that survives comment
-  stripping) and stored as `StrategyInfo.alert_message` metadata (last one wins;
-  empty when absent). It sets the strategy's default alert message — display-only
-  in this headless VM. **Verified:**
-  `strategy_alert_message_annotation_is_parsed_into_metadata`.
+- `//@strategy_alert_message <text>` sets the strategy's default message
+  in `StrategyInfo.alert_message`. It must appear on its own line. A tab
+  or `=` can also separate the message from the name. The last annotation
+  wins. The field is empty if none is present. The interpreter stores the
+  text, including any placeholders, for the host to display.
 - `strategy.convert_to_account(value)` / `strategy.convert_to_symbol(value)` are
   currency-conversion interfaces. They are the **identity** unless a host rate
   table supplies a `currency_rate/<from>/<to>` entry (the same host-data pattern
@@ -2072,14 +2073,15 @@ realtime bar when a segment exists, else the last historical bar), `ishistory`
 / `isrealtime` (committed bar vs. the open realtime bar), `isconfirmed` (the
 closing execution of a bar — every historical bar, or a realtime bar's
 `is_bar_close` tick), `isnew` (the first execution of a bar), and
-`islastconfirmedhistory` (the last historical bar once a realtime segment
-exists; **assumed** false for a history-only run — there is no realtime
-frontier). With a realtime segment the last historical bar is
-`islastconfirmedhistory`, not `islast` — the realtime frontier owns `islast`.
+`islastconfirmedhistory` (the last historical bar). In a history-only run,
+both `islast` and `islastconfirmedhistory` are true on the final bar.
+When realtime ticks follow, `islastconfirmedhistory` marks the historical
+bar just before them and `islast` marks the realtime bar.
 
 **Determinism.** The realtime path is as deterministic as the historical one:
 the same tick script produces byte-identical `RunOutcome`s, and `math.random`
-redraws identically after a rollback (the draw counter is snapshotted).
+redraws identically after a rollback (each seed goes back to its position at
+the start of the bar).
 
 ## Bounded user-slot history
 
