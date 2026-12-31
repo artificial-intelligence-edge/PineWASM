@@ -1282,7 +1282,8 @@ Most are display/metadata-only in this headless VM (a matrix note flags each):
 accepted only with a `timeframe` argument. In `indicator(...)` and
 `strategy(...)`, `format` takes `format.inherit`, `format.price`,
 `format.volume` or `format.percent`. Any other string, `format.mintick`
-included, is `E0219`. `dynamic_requests = false` keeps
+included, is `E0219`. The result of a `switch` or `if` is `E0205`, because the
+compiler does not work it out for a declaration. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and
 timeframes, as it does for `strategy(...)` and `library(...)`. An input or
 chart property can cause `and` or `or` to skip the right operand. A request

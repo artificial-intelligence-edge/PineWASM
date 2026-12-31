@@ -5203,6 +5203,28 @@ fn declaration_format_reports_a_wrong_kind_of_value_once() {
 }
 
 #[test]
+fn declaration_format_from_a_block_is_an_error_and_is_not_dropped() {
+    // The compiler does not work out the result of a `switch` or `if` for a
+    // declaration. The format would be lost if the script compiled.
+    for declaration in ["indicator", "strategy"] {
+        for before in [
+            "F = switch\n    true => format.price\n    => format.volume\n",
+            "F = if true\n    format.price\nelse\n    format.volume\n",
+        ] {
+            let (errors, _) = declared_format(declaration, before, "\"I\", format=F");
+            assert_eq!(
+                errors,
+                [(
+                    "E0205".to_string(),
+                    format!("`{declaration}` format must be a constant string")
+                )],
+                "{declaration}: {before}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_indicator_without_a_format_records_none() {
     let (errors, format) = declared_format("indicator", "", "\"I\"");
     assert!(errors.is_empty(), "{errors:?}");
