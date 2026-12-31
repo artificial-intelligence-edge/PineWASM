@@ -24,6 +24,11 @@
 //! `W0007` when it left some out. The tokens and the tree do not depend on
 //! what was left out.
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 
 #[cfg(feature = "aeneas")]
 pub mod aeneas_roots_parse_prec;

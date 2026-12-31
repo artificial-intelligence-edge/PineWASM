@@ -2442,6 +2442,73 @@ fn ta_length_sweeps_reuse_one_standalone_wasm_instance_and_match_changed_default
     }
 }
 
+/// `close` answers 10,000 bars back in a standalone module and `volume` 5,000.
+#[test]
+fn deep_history_reads_the_right_bar_or_stops() {
+    let bars: Vec<_> = (0..10_004)
+        .map(|i| {
+            let close = 100.0 + f64::from(i);
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let read = |series: &str, offset: u32| format!("{series}[bar_index < 10002 ? 0 : {offset}]");
+    let script = |value: &str| format!("indicator(\"deep\", max_bars_back=5000)\nplot({value})\n");
+    let signal = |series: &str, offset: u32| {
+        let source = script(&format!("{} > 0 ? 1 : -1", read(series, offset)));
+        StandaloneWasm::new(&compile_standalone_wasm(&source)).evaluate(&wire_v1(&bars))
+    };
+    for offset in [5_001, 10_000] {
+        let program = compile_csil(&script(&read("close", offset)));
+        let module = compile_standalone_program(&program).unwrap();
+        let plot = run_standalone_plot0(&module.wasm, &bars);
+        assert_eq!(plot[10_003], 100.0 + f64::from(10_003 - offset));
+        signal("close", offset).expect("within the history of `close`");
+    }
+    for (series, offset) in [("close", 10_001), ("volume", 5_001)] {
+        let error = signal(series, offset).unwrap_err();
+        assert!(error.contains("history buffer limit exceeded"), "{error}");
+    }
+}
+
+/// A standalone module reads a calculated `ta.*` parameter from the parameters
+/// of each evaluation, and fails an evaluation whose value is out of range.
+#[test]
+fn runtime_ta_parameters_follow_each_evaluation() {
+    let script = |x: &str| {
+        format!(
+            "indicator(\"p\")\nx = {x}\n[m, u, l] = ta.bb(close, 5, x / 2)\n\
+             [s, d] = ta.supertrend(close > open ? x : x / 3, 4)\n\
+             a = ta.alma(close, 6, 0.85, x - 1)\nplot(close > u or d < 0 and close > a ? 1 : -1)\n"
+        )
+    };
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(
+                1_700_000_000_000 + i64::from(i) * 60_000,
+                close - f64::from(i % 3) + 1.0,
+                close,
+            )
+        })
+        .collect();
+    let mut resident =
+        StandaloneWasm::new(&compile_standalone_wasm(&script("input.float(2.5, \"X\")")));
+    let mut seen = std::collections::BTreeSet::new();
+    for value in ["2.5", "1.25", "4.0", "2.5"] {
+        let params = format!("\"params\":{{\"x\":{value}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(value)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literal evaluates");
+        assert_eq!(signals(&actual), signals(&expected), "{value}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 3, "the parameter matters");
+    let illegal = resident.evaluate(&wire("\"params\":{\"x\":1.0},", &bars));
+    assert!(illegal.unwrap_err().contains("out of range"));
+    resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
+}
+
 #[test]
 fn input_backed_history_does_not_reserve_maximum_rings_for_unrelated_slots() {
     // An indicator with hundreds of temporaries and two adjustable
@@ -5232,7 +5299,7 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
     for (option_index, option) in ["120", "240", "D"].into_iter().enumerate() {
         for length in [2_i64, 4, 7] {
             let params = format!(
-                "\"params\":{{\"trend_timeframe\":{option_index},\"trend_length\":{length}}},"
+                "\"timeframe\":\"60\",\"params\":{{\"trend_timeframe\":{option_index},\"trend_length\":{length}}},"
             );
             let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
             let expected = {
@@ -5276,7 +5343,10 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
         }
     }
     let error = module
-        .evaluate(&wire("\"params\":{\"trend_length\":0},", &bars))
+        .evaluate(&wire(
+            "\"timeframe\":\"60\",\"params\":{\"trend_length\":0},",
+            &bars,
+        ))
         .expect_err("a zero length");
     assert_eq!(error, "Indicator failure: TA input length out of range");
 }
@@ -5621,7 +5691,10 @@ fn timeframe_options_read_like_the_reference_interpreter_at_the_edges() {
     let mut module = StandaloneWasm::new(&wasm);
     let blank = posture_signals(
         &module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":1},", &bars))
+            .evaluate(&wire(
+                "\"timeframe\":\"60\",\"params\":{\"trend_timeframe\":1},",
+                &bars,
+            ))
             .expect("a blank option"),
     );
     assert_same_signals(
@@ -5631,7 +5704,7 @@ fn timeframe_options_read_like_the_reference_interpreter_at_the_edges() {
     );
     assert_eq!(
         module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":2},", &bars))
+            .evaluate(&wire("\"timeframe\":\"60\",\"params\":{\"trend_timeframe\":2},", &bars))
             .expect_err("beyond the interpreter's ceiling"),
         "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
     );
@@ -6100,7 +6173,11 @@ fn held_timeframe_drives_same_symbol_request_security() {
         let wasm = compile_held(source, 0, &[(0, value)], true).expect("a servable timeframe");
         audit_standalone_wasm(&wasm).expect("importless");
         let mut module = StandaloneWasm::new(&wasm);
-        let got = posture_signals(&module.evaluate(&wire_v1(&bars)).expect("evaluate"));
+        let got = posture_signals(
+            &module
+                .evaluate(&wire("\"timeframe\":\"60\",", &bars))
+                .expect("evaluate"),
+        );
         assert_same_signals(
             &got,
             &vm_posture_with(source, 0, &bars, "60", &[(0, value)]),

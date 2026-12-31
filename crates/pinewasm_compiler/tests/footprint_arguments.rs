@@ -4,8 +4,8 @@
 //! and the host-table entry that each set of values reads.
 
 use pinewasm_compiler::{
-    compile, compile_and_run, CompileOptions, HostFootprint, InputValue, MarketData, RunOptions,
-    RunResult, RuntimeErrorKind, Value,
+    compile, compile_and_run, CompileOptions, HostFootprint, HostVolumeRow, InputValue, MarketData,
+    RunOptions, RunResult, RuntimeErrorKind, Value,
 };
 
 const BARS: usize = 3;
@@ -290,4 +290,64 @@ fn a_value_out_of_range_in_the_run_is_an_error() {
         assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
         assert!(error.message.contains(name), "{}", error.message);
     }
+}
+
+/// The levels are rows of the entry that the arguments choose, as in the form
+/// that starts with a string. An entry of its own and the entry `footprint`
+/// both give rows.
+#[test]
+fn levels_are_rows_of_the_chosen_entry() {
+    let row = |down_price: f64, total_volume| HostVolumeRow {
+        total_volume,
+        down_price,
+        up_price: down_price + 1.0,
+        ..HostVolumeRow::default()
+    };
+    let sample = |scale: f64| HostFootprint {
+        poc: 11.5,
+        vah: 12.0,
+        val: 11.0,
+        rows: vec![
+            row(10.0, 10.0 * scale),
+            row(11.0, 20.0 * scale),
+            row(12.0, 5.0 * scale),
+        ],
+        ..HostFootprint::default()
+    };
+    let mut data = data(&[]);
+    for (key, scale) in [(TEN, 1.0), ("footprint", 2.0)] {
+        data.footprint_data
+            .insert(key.to_owned(), vec![Some(sample(scale)), None]);
+    }
+    for (call, scale) in [
+        ("request.footprint(10)", 1.0),
+        ("request.footprint(ticks_per_row = input.int(10))", 1.0),
+        ("request.footprint(33)", 2.0),
+        ("request.footprint()", 2.0),
+    ] {
+        let body = format!(
+            "fp = {call}\n\
+             volume_row p = footprint.poc(fp)\n\
+             h = footprint.vah(fp)\n\
+             l = footprint.val(fp)\n\
+             plot(na(p) ? na : volume_row.total_volume(p))\n\
+             plot(na(h) ? na : volume_row.up_price(h))\n\
+             plot(na(l) ? na : volume_row.down_price(l))"
+        );
+        let result = run_with(&body, &data, &RunOptions::default());
+        assert!(
+            result.runtime_errors.is_empty(),
+            "{call}: {:?}",
+            result.runtime_errors
+        );
+        for (plot, expected) in result.plots.iter().zip([20.0 * scale, 12.0, 11.0]) {
+            assert_eq!(
+                numbers(&plot.values),
+                [Some(expected), None, None],
+                "{call}"
+            );
+        }
+    }
+    // A level is not a number in this form either.
+    rejected("plot(footprint.poc(request.footprint(10)))", "E0205");
 }

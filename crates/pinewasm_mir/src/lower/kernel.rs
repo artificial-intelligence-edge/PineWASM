@@ -25,7 +25,7 @@ use crate::{BlockId, MirBlock, MirInstr, Terminator, Value, ValueId};
 use pinewasm_hir::{
     BinOp, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, FillSlot, HtfExpr, LogLevel,
     OrderKind, PivotSystem, PlotColorRole, PlotSlot, PureFunc, RequestFunc, SeriesSlot, SymbolId,
-    UnOp, VisualSlot,
+    TaFunc, UnOp, VisualSlot,
 };
 use pinewasm_span::Span;
 
@@ -35,6 +35,56 @@ pub(crate) struct LoopTargets {
     pub(crate) continue_target: BlockId,
     /// Where `break` jumps: the loop's exit block.
     pub(crate) break_target: BlockId,
+}
+
+/// The three source and result types of a slot-based `ta.change` call.
+pub(crate) enum ChangeKind {
+    Float,
+    Int,
+    Bool,
+}
+
+/// `ta.change` of a stored int or bool source whose length is read at run
+/// time. The cell `length` bars back keeps its type until the subtraction or
+/// comparison.
+pub(crate) fn lower_change_dynamic(
+    st: &mut LowerState,
+    slot: SeriesSlot,
+    now: ValueId,
+    length: ValueId,
+    kind: &ChangeKind,
+    span: Span,
+) -> ValueId {
+    let past = new_value(st);
+    emit(
+        st,
+        MirInstr::WindowStatisticDynamic {
+            dst: past,
+            slot,
+            length,
+            func: match kind {
+                ChangeKind::Float => TaFunc::ValueWhen,
+                ChangeKind::Int => TaFunc::ValueWhenInt,
+                ChangeKind::Bool => TaFunc::ValueWhenBool,
+            },
+            span,
+        },
+    );
+    combine_change(st, now, past, kind, span)
+}
+
+fn combine_change(
+    st: &mut LowerState,
+    now: ValueId,
+    past: ValueId,
+    kind: &ChangeKind,
+    span: Span,
+) -> ValueId {
+    match kind {
+        ChangeKind::Float => binary_flags(st, BinOp::Sub, now, past, false, span),
+        ChangeKind::Int => binary_flags(st, BinOp::Sub, now, past, true, span),
+        ChangeKind::Bool => binary_flags(st, BinOp::Ne, now, past, false, span),
+    }
 }
 
 /// The mutable lowering state: the blocks built so far, the block receiving
@@ -184,6 +234,7 @@ pub(crate) enum ExprShape {
     TaChange {
         slot: SeriesSlot,
         length: u32,
+        kind: ChangeKind,
     },
     /// `ta.sma` (slot-based): child 0 is the source.
     TaSma {
@@ -1108,12 +1159,10 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
             );
             dst
         }
-        ExprShape::TaChange { slot, length } => {
-            // Every slot-based ta call site first materializes its (float)
-            // source into its own hidden slot for the current bar, then
-            // computes the function's value from the slot's history.
-            // ta.change: source now minus source `length` bars ago; the
-            // float subtraction propagates na from either side.
+        ExprShape::TaChange { slot, length, kind } => {
+            // Store the source once. The positive history read carries any
+            // selected input length. Compare raw bool endpoints so a missing
+            // previous observation does not count as a transition.
             let value = lower_expr(host, st, host.expr_child(expr, 0));
             emit(st, MirInstr::StoreUserSeriesCurrent { slot, value, span });
             let now = read_slot(st, slot, span);
@@ -1127,7 +1176,7 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
                     span,
                 },
             );
-            binary_flags(st, BinOp::Sub, now, past, false, span)
+            combine_change(st, now, past, &kind, span)
         }
         ExprShape::TaSma { slot, length } => {
             // ta.sma: the dedicated windowed-mean instruction.

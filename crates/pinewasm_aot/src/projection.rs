@@ -255,7 +255,10 @@ fn runs_every_bar(analysis: &Analysis, on_cycle: &[bool], block: usize) -> bool 
 /// How a standalone module converts the wall clock of a `timestamp` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimestampZone {
+    /// Old six-field CSIL, always UTC.
     Utc,
+    /// The request's exchange timezone, defaulting to UTC.
+    Exchange,
     Fixed(i32),
     /// A literal's transitions from the same database as the interpreter.
     Rules(&'static [u8]),
@@ -306,7 +309,8 @@ pub(crate) enum ChartSite {
         /// (`charge_pure_string_work`).
         extra: u64,
     },
-    /// `timestamp(year, month, day, hour, minute, second)` in UTC, or
+    /// `timestamp(year, month, day, hour, minute, second)` on the exchange
+    /// clock (UTC in legacy programs), or
     /// `timestamp(timezone, ...)` with a fixed-offset or IANA timezone literal.
     Timestamp {
         zone: TimestampZone,
@@ -1289,10 +1293,19 @@ impl StandaloneWasmProjection {
         Ok(())
     }
 
-    /// Whether a served site reads the request's chart timeframe, which the
-    /// request must then carry: the module's entry point then calls the
-    /// runtime's `standalone_wasm_fill_timeframe`.
+    /// A read may need the chart scratch cells even when the host is
+    /// allowed to omit the timeframe field.
     pub fn reads_timeframe(&self) -> bool {
+        self.requires_timeframe()
+            || self
+                .chart_site
+                .values()
+                .any(|site| matches!(site, ChartSite::Builtin(BuiltinSeries::TimeframeIsticks)))
+    }
+
+    /// An `isticks` read alone historically needed no timeframe. Keep
+    /// the interpreter's daily default for callers that omit it.
+    pub fn requires_timeframe(&self) -> bool {
         // A served `time(timeframe)` compares its timeframe with the chart's.
         self.time_open_site.values().any(|seconds| *seconds > 0)
             || self.chart_site.values().any(|site| match site {
@@ -1323,6 +1336,19 @@ impl StandaloneWasmProjection {
             .any(|site| matches!(site, ChartSite::Calendar { .. }))
     }
 
+    /// Only numeric timestamps without a timezone need a per-request zone.
+    pub fn reads_timestamp_zone(&self) -> bool {
+        self.chart_site.values().any(|site| {
+            matches!(
+                site,
+                ChartSite::Timestamp {
+                    zone: TimestampZone::Exchange,
+                    ..
+                }
+            )
+        })
+    }
+
     /// Whether a served site calls the runtime's `timestamp` function.
     pub fn calls_timestamp(&self) -> bool {
         self.chart_site
@@ -1343,7 +1369,7 @@ impl StandaloneWasmProjection {
     /// built ([`ChartSite::StringSeconds`]); and `year`, `month`, `dayofmonth`,
     /// `dayofweek`, `hour`, `minute`, `second` and `weekofyear` of a time
     /// with a string literal right before the call as the timezone; and
-    /// `timestamp` of six integer fields, in UTC or with a string literal as
+    /// `timestamp` of six integer fields, on the exchange clock or with a string literal as
     /// the timezone, wherever in the same block that literal was pushed. A
     /// `timeframe.period` used any other way stays a host site: the module
     /// has the request's timeframe as numbers, not as the string the
@@ -1428,13 +1454,17 @@ impl StandaloneWasmProjection {
                     }
                 }
                 CsilInstr::CallPure {
-                    func: PureFunc::Timestamp,
+                    func: func @ (PureFunc::Timestamp | PureFunc::TimestampExchange),
                     argc: 6,
                 } if typed(pc, &[VTy::I64; 6], VTy::I64, analysis) => {
                     served.push((
                         pc,
                         ChartSite::Timestamp {
-                            zone: TimestampZone::Utc,
+                            zone: if *func == PureFunc::TimestampExchange {
+                                TimestampZone::Exchange
+                            } else {
+                                TimestampZone::Utc
+                            },
                             extra: 0,
                         },
                     ));
@@ -1524,9 +1554,7 @@ impl StandaloneWasmProjection {
     }
 
     /// Whether a lane can group bars, by a timeframe other than the chart's own
-    /// period: a fixed one, a calendar one, or an option of its input. Only
-    /// such a module reads the exchange's clock, and carries the zone table
-    /// (`zones.rs`).
+    /// period: a fixed one, a calendar one, or an option of its input.
     pub fn groups_bars(&self) -> bool {
         let own = ServableTimeframe::Fixed(0);
         self.security_specs
@@ -1874,6 +1902,7 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::ReadSecurityLowerTf { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
+            | CsilInstr::BuildFootprintRows { .. }
             | CsilInstr::FootprintRowByPrice
             | CsilInstr::ReadPivotLevels { .. }
             | CsilInstr::BuildFootprintRequest

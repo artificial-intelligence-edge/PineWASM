@@ -53,7 +53,7 @@
 use pinewasm_csil::flow::{effect, Flow, Producers};
 use pinewasm_csil::fraction::{classify, Use};
 use pinewasm_csil::{CsilInstr, CsilProgram, Lane};
-use pinewasm_hir::PureFunc;
+use pinewasm_hir::{PureFunc, TaFunc};
 use std::collections::BTreeSet;
 
 /// A program whose kept quotients run as float code.
@@ -105,6 +105,11 @@ fn requested(instr: &CsilInstr) -> bool {
 fn slot_of(instr: &CsilInstr) -> Option<usize> {
     match instr {
         CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
+            Some(*slot as usize)
+        }
+        CsilInstr::WindowStatisticDynamic { slot, func }
+            if pinewasm_csil::reads_past_cell(*func) =>
+        {
             Some(*slot as usize)
         }
         _ => None,
@@ -363,6 +368,21 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
                 push(CsilInstr::PushF64(0.0.into()), charged, &mut new_code);
                 push(CsilInstr::F64Add, false, &mut new_code);
             }
+            // A slot that carries a quotient holds floats.
+            (
+                CsilInstr::WindowStatisticDynamic {
+                    slot,
+                    func: TaFunc::ValueWhenInt,
+                },
+                None,
+            ) if carried[pc] => push(
+                CsilInstr::WindowStatisticDynamic {
+                    slot: *slot,
+                    func: TaFunc::ValueWhen,
+                },
+                charged,
+                &mut new_code,
+            ),
             _ => push(instr.clone(), charged, &mut new_code),
         }
         if widened[pc] {

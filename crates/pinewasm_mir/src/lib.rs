@@ -188,7 +188,7 @@ pub enum MirInstr {
     },
     /// Build the current bar's order-flow `footprint` object from the optional
     /// host table. Lowers 1:1 to
-    /// `pinewasm_csil::CsilInstr::BuildFootprint`.
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRows`.
     BuildFootprint {
         dst: ValueId,
         selector: String,
@@ -341,7 +341,7 @@ pub enum MirInstr {
         highest: bool,
         span: Span,
     },
-    /// Runtime-sized median, mode, or range over a user series slot.
+    /// Runtime-sized window statistic or lag over a user series slot.
     WindowStatisticDynamic {
         dst: ValueId,
         slot: SeriesSlot,

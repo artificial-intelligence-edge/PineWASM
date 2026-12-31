@@ -1498,6 +1498,7 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::ArrayNewColor
             | F::ArrayNewObject
             | F::ArrayFrom
+            | F::ArrayFromTyped(_)
             | F::StrSplit
             | F::ArrayCopy
             | F::ArrayAbs
@@ -1514,6 +1515,8 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixInv
             | F::MatrixPow
             | F::MatrixKron

@@ -249,7 +249,7 @@ fn effect(program: &CsilProgram, instr: &CsilInstr) -> Option<(usize, usize)> {
     if let CsilInstr::CallTa { state } = instr {
         let decl = program.ta_states.get(*state as usize)?;
         return Some((
-            decl.func.engine_operands().len(),
+            decl.operand_count(),
             decl.func.engine_result_arity() as usize,
         ));
     }
@@ -317,6 +317,7 @@ fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
         | CsilInstr::ReadSecurityExpr { .. }
         | CsilInstr::ReadRequest { .. }
         | CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::BuildFootprintRequest
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
