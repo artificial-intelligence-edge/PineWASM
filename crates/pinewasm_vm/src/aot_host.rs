@@ -1441,7 +1441,7 @@ mod tests {
         needed_cells, operand_cell, save_budget, store_result, tag, vm_status, SiteSpec, VmHost,
         BUDGET_STOP_REASON, NATIVE_BUDGET_STOP_REASON,
     };
-    use crate::{MarketData, RunOptions, RuntimeErrorKind, Vm};
+    use crate::{IncrementalSession, MarketData, RunOptions, RuntimeErrorKind, Vm};
     use pinewasm_csil::{lower_mir, validate, CsilInstr, CsilProgram};
     use pinewasm_mir::Value;
     use pinewasm_span::has_errors;
@@ -1975,6 +1975,86 @@ mod tests {
             assert_eq!(vm.heap.arena_len(), BARS * PER_BAR);
             assert!((5..100).contains(&collections), "{made}: {collections}");
         }
+    }
+
+    /// A linked module makes one host call for each order, and the interpreter
+    /// it enters can be taken apart between calls. The room that orders hold
+    /// travels with it, so repeated calls do not add up there either, and it is
+    /// what the interpreter reserves for the same script.
+    #[test]
+    fn a_linked_host_reserves_order_memory_like_the_interpreter() {
+        const BARS: usize = 300;
+        let program = compile(
+            "//@version=6\nstrategy(\"t\")\nstrategy.order(\"L\", strategy.long, limit = 0.5)\nstrategy.order(\"M\", strategy.long, limit = 0.5)\nplot(close)\n",
+        );
+        let data = MarketData {
+            open: vec![1.0; BARS],
+            high: vec![1.0; BARS],
+            low: vec![1.0; BARS],
+            close: vec![1.0; BARS],
+            volume: vec![1.0; BARS],
+            ..MarketData::default()
+        };
+        // [id, direction, qty, limit, stop, oca_name, oca_type, comment,
+        //  alert_message, disable_alert]
+        let args = [
+            tag::STR,
+            tag::STR,
+            tag::F64,
+            tag::F64,
+            tag::F64,
+            tag::STR,
+            tag::STR,
+            tag::STR,
+            tag::STR,
+            tag::BOOL3,
+        ];
+        let sites: Vec<SiteSpec> = (0u32..)
+            .zip(&program.main().code)
+            .filter(|(_, i)| matches!(i, CsilInstr::Order { .. }))
+            .map(|(pc, _)| SiteSpec {
+                pc,
+                args: args.to_vec(),
+                ret: None,
+            })
+            .collect();
+        assert_eq!(sites.len(), 2);
+        let mut host = VmHost::new(
+            program.clone(),
+            data.clone(),
+            RunOptions::default(),
+            BARS,
+            sites,
+        )
+        .linked();
+        let handle = |text: &str| host.core.strings.iter().position(|c| c == text).unwrap() as i64;
+        let ids = [handle("L"), handle("M")];
+        let (long, none) = (handle("strategy.long"), handle("strategy.oca.none"));
+        let na = f64::NAN.to_bits() as i64;
+        let price = 0.5f64.to_bits() as i64;
+        for bar in 0..BARS {
+            for (site, id) in ids.into_iter().enumerate() {
+                let mut cells = [i64::MAX, id, long, na, price, na, -1, none, -1, -1, 0];
+                let status = host.vm_call(site as u32, bar as u32, &mut cells);
+                assert_eq!(
+                    status,
+                    vm_status::OK,
+                    "bar {bar}: {:?}",
+                    host.abi_mismatch()
+                );
+            }
+            host.core.state.unpark();
+        }
+        // Two waiting orders and room for a third.
+        let expected = 3 * (2560 + 1 + 1);
+        let core = &mut host.core;
+        let vm = core
+            .state
+            .enter(&core.program, &core.options, BARS, BARS - 1);
+        assert_eq!(vm.order_memory_reserved, expected);
+        let session = IncrementalSession::new(&program, &data, &RunOptions::default()).unwrap();
+        assert!(session.result().errors.is_empty());
+        assert_eq!(session.vm.order_memory_reserved, expected);
     }
 
     /// A host over `source` whose one site is its first `StrConcat`, with

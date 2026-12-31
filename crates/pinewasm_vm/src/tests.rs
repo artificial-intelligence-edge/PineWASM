@@ -3733,8 +3733,10 @@ fn broker_growth_and_retained_strings_are_reserved_before_order_effects() {
         Value::Bool(false),
     ];
 
+    // An order, its id, and the id again for a trade row.
+    let order = 2560 + "L".len() + "L".len();
     let memory_limited = RunOptions {
-        max_vm_bytes_per_run: base + crate::STRATEGY_ORDER_RESERVATION_BYTES - 1,
+        max_vm_bytes_per_run: base + order - 1,
         ..defaults.clone()
     };
     let mut vm = crate::Vm::new(&program, &data, &memory_limited).expect("base strategy state");
@@ -3742,9 +3744,19 @@ fn broker_growth_and_retained_strings_are_reserved_before_order_effects() {
         .place_order(crate::OrderKind::Entry, &operands, 0)
         .expect_err("the order must reserve broker growth before mutating the book");
     assert_eq!(error.kind, RuntimeErrorKind::VmMemoryLimitExceeded);
+    assert_eq!((vm.bytes_reserved, vm.order_memory_reserved), (base, 0));
+
+    // A repeated call keeps room for one more order once, and then adds
+    // nothing.
+    let mut vm = crate::Vm::new(&program, &data, &defaults).expect("base strategy state");
+    for (call, reserved) in [order].into_iter().chain([2 * order; 99]).enumerate() {
+        vm.place_order(crate::OrderKind::Entry, &operands, 0)
+            .expect("the default limit holds two orders");
+        assert_eq!(vm.bytes_reserved - base, reserved, "call {call}");
+    }
 
     let string_limited = RunOptions {
-        max_vm_bytes_per_run: base + crate::STRATEGY_ORDER_RESERVATION_BYTES,
+        max_vm_bytes_per_run: base + order,
         max_string_bytes_per_run: "Lstrategy.long".len() - 1,
         ..defaults
     };
@@ -9444,6 +9456,8 @@ mod day_session_buckets;
 mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+#[path = "tests/order_memory.rs"]
+mod order_memory;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
 #[path = "tests/request_runs.rs"]

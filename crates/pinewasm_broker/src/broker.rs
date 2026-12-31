@@ -44,7 +44,7 @@ use crate::{
     BrokerError, BrokerLimits, CommissionSplit, StrategyPosition, StrategyProperties, StrategyTrade,
 };
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -54,6 +54,43 @@ use alloc::vec::Vec;
 /// several lots, and an old entry can make a newly closed row immediately
 /// ineligible for detail retention.
 const MAX_RETAINED_FILLED_ORDERS: u64 = 9_000;
+
+/// What each part of the order state counts in [`Broker::order_memory_bytes`],
+/// without its texts. Each covers the struct, the spare room of the buffers
+/// that hold it and its copy in the run's result.
+///
+/// Only order calls reserve memory, so a fill must never need more than the
+/// orders and lots it uses up have already counted:
+/// - an order can become a lot and an alert, and a risk rule can then close that
+///   lot at once: `ORDER >= LOT + ALERT` and
+///   `ORDER >= ROW + SAMPLE + 2 * ALERT`;
+/// - a closed lot becomes a row, and a risk rule can add one alert:
+///   `LOT >= ROW + SAMPLE + ALERT`;
+/// - an order that closes part of a lot adds one row and leaves the lot, and a
+///   risk rule can then close the rest: `ORDER >= ROW + SAMPLE + 2 * ALERT`.
+///
+/// The differences also cover the fixed ids of the orders that risk rules place.
+/// `order_memory_never_grows_without_an_order_call` holds this.
+const ORDER_BYTES: u64 = 2560;
+const LOT_BYTES: u64 = 2048;
+const TRADE_ROW_BYTES: u64 = 1536;
+/// The profit sample that every closed trade keeps for the whole run.
+const TRADE_SAMPLE_BYTES: u64 = 128;
+const FILL_ALERT_BYTES: u64 = 256;
+/// A stored `strategy.exit()` recipe or one call site of a risk rule.
+const RULE_BYTES: u64 = 1536;
+/// One waiting entry that a stored exit names.
+const EXIT_TARGET_BYTES: u64 = 16;
+
+const _: () = {
+    assert!(ORDER_BYTES >= LOT_BYTES + FILL_ALERT_BYTES);
+    assert!(ORDER_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + 2 * FILL_ALERT_BYTES);
+    assert!(LOT_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + FILL_ALERT_BYTES);
+};
+
+fn text_len(text: Option<&String>) -> u64 {
+    text.map_or(0, |text| text.len() as u64)
+}
 
 /// The ordinal of a closed-trade row's older boundary fill. The row leaves
 /// the retention window as soon as this fill does.
@@ -378,6 +415,28 @@ pub struct PendingOrder {
     exit_order_name: Option<String>,
 }
 
+impl PendingOrder {
+    /// The part of the texts that a closed-trade row can copy.
+    fn trade_text_bytes(&self) -> u64 {
+        self.id.len() as u64
+            + text_len(self.comment.as_ref())
+            + text_len(self.comment_profit.as_ref())
+            + text_len(self.comment_loss.as_ref())
+            + text_len(self.comment_trailing.as_ref())
+            + text_len(self.exit_order_name.as_ref())
+    }
+
+    fn text_bytes(&self) -> u64 {
+        self.trade_text_bytes()
+            + text_len(self.alert_message.as_ref())
+            + text_len(self.alert_profit.as_ref())
+            + text_len(self.alert_loss.as_ref())
+            + text_len(self.alert_trailing.as_ref())
+            + text_len(self.oca_name.as_ref())
+            + text_len(self.target_entry.as_ref())
+    }
+}
+
 /// The three `strategy.oca.*` policies.  The group identity is the pair
 /// `(oca_name, oca_type)`, so equal names with different types form distinct
 /// groups.
@@ -477,6 +536,107 @@ struct PersistentExit {
     trail_points: Option<f64>,
     trail_offset: Option<f64>,
     metadata: ExitMetadata,
+}
+
+impl PersistentExit {
+    /// The part of the texts that a closed-trade row can copy.
+    fn trade_text_bytes(&self) -> u64 {
+        self.id.len() as u64
+            + text_len(self.metadata.comment.as_ref())
+            + text_len(self.metadata.comment_profit.as_ref())
+            + text_len(self.metadata.comment_loss.as_ref())
+            + text_len(self.metadata.comment_trailing.as_ref())
+    }
+
+    fn text_bytes(&self) -> u64 {
+        self.trade_text_bytes()
+            + text_len(self.metadata.alert_message.as_ref())
+            + text_len(self.metadata.alert_profit.as_ref())
+            + text_len(self.metadata.alert_loss.as_ref())
+            + text_len(self.metadata.alert_trailing.as_ref())
+            + text_len(self.metadata.oca_name.as_ref())
+    }
+
+    /// Whether [`Broker::exit_child_for_lot`] can make an order from this
+    /// recipe.
+    fn has_price_leg(&self) -> bool {
+        let level = |value: Option<f64>| value.is_some_and(f64::is_finite);
+        let ticks = |value: Option<f64>| value.is_some_and(|v| v.is_finite() && v >= 0.0);
+        level(self.limit)
+            || level(self.stop)
+            || ticks(self.profit)
+            || ticks(self.loss)
+            || (ticks(self.trail_offset) && (level(self.trail_price) || ticks(self.trail_points)))
+    }
+
+    /// Whether this recipe takes all of a new lot that earlier exits left, so
+    /// that a later recipe finds nothing to reserve.
+    fn takes_the_rest(&self) -> bool {
+        self.qty.is_none()
+            && self
+                .qty_percent
+                .is_none_or(|percent| percent.is_finite() && percent >= 100.0)
+    }
+}
+
+/// What one order call can add to the broker's state (see
+/// [`Broker::order_memory_bytes`]).
+#[derive(Debug, Clone, Copy)]
+pub enum OrderGrowth<'a> {
+    /// Nothing: the state as it is.
+    None,
+    /// `strategy.entry` or `strategy.order`: one waiting order, whose lot can
+    /// receive the exits that wait for it.
+    Opening,
+    /// `strategy.close` or `strategy.close_all`: one waiting order.
+    Closing,
+    /// `strategy.exit`: the orders and the stored recipe of this id are
+    /// replaced.
+    Exit {
+        id: &'a str,
+        from_entry: Option<&'a str>,
+    },
+    /// `strategy.cancel` of this id.
+    Cancel(&'a str),
+    /// A `strategy.risk.*` rule.
+    Risk,
+}
+
+/// The exit orders that the fill of one waiting entry can create.
+#[derive(Debug, Clone, Copy, Default)]
+struct LaterExits {
+    orders: u64,
+    text: u64,
+    /// One of them takes the rest of the lot, so no later recipe adds one.
+    complete: bool,
+}
+
+impl LaterExits {
+    fn add(&mut self, recipe: &PersistentExit, text: u64) {
+        if !self.complete && recipe.has_price_leg() {
+            self.orders += 1;
+            self.text += text;
+            self.complete = recipe.takes_the_rest();
+        }
+    }
+
+    /// The exits for every entry, then the `named` ones. The first are
+    /// dropped when the position closes, and the named ones then get the whole
+    /// lot, so a complete set does not remove them from the count.
+    fn then(self, named: Self) -> Self {
+        let both = |every: u64, named: u64| {
+            if self.complete {
+                every.max(named)
+            } else {
+                every + named
+            }
+        };
+        Self {
+            orders: both(self.orders, named.orders),
+            text: both(self.text, named.text),
+            complete: self.complete || named.complete,
+        }
+    }
 }
 
 /// A named exit issued after a matching opening order was placed but before it
@@ -647,6 +807,10 @@ pub struct Broker {
     /// Explicit `alert_message` events produced by successful order fills,
     /// in fill order, until [`Self::take_order_fill_alerts`] drains them.
     order_fill_alerts: Vec<OrderFillAlert>,
+    /// What [`Self::order_memory_bytes`] counts for the profit sample and the
+    /// texts of every closed trade and for every order-fill alert so far. It
+    /// does not go down when a row leaves the retention window.
+    history_bytes: u64,
     /// Same-tick fills created by `strategy.close*(immediately=true)`.  The VM
     /// drains this counter after an execution to schedule
     /// `calc_on_order_fills` recalculation without exposing broker internals.
@@ -1015,6 +1179,7 @@ impl Broker {
             opening_execution_short_occupancy: 0,
             next_lot_id: 1,
             order_fill_alerts: Vec::new(),
+            history_bytes: 0,
             immediate_fill_count: 0,
             lots: Vec::new(),
             realized: 0.0,
@@ -1328,6 +1493,171 @@ impl Broker {
         ]
     }
 
+    /// The memory that the broker's orders, exit recipes, risk rules, lots, closed
+    /// trades and order-fill alerts can take after one more order call and
+    /// after every fill that can follow it, in accounted bytes. It is a
+    /// model of the payload with fixed sizes, equal on every platform.
+    ///
+    /// `text` is the number of text bytes the call can store, and
+    /// `trade_text` is the part that a closed-trade row can copy (ids and
+    /// comments).
+    ///
+    /// A call that replaces an order or cancels one gives the smaller
+    /// state's size, so a caller that keeps the largest value it has seen
+    /// reserves once for a state, not once for a call. A replaced entry still
+    /// counts one more order.
+    pub fn order_memory_bytes(
+        &self,
+        growth: OrderGrowth<'_>,
+        text: usize,
+        trade_text: usize,
+    ) -> usize {
+        let (text, trade_text) = (text as u64, trade_text as u64);
+        let from_entry = match growth {
+            OrderGrowth::Exit { from_entry, .. } => from_entry.filter(|entry| !entry.is_empty()),
+            _ => None,
+        };
+        let is_exit = matches!(growth, OrderGrowth::Exit { .. });
+        // What the call removes before it adds anything.
+        let keeps_recipe = |recipe: &PersistentExit| match growth {
+            OrderGrowth::Exit { id, .. } | OrderGrowth::Cancel(id) => recipe.id != id,
+            _ => true,
+        };
+        let keeps_order = |order: &PendingOrder| match growth {
+            OrderGrowth::Exit { id, .. } => order.id != id || order.target_lot.is_none(),
+            OrderGrowth::Cancel(id) => order.id != id,
+            _ => true,
+        };
+
+        let mut bytes = self.history_bytes + self.trades.len() as u64 * TRADE_ROW_BYTES;
+        // The longest text that a closed-trade row can copy from one order or lot.
+        let mut row_text = trade_text;
+
+        let mut rules = self.risk_rule_site_counts().iter().sum::<usize>() as u64;
+        let mut for_every_entry = LaterExits::default();
+        for recipe in self.persistent_exits.iter().filter(|r| keeps_recipe(r)) {
+            let recipe_text = recipe.text_bytes();
+            rules += 1;
+            bytes += recipe_text;
+            row_text = row_text.max(recipe.trade_text_bytes());
+            for_every_entry.add(recipe, recipe_text);
+        }
+        let mut for_named_entry: BTreeMap<u64, LaterExits> = BTreeMap::new();
+        for deferred in &self.deferred_named_exits {
+            let recipe = &deferred.template;
+            if !keeps_recipe(recipe) {
+                continue;
+            }
+            let recipe_text = recipe.text_bytes();
+            rules += 1;
+            bytes +=
+                recipe_text + deferred.eligible_opening_placements.len() as u64 * EXIT_TARGET_BYTES;
+            row_text = row_text.max(recipe.trade_text_bytes());
+            for placement in &deferred.eligible_opening_placements {
+                for_named_entry
+                    .entry(*placement)
+                    .or_default()
+                    .add(recipe, recipe_text);
+            }
+        }
+
+        // `orders` counts the exit orders of a later fill too, and `openings`
+        // the entries that can become lots.
+        let (mut orders, mut openings, mut named_openings) = (0u64, 0u64, 0u64);
+        for order in self.pending.iter().filter(|order| keeps_order(order)) {
+            orders += 1;
+            bytes += order.text_bytes();
+            row_text = row_text.max(order.trade_text_bytes());
+            let Some(placement) = order.opening_placement_id.filter(|_| !order.reduce_only) else {
+                continue;
+            };
+            openings += 1;
+            let entry_id = order.id.len() as u64;
+            let named = for_named_entry.get(&placement).copied().unwrap_or_default();
+            let later = for_every_entry.then(named);
+            orders += later.orders;
+            bytes += later.orders * entry_id + later.text;
+            let names_it = from_entry == Some(order.id.as_str());
+            if is_exit && (from_entry.is_none() || names_it) {
+                orders += 1;
+                bytes += text + entry_id;
+                named_openings += u64::from(names_it);
+            }
+        }
+
+        let lots = self.lots.len() as u64;
+        let mut exit_lots = 0u64;
+        for lot in &self.lots {
+            let entry_id = lot.entry_id.len() as u64;
+            let entry_text = entry_id + text_len(lot.entry_comment.as_ref());
+            bytes += entry_text;
+            row_text = row_text.max(entry_text);
+            if is_exit && from_entry.is_none_or(|entry| lot.entry_id == entry) {
+                orders += 1;
+                bytes += text + entry_id;
+                exit_lots += 1;
+            }
+        }
+
+        let mut risk_message = 0u64;
+        for message in self.risk_messages() {
+            risk_message = risk_message.max(text_len(message));
+            bytes += text_len(message);
+        }
+
+        match growth {
+            OrderGrowth::None | OrderGrowth::Cancel(_) => {}
+            OrderGrowth::Opening => {
+                // The entry id is a part of `text`.
+                orders += 1 + for_every_entry.orders;
+                openings += 1;
+                bytes += text + for_every_entry.orders * text + for_every_entry.text;
+            }
+            OrderGrowth::Closing => {
+                orders += 1;
+                bytes += text;
+            }
+            OrderGrowth::Exit { .. } => {
+                let stored = match from_entry {
+                    None => exit_lots + openings > 0,
+                    Some(_) => named_openings > 0,
+                };
+                if stored {
+                    rules += 1;
+                    bytes += text + named_openings * EXIT_TARGET_BYTES;
+                }
+            }
+            OrderGrowth::Risk => {
+                rules += 1;
+                bytes += text;
+                risk_message = risk_message.max(text);
+            }
+        }
+        // A lot ends as a row that copies the texts of the order that closes
+        // it. An order that closes a part of a lot copies the texts of the lot.
+        // A risk rule can close a lot, also a later one, with an alert.
+        bytes += orders * (ORDER_BYTES + row_text)
+            + lots * (LOT_BYTES + row_text)
+            + rules * RULE_BYTES
+            + (openings + lots) * risk_message;
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The alert message of each risk rule that has a place for one.
+    fn risk_messages(&self) -> impl Iterator<Item = Option<&String>> {
+        let amounts = self
+            .risk_max_drawdown_rules
+            .iter()
+            .chain(&self.risk_max_intraday_loss_rules)
+            .map(|rule| rule.config.2.as_ref());
+        let counts = self
+            .risk_max_intraday_filled_orders_rules
+            .iter()
+            .chain(&self.risk_max_cons_loss_days_rules)
+            .map(|rule| rule.config.1.as_ref());
+        amounts.chain(counts)
+    }
+
     /// Begin or continue a broker risk session. The VM supplies `session_key`
     /// from the bar's exchange-time trading day (or the bar index for
     /// higher-than-daily charts). Intraday halts expire when the key changes.
@@ -1486,6 +1816,12 @@ impl Broker {
         let equity = self.initial_capital + self.realized;
         self.realized_peak = self.realized_peak.max(equity);
         self.realized_trough = self.realized_trough.min(equity);
+        self.history_bytes += TRADE_SAMPLE_BYTES
+            + trade.entry_id.len() as u64
+            + text_len(trade.entry_comment.as_ref())
+            + text_len(trade.exit_id.as_ref())
+            + text_len(trade.exit_order_name.as_ref())
+            + text_len(trade.comment.as_ref());
         self.trade_retention.record(&trade);
         self.trades.push_back(trade);
     }
@@ -2372,6 +2708,7 @@ impl Broker {
             return;
         }
         if let Some(message) = Self::alert_for_fill(order, kind) {
+            self.history_bytes += FILL_ALERT_BYTES + message.len() as u64;
             self.order_fill_alerts.push(OrderFillAlert {
                 bar: bar as u32,
                 message,
@@ -4634,6 +4971,7 @@ impl Broker {
             opening_execution_long_occupancy: _,
             opening_execution_short_occupancy: _,
             next_lot_id: _,
+            history_bytes: _,
             immediate_fill_count: _,
             lots: _,
             realized: _,
@@ -5554,6 +5892,9 @@ impl<'a> LedgerTrade<'a> {
         .then_some(row)
     }
 }
+
+#[cfg(test)]
+mod order_memory_tests;
 
 #[cfg(test)]
 mod tests {

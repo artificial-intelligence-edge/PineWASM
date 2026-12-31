@@ -1580,10 +1580,6 @@ pub struct PlotTickSample {
     pub values: Vec<Value>,
 }
 
-/// Conservative per-order reservation covering broker book entries, lots,
-/// closed-trade/report rows, and order-fill alert metadata that one order
-/// instruction can cause over its lifetime.
-const STRATEGY_ORDER_RESERVATION_BYTES: usize = 4 * 1024;
 /// Per historical bar reservation for broker equity/drawdown/session/report
 /// samples that grow independently of explicit order instructions.
 const STRATEGY_BAR_RESERVATION_BYTES: usize = 1024;
@@ -1712,8 +1708,8 @@ pub struct RunOptions {
     pub max_string_bytes_per_run: usize,
     /// Deterministic logical bytes reserved for metered VM-owned slot rings,
     /// TA state, output lanes/outcome snapshots, stacks, profiling, cloned
-    /// feed/program payloads, and cumulative dynamic table/event growth. The
-    /// VM checks predictable state with overflow-safe arithmetic before its
+    /// feed/program payloads, cumulative dynamic table/event growth, and the
+    /// largest order state of a strategy. The VM checks predictable state with overflow-safe arithmetic before its
     /// first large allocation. This is not a process-RSS or allocator-capacity
     /// ceiling. Realtime rollback snapshot allocations, including the bar
     /// start kept for a re-run of the last committed bar and its broker
@@ -3432,6 +3428,10 @@ struct Vm {
     requesting_chart: Option<request_program::RequestingChart>,
     /// Memory reserved for the three `request.security` memos above.
     request_memo: RequestMemoReservation,
+    /// Bytes of `bytes_reserved` that belong to the broker's order state: the
+    /// largest it could have reached so far (see
+    /// [`Broker::order_memory_bytes`]).
+    order_memory_reserved: usize,
     /// The supplied prices of the history bar whose ticks are being replayed,
     /// while the feed holds the ones reached so far (see
     /// [`Vm::with_complete_feed`]).
@@ -6269,6 +6269,7 @@ impl Vm {
             live_bars: None,
             requesting_chart: None,
             request_memo: RequestMemoReservation::default(),
+            order_memory_reserved: 0,
             replayed_history_bar: None,
             request_timeframes: HashMap::new(),
             request_feeds: request_selector::RequestFeeds::default(),
@@ -14483,6 +14484,76 @@ impl Vm {
         result
     }
 
+    /// Reserve what the broker's order state can grow to through this call,
+    /// before it changes the book. Only growth beyond the largest state so far
+    /// is charged: a call that replaces or cancels an order adds nothing, and
+    /// the room of a cancelled order serves the next one.
+    fn reserve_order_memory(
+        &mut self,
+        kind: OrderKind,
+        ops: &[Value],
+        text: usize,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        use broker::OrderGrowth;
+        // The longest order name the broker makes up, without the id.
+        const CLOSE_NAME: usize = "Close entry(s) order ".len();
+        let Some(broker) = self.broker.as_ref() else {
+            return Ok(());
+        };
+        let string = |index: usize| match ops.get(index) {
+            Some(Value::String(text)) => Some(text.as_str()),
+            _ => None,
+        };
+        let len = |index: usize| string(index).map_or(0, str::len);
+        // The operand slots are the ones `place_order` decodes.
+        let (growth, text, trade_text) = match kind {
+            // The direction and the OCA type are not stored as texts.
+            OrderKind::Entry | OrderKind::Order => (
+                OrderGrowth::Opening,
+                text - len(1) - len(6),
+                len(0) + len(7),
+            ),
+            // The broker counts the entry that each exit order names.
+            OrderKind::Exit => (
+                OrderGrowth::Exit {
+                    id: string(0).unwrap_or_default(),
+                    from_entry: string(1),
+                },
+                text - len(1),
+                len(0) + (12..=15).map(len).sum::<usize>(),
+            ),
+            // The order keeps the id as its own, as its target and in its name.
+            OrderKind::Close => (
+                OrderGrowth::Closing,
+                text + 2 * len(0) + CLOSE_NAME,
+                2 * len(0) + len(1) + CLOSE_NAME,
+            ),
+            OrderKind::CloseAll => (OrderGrowth::Closing, text + CLOSE_NAME, len(0) + CLOSE_NAME),
+            OrderKind::Cancel => (
+                string(0).map_or(OrderGrowth::None, OrderGrowth::Cancel),
+                0,
+                0,
+            ),
+            OrderKind::CancelAll => (OrderGrowth::None, 0, 0),
+            OrderKind::RiskMaxPositionSize | OrderKind::RiskAllowEntryIn => {
+                (OrderGrowth::Risk, 0, 0)
+            }
+            OrderKind::RiskMaxDrawdown | OrderKind::RiskMaxIntradayLoss => {
+                (OrderGrowth::Risk, len(2), 0)
+            }
+            OrderKind::RiskMaxIntradayFilledOrders | OrderKind::RiskMaxConsLossDays => {
+                (OrderGrowth::Risk, len(1), 0)
+            }
+        };
+        let needed = broker.order_memory_bytes(growth, text, trade_text);
+        if needed > self.order_memory_reserved {
+            self.reserve_vm_bytes(needed - self.order_memory_reserved, pc)?;
+            self.order_memory_reserved = needed;
+        }
+        Ok(())
+    }
+
     /// Place an order from a decoded `Order` opcode. `ops` are the
     /// operands in the kind's slot order (see `pinewasm_hir::OrderKind`).
     /// Order primitives are pure book effects; nonsensical operands (an `na`
@@ -14495,12 +14566,6 @@ impl Vm {
         ops: &[Value],
         pc: usize,
     ) -> Result<(), RuntimeError> {
-        // One order instruction can populate several broker-owned vectors
-        // over its lifetime (pending/deferred book, lots, closed trades,
-        // report samples, fill-alert metadata). Reserve a conservative unit
-        // before any book effect; cumulative charging also bounds replace /
-        // cancel churn.
-        self.reserve_vm_bytes(STRATEGY_ORDER_RESERVATION_BYTES, pc)?;
         // Order ids, comments, OCA names, and alert text are cloned out of the
         // operand stack into broker-owned books/metadata. Charge that retained
         // UTF-8 before any clone so a large literal cannot multiply through
@@ -14523,6 +14588,7 @@ impl Vm {
                         })?;
             }
         }
+        self.reserve_order_memory(kind, ops, broker_string_bytes, pc)?;
         self.reserve_string_bytes(broker_string_bytes, pc)?;
         let execution_bar = self.bar;
         let execution_price = self.fill_recalculation_price.unwrap_or_else(|| {
@@ -17431,6 +17497,7 @@ pub(crate) struct AotVmState {
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
+    order_memory_reserved: usize,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
     request_feeds: request_selector::RequestFeeds,
     pivot_hlc_memo: HashMap<i64, PivotHlcSeries>,
@@ -17647,6 +17714,7 @@ impl AotVmState {
             request_program_memo: HashMap::new(),
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
+            order_memory_reserved: 0,
             request_timeframes: HashMap::new(),
             request_feeds: request_selector::RequestFeeds::default(),
             pivot_hlc_memo: HashMap::new(),
@@ -17876,6 +17944,7 @@ impl Vm {
             live_bars: None,
             requesting_chart: None,
             request_memo: st.request_memo,
+            order_memory_reserved: st.order_memory_reserved,
             replayed_history_bar: None,
             request_timeframes: std::mem::take(&mut st.request_timeframes),
             request_feeds: std::mem::take(&mut st.request_feeds),
@@ -17929,6 +17998,7 @@ impl Vm {
         st.request_program_memo = std::mem::take(&mut self.request_program_memo);
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
+        st.order_memory_reserved = self.order_memory_reserved;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);
         st.request_feeds = std::mem::take(&mut self.request_feeds);
         st.pivot_hlc_memo = std::mem::take(&mut self.pivot_hlc_memo);
