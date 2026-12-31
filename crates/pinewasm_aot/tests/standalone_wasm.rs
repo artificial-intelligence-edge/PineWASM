@@ -5227,7 +5227,7 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
     for (option_index, option) in ["120", "240", "D"].into_iter().enumerate() {
         for length in [2_i64, 4, 7] {
             let params = format!(
-                "\"params\":{{\"trend_timeframe\":{option_index},\"trend_length\":{length}}},"
+                "\"timeframe\":\"60\",\"params\":{{\"trend_timeframe\":{option_index},\"trend_length\":{length}}},"
             );
             let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
             let expected = {
@@ -5271,7 +5271,10 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
         }
     }
     let error = module
-        .evaluate(&wire("\"params\":{\"trend_length\":0},", &bars))
+        .evaluate(&wire(
+            "\"timeframe\":\"60\",\"params\":{\"trend_length\":0},",
+            &bars,
+        ))
         .expect_err("a zero length");
     assert_eq!(error, "Indicator failure: TA input length out of range");
 }
@@ -5616,7 +5619,10 @@ fn timeframe_options_read_like_the_reference_interpreter_at_the_edges() {
     let mut module = StandaloneWasm::new(&wasm);
     let blank = posture_signals(
         &module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":1},", &bars))
+            .evaluate(&wire(
+                "\"timeframe\":\"60\",\"params\":{\"trend_timeframe\":1},",
+                &bars,
+            ))
             .expect("a blank option"),
     );
     assert_same_signals(
@@ -5626,7 +5632,7 @@ fn timeframe_options_read_like_the_reference_interpreter_at_the_edges() {
     );
     assert_eq!(
         module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":2},", &bars))
+            .evaluate(&wire("\"timeframe\":\"60\",\"params\":{\"trend_timeframe\":2},", &bars))
             .expect_err("beyond the interpreter's ceiling"),
         "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
     );
@@ -6095,7 +6101,11 @@ fn held_timeframe_drives_same_symbol_request_security() {
         let wasm = compile_held(source, 0, &[(0, value)], true).expect("a servable timeframe");
         audit_standalone_wasm(&wasm).expect("importless");
         let mut module = StandaloneWasm::new(&wasm);
-        let got = posture_signals(&module.evaluate(&wire_v1(&bars)).expect("evaluate"));
+        let got = posture_signals(
+            &module
+                .evaluate(&wire("\"timeframe\":\"60\",", &bars))
+                .expect("evaluate"),
+        );
         assert_same_signals(
             &got,
             &vm_posture_with(source, 0, &bars, "60", &[(0, value)]),

@@ -533,15 +533,10 @@ impl<'r> Analyzer<'r> {
             None => return self.error_expr(span),
         };
         let args = bound.as_slice();
-        // A stateful ta call inside a loop body is a strict compile error
-        // (E0222): its per-call-site state would advance multiple times per
-        // bar. Still analyze the arguments so their own errors surface.
-        if self.reject_stateful_in_loop(&format!("stateful `{}`", func.name), span) {
-            for arg in args {
-                let _ = self.analyze_expr(arg);
-            }
-            return self.error_expr(span);
-        }
+        // The slot of `ta.change` and the observations of `ta.sma` hold one
+        // value per bar, which a later run on the bar replaces, so a loop may
+        // repeat these calls.
+        self.note_stateful(&format!("stateful `{}`", func.name), span);
 
         // Argument count (E0204), same rule as the other builtins.
         let required = func.params.iter().filter(|p| p.required).count();
@@ -757,6 +752,15 @@ impl<'r> Analyzer<'r> {
                 if hir.ty.is_error() {
                     return None;
                 }
+                // The value known here is that of the first iteration only.
+                let looped = self.loop_depth > 0 && self.loop_changes_value(&hir);
+                if looped && !allow_dynamic {
+                    return e0219(
+                        self,
+                        "must stay the same, but the loop changes it".to_string(),
+                        "the window size is fixed at compile time",
+                    );
+                }
                 if !allow_dynamic {
                     self.defer_baked_value_at(&hir, func.name, param.name, arg.span());
                 }
@@ -769,7 +773,8 @@ impl<'r> Analyzer<'r> {
                     self.ast_const_int(other)
                 };
                 let runtime = allow_dynamic
-                    && (self.temporal_dependencies(&hir)
+                    && (looped
+                        || self.temporal_dependencies(&hir)
                         || self.keeps_runtime_length(arg, (min, max)));
                 if let Some(value) = known.filter(|_| !runtime) {
                     let direct = self.ast_ta_input(arg);
@@ -843,7 +848,7 @@ impl<'r> Analyzer<'r> {
                     };
                 }
                 // The normal analysis above already surfaced argument errors.
-                if let Some(input) = self.selected_ta_int_input(&hir) {
+                if let Some(input) = self.selected_ta_int_input(&hir).filter(|_| !looped) {
                     if let InputValue::Int(default) = self.inputs[input as usize].defval {
                         let value = if negated {
                             default.checked_neg()
@@ -947,7 +952,7 @@ impl<'r> Analyzer<'r> {
             && matches!(args.len(), 1 | 2)
         {
             let length = args.last().expect("checked arity");
-            if self.takes_runtime_window(length) {
+            if self.loop_depth > 0 || self.takes_runtime_window(length) {
                 return self.analyze_dynamic_extremum(func, ta, args, span);
             }
         }
@@ -986,6 +991,9 @@ impl<'r> Analyzer<'r> {
             && self.takes_runtime_window(args[1])
         {
             return self.analyze_dynamic_statistic(func, ta, args, span);
+        }
+        if ta == TaFunc::Wma && args.len() == 2 && self.loop_depth > 0 {
+            return self.analyze_looped_wma(func, args, span);
         }
         // `ta.vwap(...)` shares one registry entry across three tags; the scalar
         // forms map to `VwapSource`/`VwapAnchored`, while the 3-arg banded form
@@ -1259,6 +1267,66 @@ impl<'r> Analyzer<'r> {
         self.analyze_expr(&read(&changed))
     }
 
+    /// `ta.wma` in a loop. Only its run-time window holds one observation per
+    /// bar, which a later run on the bar replaces; the state of the fixed form
+    /// advances on every run. Both give the same mean.
+    fn analyze_looped_wma(
+        &mut self,
+        func: &BuiltinFunction,
+        args: &[&ast::Expr],
+        span: Span,
+    ) -> HirExpr {
+        self.note_stateful(&format!("stateful `{}`", func.name), span);
+        let Some((source, _)) = self.ta_source_argument(func.name, "source", args[0]) else {
+            return self.error_expr(span);
+        };
+        let length = self.analyze_expr(args[1]);
+        if length.ty.is_error() || !self.looped_length_is_legal(func, args[1], &length) {
+            return self.error_expr(span);
+        }
+        if length.ty != Type::Int {
+            self.e0219(
+                func.name,
+                "length",
+                format!("must be an int, found {}", length.ty.describe()),
+                args[1].span(),
+            );
+            return self.error_expr(span);
+        }
+        self.finish_dynamic_statistic(func, TaFunc::Wma, source, length, span)
+    }
+
+    /// A run-time window checks its length when it runs. In a loop it also
+    /// stands for a call with a constant length, whose range is checked here
+    /// as it is outside a loop. Returns whether the length is not out of range.
+    fn looped_length_is_legal(
+        &mut self,
+        func: &BuiltinFunction,
+        length: &ast::Expr,
+        value: &HirExpr,
+    ) -> bool {
+        if self.loop_changes_value(value) {
+            return true;
+        }
+        let (min, max) = TA_LENGTH_RANGE;
+        let Some((value, false)) = self.ast_known_int(length).filter(|_| self.loop_depth > 0)
+        else {
+            return true;
+        };
+        if (min..=max).contains(&value)
+            || self.ast_reads_name(length, &|symbol| self.symbol_is_temporal(symbol))
+        {
+            return true;
+        }
+        let bound = if value < min {
+            format!("must be at least {min}, found {value}")
+        } else {
+            format!("must be at most {max}, found {value}")
+        };
+        self.e0219(func.name, "length", bound, length.span());
+        false
+    }
+
     fn analyze_dynamic_extremum(
         &mut self,
         func: &BuiltinFunction,
@@ -1266,12 +1334,9 @@ impl<'r> Analyzer<'r> {
         args: &[&ast::Expr],
         span: Span,
     ) -> HirExpr {
-        if self.reject_stateful_in_loop(&format!("stateful `{}`", func.name), span) {
-            for arg in args {
-                let _ = self.analyze_expr(arg);
-            }
-            return self.error_expr(span);
-        }
+        // The run-time window holds one observation per bar, which a later run
+        // on the bar replaces.
+        self.note_stateful(&format!("stateful `{}`", func.name), span);
         let source = if args.len() == 2 {
             match self.ta_source_argument(func.name, "source", args[0]) {
                 Some((source, _)) => source,
@@ -1292,7 +1357,7 @@ impl<'r> Analyzer<'r> {
         };
         let length_arg = args.last().expect("checked arity");
         let length = self.analyze_expr(length_arg);
-        if length.ty.is_error() {
+        if length.ty.is_error() || !self.looped_length_is_legal(func, length_arg, &length) {
             return self.error_expr(span);
         }
         if length.ty != Type::Int {

@@ -585,8 +585,8 @@ fn a_worked_out_timeframe_reads_what_the_literal_reads() {
     }
 }
 
-/// A timeframe that uses a property of the chart and names the chart's own reads
-/// the chart's bars. A literal, and one worked out from inputs, still group.
+/// A timeframe that names the chart's own reads the chart's bars, whether it uses
+/// a property of the chart, is a literal, or is worked out from inputs.
 #[test]
 fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
     // Two chart bars in the same month distinguish grouping from reading
@@ -602,14 +602,10 @@ fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
             &monthly,
         )
     };
-    let grouped = request("\"1M\"");
-    assert_ne!(grouped, own, "the feed must tell the two apart");
-    assert_eq!(request("u ? \"12M\" : \"1M\""), grouped);
-    assert_eq!(
-        request("timeframe.from_seconds(timeframe.in_seconds(\"1M\"))"),
-        grouped
-    );
     for timeframe in [
+        "\"1M\"",
+        "u ? \"12M\" : \"1M\"",
+        "timeframe.from_seconds(timeframe.in_seconds(\"1M\"))",
         "u ? \"12M\" : timeframe.period",
         "timeframe.from_seconds(timeframe.in_seconds())",
         "timeframe.main_period",

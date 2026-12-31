@@ -279,6 +279,11 @@ explicit. Lowering is infallible: it requires an error-free
   operand stack on every edge). See the `for_loop`/`while_loop` snapshots in the MIR and CSIL
   crates and `nested_loops_validator_worklist_converges` in
   `pinewasm_csil`.
+- **A loop used as a value stores into hidden slots.** The analyzer resets one
+  slot per value to `na` (`false` for a bool) before the loop and stores the
+  value of the body's last statement at the end of each iteration that reaches
+  it. The expression reads the slots after the loop. A loop that initializes a
+  `var` also ends its body with a `break`. MIR and CSIL see an ordinary loop.
 - **`var` declarations become initialize-once diamonds.** A persistent
   declaration ends the current block with
   `Terminator::BranchIfSlotWritten { slot, written_block,
@@ -304,9 +309,10 @@ explicit. Lowering is infallible: it requires an error-free
   which takes its arguments in evaluation order and defines one result;
   the `na` literal is an ordinary `Const` with value `na`. Engine-backed
   stateful calls become `CallTa { dsts, state, args }` (`call_ta` in
-  dumps), consuming only the runtime source operands and defining
-  `dsts.len()` results — one for a scalar call, or the tuple's arity for a
-  tuple-returning one (three for `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for
+  dumps), consuming the runtime source operands and the parameters read on
+  each call, and defining `dsts.len()` results — one for a scalar call, or the
+  tuple's arity for a tuple-returning one (three for
+  `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for
   `ta.supertrend`); `MirMetadata` carries the `ta_states` declaration table through to
   CSIL. A **tuple destructuring** declaration (`[a, b, c] = ta.macd(...)`)
   lowers to one multi-result `CallTa` followed by one
@@ -388,6 +394,19 @@ order arguments PineWASM supports (see the `ORDER` table below). Validators
 reject artifacts that predate these layouts rather than reinterpreting their
 shorter order stacks.
 
+A `CALL_PURE` for a numeric timestamp without a timezone carries the
+`TimestampExchange` tag. It consumes six integer fields and reads the
+exchange timezone for this run. The earlier `Timestamp` tag keeps its UTC
+meaning, and `TimestampTz` still consumes an explicit timezone and six
+fields. A reader without the new tag rejects it during decoding.
+
+The compiler emits an empty `PUSH_STR` for `string s = na`, the literal
+cast `string(na)` and the unmatched path of a string-valued `if` without an
+`else`. The branch rule applies to each string component of a tuple. An
+explicit `na` branch, an unavailable history sample and an unmatched
+string-valued `switch` still produce `na`. Existing programs keep the
+values encoded in their instructions.
+
 The string feature (`+` concatenation and the `str.*` namespace) uses the
 single `STR_CONCAT` opcode for string `+` (na-propagating). Scalar
 `str.*` functions reuse the `CALL_PURE` opcode (`PureFunc` tags:
@@ -400,6 +419,12 @@ returns `array<string>`, so it uses `CALL_COLLECTION` with the `StrSplit` tag.
 String work is metered by inspected or
 projected UTF-8 bytes and reserves the cumulative run-wide string budget; it
 is not a flat-cost pure surface.
+
+`CALL_PURE TimestampString 1` takes one string and returns an integer
+timestamp in milliseconds. Constant dates are folded in the compiler.
+The runtime checks the string lane and meters the input bytes. Earlier
+readers reject this new tag. The existing six- and seven-operand numeric
+calls retain their layouts.
 
 The **color** type uses the single `PUSH_COLOR r g b t` opcode. `#RRGGBB` /
 `#RRGGBBAA` literals and the 17 `color.*` named constants both lower to
@@ -466,6 +491,12 @@ result may be **references** — a `Value::Ref(HandleId)` into the per-run heap
 (see [runtime.md](runtime.md) *Collections*). Because the receiver handle is the
 first argument, it is deepest on the stack.
 
+For `array.from`, `ArrayFromTyped` carries the element type and any object type
+index in the operation itself. All 255 argument positions remain available.
+A non-missing literal fixes the storage even if every other input is missing,
+so those calls keep the original `ArrayFrom` representation. Earlier programs
+retain their original first-non-missing inference rule.
+
 A data table keyed by `CollectionFunc` (in `pinewasm_hir`) gives each
 function its arity bounds (`argc_bounds`), abstract operand categories
 (`operand_reqs` — `Ref`/`Elem`/`Int`/`Str`, top-of-stack first), abstract
@@ -486,6 +517,11 @@ and return `float` regardless of element type (an `array<int>` sum is a float);
 `variance`/`stdev` use the population
 form (denominator `n`); `sort`/`sort_indices` order `na` elements last
 and take an `order.ascending` (0) / `order.descending` (1) argument.
+Over an array of user-defined objects, `sort`/`sort_indices` have a third operand
+and `binary_search`/`binary_search_leftmost`/`binary_search_rightmost` have a third
+operand after the searched value: the index of the field that they compare. An array
+of plain values never has it, so its calls keep two operands. An `na` object raises
+`NaFieldAccess`.
 The boolean reductions `array.every`/`array.some` also reduce over every element
 (linear cost) but return `bool`, not a callback result; they take no
 function argument. An element counts as "true" when it is a `true` bool or a
@@ -553,23 +589,33 @@ predicates, plus the constructor `matrix.new`). The typed constructor
 element-type tag (top of stack) is a `ConstInt` encoded by `ElemType::to_tag`,
 the same scheme `map.new` uses. Cells are stored **row-major** in
 `HeapObj::Matrix { elem_ty, rows, cols, items }`. The elementwise/linear-algebra
-ops that take a second operand (`sum`/`diff`/`mult`) accept **either** a matrix
-handle **or** a scalar — the CSIL-level operand category is `Elem` (any value), and
+ops that take a second operand (`sum`/`diff`/`mult`) accept a matrix handle
+or a scalar in their matrix-returning forms — the CSIL-level operand category is `Elem` (any value), and
 the checker owns the static disambiguation (same-shape matrix, or a scalar of the
 element type). Structural `transpose`/`submatrix` results preserve `matrix<T>`;
-`row`/`col` preserve `array<T>`; and explicit-index `remove_row`/`remove_col`
-mutate the receiver while returning the removed `array<T>`. Those arrays are
+`row`/`col` preserve `array<T>`; and `remove_row`/`remove_col`
+mutate the receiver while returning the removed `array<T>`. Omitted removal
+indices lower to the current dimension minus one. Omitted submatrix bounds
+lower to zero or the current dimension. The compiler binds the receiver
+and supplied indices once before reading the dimensions. These arrays are
 shallow for reference-valued cells: their `Value::Ref` handles are copied or
 moved without cloning the target object. The four `CollectionFunc` tags keep their one-result stack discipline.
 `row`/`col` keep the cell type instead of widening to float, and the two
 removals return the detached array rather than a placeholder `na`. A removal
-whose result is discarded stays stack-compatible. The numeric
-`sum`/`diff`/`mult`/`inv`/`pow`/`kron` operations allocate a **fresh float
-matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
+whose result is discarded stays stack-compatible. The checker selects
+`MatrixMultVectorInt` or `MatrixMultVectorFloat` for matrix–vector
+multiplication. Both consume two references and return a fresh array of row
+dot products. Two integer inputs select checked integer arithmetic. A floating
+input selects a floating-point result.
+A missing term or arithmetic overflow makes the affected row `na`.
+The numeric `sum`/`diff`/`inv`/`pow`/`kron` operations and the matrix and
+scalar forms of `mult` allocate a **fresh float matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
 predicates push a `bool`. **Metering:** every
 `matrix.*` op is in the linear-cost class, charged the receiver's cell count
 (`matrix.new` charges `rows * columns`; `matrix.concat`/`matrix.kron` additionally
-charge the second matrix). **Structured errors, never panics:** out-of-bounds
+charge the second matrix). Vector multiplication costs
+`max(1, rows) * max(1, columns)`, including the output for zero-width rows.
+**Structured errors, never panics:** out-of-bounds
 cell coordinates and row/column indices → `CollectionIndexOutOfBounds`; a shape
 disagreement (`mult` inner dimensions, elementwise `sum`/`diff` shapes, `concat`
 column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
@@ -577,13 +623,26 @@ column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
-algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
-**full-rank** matrices (non-symmetric eigen / rank-deficient pinv →
-`MatrixDimensionMismatch`/`MatrixSingular`, never a panic). Optional removal
-indices, in-place `matrix.sort`, numeric type-preserving overloads, and the
+algorithm for matrices whose mirrored cells differ by at most `1e-9` times the
+largest cell, or by at most `1e-9` while that is no more than a thousandth of
+the largest cell. For other square matrices the VM uses
+shifted real QR. In addition to the initial cell scan, an order-`n` matrix
+costs `n³` for reduction, `n²` for each QR step (at most 96 between
+deflations) and `n³` for back substitution and residual checks when the
+script asks for eigenvectors. Complex pairs, unresolved blocks and invalid
+vectors produce a matrix dimension error, unless all mirrored cells differ by
+at most `1e-9`. Such a matrix then uses the Jacobi algorithm. For a nonsingular square matrix, `matrix.pinv`
+returns the result of `matrix.inv`. For other matrices the VM uses a
+one-sided Jacobi SVD, first with columns (rows of a wide matrix) of unit
+length. If that or the rank test shows a lower rank, an SVD of the matrix as given
+produces the result. The VM charges the cell count for the scan. One unit of
+work is the cell count times the smaller dimension. The VM charges one unit
+each for the inverse, the check of the inverse, the rank test, each sweep and
+each final product. The limit is 64 sweeps for each SVD. Missing or non-finite
+cells, nonconvergence and non-finite output produce `MatrixSingular`. In-place
+`matrix.sort`, numeric type-preserving overloads, and the
 broader numerical algorithms remain deferred, along with the `matrix.fill`
-invalid-range runtime errors and the `matrix.mult` matrix-vector overload (see
-the coverage matrix).
+invalid-range runtime errors (see the coverage matrix).
 
 **User-defined types** use **four** small opcodes — `NEW_OBJECT
 { type_id, field_count }`, `COPY_OBJECT { type_id }`, `GET_FIELD { field_idx }`,
@@ -659,8 +718,10 @@ dedups once per bar PER CALL SITE, keyed by the `ALERT` instruction's pc
 appends an event only when `condition` is true (freq `once_per_bar_close`). All
 three push nothing; the `alerts` vector and the per-bar alert flag are
 snapshotted/restored for realtime rollback, while recorded `logs` survive it.
-**Metering:** `LOG` costs `argc` units; `ALERT`/`ALERT_CONDITION` cost 1 unit
-each.
+**Metering:** `LOG` costs `argc` units. When an argument is an array, it also
+costs the length in bytes of the format and of the finished message, and each
+use of an array in the format costs its element count times (1 + the length of
+its number pattern). `ALERT`/`ALERT_CONDITION` cost 1 unit each.
 
 The **pivot-point levels** opcode (PPL, `ta.pivot_point_levels(type, anchor)`)
 is the single `READ_PIVOT_LEVELS { system, anchor_seconds }` op.
@@ -1084,7 +1145,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `F64_REM` | — | 2→1 | Float remainder; the result takes the sign of the dividend; `x % 0` is NaN, which becomes `na`. |
 | `F64_NEG` | — | 1→1 | Float negation; `na` yields `na`. |
 | `CMP_GT` / `CMP_GE` / `CMP_LT` / `CMP_LE` | — | 2→1 | Numeric comparison pushing a bool; any `na` operand yields `na`. Int-int compares exactly as i64, float-float as f64; a mixed pair promotes the int side (defense in depth — the type checker coerces statically, so compiled programs never mix). Non-numeric operands are a `TypeMismatch` runtime error. |
-| `CMP_EQ` / `CMP_NE` | — | 2→1 | Equality over matching runtime types (bool, int, float, or string; int equality is exact i64); any `na` operand yields `na`; mismatched types are a `TypeMismatch` runtime error (statically rejected where knowable — mixed int/float equality is promoted to float at compile time). |
+| `CMP_EQ` / `CMP_NE` | — | 2→1 | Equality over matching runtime types (bool, int, float, string, color, or two line or label IDs; int equality is exact i64); any `na` operand, and a deleted drawing, yields `false`; mismatched types are a `TypeMismatch` runtime error (statically rejected where knowable — mixed int/float equality is promoted to float at compile time). |
 | `BOOL_AND` / `BOOL_OR` | — | 2→1 | Kleene three-valued logic over `na`: `false and _ = false`, `true or _ = true`, otherwise `na` when an operand is `na`. The opcode itself pops two already-evaluated operands; source-level `and`/`or` short-circuit because lowering brackets the rhs with `DUP` + `JUMP_IF_EXACT_*` (see below), so the combine only runs when the lhs did not decide alone. |
 | `BOOL_NOT` | — | 1→1 | Boolean negation; `na` yields `na`. |
 | `JUMP target` | instruction index | 0→0 | Unconditional jump. |
@@ -1106,7 +1167,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `SET_CELL attrs` | cell-attribute list | (3+N)→0 (+1 `na`) | Pop N attribute values (last on top), then `row`, `column`, then the table handle; write each attribute of the cell at `(column, row)` of the out-of-line grid. `na` receiver → `NaFieldAccess`; out-of-range coordinate → `CollectionIndexOutOfBounds`. **Metering:** costs N units (min 1). |
 | `CLEAR_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; remove every cell in the inclusive range. `na`/out-of-range as above. **Metering:** costs 1 unit. |
 | `MERGE_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; mark every cell in the span merged. `na`/out-of-range as above. **Metering:** costs 1 unit. |
-| `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. |
+| `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. When an argument is an array, it also costs the length in bytes of the format and of the finished message, and each use of an array in the format costs its element count times (1 + the length of its number pattern). |
 | `ALERT` | — | 2→0 | Pop `freq` then `message`; append an `AlertEvent` honoring the `alert.freq_*` firing rules (once-per-bar dedup is per call site, keyed by pc). **Metering:** costs 1 unit. |
 | `ALERT_CONDITION` | — | 3→0 | Pop `message`, `title`, then a bool `condition`; append an `AlertEvent` (freq `once_per_bar_close`) only when `condition` is true. **Metering:** costs 1 unit. |
 | `ORDER kind` | order-primitive kind | k→0 | Pop the primitive's fixed operand layout (`k = kind.operand_count()`, slot order — the last slot is on top), and place the order with the run's broker emulator. Pushes nothing. **Metering:** costs 1 unit. |

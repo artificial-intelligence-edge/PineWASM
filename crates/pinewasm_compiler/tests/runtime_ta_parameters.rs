@@ -375,6 +375,9 @@ fn a_changing_factor_is_read_on_every_bar() {
         "bar_index % 5 == 2 ? na : 1.5",
         "bar_index > 20 and bar_index < 40 ? na : 1.5",
         "close > open + 100 ? 1.0 : float(na)",
+        // The value of a loop, which starts as `na` before each loop.
+        "for i = 1 to 3\n    i * 0.5",
+        "for i = 1 to 3\n    if i > bar_index % 4\n        break\n    i * 0.5",
     ] {
         let source = format!(
             "//@version=6\nindicator(\"S\")\n{SUPERTREND}factor = {factor}\n[a, b] = ta.supertrend(factor, 4)\n[c, d] = trend(factor, 4)\nplot(a)\nplot(b)\nplot(c)\nplot(d)\n"
