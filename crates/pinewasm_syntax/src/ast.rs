@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub version: Option<VersionDirective>,
-    /// The message text from a `//@strategy_alert_message=...` compiler
+    /// The message text from a `//@strategy_alert_message ...` compiler
     /// annotation, if present (the last one wins). Stored as strategy metadata.
     pub strategy_alert_message: Option<String>,
     pub items: Vec<Item>,
@@ -1565,7 +1565,13 @@ pub fn serialize_transparency<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     if value.is_finite() && (0.0..=100.0).contains(value) && value.fract() == 0.0 {
-        serializer.serialize_u8(*value as u8)
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "The branch requires a finite integral percentage in 0..=100."
+        )]
+        let percent = *value as u8;
+        serializer.serialize_u8(percent)
     } else {
         serializer.serialize_f64(*value)
     }

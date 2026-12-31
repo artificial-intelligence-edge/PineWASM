@@ -161,6 +161,11 @@
 //! `docs/rust-api.md`.
 #![recursion_limit = "256"]
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
@@ -769,7 +774,8 @@ fn resolve_imports(
     // position, so it is stable and host-predictable regardless of arena order.
     let mut map: HashMap<&str, &str> = HashMap::new();
     let mut src_ids: HashMap<&str, SourceId> = HashMap::new();
-    for (i, (path, src)) in libraries.iter().enumerate() {
+    // The payload check already caps this slice at MAX_LIBRARY_COUNT.
+    for ((path, src), source_id) in libraries.iter().zip(1..=u32::MAX) {
         if map.insert(path.as_str(), src.as_str()).is_some() {
             errors.push(
                 Diagnostic::error(
@@ -781,9 +787,7 @@ fn resolve_imports(
         }
         // Reserve the id from the *first* occurrence so it is deterministic even
         // when a later duplicate is rejected.
-        src_ids
-            .entry(path.as_str())
-            .or_insert_with(|| SourceId((i + 1) as u32));
+        src_ids.entry(path.as_str()).or_insert(SourceId(source_id));
     }
     if !errors.is_empty() {
         return Err(errors.finish());
