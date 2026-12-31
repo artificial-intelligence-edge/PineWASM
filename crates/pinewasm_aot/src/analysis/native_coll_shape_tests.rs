@@ -6,16 +6,16 @@
 //! use it.
 
 use super::{native_coll_op, NativeCollOp};
-use pinewasm_hir::CollectionFunc as F;
+use pinewasm_hir::{ArrayFromType as A, CollectionFunc as F};
 
 /// Every unit variant of `pinewasm_hir`'s `CollectionFunc`, decoded through
 /// serde so an added variant cannot be skipped.
-fn all_collection_funcs() -> Vec<F> {
+pub(super) fn all_collection_funcs() -> Vec<F> {
     let src = include_str!("../../../pinewasm_hir/src/builtins.rs");
     let head = "pub enum CollectionFunc {";
     let start = src.find(head).expect("enum present") + head.len();
     let body = &src[start..start + src[start..].find("\n}\n").expect("enum end")];
-    let funcs: Vec<F> = body
+    let mut funcs: Vec<F> = body
         .lines()
         .map(str::trim)
         .filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()))
@@ -26,6 +26,13 @@ fn all_collection_funcs() -> Vec<F> {
         })
         .collect();
     assert!(funcs.len() > 20, "parsed only {} variants", funcs.len());
+    // Include every storage category of the data-bearing variant.
+    for storage in [A::Float, A::Int, A::String, A::Bool, A::Color, A::Object(1)] {
+        let f = F::ArrayFromTyped(storage);
+        let bytes = serde_json::to_vec(&f).unwrap();
+        assert_eq!(serde_json::from_slice::<F>(&bytes).unwrap(), f);
+        funcs.push(f);
+    }
     funcs
 }
 
@@ -43,6 +50,10 @@ fn native_collection_shapes_table() {
         (F::ArrayFrom, 0, false, None),
         (F::ArrayFrom, 1, false, Some(Op::FromArgs)),
         (F::ArrayFrom, 255, true, Some(Op::FromArgs)),
+        (F::ArrayFromTyped(A::Int), 0, false, None),
+        (F::ArrayFromTyped(A::Color), 255, false, Some(Op::FromArgs)),
+        (F::ArrayFromTyped(A::String), 2, false, None),
+        (F::ArrayFromTyped(A::Object(1)), 1, false, None),
         (F::ArrayPush, 2, false, Some(Op::Push)),
         (F::ArrayPush, 3, false, None),
         (F::ArrayGet, 2, false, Some(Op::Get)),
@@ -78,14 +89,15 @@ fn native_collection_shapes_table() {
     }
 }
 
-/// Over the whole domain: `array.from` at every argc from 1 (255 shapes),
+/// Five forms of `array.from` (legacy and four native scalar lanes) at
+/// every argc from 1 (5 * 255 shapes),
 /// four constructors, thirteen fixed receiver shapes and the two
-/// `biased` aggregates are native either way (274), and with a
+/// `biased` aggregates are native either way (1294), and with a
 /// materialized tail `array.min`/`array.max` with `nth` add two.
 #[test]
 fn the_native_shape_count_is_exact() {
     let funcs = all_collection_funcs();
-    for (default_tail, expected) in [(false, 274usize), (true, 276)] {
+    for (default_tail, expected) in [(false, 1294usize), (true, 1296)] {
         let native = funcs
             .iter()
             .flat_map(|&func| (0..=u8::MAX).map(move |argc| (func, argc)))

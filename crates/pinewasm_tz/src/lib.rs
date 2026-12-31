@@ -1334,5 +1334,66 @@ fn weekday_of(days: i64) -> i64 {
     (days + 4).rem_euclid(7)
 }
 
+/// The active short designation recorded by a bundled IANA zone, including
+/// the POSIX footer after its last transition. Fixed-offset spellings that
+/// are absent from the database have no designation.
+///
+/// Read the designation only for formatting. This view uses the bundled
+/// bytes exclusively and leaves the offset reader, its cached representation
+/// and the zone-data-free artifact runtime unchanged.
+#[cfg(feature = "bundled")]
+pub fn bundled_abbreviation(name: &str, utc_seconds: i64) -> Option<&'static str> {
+    let (_, bytes) = bundled_tzif(name)?;
+    let (v1, after_v1) = Header::read(bytes)?;
+    let (header, data) = Header::read(after_v1.get(v1.data_len(4, 8)?..)?)?;
+    if header.leapcnt != 0 || header.typecnt == 0 {
+        return None;
+    }
+    let (times, rest) = split(data, header.timecnt.checked_mul(8)?)?;
+    let (indices, rest) = split(rest, header.timecnt)?;
+    let (types, rest) = split(rest, header.typecnt.checked_mul(6)?)?;
+    let (abbreviations, rest) = split(rest, header.charcnt)?;
+    let (mut low, mut high) = (0, indices.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let at = mid * 8;
+        if be_i64(&times[at..at + 8]) <= utc_seconds {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low == indices.len() {
+        let (_, rest) = split(rest, header.isstdcnt)?;
+        let (_, rest) = split(rest, header.isutcnt)?;
+        let footer = rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
+        if !footer.is_empty() {
+            let rule = Posix::parse(footer)?;
+            let mut cursor = Cursor {
+                text: footer,
+                at: 0,
+            };
+            let mut start = 0;
+            cursor.name()?;
+            if rule.offset_at(utc_seconds) != rule.standard {
+                cursor.hms(24)?;
+                start = cursor.at;
+                cursor.name()?;
+            }
+            let text = core::str::from_utf8(footer.get(start..cursor.at)?).ok()?;
+            return Some(text.trim_start_matches('<').trim_end_matches('>'));
+        }
+    }
+    let kind = if low == 0 {
+        0
+    } else {
+        usize::from(*indices.get(low - 1)?)
+    };
+    let start = usize::from(*types.get(kind * 6 + 5)?);
+    let names = abbreviations.get(start..)?;
+    let end = names.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(names.get(..end)?).ok()
+}
+
 #[cfg(test)]
 mod tests;

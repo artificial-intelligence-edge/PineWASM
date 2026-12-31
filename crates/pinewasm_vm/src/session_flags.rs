@@ -1,8 +1,38 @@
 //! Determine session edges from information available on the current bar.
 //! A day with no trade in the final interval can have no last bar.
 
-use crate::{resample, timeframe_in_seconds, vm_ops, MarketData, Value, Vm};
-use pinewasm_tz::SessionShape;
+use crate::{resample, session, timeframe_in_seconds, vm_ops, MarketData, Value, Vm};
+use pinewasm_tz::{SessionBucket, SessionShape, TimeZone, TradingDay};
+use std::cell::{Cell, OnceCell};
+
+/// The exchange calendar that the session flags of a run share. A script can
+/// read a flag many times on a bar, so the text of the session and the name
+/// of the timezone are resolved once. No update of the feed changes them.
+#[derive(Default)]
+pub(super) struct SessionClock {
+    calendar: OnceCell<(SessionShape, TimeZone<'static>)>,
+    /// The open of a bar, and the span of the trading day that it is in.
+    day: Cell<Option<(i64, Option<SessionBucket>)>>,
+}
+
+impl SessionClock {
+    pub(super) fn calendar(&self, data: &MarketData) -> (SessionShape, TimeZone<'static>) {
+        *self
+            .calendar
+            .get_or_init(|| (data.session_shape(), data.exchange_zone()))
+    }
+
+    /// [`TradingDay::intraday_span`] at `open`, kept for more reads of the
+    /// same bar.
+    fn span(&self, hours: TradingDay, zone: &TimeZone<'_>, open: i64) -> Option<SessionBucket> {
+        if let Some((_, span)) = self.day.get().filter(|(from, _)| *from == open) {
+            return span;
+        }
+        let span = hours.intraday_span(zone, open);
+        self.day.set(Some((open, span)));
+        span
+    }
+}
 
 impl MarketData {
     /// Validation makes equivalent daily keys unique. Look up the spelling
@@ -50,10 +80,10 @@ impl Vm {
                 data.time_close_at(index) >= closes[index]
             });
         }
-        let shape = data.session_shape();
+        let (shape, zone) = self.session_clock.calendar(data);
         let open = data.time_at(index);
         if let Some(hours) = shape.trading_day() {
-            let Some(span) = hours.intraday_span(&data.exchange_zone(), open) else {
+            let Some(span) = self.session_clock.span(hours, &zone, open) else {
                 return Value::Bool(false);
             };
             return Value::Bool(if first {
@@ -63,13 +93,14 @@ impl Vm {
             });
         }
         // Only a continuous clock has a known midnight close. An ambiguous
-        // overnight schedule needs a host closing lane.
+        // overnight schedule needs a host closing lane. Without a lane of
+        // trading days the exchange-local date is the trading day.
+        let date = |time| vm_ops::fallback_trading_day(time, session::offset_at_ms(&zone, time));
         Value::Bool(if first {
-            index == 0 || data.trading_day_at(index) != data.trading_day_at(index - 1)
+            index == 0 || date(open) != date(data.time_at(index - 1))
         } else {
             matches!(shape, SessionShape::Continuous(_) | SessionShape::Absent)
-                && data.fallback_trading_day_for_time(open)
-                    != data.fallback_trading_day_for_time(data.time_close_at(index))
+                && date(open) != date(data.time_close_at(index))
         })
     }
 }

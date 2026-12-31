@@ -372,3 +372,33 @@ fn a_rerun_of_a_committed_realtime_bar_deletes_a_table_through_its_history_refer
     assert_same_outcome(&session.advance(&appended), &expected, "append");
     assert_same_outcome(&session.advance(&ticks_of(last)), &expected, "re-run");
 }
+
+#[test]
+fn dynamic_seed_replay_matches_only_the_committed_prices() {
+    let source = r#"//@version=6
+indicator("Replay")
+seed = int(close) % 7 - 3
+plot(math.random(0, 1, seed))
+plot(math.random())
+plot(math.random(0, 1, -1))
+plot(math.random(0, 1, seed))
+"#;
+    let program = compile(source);
+    let mut session =
+        IncrementalSession::new(&program, &hourly(HISTORY), &RunOptions::default()).unwrap();
+    for bar in HISTORY - 1..HISTORY + 12 {
+        for close in [201.0, 37.0, close_of(bar)] {
+            let mut expected = hourly(bar + 1);
+            expected.close[bar] = close;
+            let wanted = plots_of(&run(&program, &expected, &RunOptions::default()));
+            for provisional in [210.0, 43.0, 187.0, 10.0] {
+                let result = session.advance(&[tick(bar, provisional, false)]);
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+            }
+            assert_eq!(
+                plots_of(&session.advance(&[tick(bar, close, true)])),
+                wanted
+            );
+        }
+    }
+}
