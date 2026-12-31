@@ -662,10 +662,19 @@ snapshotted/restored for realtime rollback, while recorded `logs` survive it.
 **Metering:** `LOG` costs `argc` units; `ALERT`/`ALERT_CONDITION` cost 1 unit
 each.
 
-The **pivot-point levels** opcode (PPL, `ta.pivot_point_levels(type, anchor)`)
-is the single `READ_PIVOT_LEVELS { system, anchor_seconds }` op.
-It sidesteps the array-returning-stateful
-engine plumbing entirely by riding the RESAMPLE machinery, exactly like
+The **pivot-point levels** function,
+`ta.pivot_point_levels(type, anchor, developing)`, lowers to
+`CALL_PIVOT_POINT_LEVELS`. The three operands are read each time the call runs.
+A bar whose anchor is true ends one period and starts the next. The VM keeps the prices of
+the periods for each call site, puts them back before each live tick, and pushes
+a fresh `array<float>` with the 11 levels in the order given below. Every level
+is `na` until there is a period to read. An unknown type, or Woodie with
+`developing` true, stops the run.
+
+The older form, `READ_PIVOT_LEVELS { system, anchor_seconds }`, has a fixed
+system and a fixed anchor length. The compiler no longer emits it. It stays for
+serialized programs, and the rest of this description is about it. It sidesteps
+the array-returning-stateful engine plumbing entirely by riding the RESAMPLE machinery, exactly like
 `READ_SECURITY`: the VM resamples the chart feed to `anchor_seconds` (the same
 `pinewasm_vm::resample` used by `request.security`, memoized once per run per
 anchor), reads the anchor period STRICTLY BEFORE the current forming one
@@ -678,9 +687,8 @@ allocates a fresh `HeapObj::Array { elem_ty: Float, items }`, pushing the
 (Fibonacci's R4/S4/R5/S5). Before any prior anchor period exists (the first
 period), the array is EMPTY. `system` (a [`PivotSystem`] tag folded from the
 const `type` string) and `anchor_seconds` (folded from the const `anchor`
-timeframe, default `"1D"`) are baked at analysis (a non-const or unknown system
-is an `E0247` diagnostic, never reaching the CSIL). The abstract-stack validator
-treats it like the other array-builders (pushes `Ref`). Allocating the array
+timeframe, default `"1D"`) are baked into the instruction. The abstract-stack
+validator treats it like the other array-builders (pushes `Ref`). Allocating the array
 charges its elements against the run's `max_collection_elements` budget (a
 structured `CollectionLimitExceeded` past the cap, never a panic).
 **Metering:** costs 1 unit (the resample is memoized per run).
@@ -850,9 +858,10 @@ An `CsilProgram` contains:
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
   The VM stops a request that reads it without a known clock.
-  A program may hold `CALL_PIVOT_POINT_LEVELS`, which runs on the requested bars.
+  A program may hold `CALL_PIVOT_POINT_LEVELS`, the instruction of
+  `ta.pivot_point_levels`. It runs on the requested bars.
   Older validators refuse it in a request program, even at ABI 5.
-  `READ_PIVOT_LEVELS` stays refused.
+  The older `READ_PIVOT_LEVELS` stays refused.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the
@@ -1041,6 +1050,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The deprecated `request.quandl` tag is an accepted stub that always yields `na`. **Metering:** costs 1 unit. |
 | `BUILD_FOOTPRINT selector` | selector string | 0→1 | Build and push the current bar's order-flow `footprint` object (the `footprint` namespace; backs `request.footprint()`). The VM materializes the object from the optional per-run host table `MarketData::footprint_data`, keyed by `selector` (a compile-time key `footprint/…` folded from the call's constant string arguments): it allocates a `volume_row` heap object per host row, the trailing `rows` array (`array<volume_row>`), then the `footprint` object (seven scalar order-flow fields + `rows`), and pushes its handle (`Ref`). A miss (the default), or a `null`/absent bar entry, yields an object whose scalar fields are all `na`, whose imbalance flags are `false`, and whose `rows` array is empty. No second data feed is involved; this value-tested host interface is deliberately narrower than the full feed API. The scalar accessors (`footprint.*`/`volume_row.*`) are plain `GET_FIELD` reads over the object, so an `na` receiver raises `NaFieldAccess` (never a panic). Allocating past `RunOptions.max_collection_elements` raises `CollectionLimitExceeded`. **Metering:** costs 1 unit. |
 | `READ_SECURITY_LOWER_TF selector` | canonical host selector | 0→1 | Allocate and push the current bar's `array<float>` from `MarketData::security_lower_tf_data`. A missing selector or bar yields an empty array; the VM does not fabricate intrabar data. Allocation charges the collection budget. **Metering:** costs 1 unit. |
+| `CALL_PIVOT_POINT_LEVELS argc` | operand count, always 3 | 3→1 | Pop the developing flag (bool), the anchor (bool) and the type (string), advance the site's period, and push a fresh float array of 11 levels in `P,R1,S1,…` order (unsupported levels are `na`). The levels come from the last completed period, or from the current one when developing is true. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_PIVOT_LEVELS system anchor_seconds` | pivot system, anchor length (s) | 0→1 | Resample the chart feed, compute the requested pivot system from the prior completed anchor bucket, and push a fresh float array in `P,R1,S1,…` order (unsupported levels are `na`). Before a completed bucket exists, push an empty array. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_TIME_TF close tf_seconds` | open/close selector, timeframe length (s) | 0→1 | Push the epoch-millisecond open or close of the chart bar's enclosing timeframe bucket. This baked-timeframe opcode remains serializable; Pine's runtime timeframe/session overloads use `CALL_PURE`. **Metering:** costs 1 unit. |
 | `FOOTPRINT_ROW_BY_PRICE` | — | 2→1 | Pop a price (top) and a `footprint` object handle, and push the object's matching `volume_row` handle — the first row whose `[down_price, up_price]` range contains the price — or `na` when no row matches (or the footprint has no rows, or the price/bounds are non-finite). Backs `footprint.get_row_by_price(fp, price)`. An `na` footprint receiver raises `NaFieldAccess` (mirrors field access); never panics. **Metering:** costs 1 unit. |

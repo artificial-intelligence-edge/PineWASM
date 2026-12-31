@@ -1810,7 +1810,8 @@ fn a_request_in_a_block_or_a_loop_calculates_pivot_levels_on_every_bar() {
         &format!("int n = 0\nwhile n < 2 and nz(R({call}.get(0))) > 0\n    n += 1\nplot(n)"),
         &format!("p = nz({call}.get(0))\nplot(p > 0 ? 2 : 0)"),
     );
-    // A loop runs the call itself as little as before, and changes no anchor.
+    // A direct call in a loop body is still refused, and so is a request whose anchor uses
+    // the loop counter.
     let direct = errors(&format!(
         "float x = 0\nfor i = 0 to 1\n    x += nz({call}.get(0))\nplot(x)"
     ));
