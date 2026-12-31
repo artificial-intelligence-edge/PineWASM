@@ -8550,7 +8550,7 @@ fn dividends_earnings_future_series_resolve_as_typed_builtin_series() {
 
 #[test]
 fn timestamp_both_overloads_analyze_and_type_as_int() {
-    // UTC overload: 3..=6 int fields, result int.
+    // Exchange timezone overload: 3..=6 int fields, result int.
     let (hir, diags) = check("indicator(\"T\")\nplot(timestamp(2021, 1, 1))\n");
     assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     assert!(hir.contains("CallPure"));

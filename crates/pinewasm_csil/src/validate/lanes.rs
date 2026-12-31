@@ -355,6 +355,7 @@ pub fn pure_row(func: PureFunc, argc: u8) -> PureRow {
         | PureFunc::TimeOpen
         | PureFunc::TimeClose
         | PureFunc::Timestamp
+        | PureFunc::TimestampExchange
         | PureFunc::TimestampTz
         | PureFunc::WeekOfYear
         | PureFunc::Calendar(_) => Fixed(Lane::I64),

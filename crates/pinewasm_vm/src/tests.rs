@@ -26495,7 +26495,7 @@ fn timestamp_timezone_overload_shifts_wall_clock() {
         plot_one_bar("indicator(\"T\")\nplot(timestamp(\"UTC-5\", 2021, 1, 1, 0, 0))\n")[0],
         Some(expected)
     );
-    // Bare "UTC" is offset 0, so it matches the UTC overload.
+    // Bare "UTC" is offset 0, matching this test feed's exchange.
     assert_eq!(
         plot_one_bar("indicator(\"T\")\nplot(timestamp(\"UTC\", 2021, 1, 1, 0, 0))\n")[0],
         Some(1_609_459_200_000.0)
@@ -26960,7 +26960,7 @@ fn timestamp_is_na_when_any_calendar_intermediate_overflows() {
 fn calendar_function_forms_decompose_a_timestamp() {
     // The function forms year()/month()/... over an arbitrary
     // epoch-ms `time` built with timestamp(). timestamp(2021, 6, 15) is
-    // 2021-06-15T00:00:00Z (UTC overload). year==2021, month==6, dayofmonth==15,
+    // 2021-06-15T00:00:00Z on the default UTC exchange. year==2021, month==6, dayofmonth==15,
     // hour/minute/second==0. 2021-06-15 is a Tuesday -> dayofweek 3 (Sunday=1).
     let src = concat!(
         "indicator(\"CF\")\n",

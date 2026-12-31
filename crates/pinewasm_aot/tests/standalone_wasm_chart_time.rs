@@ -714,6 +714,72 @@ if time >= stop
 }
 
 #[test]
+fn numeric_timestamps_share_the_exchange_clock_with_chart_closes() {
+    let source = r#"strategy("Exchange")
+plot(timestamp(2024, 1, 1))
+plot(timestamp(2024, 7, 1))
+plot(timestamp(year=2024, day=10, month=3, hour=2, minute=30))
+plot(timestamp(2024, 11, 3, 1, 30))
+plot(timestamp(2024, 1, bar_index == 0 ? int(na) : 1, bar_index))
+plot(timestamp("UTC", 2024, 1, 1))
+plot(time_close)
+"#;
+    let bars = walk(6, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(source, kind).expect("exchange clock");
+        for zone in ["America/New_York", "US/Eastern", "UTC-05:30", "Asia/Tokyo"] {
+            assert_matches_interpreter_on(source, &wasm, &bars, "60", zone, "");
+        }
+    }
+}
+
+#[test]
+fn numeric_timestamp_zone_is_optional_isolated_and_checked_on_each_request() {
+    let source = "strategy(\"Exchange\")\nplot(timestamp(2024, 1, 1))\n";
+    let bars = walk(3, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(source, kind).expect("timestamp with no chart fields");
+        let capabilities = custom_section(&wasm, "pinewasm_capabilities").unwrap();
+        assert!(capabilities.get("required_fields").is_none());
+        let mut instance = Instance::new(&wasm);
+        let mut read = |fields: &str| {
+            let request = request_raw(&bars, &format!("{fields}\"include_results\":true,"));
+            let bytes = instance.evaluate(request.as_bytes())?;
+            let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            Ok::<_, String>(document["plots"][0][0].as_f64().unwrap())
+        };
+        let midnight = 1_704_067_200_000.0;
+        assert_eq!(read("").unwrap(), midnight);
+        assert_eq!(
+            read("\"timezone\":\"America/New_York\",").unwrap(),
+            midnight + 18_000_000.0
+        );
+        for invalid in [
+            "\"timezone\":\"Invalid/Zone\",",
+            "\"timezone\":123,",
+            "\"timezone\":\"UTC\",\"timezone\":\"UTC\",",
+        ] {
+            let error = read(invalid).unwrap_err();
+            assert!(
+                error.contains("timezone") || error.contains("time zone"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            read("\"timezone\":\"UTC+5:30\",").unwrap(),
+            midnight - 19_800_000.0
+        );
+        assert_eq!(read("").unwrap(), midnight);
+    }
+}
+
+#[test]
 fn a_timestamp_without_a_known_literal_timezone_still_needs_a_host() {
     // An unknown zone or a timezone chosen at run time keeps the host.
     for call in [

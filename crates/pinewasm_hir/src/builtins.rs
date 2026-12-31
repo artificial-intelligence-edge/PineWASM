@@ -1528,21 +1528,12 @@ pub enum PureFunc {
     TimeClose,
 
     // ---- timestamp() -----------------------------------------------------
-    /// `timestamp` — the
-    /// UNIX time in **milliseconds** of the given UTC calendar date/time,
-    /// computed by civil-date math. Returns `int`. The leading-`timezone`
-    /// overload is a separate variant [`PureFunc::TimestampTz`]; the compiler
-    /// picks the variant from the first argument's type at the call site, or
-    /// from the argument names in a named call. All
-    /// six numeric arguments are always present at the CSIL level (the compiler
-    /// materializes the `hour`/`minute`/`second` defaults).
+    /// Legacy six-field UTC timestamp. New calls without a timezone use
+    /// [`PureFunc::TimestampExchange`]. Keep cached programs on UTC.
     Timestamp,
-    /// `timestamp` with a leading timezone argument, as [`PureFunc::Timestamp`]
-    /// but the leading `timezone` string shifts the
-    /// wall-clock fields into that fixed-offset zone before converting to
-    /// UNIX ms. Returns `int`. At the CSIL level all seven arguments are present
-    /// (the compiler materializes the `hour`/`minute`/`second` defaults). Only fixed-offset zones (`"UTC-5"`,
-    /// `"GMT+05:30"`) resolve; IANA names fall back to UTC.
+    /// Calendar fields in the given timezone. The leading string names a
+    /// fixed offset or an IANA zone. The compiler supplies the three
+    /// optional clock fields when omitted.
     TimestampTz,
 
     // ---- type-cast functions ---------------------------------------------
@@ -1592,6 +1583,11 @@ pub enum PureFunc {
     /// `syminfo.ticker(symbol)`: the symbol name of a ticker id (the part
     /// after the first `:`), or the whole id when it carries no prefix.
     SyminfoTicker,
+    /// Six numeric calendar fields interpreted in the exchange timezone
+    /// of the current feed. The compiler supplies zero for omitted clock
+    /// fields. Appended so older readers reject this tag instead of silently
+    /// treating the wall-clock time as UTC.
+    TimestampExchange,
 }
 
 /// Which `ticker.*` interface function a [`PureFunc::Ticker`] is. Each folds
@@ -1809,7 +1805,9 @@ impl PureFunc {
             PureFunc::TimeframeFromSeconds => "timeframe.from_seconds",
             PureFunc::TimeOpen => "time",
             PureFunc::TimeClose => "time_close",
-            PureFunc::Timestamp | PureFunc::TimestampTz => "timestamp",
+            PureFunc::Timestamp | PureFunc::TimestampExchange | PureFunc::TimestampTz => {
+                "timestamp"
+            }
             PureFunc::CastInt => "int",
             PureFunc::CastFloat => "float",
             PureFunc::CastBool => "bool",
@@ -1913,7 +1911,7 @@ impl PureFunc {
             // timestamp: the compiler materializes the hour/minute/second
             // defaults, so the CSIL form is always six (UTC overload) or seven
             // (leading-timezone overload) numeric arguments.
-            PureFunc::Timestamp => (6, 6),
+            PureFunc::Timestamp | PureFunc::TimestampExchange => (6, 6),
             PureFunc::TimestampTz => (7, 7),
             // Type casts take a single argument.
             PureFunc::CastInt | PureFunc::CastFloat | PureFunc::CastBool | PureFunc::CastColor => {
