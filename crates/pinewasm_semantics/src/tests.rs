@@ -2686,11 +2686,13 @@ fn a_pivot_width_of_another_type_asks_for_an_int() {
         assert_eq!(error_codes(&diagnostics), codes, "{body}");
         assert_eq!(dump.contains("TaPivotDynamic"), !refused, "{body}:\n{dump}");
     }
-    // A function that only takes a fixed length keeps its text.
+    // A length keeps no fraction to drop: a float literal is refused.
     let (_, diagnostics) = check("indicator(\"P\")\nplot(ta.rsi(close, 2.5))\n");
     let refusal = diagnostic_with_code(&diagnostics, "E0219");
     assert!(
-        refusal.message.contains("must be an int literal"),
+        refusal
+            .message
+            .ends_with("must be an int, found a float literal"),
         "{refusal:?}"
     );
 }
@@ -4571,9 +4573,9 @@ fn a_length_calculated_from_an_input_follows_it_without_w0010() {
 #[test]
 fn a_calculated_length_without_a_formula_warns_w0010_where_it_stays_fixed() {
     // A constant beyond 2^53 - 1 cannot be carried exactly to every host, so
-    // `ta.sma` keeps the value the input defaults give. The others read such a
+    // `ta.change` keeps the value the input defaults give. The others read such a
     // length when they run.
-    let source = "//@version=6\nindicator(\"Fixed lengths\")\nn = input.int(10, \"N\")\nm = n + 9007199254740992 - 9007199254740992\nplot(ta.sma(close, n + 9007199254740992 - 9007199254740991))\nplot(ta.rsi(close, m * 2))\nplot(ta.highest(high, m + 2))\nplot(math.sum(close, m - 1))\n";
+    let source = "//@version=6\nindicator(\"Fixed lengths\")\nn = input.int(10, \"N\")\nm = n + 9007199254740992 - 9007199254740992\nplot(ta.change(close, n + 9007199254740992 - 9007199254740991))\nplot(ta.sma(close, m + 1))\nplot(ta.rsi(close, m * 2))\nplot(ta.highest(high, m + 2))\nplot(math.sum(close, m - 1))\n";
     let (_, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
     let warnings = w0010_warnings(&diagnostics);
@@ -4581,14 +4583,14 @@ fn a_calculated_length_without_a_formula_warns_w0010_where_it_stays_fixed() {
     assert_eq!(warnings[0].severity, Severity::Warning);
     assert_eq!(
         warnings[0].message,
-        "`ta.sma` argument `length` is calculated from an input, so this call keeps the value the input defaults give (11)"
+        "`ta.change` argument `length` is calculated from an input, so this call keeps the value the input defaults give (11)"
     );
     assert_diagnostic_source(
         source,
         warnings[0],
         "n + 9007199254740992 - 9007199254740991",
         5,
-        20,
+        23,
     );
 }
 

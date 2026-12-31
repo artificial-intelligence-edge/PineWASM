@@ -765,7 +765,7 @@ impl<'r> Analyzer<'r> {
             }
             ast::Expr::Float { .. } => e0219(
                 self,
-                "must be an int literal, found a float literal".to_string(),
+                "must be an int, found a float literal".to_string(),
                 "write an int-form literal like `14`",
             ),
             other => {
