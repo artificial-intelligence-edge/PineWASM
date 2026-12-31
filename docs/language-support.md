@@ -2811,7 +2811,7 @@ by tests:
 | `int(x)` | int | Truncates a float **toward zero** (`int(3.7)==3`, `int(-3.7)==-3`); an int passes through; `na → na`. |
 | `float(x)` | float | Widens an int (`float(5)==5.0`); `na → na`. |
 | `bool(x)` | bool | `false` when `x` is `na`, `false`, or a numeric `0`; `true` otherwise. **Not** na-propagating (a bare `na` operand adopts `bool`). |
-| `string(x)` | string | Equals `str.tostring(x)` (reuses that `PureFunc`); `string(42)=="42"`. |
+| `string(x)` | string | Preserves a string's value and qualifier, including an unavailable string. Literal `string(na)` yields `""`. Numeric and Boolean arguments use `str.tostring` formatting. |
 | `color(x)` | color | Identity on a color; `na → na`; a non-color is `E0205`. |
 
 The **drawing casts** `line(x)`/`label(x)`/`box(x)`/`table(x)`/`linefill(x)`

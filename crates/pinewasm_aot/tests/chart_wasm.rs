@@ -1013,6 +1013,8 @@ plot(mode == \"fast\" ? 1 : mode == \"slow\" ? 2 : 3)\n\
 plot(mode != \"off\" ? 1 : 0)\n\
 plot(built == \"1\" ? 1 : 0)\n\
 plot(built != \"2\" ? 1 : 0)\n\
+plot(na(string(built[1])) ? 1 : 0)\n\
+plot(string(mode) == \"fast\" ? 1 : 0)\n\
 plot(built + \"x\" == \"0x\" ? 1 : 0)\n\
 plot(label_text == \"free text\" ? 1 : 0)\n\
 plot(label_text == mode ? 1 : 0)\n\
