@@ -1486,6 +1486,15 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   `pyramiding_zero_and_one_allow_one_entry_while_two_allows_two`).
   `strategy.order` ignores this cap (**verified**:
   `strategy_order_ignores_pyramiding_and_splits_reversal_quantity`).
+- **`strategy.order` with an id in use.** If an unfilled `strategy.order` or
+  `strategy.entry` order has the same id, the call replaces that order, on the
+  same bar or a later one. The new call sets the whole order, such as its
+  direction, quantity and prices. Three stop orders with one id on three bars
+  leave one order, with the values of the last call. If several unfilled
+  entries share the id, the call replaces the latest one. Once the order has
+  filled, the same id places a new order. Replacing on the same bar is
+  **verified** (`entry_order_cross_command_modification_preserves_unrelated_ids`);
+  the rest is **assumed**.
 - **Quantity steps.** The broker rounds a partial order down to whole
   `syminfo.mincontract` steps. An exit with no size or with 100 percent
   takes the entire available quantity of each matching lot. Earlier exits
@@ -1700,6 +1709,31 @@ position/PnL getters are also value-asserted by
 `strategy_openprofit_and_equity_series`, and the metric-getter tests in
 `crates/pinewasm_vm/src/tests.rs`. The coverage matrix distinguishes the newer
 getters that currently have compiler-level evidence only.
+
+### Drawdown and run-up percentages
+
+`strategy.max_drawdown_percent` is the largest fall of equity from its highest
+value so far, as a percentage of that highest value. `strategy.max_runup_percent`
+is the largest rise from the lowest value so far, as a percentage of that lowest
+value. Both start at the initial capital. Open trades count at each bar's open,
+high, low and close, in the order of the intrabar path (**verified**:
+`global_excursion_percentages_keep_their_peak_trough_equity_definition`).
+
+The percentages are not `strategy.max_drawdown` and `strategy.max_runup` divided
+by equity. Those amounts start at the highest or lowest equity of the closed
+trades, so an open profit or loss does not move the start (**verified**:
+`trade_anchored_global_excursions_include_prior_closed_equity_gaps`).
+For example, a strategy with a capital of 1000 buys one unit at 100. The price
+then rises to 150 and falls to 50, so equity goes from 1050 to 950. The
+percentage is 100 / 1050, or 9.52. The amount is 50, from 1000 to 950.
+
+The Pine reference gives a formula that divides by the entry price times the
+quantity. PineWASM uses that basis only for the per-trade percentages below. In
+the run result, `strategy.maxDrawdownPercent` has a basis of its own: the fall
+from the highest equity of the closed trades, with the fees of open trades, as a
+percentage of that equity (**verified**:
+`drawdown_percentage_has_its_own_trade_anchored_maximum`). It is 5 in the
+example.
 
 ### Per-trade accessors, risk rules, and account conversions
 
@@ -2270,7 +2304,10 @@ selector.
   length follows the inputs when it is the chart's own. Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
 - **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
-  boolean; a missing host series already evaluates to `na`. Because this
+  boolean and has no other effect. In the Pine reference, `false`, the default,
+  stops the run with an error if the symbol is not found. PineWASM cannot tell
+  an unknown symbol from one that the host sent no data for. So `false` does not
+  stop the run, and a missing host series evaluates to `na`. Because this
   network-free runtime has neither an FX conversion stage nor partial-feed
   evaluation, `currency` accepts only `currency.NONE` and `calc_bars_count`
   accepts only `0`. Other values are rejected with `E0242` instead of being
@@ -3063,7 +3100,9 @@ identifier is `E0242`. Positional and named arguments bind against each
 function's parameter list in the coverage matrix, including maximum arity and scalar
 types. Optional merge/invalid-symbol/currency/history-cap arguments are
 type-checked but otherwise remain host concerns: this interface returns the
-host value or `na` without fetching, merging, or converting data.
+host value or `na` without fetching, merging, or converting data. So
+`ignore_invalid_symbol = false` and `ignore_invalid_currency = false` do not
+stop the run when the data is missing.
 
 **Host-table backed.** At runtime the VM reads the per-bar value from the
 optional table `MarketData::request_data: HashMap<String, Vec<f64>>`, keyed by
