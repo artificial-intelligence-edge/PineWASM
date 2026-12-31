@@ -1250,12 +1250,26 @@ impl<'r> Analyzer<'r> {
         rhs: &ast::Expr,
         span: Span,
     ) -> HirExpr {
-        // An `na` literal on one side adopts its sibling's type (`close +
-        // na` is float, `1 + na` is int, `"a" == na` is string); the
-        // logical operators always expect bool, so even `na and na` types.
-        // `na + na` has no typed sibling: each side reports E0220.
-        let lhs_na = Self::na_literal_span(lhs).is_some();
-        let rhs_na = Self::na_literal_span(rhs).is_some();
+        // Only a literal (possibly grouped) is invalid here. A typed
+        // expression can evaluate to `na` and still be compared.
+        let lhs_literal = Self::na_literal_span(lhs);
+        let rhs_literal = Self::na_literal_span(rhs);
+        if let Some(literal) = lhs_literal.or(rhs_literal) {
+            use ast::BinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
+            if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
+                self.error(
+                    codes::E0207,
+                    "cannot compare directly with the `na` literal",
+                    literal,
+                    "use `na(value)` to test whether a value is missing",
+                );
+                return self.error_expr(span);
+            }
+        }
+        // Arithmetic operands adopt their sibling's type (`close + na` is
+        // float, `1 + na` is int). For `na + na` each side reports E0220.
+        let lhs_na = lhs_literal.is_some();
+        let rhs_na = rhs_literal.is_some();
         let logical = matches!(op, ast::BinaryOp::And | ast::BinaryOp::Or);
         // A lone `na` lhs is analyzed second, typed by the rhs. One pair of
         // operand slots serves every case, and everything after the operands
@@ -1264,20 +1278,6 @@ impl<'r> Analyzer<'r> {
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
         let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
-        // A literal would acquire the drawing type from its sibling.
-        // Keep the distinction between that spelling and a typed missing ID.
-        if (lhs_na || rhs_na)
-            && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
-            && matches!(first.ty, Type::Object(_))
-        {
-            self.error(
-                codes::E0207,
-                "cannot compare an object directly with the `na` literal",
-                second_e.span(),
-                "use `na(value)` to test whether an ID is missing",
-            );
-            return self.error_expr(span);
-        }
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
         // operator these must run only when the short-circuit does not skip the
