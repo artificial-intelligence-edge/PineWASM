@@ -186,8 +186,8 @@ and fallback behavior.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
 realtime simulation, the seed of random numbers, input overrides, external
-source lanes, and strategy overrides. Defaults are applied when the object is `null` or `undefined`.
-The authoritative field definitions and defaults live in
+source lanes, and strategy overrides. Defaults are applied when the object is
+`null` or `undefined`. The authoritative field definitions and defaults live in
 `crates/pinewasm_vm/src/lib.rs`.
 
 By default every run of a program gives the same `math.random` numbers. Pass a
