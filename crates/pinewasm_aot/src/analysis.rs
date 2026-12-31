@@ -38,9 +38,8 @@ pub enum VTy {
     /// (concat, equality, `str.*`) execute on the host, which owns the table.
     Str,
     /// VM heap handle in i32 (`-1` = na): collections, UDT objects, drawings,
-    /// footprints. The heap stays host-side (docs/aot.md §5); native
-    /// code moves handles, and `CmpEq` on refs is identity — exactly the
-    /// interpreter's `HandleId` equality.
+    /// footprints. Equality compares handles by identity. For registered
+    /// drawings the host also checks that both handles are still live.
     Ref,
 }
 
@@ -532,6 +531,11 @@ fn can_produce_valid_i64_min_from_slices(
         | CsilInstr::IntNeg
         | CsilInstr::IntDiv
         | CsilInstr::IntRem => false,
+        // The cell it reads was stored by a producer this gate also checks.
+        CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_ta::TaFunc::ValueWhenInt,
+            ..
+        } => false,
         CsilInstr::CallPure {
             func: PureFunc::MathRound,
             argc: 1,
@@ -2146,6 +2150,17 @@ fn constructor_elem(func: pinewasm_csil::CollectionFunc) -> Elem {
         F::ArrayNewString | F::StrSplit => Elem::Known(VTy::Str),
         F::ArrayNewColor => Elem::Known(VTy::Color),
         F::ArrayNewObject => Elem::Known(VTy::Ref),
+        F::ArrayFromTyped(storage) => {
+            use pinewasm_hir::ArrayFromType as A;
+            match storage {
+                A::Float => Elem::Known(VTy::F64),
+                A::Int => Elem::Known(VTy::I64),
+                A::Bool => Elem::Known(VTy::Bool3),
+                A::Color => Elem::Known(VTy::Color),
+                A::String => Elem::Known(VTy::Str),
+                A::Object(id) => Elem::ObjectArray(id),
+            }
+        }
         _ => Elem::Mixed,
     }
 }
@@ -2311,6 +2326,7 @@ pub(crate) fn native_coll_op(
     default_tail: bool,
 ) -> Option<NativeCollOp> {
     use pinewasm_csil::CollectionFunc as F;
+    use pinewasm_hir::ArrayFromType as A;
     // One flat match (no `CollectionFunc` equality) keeps this Aeneas-extractable.
     Some(match (func, argc) {
         (F::ArrayMin, 2) if default_tail => NativeCollOp::Min,
@@ -2318,7 +2334,9 @@ pub(crate) fn native_coll_op(
         (F::ArrayNewFloat | F::ArrayNewInt | F::ArrayNewBool | F::ArrayNewColor, 2) => {
             NativeCollOp::NewArray
         }
-        (F::ArrayFrom, n) if n >= 1 => NativeCollOp::FromArgs,
+        (F::ArrayFrom | F::ArrayFromTyped(A::Int | A::Float | A::Bool | A::Color), n) if n >= 1 => {
+            NativeCollOp::FromArgs
+        }
         (F::ArrayPush, 2) => NativeCollOp::Push,
         (F::ArrayGet, 2) => NativeCollOp::Get,
         (F::ArraySet, 3) => NativeCollOp::Set,
@@ -2824,10 +2842,11 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         };
                         // Residual host sites (and every other non-heap
                         // opcode) must never consume a possible native-heap
-                        // handle. Dead pops and ref identity are native and
-                        // handle-safe.
-                        let handle_safe =
-                            matches!(other, CsilInstr::Pop | CsilInstr::CmpEq | CsilInstr::CmpNe);
+                        // handle. Reference comparisons can reach the host
+                        // when drawings require a liveness check.
+                        let handle_safe = matches!(other, CsilInstr::Pop)
+                            || (host_types.is_empty()
+                                && matches!(other, CsilInstr::CmpEq | CsilInstr::CmpNe));
                         // Popped top first: the `i`th pop is operand
                         // `pops - 1 - i`, counted from the deepest.
                         for i in 0..pops {
@@ -3645,6 +3664,11 @@ fn plan_native_heap(
                         if tys.is_empty() || tys.windows(2).any(|w| w[0] != w[1]) {
                             return None;
                         }
+                        if matches!(func, pinewasm_csil::CollectionFunc::ArrayFromTyped(_))
+                            && constructor_elem(*func) != Elem::Known(tys[0])
+                        {
+                            return None;
+                        }
                         tys[0]
                     }
                     // Lane-independent receivers over `array.from` results:
@@ -3914,10 +3938,18 @@ pub(crate) fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
                 CsilInstr::ReadUserSlot { slot, offset } => (*slot, *offset),
                 CsilInstr::ReadUserSlotDynamic { slot } => (*slot, program.metadata.max_bars_back),
                 CsilInstr::WindowMean { slot, length } => (*slot, length.saturating_sub(1)),
-                // A run-time WMA, pivot or extremum reads its own ring
+                CsilInstr::WindowStatisticDynamic { slot, func }
+                    if pinewasm_csil::reads_bar_history(*func) =>
+                {
+                    (*slot, pinewasm_csil::MAX_WINDOW_LENGTH)
+                }
+                // WMA, momentum, ROC, pivots and extrema read their own rings
                 // and only the current cell of its slot.
                 CsilInstr::WindowStatisticDynamic {
-                    func: pinewasm_hir::TaFunc::Wma,
+                    func:
+                        pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Mom
+                        | pinewasm_hir::TaFunc::Roc,
                     ..
                 }
                 | CsilInstr::WindowExtremumDynamic { .. }
@@ -5046,7 +5078,11 @@ impl<'p> TypeInference<'p> {
             I::WindowMeanDynamic { slot }
             | I::WindowStatisticDynamic {
                 slot,
-                func: pinewasm_hir::TaFunc::Wma,
+                func:
+                    pinewasm_hir::TaFunc::Wma
+                    | pinewasm_hir::TaFunc::Mom
+                    | pinewasm_hir::TaFunc::Roc
+                    | pinewasm_hir::TaFunc::Change,
             } => {
                 let fresh = self.consult(*slot);
                 if self.slot_pin[*slot as usize].is_none()
@@ -5056,7 +5092,7 @@ impl<'p> TypeInference<'p> {
                 }
                 if self.slot_pin[*slot as usize] != Some(VTy::F64) {
                     return Err(AotError::TypeConflict(format!(
-                        "run-time window average over non-f64 slot {slot}"
+                        "run-time window over non-f64 slot {slot}"
                     )));
                 }
                 if matches!(instr, I::WindowMeanDynamic { .. }) {
@@ -5067,13 +5103,43 @@ impl<'p> TypeInference<'p> {
                     };
                     ops.push(ty);
                 } else {
-                    // `ta.wma` takes an int. A fractional int never reaches
+                    // WMA and lags take an int. A fractional int never reaches
                     // the length (`fraction::reads_whole_part`).
                     demand_pop!(VTy::I64);
                     ops.push(VTy::I64);
                 }
                 results.push(VTy::F64);
                 stack.push(Cell::Ty(VTy::F64));
+            }
+            // The slot's cell a run-time number of bars back, in the slot's
+            // own lane.
+            I::WindowStatisticDynamic {
+                slot,
+                func:
+                    func @ (pinewasm_hir::TaFunc::ValueWhen
+                    | pinewasm_hir::TaFunc::ValueWhenInt
+                    | pinewasm_hir::TaFunc::ValueWhenBool),
+            } => {
+                let ty = match func {
+                    pinewasm_hir::TaFunc::ValueWhenInt => VTy::I64,
+                    pinewasm_hir::TaFunc::ValueWhenBool => VTy::Bool3,
+                    _ => VTy::F64,
+                };
+                let fresh = self.consult(*slot);
+                if self.slot_pin[*slot as usize].is_none()
+                    && self.pin_fresh_slot(*slot, ty, fresh)?
+                {
+                    return Ok(None);
+                }
+                if self.slot_pin[*slot as usize] != Some(ty) {
+                    return Err(AotError::TypeConflict(format!(
+                        "a past {ty:?} cell read from slot {slot} of another type"
+                    )));
+                }
+                demand_pop!(VTy::I64);
+                ops.push(VTy::I64);
+                results.push(ty);
+                stack.push(Cell::Ty(ty));
             }
             I::WindowExtremumDynamic { slot, .. } => {
                 let fresh = self.consult(*slot);
@@ -5124,6 +5190,11 @@ impl<'p> TypeInference<'p> {
                     .ta_states
                     .get(*state as usize)
                     .ok_or_else(|| AotError::InvalidProgram(format!("ta state {state}")))?;
+                // The parameters read on each call lie on top.
+                let parameters = decl.runtime_params.count_ones();
+                for _ in 0..parameters {
+                    demand_pop!(VTy::F64);
+                }
                 // Operands per the engine table, last on top.
                 let operands = decl.func.engine_operands();
                 for req in operands.iter().rev() {
@@ -5142,6 +5213,9 @@ impl<'p> TypeInference<'p> {
                         pinewasm_hir::TaOperand::Bool => VTy::Bool3,
                         pinewasm_hir::TaOperand::Color => VTy::Color,
                     });
+                }
+                for _ in 0..parameters {
+                    ops.push(VTy::F64);
                 }
                 let result_ty = match decl.func.engine_result() {
                     pinewasm_hir::TaResult::Float => VTy::F64,
@@ -5448,14 +5522,12 @@ impl<'p> TypeInference<'p> {
                 }
                 // Handle equality is NOT string equality (two table entries
                 // can hold the same text) — string comparison executes on the
-                // host, which owns the content. Ref equality IS identity
-                // (`HandleId` PartialEq), so it stays native, and so does
-                // string equality beside a host that gives equal strings one
-                // handle. Two color-table handles can name equal colors
-                // (a transparency of `0.0` and of `-0.0`), so the host
-                // compares those.
+                // host, unless the host gives equal strings one handle.
+                // Two color-table handles can name equal colors. Drawing
+                // equality also needs the host's live list, just like na(id).
                 if (l == VTy::Str && !self.canonical_strings)
                     || (self.host_colors && l == VTy::Color)
+                    || (l == VTy::Ref && !self.elem_facts.host_types.is_empty())
                 {
                     self.host_site[pc] = true;
                 }
@@ -5664,14 +5736,35 @@ impl<'p> TypeInference<'p> {
                 // default. `operand_reqs` is top-of-stack first, matching
                 // the pop order.
                 let reqs = func.operand_reqs(*argc);
-                let elem = self.elem_facts.site_elem.get(&pc).copied();
+                // A search over objects compares `val` with a field, so `val`
+                // has the field's type and not the element type.
+                let searches_field = *argc == 3
+                    && matches!(
+                        func,
+                        pinewasm_csil::CollectionFunc::ArrayBinarySearch
+                            | pinewasm_csil::CollectionFunc::ArrayBinarySearchLeftmost
+                            | pinewasm_csil::CollectionFunc::ArrayBinarySearchRightmost
+                    );
+                let elem = self
+                    .elem_facts
+                    .site_elem
+                    .get(&pc)
+                    .copied()
+                    .filter(|_| !searches_field);
                 // A proven map's element operands: `put` takes (key, value),
                 // top value first; `get`/`contains`/`remove` take the key.
+                // A typed `array.from` names the lane of all its operands.
                 // The host coerces a typed operand exactly as the
                 // interpreter does, so only an untyped producer is pinned,
                 // to the declared lane instead of the f64 default.
                 let map = self.elem_facts.site_map.get(&pc).copied();
-                let map_operand = |i: usize| {
+                let declared_lane = |i: usize| {
+                    if matches!(func, pinewasm_csil::CollectionFunc::ArrayFromTyped(_)) {
+                        return match constructor_elem(*func) {
+                            Elem::Known(lane) => Some(lane),
+                            _ => Some(VTy::Ref),
+                        };
+                    }
                     let (key, value) = map?;
                     match (func, i) {
                         (pinewasm_csil::CollectionFunc::MapPut, 0) => Some(value),
@@ -5697,8 +5790,8 @@ impl<'p> TypeInference<'p> {
                     // instead of the f64 default, which no handle fits.
                     let want_ref =
                         matches!(reqs.get(i), Some(pinewasm_hir::CollectionAbstract::Ref));
-                    let map_lane = if want_elem { map_operand(i) } else { None };
-                    let ty = match (want_elem, elem, map_lane) {
+                    let declared = if want_elem { declared_lane(i) } else { None };
+                    let ty = match (want_elem, elem, declared) {
                         (_, _, Some(lane)) => match self.demand_untyped(cell, lane)? {
                             Some(t) => t,
                             None => return Ok(None),

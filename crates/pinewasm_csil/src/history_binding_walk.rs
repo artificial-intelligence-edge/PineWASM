@@ -96,13 +96,25 @@ pub(crate) fn observer<L: Lookup>(instr: &CsilInstr, values: &L) -> Option<histo
                 _ => None,
             },
         }),
-        // A run-time WMA, extremum or pivot keeps its window in a per-site
-        // ring and reads only the current cell of its slot; nothing reads
-        // that slot's history, on the native tiers either, so a history ring
-        // for it would only cost memory. `WindowMeanDynamic`
-        // keeps the observer although it also has a ring.
+        // Change needs both endpoints, including the one MAX_WINDOW_LENGTH
+        // full bars before this one. No input override applies to its lag.
+        // The `ta.valuewhen` tags read the same endpoint of an int or bool.
         CsilInstr::WindowStatisticDynamic {
-            func: pinewasm_hir::TaFunc::Wma,
+            func:
+                pinewasm_hir::TaFunc::Change
+                | pinewasm_hir::TaFunc::ValueWhen
+                | pinewasm_hir::TaFunc::ValueWhenInt
+                | pinewasm_hir::TaFunc::ValueWhenBool,
+            ..
+        } => Some(history::DepthObserver::ReadUserSlot {
+            offset: crate::MAX_WINDOW_LENGTH,
+            change: None,
+        }),
+        // WMA, momentum, ROC, extrema and pivots use per-site rings.
+        // They read only the current cell of each slot on all tiers.
+        // WindowMeanDynamic keeps its observer although it also has a ring.
+        CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_hir::TaFunc::Wma | pinewasm_hir::TaFunc::Mom | pinewasm_hir::TaFunc::Roc,
             ..
         }
         | CsilInstr::WindowExtremumDynamic { .. }
@@ -311,7 +323,19 @@ mod tests {
                         });
                     }
                     CsilInstr::WindowStatisticDynamic {
-                        func: TaFunc::Wma, ..
+                        func:
+                            TaFunc::Change
+                            | TaFunc::ValueWhen
+                            | TaFunc::ValueWhenInt
+                            | TaFunc::ValueWhenBool,
+                        ..
+                    } => out.push(history::DepthObserver::ReadUserSlot {
+                        offset: crate::MAX_WINDOW_LENGTH,
+                        change: None,
+                    }),
+                    CsilInstr::WindowStatisticDynamic {
+                        func: TaFunc::Wma | TaFunc::Mom | TaFunc::Roc,
+                        ..
                     }
                     | CsilInstr::WindowExtremumDynamic { .. }
                     | CsilInstr::WindowPivotDynamic { .. } => {}
@@ -660,7 +684,13 @@ mod tests {
                     .saturating_sub(1),
             )),
             I::WindowStatisticDynamic {
-                func: TaFunc::Wma, ..
+                func:
+                    TaFunc::Change | TaFunc::ValueWhen | TaFunc::ValueWhenInt | TaFunc::ValueWhenBool,
+                slot,
+            } => Some((*slot, crate::MAX_WINDOW_LENGTH)),
+            I::WindowStatisticDynamic {
+                func: TaFunc::Wma | TaFunc::Mom | TaFunc::Roc,
+                ..
             }
             | I::WindowExtremumDynamic { .. }
             | I::WindowPivotDynamic { .. } => None,
@@ -773,7 +803,17 @@ mod tests {
                 },
                 CsilInstr::EmaSimpleDynamic { slot },
             ];
-            for func in [TaFunc::Wma, TaFunc::Median, TaFunc::Stdev] {
+            for func in [
+                TaFunc::Wma,
+                TaFunc::Median,
+                TaFunc::Stdev,
+                TaFunc::Change,
+                TaFunc::Mom,
+                TaFunc::Roc,
+                TaFunc::ValueWhen,
+                TaFunc::ValueWhenInt,
+                TaFunc::ValueWhenBool,
+            ] {
                 out.push(CsilInstr::WindowStatisticDynamic { slot, func });
             }
             out
@@ -819,7 +859,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 3 * 4 * 15);
+        assert_eq!(checked, 3 * 4 * 21);
         // Reads of a slot past the declared count charge nothing (the
         // validator rejects them before any run).
         let functions = vec![function(

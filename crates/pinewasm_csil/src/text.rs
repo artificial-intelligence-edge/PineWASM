@@ -76,7 +76,11 @@ pub fn dump_csil(program: &CsilProgram) -> String {
         }
     }
     for (i, decl) in program.ta_states.iter().enumerate() {
-        let _ = writeln!(out, "TA_STATE {i} {} {:?}", decl.func.name(), decl.params);
+        let _ = write!(out, "TA_STATE {i} {} {:?}", decl.func.name(), decl.params);
+        for param in decl.runtime_param_indexes() {
+            let _ = write!(out, " runtime:{param}");
+        }
+        let _ = writeln!(out);
     }
     for decl in &program.inputs {
         let _ = writeln!(

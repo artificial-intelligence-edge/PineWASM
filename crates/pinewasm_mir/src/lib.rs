@@ -330,7 +330,7 @@ pub enum MirInstr {
         highest: bool,
         span: Span,
     },
-    /// Runtime-sized median, mode, or range over a user series slot.
+    /// Runtime-sized window statistic or lag over a user series slot.
     WindowStatisticDynamic {
         dst: ValueId,
         slot: SeriesSlot,

@@ -243,6 +243,7 @@ mod tests {
         p.ta_states = vec![pinewasm_hir::TaStateDecl {
             func: crate::TaFunc::Ema,
             params: vec![3],
+            runtime_params: 0,
         }];
         let mut first = p.functions[0].clone();
         first.name = "first".into();
