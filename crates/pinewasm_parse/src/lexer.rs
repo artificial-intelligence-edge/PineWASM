@@ -22,6 +22,10 @@ pub const MAX_SOURCE_LEN: usize = 1 << 20;
 // Build diagnostic text with explicit steps that stay in the Aeneas-extractable subset.
 // A u64 has at most twenty decimal digits; each remainder is in 0..=9.
 // Checked Rust indexing/arithmetic remains enabled in this numeric kernel.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "The extracted loop narrows only decimal remainders and a final digit below ten."
+)]
 fn unsigned_decimal_digits(mut value: u64) -> ([u8; 20], usize) {
     let mut digits = [0_u8; 20];
     let mut index = 20;
@@ -99,6 +103,10 @@ fn inconsistent_indentation_diagnostic(
         codes::E0100,
         "inconsistent indentation: does not match any enclosing block",
     );
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "The lexer rejects sources over 1 MiB before computing indentation. Preserve the extracted span constructor."
+    )]
     let span = Span::new(source_id, line_start as u32, indent_end as u32);
     let label_message = indentation_label(width, landed);
     diagnostic.with_label(span, label_message)
@@ -215,6 +223,10 @@ impl<'s> Lexer<'s> {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "The lexer rejects sources over 1 MiB before scanning, so both cursor offsets fit."
+    )]
     fn span(&self, start: usize, end: usize) -> Span {
         Span::new(self.source_id, start as u32, end as u32)
     }
@@ -998,7 +1010,11 @@ mod indentation_diagnostic_tests {
                 "inconsistent indentation: does not match any enclosing block",
             )
             .with_label(
-                Span::new(SourceId::MAIN, start as u32, end as u32),
+                Span::new(
+                    SourceId::MAIN,
+                    u32::try_from(start).unwrap_or(u32::MAX),
+                    u32::try_from(end).unwrap_or(u32::MAX),
+                ),
                 format!("this line is indented {width} columns; expected {landed}"),
             );
             assert_eq!(
@@ -1050,7 +1066,11 @@ mod indentation_diagnostic_tests {
                     "inconsistent indentation: does not match any enclosing block",
                 )
                 .with_label(
-                    Span::new(SourceId(17), start as u32, end as u32),
+                    Span::new(
+                        SourceId(17),
+                        u32::try_from(start).unwrap(),
+                        u32::try_from(end).unwrap(),
+                    ),
                     format!("this line is indented {width} columns; expected {landed}"),
                 ),
             );
@@ -1062,6 +1082,24 @@ mod indentation_diagnostic_tests {
 #[cfg(test)]
 mod diagnostic_text_tests {
     use super::*;
+
+    #[test]
+    fn maximum_source_keeps_multibyte_offsets_and_library_identity() {
+        let mut source = String::from("//");
+        source.push_str(&"a".repeat(MAX_SOURCE_LEN - 2 - "😀\nx".len()));
+        source.push_str("😀\nx");
+        let id = SourceId(128);
+        let lexed = lex_with_source_id(&source, id);
+        assert!(lexed.diagnostics.is_empty(), "{:?}", lexed.diagnostics);
+        let end = u32::try_from(MAX_SOURCE_LEN).unwrap();
+        assert!(lexed.tokens.iter().any(
+            |token| token.kind == TokenKind::Ident && token.span == Span::new(id, end - 1, end)
+        ));
+        source.push('x');
+        let rejected = lex_with_source_id(&source, id);
+        assert_eq!(rejected.diagnostics[0].code.as_deref(), Some(codes::E0001));
+        assert_eq!(rejected.tokens[0].span, Span::new(id, 0, 0));
+    }
 
     #[test]
     fn decimal_text_matches_original_at_numeric_boundaries() {

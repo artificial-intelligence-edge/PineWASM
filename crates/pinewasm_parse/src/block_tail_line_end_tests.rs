@@ -109,7 +109,7 @@ fn a_bracket_that_closes_a_block_ends_the_expression() {
             ("=> 2", "`=>`"),
         ] {
             let source = format!("{head} {rest}\nz = 1\n");
-            let at = head.len() as u32 + 1;
+            let at = u32::try_from(head.len()).unwrap() + 1;
             let result = parse(&source);
             let [diagnostic] = result.diagnostics.as_slice() else {
                 panic!("one diagnostic for {source:?}: {:?}", result.diagnostics);
