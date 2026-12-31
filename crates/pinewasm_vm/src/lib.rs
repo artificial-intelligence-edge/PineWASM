@@ -4626,8 +4626,8 @@ pub(crate) mod vm_offset {
         Cell(usize),
     }
 
-    /// Decode the whole-integer payload; Pine int division may also carry a
-    /// fractional runtime value, which the VM truncates before this kernel.
+    /// Decode the whole-integer payload. A fractional runtime value does not
+    /// come here: `vm_f64_ops::history_offset` rounds it down.
     #[inline]
     pub(crate) fn decode_offset(raw: Option<i64>) -> Option<u64> {
         match raw {

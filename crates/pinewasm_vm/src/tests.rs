@@ -23013,7 +23013,7 @@ fn security_compound_history_offset_folds_a_simple_int_expression() {
 #[test]
 fn security_history_offset_accepts_the_int_spelling_of_a_division() {
     // With input n = 3, the offsets below are checked against the weekly buckets.
-    // A history offset consumes the truncated index. With n = 3,
+    // int() removes the fraction before the offset is read. With n = 3,
     // int(3 / 2) = int(1.5) = 1: bucket 2 reads bucket 1's close (113).
     let one = security_expr_plot(
         "//@version=6\nindicator(\"S\")\nn = input.int(3)\nplot(request.security(syminfo.tickerid, \"1W\", close[int(n / 2)]))\n",

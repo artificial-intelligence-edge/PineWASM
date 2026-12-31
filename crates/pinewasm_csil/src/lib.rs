@@ -699,19 +699,18 @@ pub enum CsilInstr {
         slot: u32,
         offset: u32,
     },
-    /// Pop an int-typed `offset` from the stack and push builtin `source`
-    /// read at `current_bar - offset`. A fractional runtime value produced
-    /// by Pine int division is truncated toward zero. A non-numeric (or `na`)
-    /// offset, a negative truncated offset, or unavailable history pushes
-    /// `na`.
+    /// Pop a numeric `offset` from the stack and push builtin `source`
+    /// read at `current_bar - offset`. A fractional runtime value rounds
+    /// down, so `-0.5` is `-1`. A non-numeric (or `na`) offset, an offset
+    /// that is negative after rounding, or unavailable history pushes `na`.
     /// The literal-offset form stays [`CsilInstr::ReadBuiltin`]. Stack effect
     /// `(1, 1)`.
     ReadBuiltinDynamic {
         source: BuiltinSeries,
     },
-    /// Pop an int-typed `offset` from the stack and push user `slot` read at
-    /// `current_bar - offset`; fractional runtime values truncate toward
-    /// zero (out-of-range / `na` offset → `na`). The
+    /// Pop a numeric `offset` from the stack and push user `slot` read at
+    /// `current_bar - offset`; fractional runtime values round down, so
+    /// `-0.5` is `-1` (out-of-range / `na` offset → `na`). The
     /// literal-offset form stays [`CsilInstr::ReadUserSlot`]. Stack effect
     /// `(1, 1)`.
     ReadUserSlotDynamic {

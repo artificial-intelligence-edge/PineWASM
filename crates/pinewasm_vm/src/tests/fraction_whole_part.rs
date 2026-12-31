@@ -75,7 +75,7 @@ fn a_fractional_int_flows_through_int_arithmetic_and_its_consumers() {
     assert_eq!(plot("k = n / 2\nplot(k == 3 ? 1 : 0)\n"), vec![Some(0.0)]);
     assert_eq!(plot("k = n / 2\nplot(k != 3 ? 1 : 0)\n"), vec![Some(1.0)]);
     assert_eq!(plot("k = n / (n - 7)\nplot(k)\n"), vec![None]);
-    // A history offset truncates toward zero: close[3.5] is close[3], which
+    // A history offset rounds down: close[3.5] is close[3], which
     // is na on the first bar and is the bar-0 close on bar 3.
     assert_eq!(plot("plot(close[n / 2])\n"), vec![None]);
     let outcome = run_source(

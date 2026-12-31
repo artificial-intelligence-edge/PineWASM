@@ -193,7 +193,7 @@ fn history_offset_must_be_numeric() {
 
 #[test]
 fn history_offset_accepts_fractional_numeric_values() {
-    let (_, diagnostics) = check("//@version=6\nindicator(\"fractional history\")\noff = input.float(1.9)\nplot(bar_index[1.9] - bar_index[1])\nplot(bar_index[off] - bar_index[1])\nplot(close[volume])\n");
+    let (_, diagnostics) = check("//@version=6\nindicator(\"fractional history\")\noff = input.float(1.9)\nplot(close[1.0])\nplot(bar_index[1.9] - bar_index[1])\nplot(bar_index[off] - bar_index[1])\nplot(close[volume])\n");
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
 }
 

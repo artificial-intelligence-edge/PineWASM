@@ -2172,7 +2172,7 @@ memory. Two points are **assumed**, because the manual does not settle them:
 In a requested expression, a variable that only copies one of the five is read
 as that built-in when its offset comes from an input.
 
-Dynamic series/simple-`int` offsets are checked at runtime against the same
+Computed offsets are checked at run time against the same
 ceiling, or 10,000 as above: negative, `na`, or before-bar-0 offsets read `na`, but a non-negative
 offset greater than that limit raises `HistoryBufferLimitExceeded`.
 This is where a declaration matters. The compiler cannot see how far a

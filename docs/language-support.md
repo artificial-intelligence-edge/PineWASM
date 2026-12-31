@@ -635,9 +635,9 @@ EXPONENT ::= ( "e" | "E" ) [ "+" | "-" ] DIGITS
   round (e.g. `9007199254740993 % 2` is `1`). Float-form literals are not
   range-checked.
 - There are no hex/binary number literals or digit separators.
-- History offsets require an `int`: an int-form literal (`close[1]`) or an
-  `int`-typed expression (`close[n]`); a `float`-form offset (`close[1.0]`)
-  is `E0210`. See [History references](#history-references).
+- A history offset is any `int` or `float` value: `close[1]`, `close[1.0]` or
+  `close[n]`. A fraction rounds down, so `close[1.8]` is `close[1]`. Only a
+  nonnumeric offset (`close["x"]`) is `E0210`. See [History references](#history-references).
 
 **String literals**: single- or double-quoted, or triple-quoted multiline:
 
@@ -1049,7 +1049,7 @@ history regardless of their value qualifier:
   `float(2)[1]`, `close[1][2]` — allocates a **hidden series slot** for the syntactic
   site: the expression is evaluated, stored into the hidden slot for the
   current bar, and the slot is read back at offset `n` (a literal read, or
-  a dynamic `READ_USER_SLOT_DYNAMIC` when `n` is an int expression —
+  a dynamic `READ_USER_SLOT_DYNAMIC` when `n` is a numeric expression —
   `(close - open)[i]`). Hidden slots carry compiler-generated names (`%h0`,
   `%h1`, ...) that no source identifier can collide with; they appear in
   slot tables and debug dumps but never participate in name lookup, and
