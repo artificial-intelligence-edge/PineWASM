@@ -2087,8 +2087,10 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   `.ismarket`/`.ispremarket`/`.ispostmarket` (`series bool`) model one
   continuous regular session, plus `time_tradingday` (`int`). The first four and
   `time_tradingday` are `E0244` in a `request.security` expression. The
-  `session.regular`/`session.extended` `const string` tokens complete the
-  namespace. `timeframe.change(tf)` (`series bool`) is `false` on the first
+  `const string` values of `session.regular` and `session.extended` are
+  `"regular"` and `"extended"`. They can be compared directly with
+  `syminfo.session` or passed to `ticker.new` and `ticker.modify`.
+  `timeframe.change(tf)` (`series bool`) is `false` on the first
   call and `true` when `time(tf)` opens a new bucket on a later call. Thus
   calendar months, quarters and years start on the first trading day, weeks
   start on Monday, and fixed widths follow the exchange clock (from the open of

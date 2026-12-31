@@ -1230,7 +1230,7 @@ the defaults it uses for missing fields. For example, an unavailable
 | `syminfo.pricescale` | verified | [`syminfo_numeric_reads_defaults`](../crates/pinewasm_vm/src/tests.rs), [`context_accessors.pine`](../tests/compile-pass/context_accessors.pine) | Host-or-default int (default `100` = 10^decimals). |
 | `syminfo.root` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
 | `syminfo.sector` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
-| `syminfo.session` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `""`). |
+| `syminfo.session` | verified | [`session_names_default_on_omission_and_preserve_host_values`](../crates/pinewasm_vm/src/tests.rs) | Active session name, default `"regular"`. |
 | `syminfo.ticker` | verified | [`syminfo_ticker_reads_the_real_symbol_not_the_member_name`](../crates/pinewasm_vm/src/tests.rs), [`security_ticker_alias_is_accepted`](../crates/pinewasm_vm/src/tests.rs) | A per-run `simple string` series (`BuiltinSeries::SyminfoTicker`) reading `MarketData::syminfo.ticker` — the symbol WITHOUT its exchange prefix. Previously an opaque token whose value was the member name, so displaying it printed `"syminfo.ticker"`; it now yields the real symbol. `simple`-qualified as in v6, so `simple`-required positions (`ticker.modify`) accept it, and `request.security` recognizes a read of it (or a binding declared from one) as the chart's own feed. |
 | `syminfo.tickerid` | verified | [`syminfo_ticker_reads_the_real_symbol_not_the_member_name`](../crates/pinewasm_vm/src/tests.rs), [`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`](../crates/pinewasm_vm/src/tests.rs) | As `syminfo.ticker`, but the FULLY QUALIFIED symbol including its exchange prefix. Reads the host's `SymInfo::tickerid` when supplied; otherwise derived as `prefix:ticker`, falling back to the bare `ticker` when there is no prefix. |
 | `syminfo.timezone` | verified | [`syminfo_string_reads_default_and_host_supplied`](../crates/pinewasm_vm/src/tests.rs) | Host-or-default string (default `"UTC"`); also drives the calendar series. |
@@ -1282,8 +1282,8 @@ The chart-timeframe values and predicates above carry Pine's `simple` qualifier.
 | `session.ismarket` | partial | [`session_first_and_last_bar_predicates`](../crates/pinewasm_vm/src/tests.rs), [`context_accessors.pine`](../tests/compile-pass/context_accessors.pine) | `series bool`, always true — one always-regular session. **assumed**. |
 | `session.ispostmarket` | partial | [`session_first_and_last_bar_predicates`](../crates/pinewasm_vm/src/tests.rs) | `series bool`, always false — no extended sessions. **assumed**. |
 | `session.ispremarket` | partial | [`session_first_and_last_bar_predicates`](../crates/pinewasm_vm/src/tests.rs) | `series bool`, always false — no extended sessions. **assumed**. |
-| `session.regular` | verified | [`context_accessors_registry`](../crates/pinewasm_semantics/src/tests.rs) | Const-string session-type token, modeled like `format.*` (opaque token; value is the member name). |
-| `session.extended` | verified | [`context_accessors_registry`](../crates/pinewasm_semantics/src/tests.rs) | Const-string session-type token, modeled like `format.*`. |
+| `session.regular` | verified | [`session_names_are_exact_strings_in_inputs_and_ticker_ids`](../crates/pinewasm_vm/src/tests.rs) | `const string` value `"regular"`. |
+| `session.extended` | verified | [`session_names_are_exact_strings_in_inputs_and_ticker_ids`](../crates/pinewasm_vm/src/tests.rs) | `const string` value `"extended"`. |
 
 ### 2.27 `dayofweek.*`
 

@@ -25129,6 +25129,68 @@ fn syminfo_string_reads_default_and_host_supplied() {
 }
 
 #[test]
+fn session_names_default_on_omission_and_preserve_host_values() {
+    use crate::SymInfo;
+    use serde_json::json;
+
+    assert_eq!(SymInfo::default().session, "regular");
+    let program = compile(
+        r#"//@version=6
+indicator("Named session")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(syminfo.session == session.extended ? 1 : 0)
+plot(str.length(syminfo.session))
+"#,
+    );
+    for (fields, expected) in [
+        (json!({}), "regular"),
+        (json!({"session_hours": "0900-1600:23456"}), "regular"),
+        (json!({"session": "extended"}), "extended"),
+        (json!({"session": "us_regular"}), "us_regular"),
+        (json!({"session": "24h"}), "24h"),
+        (json!({"session": "EXTENDED"}), "EXTENDED"),
+        (json!({"session": ""}), ""),
+    ] {
+        let mut data = data_from_close(&[1.0]);
+        data.syminfo = serde_json::from_value(fields).unwrap();
+        assert_eq!(data.syminfo.session, expected);
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(outcome.plots.len(), 3);
+        for (plot, value) in outcome.plots.iter().zip([
+            f64::from(expected == "regular"),
+            f64::from(expected == "extended"),
+            f64::from(u32::try_from(expected.len()).unwrap()),
+        ]) {
+            assert_eq!(floats(&plot.values), vec![Some(value)], "{expected:?}");
+        }
+    }
+}
+
+#[test]
+fn session_names_are_exact_strings_in_inputs_and_ticker_ids() {
+    let program = compile(
+        r#"//@version=6
+indicator("Session names")
+s = input.string(session.regular, options=[session.regular, session.extended])
+plot(s == "regular" and session.extended == "extended" ? 1 : 0)
+plot(session.regular != "session.regular" and session.extended != "EXTENDED" ? 1 : 0)
+plot(ticker.new("X", "Y", session.regular) == ticker.new("X", "Y", "regular") ? 1 : 0)
+plot(ticker.modify("X:Y", session.extended) == ticker.modify("X:Y", "extended") ? 1 : 0)
+plot(ticker.new("X", "Y", syminfo.session) == ticker.new("X", "Y", "us_regular") ? 1 : 0)
+"#,
+    );
+    let mut data = data_from_close(&[1.0]);
+    data.syminfo.session = "us_regular".into();
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots.len(), 5);
+    for plot in &outcome.plots {
+        assert_eq!(floats(&plot.values), vec![Some(1.0)]);
+    }
+}
+
+#[test]
 fn syminfo_numeric_reads_defaults() {
     // mintick default 0.01; minmove 1; pricescale 100; pointvalue/mincontract 1.
     assert_eq!(

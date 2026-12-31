@@ -456,9 +456,10 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
   `type` (serde `kind`), `timezone` (default `"UTC"`), plus the
   additions `basecurrency`, `description`, `country`, `industry`, `sector`,
-  `root`, `prefix`, `session`, `volumetype`, `main_tickerid` (each default
-  `""`); and numerics `minmove` (default `1`), `pricescale` (default `100`),
-  `pointvalue`/`mincontract` (default `1.0`). `mintick` lives on `MarketData`
+  `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
+  `session` (default `"regular"`); and numerics `minmove` (default `1`),
+  `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
   surface (`employees`, `shareholders`, `shares_outstanding_float`/`_total`,
@@ -850,7 +851,10 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
   and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
   session boundaries or extended sessions). `session.regular`/`session.extended`
-  are const-string tokens (modeled like `format.*`). `time_tradingday` is the
+  are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
+  defaults to `"regular"` when omitted. A host can supply a provider-specific
+  name. Set the trading hours separately in `syminfo.session_hours`.
+  `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,
   `timeframe_predicates_track_the_chart_timeframe`,

@@ -676,9 +676,8 @@ pub struct SymInfo {
     /// series parse the fixed-offset form (full IANA is not implemented).
     pub timezone: String,
     // ---- the remainder of the string `syminfo.*` surface. Each is a
-    // per-run constant backing the same-named builtin; a missing host value
-    // defaults to the empty string (the default for a symbol
-    // without that metadata). ----
+    // per-run constant backing the same-named builtin. Missing strings
+    // default to empty unless the property documents another default. ----
     /// `syminfo.basecurrency` — the symbol's base currency (default "").
     #[serde(default)]
     pub basecurrency: String,
@@ -700,8 +699,8 @@ pub struct SymInfo {
     /// `syminfo.prefix` — the exchange prefix (default "").
     #[serde(default)]
     pub prefix: String,
-    /// `syminfo.session` — the session specification (default "").
-    #[serde(default)]
+    /// `syminfo.session` — the active session name. Omission uses
+    /// `SymInfo::default` ("regular"). Preserve provider names verbatim.
     pub session: String,
     /// The hours the symbol trades, as a session specification
     /// read on the exchange's clock: `"24x7"`, `"0930-1600"`,
@@ -850,7 +849,7 @@ impl Default for SymInfo {
             sector: String::new(),
             root: String::new(),
             prefix: String::new(),
-            session: String::new(),
+            session: "regular".to_string(),
             session_hours: String::new(),
             volumetype: String::new(),
             main_tickerid: String::new(),
@@ -9269,10 +9268,8 @@ impl Vm {
         pc: usize,
     ) -> Result<Option<i64>, RuntimeError> {
         let session = session.trim();
-        // `session.regular` and `session.extended` name a session type, not
-        // hours: both
-        // stand for the symbol's own session, like an omitted argument. The
-        // constants carry their own names as values; accept the bare tokens too.
+        // The two named session constants use the symbol's own hours here.
+        // Accept the old prefixed spellings in time filters for compatibility.
         let session_type = session.strip_prefix("session.").unwrap_or(session);
         if session.is_empty()
             || session_type.eq_ignore_ascii_case("regular")

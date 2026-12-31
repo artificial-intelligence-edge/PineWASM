@@ -431,6 +431,32 @@ fn assert_source_matches(source: &str, options: &RunOptions, bar_counts: &[usize
 }
 
 #[test]
+fn named_session_strings_match_the_interpreter() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Named session")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(syminfo.session == session.extended ? 1 : 0)
+plot(ticker.new("X", "Y", syminfo.session) == ticker.new("X", "Y", "us_regular") ? 1 : 0)
+plot(request.security("", "", syminfo.session == session.extended ? 1 : 0))
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for session in ["regular", "extended", "us_regular", ""] {
+        let mut data = synthetic_data(4);
+        session.clone_into(&mut data.syminfo.session);
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(
+            assert_agrees(&reference, &chart, session),
+            Agreement::Finished
+        );
+    }
+}
+
+#[test]
 fn calendar_offsets_in_linked_charts_match_the_interpreter() {
     const DAY: i64 = 86_400_000;
     const MINUTE: i64 = 60_000;
