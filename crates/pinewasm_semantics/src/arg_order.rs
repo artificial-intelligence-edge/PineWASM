@@ -505,7 +505,8 @@ impl<'r> Analyzer<'r> {
         } else {
             return false;
         };
-        self.find_method(&(key, method.to_string())).is_some()
+        self.find_named_method(prefix, &(key, method.to_string()))
+            .is_some()
     }
 
     /// Whether analyzing `expr` may append statements to `pending_stmts`: a

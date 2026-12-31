@@ -398,7 +398,8 @@ Notes on the grammar:
   bodies call any of them, and an importer calls an exported method on a value
   of its receiver type (`x.m(...)`, also off a call result) or through the alias
   with the receiver first (`alias.m(x, ...)`, where the receiver's type picks
-  the method). The importer's own methods are searched first. An imported
+  the method). The importer's own methods are searched first. An `int` receiver
+  with no `int` method in either place takes a `float` one. An imported
   method's body runs in the library's namespace, like an exported function's.
   A library's repeated definitions are `E0224` at the library's definition,
   whether or not the importer calls them: a second function with the same
@@ -1860,6 +1861,15 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   be declared on two different types without collision (`(type, name)` is the
   key). Methods with the same receiver type and name can also overload
   by argument count or type.
+- **An `int` receiver of a `float` method.** Given
+  `method half(float x) => x / 2`, the calls `half(3)`, `n.half()` for an `int`
+  `n`, and `bar_index.half()` widen the receiver to `float`, as a plain function
+  widens an `int` argument. A method that declares an `int` receiver always goes
+  first, also when it is imported and the `float` one is not. The receiver
+  picks between the two before the other arguments are looked at. When the
+  variable has the name of an import alias, the alias goes before the widened
+  receiver. Only `int` to `float` widens: an `array<int>` does not reach a
+  method on `array<float>`.
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
   unknown type is `E0237`. A duplicate method signature for one receiver

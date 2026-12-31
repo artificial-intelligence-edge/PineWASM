@@ -86,7 +86,7 @@ impl<'r> Analyzer<'r> {
         // receivers (`Point.length()`) and user methods on collections
         // (`array<float>` receivers).
         let method_key = (Self::value_type_key(&recv_ty), method.to_string());
-        if let Some(found) = self.find_method(&method_key) {
+        if let Some(found) = self.find_named_method(prefix, &method_key) {
             return Some(self.expand_method_call(prefix, &method_key, found, args, span));
         }
 
@@ -829,16 +829,8 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         let key = (Self::value_type_key(&recv_ty), fname.to_string());
-        let defs: Overloads = self
-            .lib_methods
-            .get(unit)
-            .and_then(|table| table.get(&key))
-            .into_iter()
-            .flatten()
-            .filter(|def| def.exported)
-            .cloned()
-            .collect();
-        if defs.is_empty() {
+        let found = Self::widen_receiver(&key, |key| self.exported_methods(unit, key));
+        let Some(defs) = found else {
             self.error(
                 codes::E0243,
                 format!(
@@ -852,7 +844,7 @@ impl<'r> Analyzer<'r> {
                 let _ = self.analyze_expr(&arg.value);
             }
             return self.error_expr(span);
-        }
+        };
         self.expand_method_call(&recv_name, &key, (defs, Some(unit)), rest, span)
     }
 
@@ -998,7 +990,12 @@ impl<'r> Analyzer<'r> {
         full_args.extend_from_slice(args);
         // A distinct call-stack display name (`Type.method`) so a method that
         // recurses on itself is caught, without colliding with a plain function.
-        let display = format!("{}.{}", key.0, key.1);
+        // An `int` receiver may have reached a `float` method. Name that one.
+        let receiver = match defs.first().and_then(|def| def.receiver.as_ref()) {
+            Some(declared) if key.0 == "int" => fmt_field_type_key(declared),
+            _ => key.0.clone(),
+        };
+        let display = format!("{receiver}.{}", key.1);
         let mut selected = self.select_overload(&defs, &full_args);
         if selected == Err(OverloadMiss::Ambiguous) {
             // Overloads such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are
@@ -1049,12 +1046,46 @@ impl<'r> Analyzer<'r> {
             .collect()
     }
 
-    /// The methods (overloads) a receiver of key `key.0` calls as `key.1`. The current
+    /// The methods (overloads) a receiver of key `key.0` calls as `key.1`. An
+    /// `int` receiver with no `int` method of that name, own or imported, takes
+    /// the `float` one, and binding the receiver widens it like any other
+    /// argument. Only the receiver itself widens, never a collection's elements.
+    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<(Overloads, Option<usize>)> {
+        Self::widen_receiver(key, |key| self.find_exact_method(key))
+    }
+
+    /// [`Self::find_method`] for a receiver written as `name`. When `name` is
+    /// also an import alias, only a method on the exact type goes before the
+    /// alias, so `name.f()` keeps calling the library's `f`.
+    pub(crate) fn find_named_method(
+        &self,
+        name: &str,
+        key: &(String, String),
+    ) -> Option<(Overloads, Option<usize>)> {
+        if self.resolve_alias(name).is_some() {
+            self.find_exact_method(key)
+        } else {
+            self.find_method(key)
+        }
+    }
+
+    /// `find` for `key`, then for a `float` receiver when `key` has an `int`.
+    fn widen_receiver<T>(
+        key: &(String, String),
+        find: impl Fn(&(String, String)) -> Option<T>,
+    ) -> Option<T> {
+        find(key).or_else(|| {
+            let widens = key.0 == Type::Int.describe();
+            widens.then(|| find(&(Type::Float.describe(), key.1.clone())))?
+        })
+    }
+
+    /// The methods declared for exactly `key`. The current
     /// namespace is searched first (the main script's methods, or the active
     /// library's own methods), then the methods exported by the libraries it
     /// imports, in arena order. The unit is `Some` for an imported method,
     /// whose body must run in that library's namespace.
-    pub(crate) fn find_method(&self, key: &(String, String)) -> Option<(Overloads, Option<usize>)> {
+    fn find_exact_method(&self, key: &(String, String)) -> Option<(Overloads, Option<usize>)> {
         let own = match self.lib_ctx.last() {
             Some(frame) => self.lib_methods.get(frame.unit).and_then(|m| m.get(key)),
             None => self.methods.get(key),
@@ -1062,17 +1093,16 @@ impl<'r> Analyzer<'r> {
         if let Some(defs) = own.filter(|defs| !defs.is_empty()) {
             return Some((defs.clone(), None));
         }
-        self.imported_units().into_iter().find_map(|unit| {
-            let defs: Overloads = self
-                .lib_methods
-                .get(unit)?
-                .get(key)?
-                .iter()
-                .filter(|def| def.exported)
-                .cloned()
-                .collect();
-            (!defs.is_empty()).then_some((defs, Some(unit)))
-        })
+        self.imported_units()
+            .into_iter()
+            .find_map(|unit| Some((self.exported_methods(unit, key)?, Some(unit))))
+    }
+
+    /// The methods library `unit` exports for exactly `key`, if any.
+    fn exported_methods(&self, unit: usize, key: &(String, String)) -> Option<Overloads> {
+        let defs = self.lib_methods.get(unit)?.get(key)?.iter();
+        let defs: Overloads = defs.filter(|def| def.exported).cloned().collect();
+        (!defs.is_empty()).then_some(defs)
     }
 
     /// The arena units the current namespace imports, ascending and distinct.
@@ -2037,6 +2067,15 @@ impl<'r> Analyzer<'r> {
                 );
                 ok = false;
                 continue;
+            }
+            // A receiver keeps its declared type on the method, and lookup has
+            // already matched it, except that an `int` may take a `float` method.
+            let float_receiver = def.receiver.as_ref().is_some_and(|ty| {
+                let float = ast::FieldTypeKind::Scalar(ast::AnnotatedType::Float);
+                i == 0 && ty.kind == float
+            });
+            if float_receiver && value.ty == Type::Int {
+                value = Self::coerce_int_to_float(value);
             }
             if let Some(expected) = declared_type {
                 if expected == Type::Float && value.ty == Type::Int {
