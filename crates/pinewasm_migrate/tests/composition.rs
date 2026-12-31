@@ -112,3 +112,45 @@ fn search_aliases_are_reported_and_guarded_without_following_shadowed_names() {
     );
     assert!(output.contains("    array.get(a, i)\n"), "{output}");
 }
+
+#[test]
+fn helpers_stay_out_of_statements_that_share_the_declaration_line() {
+    let label = "label.new(bar_index, high, timeframe.period)";
+    let helper = "\n// v5 spelled a multiplier of 1 without the number (\"D\", not \"1D\").\n__v6_timeframePeriodV5() =>\n";
+    for (body, before_helper) in [
+        (format!("x = 1\n{label}\nplot(x)\n"), "x = 1".to_string()),
+        (
+            format!("if close > 0\n    x = 1\n    {label}\n\nplot(close)\n"),
+            "textcolor = color.black)\n".to_string(),
+        ),
+        (
+            format!("f(x) =>\n    {label}\n    x + 1\nplot(f(1))\n"),
+            "\n    x + 1".to_string(),
+        ),
+        (
+            format!("x = 1, if close > 0\n    {label}"),
+            "textcolor = color.black)".to_string(),
+        ),
+        (
+            format!("if close > 0\n    {label}\n"),
+            "textcolor = color.black)".to_string(),
+        ),
+        (
+            format!("x = math.max(1,\n  2)\n{label}\nplot(x)\n"),
+            "  2)".to_string(),
+        ),
+        (
+            format!("\n  x = math.max(1,\n2), y = 3\n{label}\nplot(x)\n"),
+            "2), y = 3".to_string(),
+        ),
+    ] {
+        for name in ["indicator", "strategy"] {
+            let source = format!("//@version=5\n{name}(\"shared\"), {body}");
+            let output = checked(&source, &MigrationOptions::default());
+            assert!(
+                output.contains(&format!("{before_helper}{helper}")),
+                "{output}"
+            );
+        }
+    }
+}

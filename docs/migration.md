@@ -204,8 +204,7 @@ unusual or where the v5 code almost certainly meant the v6 behavior:
 
 - The migrator reads source through PineWASM's parser. Scripts using syntax
   the parser does not accept yet are reported as `parseError` and left
-  unchanged; the largest remaining gap is several statements on one line
-  separated by commas. The parser's input limits apply as well: a script over
+  unchanged. The parser's input limits apply as well: a script over
   1 MiB is `parseError`, and so is one whose v6 text would pass that limit,
   because the migrator returns a whole migration or none.
 - Built-in type words such as `int`, `float`, `bool`, `string`, and `type` are

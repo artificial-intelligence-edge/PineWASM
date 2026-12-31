@@ -2778,12 +2778,51 @@ fn comma_separated_statements_in_blocks_and_inline_bodies() {
 }
 
 #[test]
-fn comma_does_not_end_declaration_lines() {
-    // Declarations and type fields still end at the line end.
-    let result = parse("indicator(\"x\"), a = 1\n");
-    assert!(has_errors(&result.diagnostics));
-    let result = parse("type T\n    int a, int b\n");
-    assert!(has_errors(&result.diagnostics));
+fn comma_may_follow_the_declaration_statement() {
+    for (name, node) in [
+        ("indicator", "Indicator"),
+        ("strategy", "Strategy"),
+        ("library", "Library"),
+    ] {
+        let heads = item_heads(&format!("{name}(\"x\"), a = 1, plot(a)\nb = 2\n"));
+        assert_eq!(heads.len(), 4, "{heads:#?}");
+        assert!(heads[0].starts_with(node), "{heads:#?}");
+        assert!(heads[1].starts_with("Assign `a`"), "{heads:#?}");
+        assert!(heads[2].starts_with("ExprStmt"), "{heads:#?}");
+        assert!(heads[3].starts_with("Assign `b`"), "{heads:#?}");
+
+        // Between other statements.
+        let heads = item_heads(&format!("a = 1, {name}(\"x\"), b = 2\n"));
+        assert_eq!(heads.len(), 3, "{heads:#?}");
+        assert!(heads[1].starts_with(node), "{heads:#?}");
+        assert!(heads[2].starts_with("Assign `b`"), "{heads:#?}");
+
+        // A trailing comma ends the statement at a line end, before a
+        // comment and at the end of the script.
+        for tail in [",\nb = 2\n", ", // note\nb = 2\n", ",\n\nb = 2"] {
+            let heads = item_heads(&format!("{name}(\"x\"){tail}"));
+            assert_eq!(heads.len(), 2, "{heads:#?}");
+        }
+        assert_eq!(item_heads(&format!("{name}(\"x\"),")).len(), 1);
+
+        // Only one comma separates two statements, and one is needed.
+        for bad in [",, a = 1\n", " a = 1\n", ", , a = 1\n"] {
+            let result = parse(&format!("{name}(\"x\"){bad}"));
+            assert!(has_errors(&result.diagnostics), "{name}{bad}");
+        }
+    }
+}
+
+#[test]
+fn comma_does_not_end_import_field_or_member_lines() {
+    for source in [
+        "import me/Lib/1 as lib, a = 1\n",
+        "type T\n    int a, int b\n",
+        "enum E\n    a, b\n",
+    ] {
+        let result = parse(source);
+        assert!(has_errors(&result.diagnostics), "{source}");
+    }
 }
 
 #[test]

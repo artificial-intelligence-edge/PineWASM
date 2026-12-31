@@ -1307,25 +1307,38 @@ fn push_finding(state: &mut State, n: &Note, range: Option<(u32, u32)>) {
     }
 }
 
+/// Where the helper functions go: the line after the declaration statement.
+/// Statements that share its line may run over the lines below it
+/// (`indicator("t"), if close > open` and its block), so the helpers then go
+/// in front of the first later item that starts a line, or at the end.
+fn helper_anchor(source: &str, items: &[ast::Item]) -> usize {
+    let mut items = items.iter();
+    let Some(declaration) = items.find(|i| {
+        matches!(
+            i,
+            ast::Item::Indicator(_) | ast::Item::Strategy(_) | ast::Item::Library(_)
+        )
+    }) else {
+        return 0;
+    };
+    let end = text::line_end(source, declaration.span().end as usize);
+    let next_line = (end + 1).min(source.len());
+    let mut starts = items.map(|i| i.span().start as usize);
+    match starts.next() {
+        // An indented line goes on with the declaration's line.
+        Some(first) if first < next_line || !text::indent_at(source, first).is_empty() => starts
+            .find(|&start| text::line_start(source, start) == start)
+            .unwrap_or(source.len()),
+        _ => next_line,
+    }
+}
+
 fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migration {
     // Helper functions go right after the declaration statement.
     if !state.helpers.is_empty() {
         let unit = text::indent_unit(&state.text);
         let parsed = pinewasm_parse::parse(&state.text);
-        let anchor = parsed
-            .program
-            .items
-            .iter()
-            .find(|i| {
-                matches!(
-                    i,
-                    ast::Item::Indicator(_) | ast::Item::Strategy(_) | ast::Item::Library(_)
-                )
-            })
-            .map_or(0, |i| {
-                let end = i.span().end as usize;
-                (text::line_end(&state.text, end) + 1).min(state.text.len())
-            });
+        let anchor = helper_anchor(&state.text, &parsed.program.items);
         let mut defs = String::new();
         for h in &state.helpers {
             defs.push_str(&h.definition(unit));
