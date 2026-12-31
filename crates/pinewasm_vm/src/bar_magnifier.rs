@@ -6,32 +6,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
-use crate::{resample, timeframe_in_seconds, MarketData, RequestTimeframeBars};
+use crate::{resample, timeframe_in_seconds, BarMagnifierReport, MarketData, RequestTimeframeBars};
 
 /// Instructions charged for each lower bar, one for each of its prices.
 const UNITS_PER_LOWER_BAR: u64 = 4;
-
-/// What the bar magnifier did in the history of a run.
-///
-/// Every historical bar that the strategy ran on is in one of the three
-/// counts. A chart timeframe without a magnifier timeframe leaves them zero.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BarMagnifierReport {
-    /// The timeframe whose bars the magnifier reads from
-    /// [`MarketData::request_bars`]. Absent when the chart timeframe has none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeframe: Option<String>,
-    /// Bars whose fills followed the supplied lower bars.
-    pub bars_magnified: u32,
-    /// Bars without a lower bar. They kept the default price path.
-    pub bars_without_data: u32,
-    /// Bars whose lower bars do not have the chart bar's open, high, low and
-    /// close. They kept the default price path.
-    pub bars_not_matching: u32,
-}
 
 impl BarMagnifierReport {
     /// The report of a run over `bars` bars of a `chart` timeframe that got no

@@ -326,7 +326,6 @@ mod vm_resample_reservation;
 mod vm_slots;
 mod vm_snapshot;
 mod vm_stack_push;
-pub use bar_magnifier::BarMagnifierReport;
 /// Re-exported from `pinewasm_broker` at its public path.
 pub use pinewasm_broker::strategy_metrics;
 
@@ -2448,6 +2447,26 @@ pub struct StrategyOutcome {
     /// on for the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bar_magnifier: Option<BarMagnifierReport>,
+}
+
+/// What the bar magnifier did in the history of a run.
+///
+/// Every historical bar that the strategy ran on is in one of the three
+/// counts. A chart timeframe without a magnifier timeframe leaves them zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarMagnifierReport {
+    /// The timeframe whose bars the magnifier reads from
+    /// [`MarketData::request_bars`]. Absent when the chart timeframe has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    /// Bars whose fills followed the supplied lower bars.
+    pub bars_magnified: u32,
+    /// Bars without a lower bar. They kept the default price path.
+    pub bars_without_data: u32,
+    /// Bars whose lower bars do not have the chart bar's open, high, low and
+    /// close. They kept the default price path.
+    pub bars_not_matching: u32,
 }
 
 /// Per-instruction profiling counters, present on the outcome only when
