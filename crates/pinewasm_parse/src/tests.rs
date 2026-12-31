@@ -91,6 +91,24 @@ fn lex_directives_are_kept_beside_the_tokens() {
 }
 
 #[test]
+fn alert_directive_requires_a_separator_and_its_own_line() {
+    for delimiter in [" ", "\t", "="] {
+        for indent in ["", " ", "    ", "\t"] {
+            let text = format!(
+                "{indent}//@strategy_alert_message{delimiter}  Δ = 1  \r\nx = 1 // @strategy_alert_message rest\n//@strategy_alert_messageOther suffix\n//@strategy_alert_message: near\n//@strategy_alert_message"
+            );
+            let result = parse(&text);
+            assert!(result.diagnostics.iter().all(|d| !d.is_error()), "{text}");
+            assert_eq!(
+                result.program.strategy_alert_message.as_deref(),
+                Some("Δ = 1")
+            );
+            assert_eq!(lex(&text).directives.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn lex_unterminated_string_diagnostic() {
     let result = lex("s = \"oops\nx = 1\n");
     assert!(has_errors(&result.diagnostics));

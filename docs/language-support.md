@@ -616,8 +616,9 @@ an indented effect block; it does not add a globally reserved token. See
 [Once statements](#once-statements).
 
 **Comments** — `//` to end of line. Ordinary comments produce no tokens.
-`//@version=N` and `//@strategy_alert_message=...` annotations are recognized
-on lines of their own, wherever those lines are and however they are indented.
+`//@version=N` and `//@strategy_alert_message <message>` annotations are
+recognized on lines of their own at any indentation. The alert annotation
+accepts a space, a tab, or the older `=` separator.
 
 **Number literals** — decimal only:
 

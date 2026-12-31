@@ -147,7 +147,7 @@ fn append_inconsistent_indentation_diagnostic(
 
 pub struct LexResult {
     pub tokens: Vec<Token>,
-    /// The `//@version=` and `//@strategy_alert_message=` lines, in source
+    /// The `//@version=` and `//@strategy_alert_message` lines, in source
     /// order. They are not among the tokens: like any comment line, they have
     /// no effect on the statements and blocks around them. The one exception is
     /// the first statement, which may be indented a little after a directive
@@ -382,7 +382,7 @@ impl<'s> Lexer<'s> {
     }
 
     fn is_alert_message_directive(&self) -> bool {
-        has_prefix(self.bytes, self.pos, &ALERT_MESSAGE_DIRECTIVE)
+        starts_alert_directive(self.bytes, self.pos)
     }
 
     /// Keep the directive that starts here and runs to the end of its line.
@@ -618,10 +618,20 @@ const VERSION_DIRECTIVE: [u8; 11] = [
 ];
 
 #[allow(clippy::byte_char_slices)]
-const ALERT_MESSAGE_DIRECTIVE: [u8; 26] = [
+const ALERT_MESSAGE_DIRECTIVE: [u8; 25] = [
     b'/', b'/', b'@', b's', b't', b'r', b'a', b't', b'e', b'g', b'y', b'_', b'a', b'l', b'e', b'r',
-    b't', b'_', b'm', b'e', b's', b's', b'a', b'g', b'e', b'=',
+    b't', b'_', b'm', b'e', b's', b's', b'a', b'g', b'e',
 ];
+
+// A longer annotation name is an ordinary comment. Retain the older
+// equals sign delimiter alongside Pine's whitespace delimiter.
+fn starts_alert_directive(bytes: &[u8], pos: usize) -> bool {
+    if !has_prefix(bytes, pos, &ALERT_MESSAGE_DIRECTIVE) {
+        return false;
+    }
+    let end = pos + ALERT_MESSAGE_DIRECTIVE.len();
+    byte_is(bytes, end, b' ') || byte_is(bytes, end, b'\t') || byte_is(bytes, end, b'=')
+}
 
 #[allow(clippy::manual_range_contains)]
 fn is_digit_byte(b: u8) -> bool {
@@ -862,12 +872,12 @@ pub(crate) fn tok_step(bytes: &[u8], pos: usize, first_on_line: bool, paren_dept
             paren: ParenOp::Keep,
         }
     } else if b == b'/' && byte_is(bytes, next, b'/') {
-        // `//@version=` / `//@strategy_alert_message=` are directives only as
+        // `//@version=` / `//@strategy_alert_message` are directives only as
         // the first thing on their line; otherwise a plain comment.
         let len = scan_while(bytes, pos, ByteClass::NotLineEnd) - pos;
         if first_on_line && has_prefix(bytes, pos, &VERSION_DIRECTIVE) {
             lexeme(len, TokenKind::VersionDirective)
-        } else if first_on_line && has_prefix(bytes, pos, &ALERT_MESSAGE_DIRECTIVE) {
+        } else if first_on_line && starts_alert_directive(bytes, pos) {
             lexeme(len, TokenKind::AlertMessageDirective)
         } else {
             TokStep {
