@@ -160,13 +160,17 @@ version-skewed programs before running them.
 arrays. Optional fields include `mintick`, `time`, `timeClose`,
 `requestTimeClose`, `requestBars`, `requestFeeds`, `tradingDay`, `timeframe`,
 `syminfo`, and explicit host tables for supported `request.*` and footprint
-interfaces. When `time` is absent, the VM creates a deterministic daily lane;
+interfaces. The keys of `footprintData` are described under
+[order-flow footprint interface](runtime.md#order-flow-footprint-interface). When `time` is absent, the VM creates a deterministic daily lane;
 when present, it must be strictly increasing and bar-aligned.
 `syminfo.timezone` must be a fixed offset (`"UTC-5"`) or an IANA name
 (`"America/New_York"`), and `syminfo.session_hours` a session
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+The optional `syminfo.session` string names the active session. Omission
+selects `"regular"`. A supplied string, including a named subsession or
+an empty string, is preserved exactly and does not set trading hours.
 `timeClose` supplies authoritative chart closing instants. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
@@ -184,11 +188,41 @@ clocks or a nonempty `requestFeeds` requires rebuilding a complete history
 snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
+To distinguish regular and extended trading hours, also supply
+`syminfo.regular_session_hours`. For example, on a chart with
+`session_hours` set to `0400-2000:23456`, set `regular_session_hours` to
+`0930-1600:23456`. The regular schedule must fit within the chart hours,
+including any breaks, with the same weekdays. Intraday feeds must supply
+opening timestamps. A session name alone does not select a schedule.
+
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
-realtime simulation, input overrides, external source lanes, and strategy
-overrides. Defaults are applied when the object is `null` or `undefined`.
-The authoritative field definitions and defaults live in
+realtime simulation, the seed of random numbers, input overrides, external
+source lanes, and strategy overrides. Defaults are applied when the object is
+`null` or `undefined`. The authoritative field definitions and defaults live in
 `crates/pinewasm_vm/src/lib.rs`.
+
+By default every run of a program gives the same `math.random` numbers. Pass a
+new `randomSeed` on each run to get other numbers:
+
+```ts
+const [randomSeed] = crypto.getRandomValues(new BigInt64Array(1));
+const result = runProgram(program, marketData, { randomSeed });
+```
+
+- The value is a safe integer or a signed 64-bit `bigint`. Leave it out, or pass
+  `null`, for the default numbers.
+- The same seed repeats the run. The result does not report the seed, so keep
+  the value to repeat a run later.
+- Choose the seed once for a run. Pass the same options again when you rebuild
+  an incremental session, or when you run a declined chart module on the
+  interpreter. A new seed there changes the numbers of bars that the user has
+  already seen.
+- The seed changes only the calls without a `seed` argument. See
+  [`math.random` determinism](runtime.md#mathrandom-determinism).
+- A linked chart module contains the VM of the package that compiled it. A
+  stored module from an older package may not know `randomSeed`, and then it
+  ignores the option without an error. Compile stored modules again.
+- The numbers are predictable. Do not use them for security.
 
 `RunResult` contains compile diagnostics, structured runtime errors, plot and
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,
@@ -223,7 +257,8 @@ per-execution price request. A language-level `na` is serialized as `null`.
   assuming every absent value is represented by `null`.
 - Omit unused optional object properties rather than assigning JavaScript
   `undefined`. The Serde boundary rejects a present property with an
-  `undefined` value; passing an entire optional function argument as
+  `undefined` value, except where the declared type also accepts `null`: there
+  `undefined` acts as `null`. Passing an entire optional function argument as
   `undefined` remains supported.
 - Diagnostics and runtime failures are data. Malformed API arguments and
   serialization failures throw JavaScript string values; catch them as
@@ -681,11 +716,20 @@ from `MarketData.timeframe`. A module whose script reads it, through
 other than `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
 `time(timeframe)` or `timeframe.change`, lists
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
-refuses a request without it; every other module ignores the field. Send the
-timeframe of the bars being evaluated with every request: the same module
-serves each dataset it is evaluated on. Bar times must be safe integer
+refuses a request without it. When the only chart timeframe read is
+`timeframe.isticks`, the field is optional. Omitting it gives the default
+daily answer, while `T`, `1T`, `10T`, `100T` and `1000T` identify tick charts.
+For accurate classification, supply the timeframe of the bars on every
+evaluation. Bar times must be safe integer
 milliseconds in a JSON request, as they must in binary input. See
 [the chart timeframe in the AOT guide](aot.md#the-chart-timeframe-and-fixed-timezone-calendars).
+
+A module that calls `timestamp()` with numeric fields and no timezone argument
+reads them on the exchange clock, so its result depends on the request's
+`timezone` string. The call alone does not list `"timezone"` in
+`required_fields`, because the field is optional there: without it the module
+uses UTC and reports no error. Send `syminfo.timezone` with every request to
+such a module.
 
 A module that groups bars into higher-timeframe buckets (a same-symbol
 `request.security`, or a served `time(timeframe)` or `timeframe.change`) also

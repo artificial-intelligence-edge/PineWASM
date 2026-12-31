@@ -224,7 +224,11 @@ impl Analyzer<'_> {
                 }
                 params.push(value);
             }
-            self.ta_states.push(TaStateDecl { func: ta, params });
+            self.ta_states.push(TaStateDecl {
+                func: ta,
+                params,
+                runtime_params: 0,
+            });
             HirExprKind::CallTaState {
                 func: ta,
                 state,

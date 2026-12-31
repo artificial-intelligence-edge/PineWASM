@@ -19,6 +19,7 @@ mod expansion_size;
 mod exprs;
 mod for_bound;
 mod inputs;
+mod loop_value;
 mod outputs;
 mod persistent_writes;
 mod registry;
@@ -56,8 +57,8 @@ use pinewasm_hir::{
     MarkerSize, ObjectTypeDecl, OhlcField, OrderKind, PlotColorRole, PlotDisplay, PlotInfo,
     PlotLineStyle, PlotSlot, PlotStyleKind, PureFunc, Qualifier, RequestFunc, SeriesSlot,
     StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Text, Type, UnOp, UnsupportedVisualOption,
-    VisualInfo, VisualSlot, MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS,
-    STR_FORMAT_MAX_ARGS,
+    VisualInfo, VisualSlot, EXTENDED_BARS_BACK_LIMIT, MAX_BARS_BACK_LIMIT,
+    MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS, STR_FORMAT_MAX_ARGS,
 };
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
@@ -308,7 +309,7 @@ struct Analyzer<'r> {
     /// `max_bars_back(source, n)` call or the `indicator(max_bars_back=n)`
     /// declaration may appear anywhere in the source, so the ceiling they
     /// settle together is only final once every item has been visited.
-    max_bars_back_offsets: Vec<(u32, Span)>,
+    max_bars_back_offsets: Vec<HistoryOffset>,
     /// The "did you mean" searches of this analysis, and the bound on the
     /// work they may do.
     suggestions: suggestions::Suggestions,
@@ -326,6 +327,9 @@ struct Analyzer<'r> {
     /// Number of chained method-call receivers bound so far; used to mint the
     /// non-colliding `%recvN` synthetic names (method chaining).
     method_recv_counter: u32,
+    /// Stores for computed method arguments run on the first read of
+    /// their generated names in bound parameter order.
+    method_arg_stmts: HashMap<String, Vec<HirStmt>>,
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
@@ -530,9 +534,9 @@ struct Analyzer<'r> {
     /// hoisted statements unguarded, so the output renders on every bar.
     initializer_outputs: usize,
     /// Depth of enclosing loop bodies. `break`/`continue` are valid only when
-    /// this is > 0 (`E0223` otherwise), and stateful `ta.*` calls / compound
-    /// history materialization inside a loop body are a compile error
-    /// (`E0222`): per-call-site state assumes once-per-bar execution.
+    /// this is > 0 (`E0223` otherwise). A stateful call inside a loop body is a
+    /// compile error (`E0222`) unless it keeps one value per bar, which a later
+    /// iteration replaces (`note_stateful`).
     loop_depth: u32,
     /// How `E0222` names each stateful construct accepted outside a loop body,
     /// by its span. A `while` condition and the end of a `for` are no loop body
@@ -698,6 +702,9 @@ struct Analyzer<'r> {
     allow_tuple_expr: bool,
     /// Defer bare tuple-component `na` types until conditional siblings unify.
     defer_tuple_na: bool,
+    /// Set only for a loop that initializes a `var` or `varip`, which ends
+    /// after its first iteration.
+    first_iteration_only: bool,
     /// User-defined enums, keyed by name. Collected from top-level `EnumDef`
     /// items before any statement is analyzed, so a member reference or a `na`
     /// type annotation may name an enum defined later in the source. A
@@ -763,6 +770,13 @@ struct Analyzer<'r> {
     lib_global_stmts: Vec<HirStmt>,
 }
 
+/// Why a function's own history stores can miss bars at its call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionHistoryGuard {
+    Branch,
+    LazyBoolean,
+}
+
 /// One active function boundary on [`Analyzer::function_scope_bases`]: an
 /// inlined body, or an omitted parameter's default, being analyzed in its
 /// definition's scope.
@@ -775,6 +789,11 @@ struct FunctionBoundary {
     definition: Span,
     /// The call that is inlined.
     call: Span,
+    /// Capture the guard before entering the function. A branch around a
+    /// read inside its body does not skip the function's parameter stores.
+    history_guard: Option<FunctionHistoryGuard>,
+    /// Multiple local history reads share one warning at the skipped call.
+    warned_history: bool,
 }
 
 /// The calls that inline a place of the source, outermost first, and then the place itself.
@@ -785,6 +804,10 @@ type Site = Vec<Span>;
 /// copied, because every call takes them out of their table, also one that is over
 /// the limit on expanded code.
 type Overloads = Vec<Rc<ast::FuncDef>>;
+
+/// The methods of one name and receiver type in one namespace. The unit is
+/// `Some` for an imported library's.
+type MethodSet = (Overloads, Option<usize>);
 
 /// The functions of one namespace, by name.
 type FunctionTable = HashMap<String, Overloads>;
@@ -1123,9 +1146,18 @@ const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
 /// its expression. Only a script that has such an error already can reach it.
 const MAX_REFUSED_EXPRESSIONS: usize = 1 << 18;
 
+/// A literal history offset of the script.
+struct HistoryOffset {
+    offset: u32,
+    span: Span,
+    /// Whether it reads a built-in series that keeps more history than the
+    /// others ([`BuiltinSeries::has_extended_history`]).
+    extended: bool,
+}
+
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
-/// up to [`MAX_BARS_BACK_LIMIT`], with `indicator(max_bars_back=N)`, a
+/// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
 /// top-level `max_bars_back(source, N)` call, or simply a deeper literal
 /// offset, which states its own requirement.
 ///
@@ -1141,11 +1173,6 @@ const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
 const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
-
-/// The hard maximum of the history ceiling is 5000 bars. An
-/// explicit `max_bars_back` request for more is `E0219`; a literal history
-/// offset past it is `E0233`.
-const MAX_BARS_BACK_LIMIT: u32 = 5000;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
 /// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be
@@ -1276,6 +1303,47 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The type a signature declares, spelled as [`Self::value_type_key`]
+    /// spells a value of it. A script writes an imported type through its
+    /// alias, while a value carries the library-qualified name. The names in a
+    /// library's own signatures are already qualified and stay the same.
+    pub(crate) fn declared_type_key(&self, ty: &ast::FieldType) -> String {
+        let mut ty = ty.clone();
+        self.qualify_library_type(&mut ty);
+        fmt_field_type_key(&ty)
+    }
+
+    /// How well arguments of the given (possibly unknown) `types` match `def`'s
+    /// declared parameter types: 2 for each exact match, 1 for each `int`
+    /// argument to a `float` parameter, nothing when either side's type is
+    /// unknown, and `None` for a known mismatch.
+    pub(crate) fn overload_type_score(
+        &self,
+        def: &ast::FuncDef,
+        args: &[ast::CallArg],
+        types: &[Option<Type>],
+    ) -> Option<u32> {
+        let mut score = 0;
+        for (index, arg) in args.iter().enumerate() {
+            let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
+                continue;
+            };
+            let Some(actual) = &types[index] else {
+                continue;
+            };
+            let declared = self.declared_type_key(declared);
+            let actual = Self::value_type_key(actual);
+            if declared == actual {
+                score += 2;
+            } else if declared == "float" && actual == "int" {
+                score += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(score)
+    }
+
     fn qualify_library_signatures(&mut self) {
         for unit_index in 0..self.libs.units.len() {
             let mut unit = self.libs.units[unit_index].clone();
@@ -1355,6 +1423,7 @@ impl<'r> Analyzer<'r> {
             forin_counter: 0,
             timeframe_change_counter: 0,
             method_recv_counter: 0,
+            method_arg_stmts: HashMap::new(),
             ta_states: Vec::new(),
             ta_input_bindings: TaInputRows::default(),
             ta_input_formulas: TaInputRows::default(),
@@ -1459,6 +1528,7 @@ impl<'r> Analyzer<'r> {
             conditional_stateful_context: None,
             allow_tuple_expr: false,
             defer_tuple_na: false,
+            first_iteration_only: false,
             enums: HashMap::new(),
             types: HashMap::new(),
             object_types: Vec::new(),
@@ -2105,7 +2175,7 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // Attach the `//@strategy_alert_message=...` annotation (parsed in the
+        // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
         // only for a strategy script; on an indicator/library it is ignored.
         if let (Some(strategy), Some(msg)) =
@@ -2200,7 +2270,12 @@ impl<'r> Analyzer<'r> {
     /// `max_bars_back` is for the offsets it cannot see. The deepest literal
     /// therefore counts as one more request, and the ceiling rises to it when
     /// it is deeper than the ceiling so far. Only an offset past
-    /// [`MAX_BARS_BACK_LIMIT`] cannot be met by any buffer; that is `E0233`.
+    /// the most history its series keeps cannot be met by any buffer; that is
+    /// `E0233`. The limit is [`EXTENDED_BARS_BACK_LIMIT`] for the few built-in
+    /// series that keep more, and [`MAX_BARS_BACK_LIMIT`] for the rest. The
+    /// ceiling itself never passes the second: a deeper offset raises it to
+    /// there, from where those series answer up to their own limit
+    /// ([`BuiltinSeries::history_limit`]).
     ///
     /// Raising the ceiling, and not merely admitting the offset, keeps what
     /// the stages after this one may rely on: no literal offset in an
@@ -2210,22 +2285,32 @@ impl<'r> Analyzer<'r> {
     fn check_max_bars_back_offsets(&mut self) {
         let offsets = std::mem::take(&mut self.max_bars_back_offsets);
         let mut deepest = 0;
-        for (offset, span) in offsets {
-            if offset > MAX_BARS_BACK_LIMIT {
+        for HistoryOffset {
+            offset,
+            span,
+            extended,
+        } in offsets
+        {
+            let limit = if extended {
+                EXTENDED_BARS_BACK_LIMIT
+            } else {
+                MAX_BARS_BACK_LIMIT
+            };
+            if offset > limit {
                 self.error(
                     codes::E0233,
                     format!(
                         "history offset {offset} exceeds the max_bars_back limit of \
-                         {MAX_BARS_BACK_LIMIT}"
+                         {limit}"
                     ),
                     span,
                     format!(
-                        "the history buffer cannot exceed {MAX_BARS_BACK_LIMIT} bars \
+                        "the history buffer cannot exceed {limit} bars \
                          (the compiler's history ceiling); offset {offset} is unreachable"
                     ),
                 );
             } else {
-                deepest = deepest.max(offset);
+                deepest = deepest.max(offset.min(MAX_BARS_BACK_LIMIT));
             }
         }
         self.raise_max_bars_back(deepest);
@@ -2379,6 +2464,13 @@ pub fn validate_function_parameter_declarations(def: &ast::FuncDef) -> Vec<Diagn
 /// True for the numeric types (`int` and `float`).
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float)
+}
+
+/// Substitutions for `str.format` and the formatted overload of `log.*`.
+/// One array is one argument. Matrices and enums belong to `str.tostring`.
+fn format_substitution(ty: &Type) -> bool {
+    let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String);
+    scalar(ty) || matches!(ty, Type::Array(elem) if scalar(elem))
 }
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
@@ -2812,18 +2904,26 @@ fn style_positive_u32(
     bind: &StyleBinder<'_>,
 ) -> u32 {
     bind_dynamic_style(style, field, supplied, expr, bind);
-    match expr.and_then(const_i64_hir) {
-        Some(value) if value > 0 && u32::try_from(value).is_ok() => value as u32,
-        Some(_) => {
-            push_unsupported(
-                style,
-                field,
-                "value is outside the positive 32-bit display range",
-            );
-            1
-        }
-        None => 1,
+    let Some(width) = expr.and_then(const_i64_hir) else {
+        return 1;
+    };
+    if width <= 0 {
+        push_unsupported(style, field, "line width must be positive");
+        return 1;
     }
+    if let Ok(width) = u32::try_from(width) {
+        return width;
+    }
+    // Preserve a wide literal in the same exact integer binding used by
+    // named constants. The binding overrides the static field on the host.
+    push_bound_scalar(
+        style,
+        field,
+        InputActiveExpr::Value {
+            value: InputValue::Int(width),
+        },
+    );
+    1
 }
 
 fn plotchar_literal_glyph(value: &str) -> String {
@@ -3272,36 +3372,6 @@ mod param_index_for_arg_tests {
             }
         }
     }
-}
-
-/// How well arguments of the given (possibly unknown) `types` match `def`'s
-/// declared parameter types: 2 for each exact match, 1 for each `int`
-/// argument to a `float` parameter, nothing when either side's type is
-/// unknown, and `None` for a known mismatch.
-fn overload_type_score(
-    def: &ast::FuncDef,
-    args: &[ast::CallArg],
-    types: &[Option<Type>],
-) -> Option<u32> {
-    let mut score = 0;
-    for (index, arg) in args.iter().enumerate() {
-        let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
-            continue;
-        };
-        let Some(actual) = &types[index] else {
-            continue;
-        };
-        let declared = fmt_field_type_key(declared);
-        let actual = Analyzer::value_type_key(actual);
-        if declared == actual {
-            score += 2;
-        } else if declared == "float" && actual == "int" {
-            score += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(score)
 }
 
 /// The type of `expr` when it is built from literals alone and is well typed:
