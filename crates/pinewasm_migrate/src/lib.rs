@@ -29,6 +29,11 @@
 //! assert!(result.output.contains("color.new(#FF5252, 50)"));
 //! ```
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 
 mod builtins;
 mod model;

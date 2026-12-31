@@ -2604,6 +2604,7 @@ impl<'r> Analyzer<'r> {
                 })
             }
             PureFunc::Timestamp => Self::const_timestamp(values, 0),
+            PureFunc::TimestampExchange => None,
             PureFunc::TimestampTz => {
                 let ConstValue::String(timezone) = values.first()? else {
                     return None;

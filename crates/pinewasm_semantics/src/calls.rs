@@ -16,29 +16,48 @@ pub(crate) fn singleton_overload_index(candidate_count: usize) -> Option<usize> 
 }
 
 impl<'r> Analyzer<'r> {
-    /// Try to interpret a dotted `callee.name` (`receiver.method`) as a
-    /// method call on a collection value. Returns `Some(result)` when the
-    /// receiver prefix resolves to an array/matrix/map-typed variable — the
-    /// whole call is then desugared to the namespace form
-    /// (`a.push(x)` ≡ `array.push(a, x)`) — and `None` when the prefix is not
-    /// a collection variable (so the caller falls through to its normal
-    /// unknown-function handling). A dotted name whose prefix *is* a
-    /// collection value but whose method is unknown for that receiver type is
-    /// a reported `E0235` (returned as `Some(error_expr)`).
+    /// Resolve a built-in value's type without reading it. Method selection
+    /// and argument ordering both need this before any body can be inlined.
+    pub(crate) fn builtin_receiver_type(&self, name: &str) -> Option<Type> {
+        if let Some(series) = self.registry.lookup_series(name) {
+            return Some(series.value_type());
+        }
+        if let Some(constant) = self.registry.lookup_constant(name) {
+            return Some(constant.ty.clone());
+        }
+        let func = self.registry.lookup_function(name)?;
+        func.variable_ta().map(|_| func.ret.clone())
+    }
+
+    /// Try a method on a named value after looking up the full function
+    /// name. Unknown methods on collections are reported here as E0235.
     pub(crate) fn try_method_call(
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
     ) -> Option<HirExpr> {
-        // Split on the LAST dot: `receiver.method`. The receiver may itself be
-        // a plain identifier (dotted receivers are not values here).
         let (prefix, method) = callee.name.rsplit_once('.')?;
+        // A direct built-in receiver (`close.f()`, `barstate.isfirst.f()`)
+        // has no symbol. Keep local bindings, import aliases and complete
+        // built-in names ahead of this interpretation. Pass the original
+        // identifier through expansion so its normal read checks still run.
+        let head = prefix.split('.').next()?;
+        let binding = self.lookup_variable(head);
+        if binding.is_none() && self.resolve_alias(head).is_none() {
+            if let Some(ty) = self.builtin_receiver_type(prefix) {
+                if self.builtin_receiver_type(&callee.name).is_some() {
+                    return None;
+                }
+                let key = (Self::value_type_key(&ty), method.to_string());
+                let found = self.find_method(&key)?;
+                return Some(self.expand_method_call(prefix, &key, found, args, span));
+            }
+        }
         // A field chain on a value, or an enum member (`Side.up.label()`), is
         // an expression receiver, not a namespace.
         if prefix.contains('.') {
-            let head = prefix.split('.').next()?;
-            if self.lookup_variable(head).is_none() {
+            if binding.is_none() {
                 // The receiver is an enum member: everything before its last
                 // segment names the enum, possibly through an import alias
                 // (`lib.Trend.up.sign()`).
@@ -58,7 +77,7 @@ impl<'r> Analyzer<'r> {
                 span,
             ));
         }
-        let symbol_id = self.lookup_variable(prefix)?;
+        let symbol_id = binding?;
         let recv_ty = self.symbols[symbol_id.0 as usize].ty.clone();
 
         // A user-defined method declared on the receiver's type wins over
@@ -413,7 +432,7 @@ impl<'r> Analyzer<'r> {
                         self.analyze_ta_engine_call(func, ta, args, span)
                     }
                     BuiltinFunctionKind::Ta(ta) => self.analyze_ta_call(func, ta, args, span),
-                    BuiltinFunctionKind::Pure(PureFunc::Timestamp) => {
+                    BuiltinFunctionKind::Pure(PureFunc::TimestampExchange) => {
                         self.analyze_timestamp_call(args, span)
                     }
                     BuiltinFunctionKind::Pure(pure) => {
@@ -2725,8 +2744,8 @@ enum KnownIntCall<'e> {
 /// The three `timestamp` overloads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TimestampForm {
-    /// `timestamp(year, month, day, hour, minute, second)`, in UTC.
-    Utc,
+    /// `timestamp(year, month, day, hour, minute, second)`, in the exchange timezone.
+    Exchange,
     /// `timestamp(timezone, year, month, day, hour, minute, second)`.
     Timezone,
     /// `timestamp(dateString)` returns a const int for constant text and a series int otherwise.
@@ -2736,7 +2755,7 @@ enum TimestampForm {
 impl TimestampForm {
     fn param_names(self) -> &'static [&'static str] {
         match self {
-            TimestampForm::Utc => &TIMESTAMP_UTC_PARAM_NAMES,
+            TimestampForm::Exchange => &TIMESTAMP_UTC_PARAM_NAMES,
             TimestampForm::Timezone => &TIMESTAMP_TZ_PARAM_NAMES,
             TimestampForm::DateString => &TIMESTAMP_DATE_STRING_PARAM_NAMES,
         }
@@ -2752,8 +2771,8 @@ impl<'r> Analyzer<'r> {
     /// - `int(x)`   — `x` is numeric or `na`; truncates a float toward zero.
     /// - `float(x)` — `x` is numeric or `na`; widens an int.
     /// - `bool(x)`  — `x` is numeric/bool or `na`; `na`/`0`/`false` → `false`.
-    /// - `string(x)`— `x` is any scalar; equals `str.tostring(x)` (reuses that
-    ///   `PureFunc`).
+    /// - `string(x)` — preserves a string operand, takes literal `na` to
+    ///   empty text and formats numeric and Boolean values.
     /// - `color(x)` — `x` is a color or `na`; identity.
     /// - `line(x)`/… — `x` is `na` or the matching drawing object; a
     ///   compile-time-checked identity (returns `x` retyped; no runtime op).
@@ -2812,8 +2831,6 @@ impl<'r> Analyzer<'r> {
         }
 
         // The literal missing operand has the constant string-cast value "".
-        // Preserve typed-missing variable storage and the existing
-        // present-scalar formatting path separately.
         if name == "string" {
             let h = self.analyze_expr_expecting(arg, Some(&Type::Float));
             if !h.ty.is_error()
@@ -2835,6 +2852,12 @@ impl<'r> Analyzer<'r> {
                     qualifier,
                     span,
                 };
+            }
+            // The string overloads preserve the value and qualifier. Keep
+            // the operand so constant metadata can still fold it and an
+            // unavailable string does not become the formatted text "NaN".
+            if h.ty == Type::String {
+                return HirExpr { span, ..h };
             }
             return HirExpr {
                 kind: HirExprKind::CallPure {
@@ -3039,6 +3062,9 @@ impl<'r> Analyzer<'r> {
                         !matches!(hir.ty, Type::Void | Type::Bool) && !hir.ty.is_text_format()
                     }
                     ParamTypeRule::StringOnly => hir.ty == Type::String,
+                    ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
+                        format_substitution(&hir.ty)
+                    }
                     ParamTypeRule::Stringable => {
                         is_numeric(&hir.ty)
                             || matches!(hir.ty, Type::Bool | Type::String)
@@ -3373,7 +3399,7 @@ impl<'r> Analyzer<'r> {
     /// overloads by arity and the first argument's type. One string is folded
     /// as the const date-string form. A string followed by numeric fields is
     /// the leading `timezone` form ([`PureFunc::TimestampTz`]); a numeric first
-    /// argument selects the UTC form ([`PureFunc::Timestamp`]).
+    /// argument selects the exchange timezone ([`PureFunc::TimestampExchange`]).
     ///
     /// All numeric fields must be `series int` (int only); the timezone is a
     /// string. Trailing optional fields default to `0`.
@@ -3410,7 +3436,7 @@ impl<'r> Analyzer<'r> {
         } else if named("timezone") || leading.as_ref().is_some_and(|h| h.ty == Type::String) {
             TimestampForm::Timezone
         } else {
-            TimestampForm::Utc
+            TimestampForm::Exchange
         };
         let param_names = form.param_names();
         // A name may skip the optional clock fields, which default to 0.
@@ -3462,7 +3488,7 @@ impl<'r> Analyzer<'r> {
         let form = form.unwrap_or(match (first.ty == Type::String, values.len()) {
             (true, 1) => TimestampForm::DateString,
             (true, _) => TimestampForm::Timezone,
-            (false, _) => TimestampForm::Utc,
+            (false, _) => TimestampForm::Exchange,
         });
         // Constant dates can initialize time inputs. Read other strings on
         // the executing bar so that history and input overrides are respected.
@@ -3537,7 +3563,7 @@ impl<'r> Analyzer<'r> {
         let (variant, field_names, required): (PureFunc, &[&str], usize) = if tz_overload {
             (PureFunc::TimestampTz, &TIMESTAMP_TZ_PARAM_NAMES, 4)
         } else {
-            (PureFunc::Timestamp, &TIMESTAMP_UTC_PARAM_NAMES, 3)
+            (PureFunc::TimestampExchange, &TIMESTAMP_UTC_PARAM_NAMES, 3)
         };
         if values.len() < required || values.len() > field_names.len() {
             self.error(
@@ -3609,9 +3635,15 @@ impl<'r> Analyzer<'r> {
                 span,
             });
         }
-        let qualifier = checked
-            .iter()
-            .fold(Qualifier::Const, |q, a| q.join(a.qualifier));
+        // Without a timezone argument even literal fields depend on the
+        // feed's exchange. A supplied zone retains the established explicit
+        // constant form, including input.time defaults.
+        let minimum = if tz_overload {
+            Qualifier::Const
+        } else {
+            Qualifier::Simple
+        };
+        let qualifier = checked.iter().fold(minimum, |q, a| q.join(a.qualifier));
         HirExpr {
             kind: HirExprKind::CallPure {
                 func: variant,

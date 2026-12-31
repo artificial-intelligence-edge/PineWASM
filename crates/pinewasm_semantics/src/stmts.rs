@@ -3112,8 +3112,12 @@ impl<'r> Analyzer<'r> {
         // PineWASM lets value-returning calls whose primary purpose is their
         // side effect stand alone. The returned array element or drawing id is
         // optional to consume, so warning on these would flag valid code.
+        let mut result = &expr_hir;
+        while let HirExprKind::EvalSequence { result: value, .. } = &result.kind {
+            result = value;
+        }
         let ignored_result_is_intentional = matches!(
-            &expr_hir.kind,
+            &result.kind,
             HirExprKind::RegisterDrawing { .. }
                 | HirExprKind::CallCollection {
                     func: CollectionFunc::ArrayPop

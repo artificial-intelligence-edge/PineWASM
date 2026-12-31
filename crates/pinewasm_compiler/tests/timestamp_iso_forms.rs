@@ -81,6 +81,42 @@ fn iso_utc_offsets_shift_the_wall_clock() {
 }
 
 #[test]
+fn numeric_timestamp_needs_exchange_metadata_even_for_literal_fields() {
+    for (body, code) in [
+        ("const int t = timestamp(2024, 1, 1)", "E0226"),
+        (
+            "const int t = timestamp(month=1, year=2024, day=1)",
+            "E0226",
+        ),
+        ("t = input.time(timestamp(2024, 1, 1))", "E0230"),
+        ("t0 = timestamp(2024, 1, 1)\nt = input.time(t0)", "E0230"),
+        ("simple int t = timestamp(2024, 1, 1 + bar_index)", "E0226"),
+    ] {
+        let source = format!("//@version=6\nindicator(\"t\")\n{body}\nplot(close)\n");
+        let result = compile(&source, CompileOptions::default());
+        assert!(
+            !result.success
+                && result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code.as_deref() == Some(code)),
+            "{source}\n{:?}",
+            result.diagnostics
+        );
+    }
+    let source = r#"//@version=6
+indicator("t")
+simple int t = timestamp(2024, 1, 1)
+simple int s = timestamp(month=1, year=input.int(2024), day=1)
+const int d = timestamp("2024-01-01")
+t0 = input.time(timestamp("UTC", 2024, 1, 1))
+plot(t + s - d - t0)
+"#;
+    let result = compile(source, CompileOptions::default());
+    assert!(result.success, "{:?}", result.diagnostics);
+}
+
+#[test]
 fn iso_date_only_timestamp_is_a_plottable_const() {
     let source = "//@version=6\nindicator(\"t\")\nplot(timestamp(\"2023-11-15\"))\n";
     let data = MarketData {

@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `1d03c32e681cfbd5895a1d85426935e1c339db48b1fb0eedf3b04e1858e5c2c8` |
-| `pinewasm_aot_runtime_broker.wasm` | `dfa215338cfd1ce2faaf72c1fd23d9688f6cf09444b59d631f0e57e227ccd281` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `d602c7ee68cf9f5865c019c92467a7159fb790d3d67e839e0d5b22ed9403cf09` |
+| `pinewasm_aot_runtime_broker.wasm` | `f596664078dbfa6892c0ccafda4a61edab20911761a4f85cdf9fb1339399a3d5` |
 | `pinewasm_aot_runtime_ta.wasm` | `5abdd21dcc6951ff7e1660c3ff43d28db269588d7de7ad3ae1c6e0c52c7971ee` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -149,12 +149,14 @@ percentage. It has no room for the identity of the selected input. The
 compiler and the imported host both check how a color input is used. They
 follow selections, local variables and history. An unused input, a channel
 read such as `color.r(c)`, an `na` check or a new color made with
-`color.new(c, 40)` can use the packed cell. A fractional transparency in
+`color.new(c, 40)` can use the packed cell. So can `==` and `!=`, which
+compare RGB and transparency even when the values come from different
+palette entries. A fractional transparency in
 an override still requires interpreter replay (`ABI_MISMATCH`). A standalone
 module uses the declared color default. A linked chart uses the host's
 color handle even when the script reads only the channels.
 
-If the input can reach a display, comparison, heap write or another use
+If the input can reach a display, a heap write or another use
 whose handling of identity is unknown, strict native analysis reports
 `color input provenance`. The universal artifact uses the interpreter-hosted
 tier, as it does for fractional or unproven transparency. The interpreter
@@ -821,8 +823,9 @@ rules of the 97 exchange time zones that charting hosts offer
 the interpreter), under every name whose data in that release is the same, 226
 in all: `America/Denver` as well as `US/Mountain`, but not `Etc/GMT`, whose
 abbreviation is not that of `Etc/UTC`. Names match without regard to ASCII case
-and to spaces around them. A module that can group bars or reads chart
-closes carries one copy of this table, about 61 KB. Other modules omit it.
+and to spaces around them. A module that can group bars, reads chart closes or
+calls the numeric `timestamp()` without a timezone carries one copy of this
+table, about 61 KB. Other modules omit it.
 The decision for each grouping lane is made when the request fills it, and
 acted on only when a site reading it executes, as in the interpreter:
 
@@ -938,16 +941,22 @@ side of a colon. Hours run to 14 and minutes to 59. Anything else keeps
 `host.vm`: an IANA name, whose clocks may change, and a name the
 interpreter would stop on. An `na` time gives
 `na`. A calendar call without a timezone
-reads the exchange timezone, which the request does not carry, and one whose
+needs the exchange timezone at its call site, and one whose
 timezone is chosen at run time reads a string the module does not have; both
 keep `host.vm`.
 
-The six-field `timestamp(year, month, day, hour, minute, second)` uses UTC.
+The six-field `timestamp(year, month, day, hour, minute, second)` reads
+the exchange clock. A standalone module resolves the optional `timezone`
+field once per evaluation. Omission selects UTC. The module accepts a
+fixed offset or a name in its exchange zone table. An unknown name stops
+the evaluation. The call alone requires neither a timeframe nor session
+hours. Previously compiled programs with the UTC tag keep that behavior.
+
 `timestamp(timezone, year, ...)` accepts a fixed offset or an IANA name as
 a string literal. Both forms call `standalone_wasm_timestamp`. Months carry
 into the year and out-of-range days, hours, minutes and seconds carry through.
-An `na` field or an intermediate outside `i64` gives `na`. The timezone form
-also gives `na` within two days of the `i64` limits before conversion.
+An `na` field, an intermediate outside `i64` or a wall-clock reading within
+two days of the `i64` limits gives `na`.
 
 The compiler embeds the transition data each literal needs. Aliases share
 one copy. The module and interpreter use the same conversion rules. A
@@ -1479,12 +1488,14 @@ the program on `host.vm`. So does a request whose
 objects of its own: they count toward the script's element limit, and only the host
 runs the request.
 
-A typed constructor gives its array a lane at once. An `array.from` array's
-lane is the type of its arguments, which only the typed pass knows, so the
-first element pass leaves it open, and an open lane admits only `size` and
-`clear`. When that first gate fails, the analyzer takes each `array.from`
-site's lane from the typed pass and runs the element pass and the typed pass
-again with those lanes. It keeps the new analysis when the inferred lanes
+A typed constructor gives its array a lane at once. This includes
+`ArrayFromTyped`, which carries the type even if every argument is missing.
+The native implementation uses the declared numeric, boolean or color lane
+only when the operands agree with it. For `ArrayFrom` without a type tag,
+the first element pass leaves the lane open, and an open lane admits only
+`size` and `clear`. When that first gate fails, the analyzer takes each
+untagged site's lane from the typed pass and runs the element pass and the
+typed pass again with those lanes. It keeps the new analysis when the inferred lanes
 stabilize. Even when strings or object handles keep the heap on the host,
 those lanes tell the module how to read the result of an element access.
 

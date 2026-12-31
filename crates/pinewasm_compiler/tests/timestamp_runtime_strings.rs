@@ -59,6 +59,29 @@ fn date_string_input_is_resolved_at_execution_and_uses_utc_by_default() {
 }
 
 #[test]
+fn a_date_string_stays_on_utc_where_numeric_fields_use_the_exchange_clock() {
+    // The feed is in New York, five hours behind UTC in January 1970.
+    let p = program(
+        r#"
+s = input.string("1970-01-02")
+plot(timestamp(1970, 1, 2) - timestamp(s))
+plot(timestamp(1970, 1, 2) - timestamp("1970-01-02"))
+plot(timestamp("UTC", 1970, 1, 2) - timestamp(s))
+plot(timestamp(1970, 1, 2) - timestamp(s + "T00:00-05:00"))
+"#,
+    );
+    let out = run(&p, &RunOptions::default());
+    assert!(out.runtime_errors.is_empty(), "{:?}", out.runtime_errors);
+    for (plot, want) in [18_000_000., 18_000_000., 0., 0.].into_iter().enumerate() {
+        assert_eq!(
+            out.plots[plot].values,
+            vec![Value::Float(want); 4],
+            "plot {plot}"
+        );
+    }
+}
+
+#[test]
 fn a_space_before_a_minute_clock_uses_utc_for_runtime_text() {
     let p = program(
         r#"
