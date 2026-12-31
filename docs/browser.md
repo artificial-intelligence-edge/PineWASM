@@ -167,6 +167,9 @@ when present, it must be strictly increasing and bar-aligned.
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+The optional `syminfo.session` string names the active session. Omission
+selects `"regular"`. A supplied string, including a named subsession or
+an empty string, is preserved exactly and does not set trading hours.
 `timeClose` supplies authoritative chart closing instants. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
@@ -183,6 +186,13 @@ requests that can switch contexts. An incremental append with authoritative
 clocks or a nonempty `requestFeeds` requires rebuilding a complete history
 snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
+
+To distinguish regular and extended trading hours, also supply
+`syminfo.regular_session_hours`. For example, on a chart with
+`session_hours` set to `0400-2000:23456`, set `regular_session_hours` to
+`0930-1600:23456`. The regular schedule must fit within the chart hours,
+including any breaks, with the same weekdays. Intraday feeds must supply
+opening timestamps. A session name alone does not select a schedule.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
 realtime simulation, input overrides, external source lanes, and strategy

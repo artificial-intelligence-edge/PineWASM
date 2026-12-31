@@ -274,6 +274,11 @@ export interface SymbolInfo {
    * none.
    */
   readonly session_hours?: string;
+  /**
+   * Optional regular hours nested in session_hours. Use matching weekdays,
+   * e.g. "0930-1600:23456" for a chart with "0400-2000:23456".
+   */
+  readonly regular_session_hours?: string;
   readonly volumetype?: string;
   readonly main_tickerid?: string;
   /** ISIN supplied by the symbol provider; empty when unavailable. */

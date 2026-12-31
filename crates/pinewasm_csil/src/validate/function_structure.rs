@@ -323,6 +323,14 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
             }
         }
         CsilInstr::CallCollection { func, argc } => {
+            if let pinewasm_hir::CollectionFunc::ArrayFromTyped(
+                pinewasm_hir::ArrayFromType::Object(type_id),
+            ) = *func
+            {
+                if type_id as usize >= program.object_types.len() {
+                    issues.push(StructureIssue::ObjectType { type_id });
+                }
+            }
             if matches!(
                 func,
                 pinewasm_hir::CollectionFunc::InternalDistanceScan
@@ -566,6 +574,14 @@ fn baseline_instruction_issues(
             }
         }
         CsilInstr::CallCollection { func, argc } => {
+            if let pinewasm_hir::CollectionFunc::ArrayFromTyped(
+                pinewasm_hir::ArrayFromType::Object(type_id),
+            ) = *func
+            {
+                if type_id as usize >= program.object_types.len() {
+                    issues.push(StructureIssue::ObjectType { type_id });
+                }
+            }
             let (min, max) = func.argc_bounds();
             if !(min..=max).contains(argc) {
                 issues.push(StructureIssue::CollectionArity {
@@ -992,6 +1008,7 @@ mod tests {
             pinewasm_hir::CollectionFunc::ArrayNewColor,
             pinewasm_hir::CollectionFunc::ArrayNewObject,
             pinewasm_hir::CollectionFunc::ArrayFrom,
+            pinewasm_hir::CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int),
             pinewasm_hir::CollectionFunc::StrSplit,
             pinewasm_hir::CollectionFunc::ArrayPush,
             pinewasm_hir::CollectionFunc::ArrayPop,
@@ -1069,6 +1086,8 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixSum,
             pinewasm_hir::CollectionFunc::MatrixDiff,
             pinewasm_hir::CollectionFunc::MatrixMult,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorInt,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorFloat,
             pinewasm_hir::CollectionFunc::MatrixDet,
             pinewasm_hir::CollectionFunc::MatrixInv,
             pinewasm_hir::CollectionFunc::MatrixTrace,

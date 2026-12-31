@@ -738,6 +738,33 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
     );
 }
 
+#[test]
+fn color_input_comparisons_can_decide_orders_without_a_palette() {
+    let source = r#"//@version=6
+strategy("Color comparisons")
+a = input.color(#123456, "First")
+b = input.color(#123456, "Second")
+c = bar_index % 4 < 2 ? a : color.new(b, 40)
+if c[1] == b
+    strategy.entry("L", strategy.long)
+if c[1] != a
+    strategy.close("L")
+"#;
+    let bars = &synthetic_bars()[..24];
+    let expected = interpreter_posture(source, &market_data(bars));
+    assert!(expected.contains(&1));
+    assert!(expected.windows(2).any(|p| p == [1, 0]));
+    for wasm in [
+        compile_strategy_standalone_wasm(source),
+        compile_strategy_sliced(source),
+    ] {
+        pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
+        let out = StandaloneWasm::new(&wasm).evaluate(&wire(bars)).unwrap();
+        let signals = posture_signals(&out, bars, bars.len());
+        assert_eq!(posture_lane(&signals, bars), expected);
+    }
+}
+
 /// A strategy's standalone artifact links the broker runtime, which carries
 /// its own copy of the pivot rule: an equal older bar is allowed, an equal
 /// newer bar is not.
@@ -1749,6 +1776,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
     };
     let gated =
         |value: &str| format!("{value}if x > 1\n    strategy.entry(\"L\", strategy.long)\n");
+
+    let drawing = feature_of(&gated(
+        "a = label.new(bar_index, close, \"a\")\nb = a.copy()\nx = a != b ? 2 : 0\n",
+    ));
+    assert!(
+        drawing.contains("drawing ID comparison (== / !=)"),
+        "{drawing}"
+    );
+    assert!(!drawing.contains("string comparison"), "{drawing}");
 
     // An array operation the native heap has no lowering for, was
     // "CallCollection". `array.from` has one and is held back only by

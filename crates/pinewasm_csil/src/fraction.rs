@@ -130,7 +130,7 @@ pub fn classify(instr: &CsilInstr) -> Use {
         CsilInstr::NewObject { .. }
         | CsilInstr::SetField { .. }
         | CsilInstr::CallCollection {
-            func: CollectionFunc::ArrayFrom,
+            func: CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_),
             ..
         } => Use::Stored,
         _ => Use::Other,
@@ -306,7 +306,7 @@ fn collection_reads_whole_part(
 /// as a number and are deliberately absent.
 fn elem_reads_whole_part(func: CollectionFunc) -> bool {
     match func {
-        CollectionFunc::ArrayFrom => STORED_READS_WHOLE,
+        CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => STORED_READS_WHOLE,
         // The initial value of a new container.
         CollectionFunc::ArrayNewFloat
         | CollectionFunc::ArrayNewInt

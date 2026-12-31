@@ -314,7 +314,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         | PureFunc::MathRoundToMintick => vec![Req::Exact(F64)],
         // ---- str.* namespace ---------------------------------------------
         // Requirements are top-of-stack first. `Str` operands are the string
-        // arguments; `AnyValue` covers the scalar values tostring/format
+        // arguments; `AnyValue` covers the values tostring/format
         // stringify.
         PureFunc::StrTonumber
         | PureFunc::StrLength
@@ -373,7 +373,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
             _ => vec![Req::Exact(Int)],
         },
         // format(fmt, arg0, ...): a string format (deepest operand) plus any
-        // scalar substitution args above it.
+        // scalar or array substitution args above it.
         PureFunc::StrFormat => {
             let mut reqs = vec![Req::AnyValue; n.saturating_sub(1)];
             reqs.push(Req::Exact(Str));
@@ -2545,9 +2545,8 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
             Req::Numeric,
             Req::AnyValue,
         ],
-        // LOG pops the format string plus its substitution args (any scalar
-        // each; the format string, deepest, is guaranteed Str by the
-        // checker). Requirements are top-first — all `AnyValue`.
+        // LOG pops the format string and its scalar or array substitutions.
+        // The checker guarantees a string in the deepest position.
         CsilInstr::Log { argc, .. } => repeat_req(Req::AnyValue, *argc as usize),
         // ALERT pops freq (top) then message (both strings; freq may be na).
         CsilInstr::Alert => vec![Req::Exact(Str), Req::Exact(Str)],

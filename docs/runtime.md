@@ -456,9 +456,10 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
 - `syminfo` — the symbol-metadata table; the defaults given here are PineWASM's own host defaults. Strings `ticker`, `currency`,
   `type` (serde `kind`), `timezone` (default `"UTC"`), plus the
   additions `basecurrency`, `description`, `country`, `industry`, `sector`,
-  `root`, `prefix`, `session`, `volumetype`, `main_tickerid` (each default
-  `""`); and numerics `minmove` (default `1`), `pricescale` (default `100`),
-  `pointvalue`/`mincontract` (default `1.0`). `mintick` lives on `MarketData`
+  `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
+  `session` (default `"regular"`); and numerics `minmove` (default `1`),
+  `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
   surface (`employees`, `shareholders`, `shares_outstanding_float`/`_total`,
@@ -760,7 +761,7 @@ These are more `ReadBuiltin` reads — no new opcode. `BuiltinSeries` gained a
 third type partition, `is_string()`, alongside `is_int()`/`is_bool()`, so the
 resolver and the CSIL validator agree on the string-typed accessors from one
 source of truth. All are **per-run constants** (the same value on every bar)
-except the `session.is*bar*` predicates, which track the run's first/last bar.
+except the `session.is*` flags, which follow the trading day and its sessions.
 
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
@@ -843,12 +844,47 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   override through the ordinary `RunOptions::inputs` map. — **verified**:
   `input_price_returns_defval_and_host_override`,
   `input_time_returns_defval_and_host_override`.
-- **`session.*`** model a single continuous **regular** session in this
-  headless VM: `isfirstbar`/`isfirstbar_regular` are true on bar 0,
-  `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
-  and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
-  session boundaries or extended sessions). `session.regular`/`session.extended`
-  are const-string tokens (modeled like `format.*`). `time_tradingday` is the
+- **`session.isfirstbar` and `session.islastbar`** identify the first
+  available bar and the bar that reaches the session close. A missing final
+  trade can leave a day with no last bar. An incomplete day does not become
+  complete merely because the feed stops. Dated daily and longer bars have
+  both flags. A feed with no dates keeps a single session for the run.
+  On intraday charts a host trading-day lane identifies new days, and a
+  daily `requestTimeClose` lane can supply an early close. Otherwise the VM
+  uses the exchange schedule and timezone. A split session spans its break.
+  A schedule without a unique overnight close needs the host closing lane.
+  The regular flags follow the same schedule. Without a separate regular
+  schedule, `session.ismarket` stays true and the premarket and postmarket
+  flags stay false.
+
+  All seven `session.is*` flags distinguish premarket, regular and postmarket
+  bars when the host gives both `syminfo.session_hours` (the visible chart)
+  and `syminfo.regular_session_hours` (the regular session). For example,
+  use `0400-2000:23456` and `0930-1600:23456` for a weekday chart with
+  extended hours. Both follow the exchange clock. Classify each bar by its
+  opening instant. The first and last flags refer to the full session or,
+  for the `_regular` forms, to the regular part. They then follow these two
+  schedules and not the trading-day lane. A missing final trade need
+  not produce a last bar. A daily closing lane can shorten a session. It names
+  the close of the whole session, so an earlier regular close on a day that
+  still has postmarket trading cannot be given.
+
+  Intraday bars need opening timestamps. Both schedules must use the same
+  weekdays and list their periods in order. An earlier period that starts
+  after the last one ends belongs to the evening before, as in
+  `2100-2300,0900-1130,1330-1500`. When the last of several periods crosses
+  midnight, as in `0900-1500,2100-0230`, the list does not tell on which date
+  the day ends, and the run stops. The regular periods must fit
+  inside the chart and share its breaks within regular hours. An overnight
+  trading day uses its closing date. A break does not restart the session.
+  Rows outside all periods have no active phase. Dated daily and longer bars
+  represent regular trading.
+
+  `session.regular` and `session.extended`
+  are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
+  defaults to `"regular"` when omitted. A host can supply a provider-specific
+  name. Set the trading hours separately in `syminfo.session_hours`.
+  `time_tradingday` is the
   epoch-ms start of the bar's trading day (local midnight in the exchange
   timezone). — **verified**: `timeframe_period_and_isdaily_default_to_one_day`,
   `timeframe_predicates_track_the_chart_timeframe`,
@@ -1044,8 +1080,11 @@ message names the limit. **Verified** end-to-end by the tests in
 errors; a panic is a defect, not part of the public contract. Collection
 operations raise three `RuntimeErrorKind`s: `CollectionIndexOutOfBounds`
 (an out-of-range `array.get`/`set`/`insert`/`remove`/`slice`/`fill` index, or
-`first`/`last`/`pop`/`shift` on an empty array; `get`/`set`/`remove` count a
-negative index from the end, so only an index outside `[-size, size)` fails), `CollectionLimitExceeded` (above), and `NaMethodReceiver` (calling a
+`first`/`last`/`pop`/`shift` on an empty array). The numeric index range for
+`get`/`set`/`remove` is `[-size, size)`. For `insert` it is `[-size, size]`
+because `size` appends. All four resolve negative indices before mutation.
+The other two kinds are `CollectionLimitExceeded` (above) and
+`NaMethodReceiver` (calling a
 method on an `na` array **or** `na` map — an unassigned collection variable is
 `na`; `map.*` has no index errors, but a lookup on an `na` map is this error).
 Each is a structured error that aborts the run at that bar (`bars_executed`
@@ -1160,7 +1199,7 @@ refer to `crates/pinewasm_vm/src/tests.rs` unless noted.
 | mixed int/float arithmetic, comparison, equality | int side promoted to float (explicit compile-time coercion)                      | **verified**: `mixed_division_is_float`, `int_comparisons_and_mixed_comparisons`                                                                                                                                              |
 | `< <= > >= == !=` with a missing numeric operand | result is `false` | VM: `missing_numeric_comparisons_are_false_in_v6`; native Wasm: `missing_numeric_comparisons_return_false_in_compiled_wasm`. All six operators, int/float and either/both operands missing. |
 | `< <= > >=` on ints                              | exact i64 comparison                                                             | **verified**: `int_comparisons_and_mixed_comparisons`, `bar_index_is_int_and_supports_modulo`                                                                                                                                 |
-| `== !=` with an `na` operand                     | result is `na`                                                                   | assumed (implemented in `CmpEq`/`CmpNe`; no dedicated test)                                                                                                                                                                   |
+| `== !=` with a missing operand | Both yield `false`. Comparing an ID directly to the `na` literal is a compile error. | VM: `missing_numeric_comparisons_are_false_in_v6`, `drawing_id_equality_requires_two_live_ids_and_compares_identity`. Compiler: `drawing_id_equality_is_same_kind_only_and_rejects_bare_na`. |
 | `and`                                            | `false and x = false`; `true and true = true`; otherwise (`na` involved) `na`    | **verified**: `logic_follows_kleene_semantics` (`na and true = na`)                                                                                                                                                           |
 | `or`                                             | `true or x = true`; `false or false = false`; otherwise (`na` involved) `na`     | **verified**: `logic_follows_kleene_semantics` (`na or true = true`)                                                                                                                                                          |
 | `not na`                                         | `na`                                                                             | assumed                                                                                                                                                                                                                       |
@@ -1228,27 +1267,22 @@ unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
 
 ### `math.random` determinism
 
-The VM owns one deterministic PRNG per run; it consults no clock and no
-OS entropy, so `run` stays a pure function of
-`(program, market_data, options)`:
+The VM draws from a splitmix64 sequence for each distinct seed. Each
+successful draw advances only that seed. Two calls with the same seed use
+successive values, even when a call with another seed falls between them.
+An omitted seed uses the VM's fixed default key. Missing bounds or a
+missing seed return `na` and leave all positions unchanged.
 
-- Each executed `math.random` draw is
-  `splitmix64(key)[n]` — the `n`-th output of a splitmix64 stream —
-  where `n` is a per-run draw counter (incremented once per draw that
-  produces a value) and `key` is the call's `seed` argument when given,
-  else a fixed default seed baked into the VM.
-- Same program + data + options → identical draws, byte for byte —
-  **verified by tests** `deterministic_across_runs` (which includes
-  seeded and unseeded `math.random` cases) and
-  `math_random_is_deterministic_and_in_range`.
-- The result is uniform in `[min, max)` (53-bit mantissa resolution);
-  `na` bounds or an `na` seed produce `na` (na-propagation; the counter
-  does not advance for an `na` draw).
-- **Draw sequence:** all draws
-  share one per-run counter, so adding or removing _any_ `math.random`
-  call shifts the later draws of the same run; a seeded call keys its
-  own stream but still consumes the shared counter. Determinism is the
-  contract; the draw sequence is PineWASM's own.
+A replay starts at the positions from the beginning of that bar. Each
+additional seed reserves 48 logical bytes against `max_vm_bytes_per_run`
+for its counter and rollback record. The reservation lasts for the run,
+including for keys seen only on provisional ticks. The default key uses
+the existing scalar counter.
+
+Given the same program, data and options, PineWASM reproduces the same
+sequence. It does not try to reproduce another platform's random numbers.
+See `math_random_interleaved_seeds_use_independent_positions` and
+`dynamic_seed_replay_matches_only_the_committed_prices`.
 
 ## Plots
 
@@ -1350,6 +1384,11 @@ matrices, maps or object fields. Getters return `na`, and setters and repeated
 deletes have no effect. Rolling back a live tick restores the live list, so
 the previous id works again if that tick alone removed it. Copying a deleted or
 evicted drawing raises a runtime error.
+
+For two `line` IDs or two `label` IDs, `==` and `!=` compare identity.
+An alias names the same drawing. A copy has its own ID even if all its
+properties match. If either ID is missing, deleted or evicted, both operators
+return `false`. Linked chart modules consult the same live list as `na(id)`.
 
 A member that refers to another object (`line1`, `line2`, `points`) is `null`
 in `fields`. A linefill names its two lines under `lineRefs` by their drawing
@@ -1775,12 +1814,11 @@ the script through indexed accessor functions:
   **enforced** at session boundaries. Once consecutive losing sessions reach the
   limit, future entries are halted for the rest of the run. **Verified:**
   `strategy_risk_max_cons_loss_days_permanently_halts_after_limit`.
-- `//@strategy_alert_message=<text>` is a compiler-annotation directive parsed
-  like `//@version` (a first-on-line `//@…` token that survives comment
-  stripping) and stored as `StrategyInfo.alert_message` metadata (last one wins;
-  empty when absent). It sets the strategy's default alert message — display-only
-  in this headless VM. **Verified:**
-  `strategy_alert_message_annotation_is_parsed_into_metadata`.
+- `//@strategy_alert_message <text>` sets the strategy's default message
+  in `StrategyInfo.alert_message`. It must appear on its own line. A tab
+  or `=` can also separate the message from the name. The last annotation
+  wins. The field is empty if none is present. The interpreter stores the
+  text, including any placeholders, for the host to display.
 - `strategy.convert_to_account(value)` / `strategy.convert_to_symbol(value)` are
   currency-conversion interfaces. They are the **identity** unless a host rate
   table supplies a `currency_rate/<from>/<to>` entry (the same host-data pattern
@@ -2065,14 +2103,15 @@ realtime bar when a segment exists, else the last historical bar), `ishistory`
 / `isrealtime` (committed bar vs. the open realtime bar), `isconfirmed` (the
 closing execution of a bar — every historical bar, or a realtime bar's
 `is_bar_close` tick), `isnew` (the first execution of a bar), and
-`islastconfirmedhistory` (the last historical bar once a realtime segment
-exists; **assumed** false for a history-only run — there is no realtime
-frontier). With a realtime segment the last historical bar is
-`islastconfirmedhistory`, not `islast` — the realtime frontier owns `islast`.
+`islastconfirmedhistory` (the last historical bar). In a history-only run,
+both `islast` and `islastconfirmedhistory` are true on the final bar.
+When realtime ticks follow, `islastconfirmedhistory` marks the historical
+bar just before them and `islast` marks the realtime bar.
 
 **Determinism.** The realtime path is as deterministic as the historical one:
 the same tick script produces byte-identical `RunOutcome`s, and `math.random`
-redraws identically after a rollback (the draw counter is snapshotted).
+redraws identically after a rollback (each seed goes back to its position at
+the start of the bar).
 
 ## Bounded user-slot history
 
@@ -2783,8 +2822,8 @@ values that the same code plots on a chart of that timeframe
   that chart does
   (`the_calendar_of_a_request_is_that_of_a_chart_of_its_timeframe`).
 - **Its session.** `session.isfirstbar`, `session.islastbar` and their `_regular`
-  forms are refused (`E0244`). PineWASM marks the first and the last bar of a run
-  with them, and requested bars are those of many sessions.
+  forms are refused (`E0244`). PineWASM works them out for the chart's bars and does
+  not follow the sessions of the requested bars.
   `timeframe.change("1D")` marks each new day after the first requested day
   (`a_request_cannot_read_which_bar_of_its_session_it_is`).
 - **Its trading day.** With the host's `tradingDay`, a requested bar has the trading
