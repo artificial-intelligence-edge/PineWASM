@@ -246,7 +246,7 @@ pub enum BuiltinSeries {
     SyminfoRoot,
     /// `syminfo.prefix` — the exchange prefix, `string` (default "").
     SyminfoPrefix,
-    /// `syminfo.session` — the session specification, `string` (default "").
+    /// `syminfo.session` — the active session name, `string` (default "regular").
     SyminfoSession,
     /// `syminfo.timezone` — the exchange timezone, `string` (default "UTC").
     SyminfoTimezone,
@@ -2414,15 +2414,15 @@ pub enum CollectionFunc {
     /// `matrix.col(id, column)` — the given column's cells as a fresh
     /// `array<T>`.
     MatrixCol,
-    /// `matrix.eigenvalues(id)` — the eigenvalues of a symmetric matrix as a
-    /// fresh `array<float>` (descending; via cyclic Jacobi rotations).
+    /// `matrix.eigenvalues(id)` — the real eigenvalues of a square matrix as a
+    /// fresh `array<float>` (descending).
     MatrixEigenvalues,
-    /// `matrix.eigenvectors(id)` — the eigenvectors of a symmetric matrix as a
+    /// `matrix.eigenvectors(id)` — the real eigenvectors of a square matrix as a
     /// new matrix (columns are unit eigenvectors, matched to
     /// `matrix.eigenvalues`'s descending order).
     MatrixEigenvectors,
-    /// `matrix.pinv(id)` — the Moore-Penrose pseudo-inverse of a full-rank
-    /// matrix as a new matrix (normal-equations form; reuses the LU inverse).
+    /// `matrix.pinv(id)` returns a new Moore-Penrose pseudoinverse with
+    /// the transposed shape, including for rank-deficient input.
     MatrixPinv,
     /// `matrix.sort(id, column, order)` — reorder the receiver's rows in place.
     MatrixSort,
@@ -2437,6 +2437,11 @@ pub enum CollectionFunc {
     /// Compiler-internal ordered scan over numeric arrays; returns the final
     /// threshold and mutates the two existing arrays. Metered inside the VM.
     InternalDistanceScan,
+    /// Matrix by column vector with two integer inputs. A distinct tag
+    /// preserves the result type even when every array entry is missing.
+    MatrixMultVectorInt,
+    /// Matrix by column vector with at least one floating-point input.
+    MatrixMultVectorFloat,
     /// Carry the inferred type independently of the values. A tag in
     /// the operation leaves all 255 argument slots available for elements.
     ArrayFromTyped(ArrayFromType),
@@ -2532,7 +2537,9 @@ impl CollectionFunc {
             CollectionFunc::MatrixConcat => "matrix.concat",
             CollectionFunc::MatrixSum => "matrix.sum",
             CollectionFunc::MatrixDiff => "matrix.diff",
-            CollectionFunc::MatrixMult => "matrix.mult",
+            CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt
+            | CollectionFunc::MatrixMultVectorFloat => "matrix.mult",
             CollectionFunc::MatrixDet => "matrix.det",
             CollectionFunc::MatrixInv => "matrix.inv",
             CollectionFunc::MatrixTrace => "matrix.trace",
@@ -2603,7 +2610,7 @@ impl CollectionFunc {
             F::ArraySet | F::ArrayInsert => (&["id", "index", "value"], 3),
             F::ArrayIncludes | F::ArrayIndexOf | F::ArrayLastIndexOf => (&["id", "value"], 2),
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                (&["id", "val"], 2)
+                (&["id", "val", "sort_field"], 2)
             }
             F::ArrayConcat => (&["id1", "id2"], 2),
             F::ArraySlice => (&["id", "index_from", "index_to"], 3),
@@ -2616,7 +2623,7 @@ impl CollectionFunc {
             F::ArrayPercentileNearestRank | F::ArrayPercentileLinearInterpolation => {
                 (&["id", "percentage"], 2)
             }
-            F::ArraySort | F::ArraySortIndices => (&["id", "order"], 1),
+            F::ArraySort | F::ArraySortIndices => (&["id", "order", "sort_field"], 1),
 
             F::MapNew => (&[], 0),
             F::MapPut => (&["id", "key", "value"], 3),
@@ -2668,15 +2675,19 @@ impl CollectionFunc {
             ),
             F::MatrixAddRow => (&["id", "row", "array_id"], 1),
             F::MatrixAddCol => (&["id", "column", "array_id"], 1),
-            F::MatrixRemoveRow => (&["id", "row"], 2),
-            F::MatrixRemoveCol => (&["id", "column"], 2),
+            F::MatrixRemoveRow => (&["id", "row"], 1),
+            F::MatrixRemoveCol => (&["id", "column"], 1),
             F::MatrixSwapRows => (&["id", "row1", "row2"], 3),
             F::MatrixSwapColumns => (&["id", "column1", "column2"], 3),
             F::MatrixReshape => (&["id", "rows", "columns"], 3),
-            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 5),
-            F::MatrixConcat | F::MatrixSum | F::MatrixDiff | F::MatrixMult | F::MatrixKron => {
-                (&["id1", "id2"], 2)
-            }
+            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 1),
+            F::MatrixConcat
+            | F::MatrixSum
+            | F::MatrixDiff
+            | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
+            | F::MatrixKron => (&["id1", "id2"], 2),
             F::MatrixPow => (&["id", "power"], 2),
             F::MatrixRow => (&["id", "row"], 2),
             F::MatrixCol => (&["id", "column"], 2),
@@ -2731,17 +2742,19 @@ impl CollectionFunc {
             | CollectionFunc::ArrayVariance
             | CollectionFunc::ArrayStdev => (2, 2),
             // sort / sort_indices: (id, order) — the order default is
-            // materialized by the checker, so CSIL argc is always 2.
-            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 2),
+            // materialized by the checker. An array of user-defined objects
+            // adds the index of the compared field, and no other array does.
+            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 3),
             // percentrank / percentile family: (id, x) where x is an index or a
             // percentage.
             CollectionFunc::ArrayPercentRank
             | CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::ArrayPercentileLinearInterpolation => (2, 2),
-            // binary search variants: (id, val).
+            // binary search variants: (id, val), and the index of the compared
+            // field for an array of user-defined objects.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
-            | CollectionFunc::ArrayBinarySearchRightmost => (2, 2),
+            | CollectionFunc::ArrayBinarySearchRightmost => (2, 3),
             // covariance: (id1, id2, biased) — the `biased` default (true) is
             // materialized by the checker, so CSIL argc is always 3.
             CollectionFunc::ArrayCovariance => (3, 3),
@@ -2821,6 +2834,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
             | CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
             | CollectionFunc::MatrixPow
             | CollectionFunc::MatrixKron
             | CollectionFunc::MatrixRow
@@ -2933,6 +2947,7 @@ impl CollectionFunc {
                 | CollectionFunc::MatrixSum
                 | CollectionFunc::MatrixDiff
                 | CollectionFunc::MatrixMult
+                | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
                 | CollectionFunc::MatrixDet
                 | CollectionFunc::MatrixInv
                 | CollectionFunc::MatrixTrace
@@ -3019,6 +3034,10 @@ impl CollectionFunc {
             CollectionFunc::ArrayMin | CollectionFunc::ArrayMax => vec![Int, Ref],
             // variance / stdev: (id, biased:bool). Top is `biased`.
             CollectionFunc::ArrayVariance | CollectionFunc::ArrayStdev => vec![Bool, Ref],
+            // sort / sort_indices of objects: (id, order:int, field:int).
+            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices if argc == 3 => {
+                vec![Int, Int, Ref]
+            }
             // sort / sort_indices: (id, order:int). Top is `order`.
             CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => vec![Int, Ref],
             // percentrank: (id, index:int). Top is index.
@@ -3026,6 +3045,15 @@ impl CollectionFunc {
             // percentile family: (id, percentage:float). Top is percentage.
             CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::ArrayPercentileLinearInterpolation => vec![Float, Ref],
+            // binary search variants over objects: (id, val, field:int). `val`
+            // has the type of the field, which is not the element type.
+            CollectionFunc::ArrayBinarySearch
+            | CollectionFunc::ArrayBinarySearchLeftmost
+            | CollectionFunc::ArrayBinarySearchRightmost
+                if argc == 3 =>
+            {
+                vec![Int, Elem, Ref]
+            }
             // binary search variants: (id, val:elem). Top is val.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
@@ -3117,8 +3145,11 @@ impl CollectionFunc {
             | CollectionFunc::MatrixCol => vec![Int, Ref],
             // sort: (id, column:int, order:int). Top is order.
             CollectionFunc::MatrixSort => vec![Int, Int, Int, Ref],
-            // (id, other:ref). Top is the second matrix.
-            CollectionFunc::MatrixConcat | CollectionFunc::MatrixKron => vec![Ref, Ref],
+            // (id, other:ref). Top is the second matrix or vector.
+            CollectionFunc::MatrixConcat
+            | CollectionFunc::MatrixKron
+            | CollectionFunc::MatrixMultVectorInt
+            | CollectionFunc::MatrixMultVectorFloat => vec![Ref, Ref],
             // (id, matrix-or-scalar). Top is the second operand (Elem accepts a
             // Ref or a scalar at the CSIL level; the checker disambiguates).
             CollectionFunc::MatrixSum | CollectionFunc::MatrixDiff | CollectionFunc::MatrixMult => {
@@ -3234,6 +3265,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
             | CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
             | CollectionFunc::MatrixInv
             | CollectionFunc::MatrixPow
             | CollectionFunc::MatrixKron

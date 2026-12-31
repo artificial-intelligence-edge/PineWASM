@@ -13,6 +13,65 @@ fn source_has_errors(body: &str) -> bool {
 }
 
 #[test]
+fn drawing_id_comparisons_validate_and_round_trip_through_csil() {
+    use pinewasm_csil::{CsilInstr, CsilProgram};
+    for constructor in [
+        "line.new(bar_index, close, bar_index + 1, open)",
+        "label.new(bar_index, close, \"a\")",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"IDs\")\na = {constructor}\nb = a\nc = a.copy()\nplot(a == b and a != c ? 1 : 0)\n"
+        );
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{:?}", result.diagnostics);
+        let wire = result.program.unwrap().to_json();
+        let loaded = CsilProgram::from_json(&wire).unwrap();
+        pinewasm_csil::validate(&loaded).unwrap();
+        let code = &loaded.main().code;
+        assert!(code.iter().any(|i| matches!(i, CsilInstr::CmpEq)));
+        assert!(code.iter().any(|i| matches!(i, CsilInstr::CmpNe)));
+    }
+}
+
+#[test]
+fn drawing_id_equality_is_same_kind_only_and_rejects_bare_na() {
+    let ids = "a = line.new(0, 1., 1, 2.)\nb = label.new(1, 1.)";
+    for expression in [
+        "a == b",
+        "b != a",
+        "a == na",
+        "(na) != a",
+        "b != (na)",
+        "na == b",
+        "a < a",
+        "b >= b",
+        "a == 1",
+        "b == true",
+    ] {
+        let result = compile(
+            &format!("//@version=6\nindicator(\"IDs\")\n{ids}\nplot({expression} ? 1 : 0)\n"),
+            CompileOptions::default(),
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.is_error() && d.code.as_deref() == Some("E0207")),
+            "{expression}: {:?}",
+            result.diagnostics
+        );
+    }
+    for body in [
+        "a = box.new(0, 1., 1, 0.)\nx = a == a",
+        "a = array.from(close)\nx = a != a",
+        "type Holder\n    int x\na = Holder.new(1)\nx = a == a",
+        "a = line.new(0, 1., 1, 2.)\nsimple bool x = a == a",
+    ] {
+        assert!(source_has_errors(body), "unexpectedly accepted: {body}");
+    }
+}
+
+#[test]
 fn drawing_required_and_optional_parameters_are_enforced() {
     for body in [
         "b = box.new()",

@@ -1514,6 +1514,8 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixInv
             | F::MatrixPow
             | F::MatrixKron
