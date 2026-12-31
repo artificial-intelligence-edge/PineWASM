@@ -2105,7 +2105,7 @@ were omitted.
 
 **Context accessors: `timeframe.*` / `syminfo.*` / `session.*`.** More
 builtin-series reads (no new opcode), all **per-run constants** except the
-`session.is*bar*` predicates (which track the first/last bar of the run).
+`session.is*bar*` predicates (which follow the trading day).
 `BuiltinSeries` grew an `is_string()` partition beside `is_int()`/`is_bool()`.
 
 - `timeframe.period`/`.main_period` (`string`), `.multiplier` (`int`), and the
@@ -2133,8 +2133,11 @@ builtin-series reads (no new opcode), all **per-run constants** except the
   (`float`), `.minmove`/`.pricescale` (`int`) are host-or-default reads off the
   `SymInfo` table (see `docs/browser.md`).
 - `session.isfirstbar`/`.isfirstbar_regular`/`.islastbar`/`.islastbar_regular`/
-  `.ismarket`/`.ispremarket`/`.ispostmarket` (`series bool`) model one
-  continuous regular session, plus `time_tradingday` (`int`). The first four and
+  `.ismarket`/`.ispremarket`/`.ispostmarket` return `series bool` values.
+  The first and last bar flags follow the trading day. A host daily close can
+  mark an early close. A sparse feed can have no last bar for a given day.
+  The regular flags use the chart session. A feed without dates keeps the
+  single-session behavior. The first four flags and the integer
   `time_tradingday` are `E0244` in a `request.security` expression. The
   `const string` values of `session.regular` and `session.extended` are
   `"regular"` and `"extended"`. They can be compared directly with

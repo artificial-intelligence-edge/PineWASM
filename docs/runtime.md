@@ -761,7 +761,7 @@ These are more `ReadBuiltin` reads — no new opcode. `BuiltinSeries` gained a
 third type partition, `is_string()`, alongside `is_int()`/`is_bool()`, so the
 resolver and the CSIL validator agree on the string-typed accessors from one
 source of truth. All are **per-run constants** (the same value on every bar)
-except the `session.is*bar*` predicates, which track the run's first/last bar.
+except the `session.is*bar*` predicates, which follow the trading day.
 
 - **`timeframe.*`** derive from `MarketData::timeframe` (default `"1D"`):
   `period`/`main_period` (string, the tf itself), `multiplier` (int, the
@@ -846,11 +846,18 @@ except the `session.is*bar*` predicates, which track the run's first/last bar.
   override through the ordinary `RunOptions::inputs` map. — **verified**:
   `input_price_returns_defval_and_host_override`,
   `input_time_returns_defval_and_host_override`.
-- **`session.*`** model a single continuous **regular** session in this
-  headless VM: `isfirstbar`/`isfirstbar_regular` are true on bar 0,
-  `islastbar`/`islastbar_regular` on the final bar, `ismarket` is always true,
-  and `ispremarket`/`ispostmarket` always false (**assumed** — no intraday
-  session boundaries or extended sessions). `session.regular`/`session.extended`
+- **`session.isfirstbar` and `session.islastbar`** identify the first
+  available bar and the bar that reaches the session close. A missing final
+  trade can leave a day with no last bar. An incomplete day does not become
+  complete merely because the feed stops. Dated daily and longer bars have
+  both flags. A feed with no dates keeps a single session for the run.
+  On intraday charts a host trading-day lane identifies new days, and a
+  daily `requestTimeClose` lane can supply an early close. Otherwise the VM
+  uses the exchange schedule and timezone. A split session spans its break.
+  A schedule without a unique overnight close needs the host closing lane.
+  The regular flags follow the same schedule. Without a separate extended
+  schedule, `session.ismarket` stays true and the premarket and postmarket
+  flags stay false. `session.regular` and `session.extended`
   are the strings `"regular"` and `"extended"`. The name in `syminfo.session`
   defaults to `"regular"` when omitted. A host can supply a provider-specific
   name. Set the trading hours separately in `syminfo.session_hours`.
@@ -2792,8 +2799,8 @@ values that the same code plots on a chart of that timeframe
   that chart does
   (`the_calendar_of_a_request_is_that_of_a_chart_of_its_timeframe`).
 - **Its session.** `session.isfirstbar`, `session.islastbar` and their `_regular`
-  forms are refused (`E0244`). PineWASM marks the first and the last bar of a run
-  with them, and requested bars are those of many sessions.
+  forms are refused (`E0244`). PineWASM works them out for the chart's bars and does
+  not follow the sessions of the requested bars.
   `timeframe.change("1D")` marks each new day after the first requested day
   (`a_request_cannot_read_which_bar_of_its_session_it_is`).
 - **Its trading day.** With the host's `tradingDay`, a requested bar has the trading

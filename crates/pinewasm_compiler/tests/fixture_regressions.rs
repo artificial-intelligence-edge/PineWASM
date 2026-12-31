@@ -71,7 +71,9 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // Neither the weekly nor the monthly change adds one on the first bar.
     // Two session constants each lose the eight-character prefix, and
     // the default session gains seven characters, for nine fewer per bar.
-    plot("context_constants_acc", 60, 0x40f8_f859_9999_9993),
+    // Each dated daily bar is now the last of its session. The fixture
+    // adds this flag on 60 bars instead of one. The check count is unchanged.
+    plot("context_constants_acc", 60, 0x40f8_fc09_9999_9993),
     plot("context_constants_checks", 60, 0x40b2_fc00_0000_0000),
     // A boolean marker keeps a complete zero/one numeric lane. Only its
     // final true value draws a marker; false does not become numeric na.

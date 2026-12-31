@@ -725,6 +725,25 @@ impl TradingDay {
         day
     }
 
+    /// The span of the trading day containing an intraday bar's opening
+    /// instant. A split day spans its breaks. An overnight session belongs
+    /// to the day on which it closes. Unlike a daily bar's date stamp, an
+    /// intraday open at 00:00 UTC always denotes an instant.
+    pub fn intraday_span(self, zone: &TimeZone<'_>, time_ms: i64) -> Option<SessionBucket> {
+        let local = local_ms(zone, time_ms);
+        let minute = local.rem_euclid(DAY_MS) / 60_000;
+        let evening =
+            self.open_minute >= self.close_minute && minute >= i64::from(self.open_minute);
+        let day = local.div_euclid(DAY_MS) + i64::from(evening);
+        if !self.trades_on(day) {
+            return None;
+        }
+        // Resolve the endpoints independently across clock changes.
+        let open_ms = self.opens_on(zone, day)?;
+        let close_ms = local_minute_ms(zone, day, self.close_minute)?;
+        (open_ms <= time_ms && time_ms < close_ms).then_some(SessionBucket { open_ms, close_ms })
+    }
+
     /// When the trading day `day` opens, in epoch milliseconds. `None` when
     /// that is outside the range of i64.
     pub fn opens_on(self, zone: &TimeZone<'_>, day: i64) -> Option<i64> {

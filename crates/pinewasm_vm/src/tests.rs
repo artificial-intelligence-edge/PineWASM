@@ -20,6 +20,7 @@ mod math_chain;
 mod matrix_vectors;
 mod numeric_stack;
 mod read_builtin_residual;
+mod session_flags;
 mod slot_branch;
 mod slot_pairs;
 mod store_read;

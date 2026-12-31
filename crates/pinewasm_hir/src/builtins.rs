@@ -267,16 +267,12 @@ pub enum BuiltinSeries {
 
     // ---- session.* — session-position predicates. ----
     /// `session.isfirstbar` — true on the first bar of the session, `bool`.
-    /// This headless VM has one continuous session, so it is true on bar 0.
     SessionIsfirstbar,
-    /// `session.isfirstbar_regular` — like `isfirstbar` for the regular
-    /// session; true on bar 0 here, `bool`.
+    /// `session.isfirstbar_regular` — the first available regular bar.
     SessionIsfirstbarRegular,
-    /// `session.islastbar` — true on the last bar of the session, `bool`.
-    /// True on the final bar of the run here.
+    /// `session.islastbar` — a bar that reaches the session close.
     SessionIslastbar,
-    /// `session.islastbar_regular` — like `islastbar` for the regular session;
-    /// true on the final bar here, `bool`.
+    /// `session.islastbar_regular` — a bar that reaches the regular close.
     SessionIslastbarRegular,
     /// `session.ismarket` — true during the regular market session, `bool`.
     /// This VM models a single always-regular session, so it is always true.
@@ -599,8 +595,8 @@ impl BuiltinSeries {
     }
 
     /// Whether this series marks the first or the last bar of a session. PineWASM
-    /// marks those of the run and not of each session, so a request, whose bars are
-    /// those of many sessions, cannot read it.
+    /// works these out for the chart's bars and does not follow the sessions of
+    /// requested bars, so a request cannot read it.
     pub fn marks_session_bar(self) -> bool {
         matches!(
             self,
