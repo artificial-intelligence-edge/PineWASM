@@ -1114,9 +1114,9 @@ flow skips the statement the variable's cell for that bar stays `na`.
   may end with a `_` declaration; where a value is needed, such a tail is
   `E0227`.
 - A helper called as a statement may end in a void effect call
-  (`strategy.*`, `log.*`, `alert`, `runtime.error`) or in a call to a user
-  function, method or library function, which is then also called as a
-  statement; using its result is `E0212`.
+  (`strategy.*`, `log.*`, `alert`, `runtime.error`), in `max_bars_back` or in a
+  call to a user function, method or library function, which is then also
+  called as a statement; using its result is `E0212`.
 
 **`var` declaration** — `var x = expr` declares exactly like `=` (same
 scoping, duplicate, and built-in collision rules; `E0211` on redeclare) but
@@ -2532,11 +2532,10 @@ Engine parameters fixed at compile time (window lengths of the fixed-length
 functions, pivot widths, ALMA `offset` and `sigma`, `ta.bb`/`ta.bbw`/`ta.kc`/
 `ta.kcw` `mult`, the `ta.supertrend` factor, `ta.sar` parameters and
 percentages) accept, besides a literal or a direct input, an expression
-whose value is fixed at compile time. The length of a top-level
-`max_bars_back(source, length)` call accepts the same expressions, so
-`max_bars_back(close, 1201 / 2)` requests 600 bars; its length must still be
-`const` or `simple`, so a value calculated from an input variable is
-`E0206` there. It is built only from:
+whose value is fixed at compile time. The `num` of a
+`max_bars_back(var, num)` call accepts the same expressions, so
+`max_bars_back(close, 1201 / 2)` requests 600 bars; it must still be
+`const`, so a value calculated from an input variable is `E0206` there. It is built only from:
 
 - number literals;
 - variables initialized with such an expression, including an explicitly
@@ -3289,7 +3288,7 @@ assignment.
 | E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
-| E0214 | error | A script-global declaration/configuration call (`indicator(...)` or `max_bars_back(...)`) appears in local scope |
+| E0214 | error | An `indicator(...)` declaration appears in local scope |
 | E0215 | error | **Reserved** — history on compound expressions is now supported via implicit slot materialization (see [History references](#history-references)); the code number stays reserved and is never emitted |
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
@@ -3308,7 +3307,7 @@ assignment.
 | E0230 | error | `input.*` declaration error: a non-constant argument (`input.int(close)`), a wrong-typed default (`input.int("x")`), a numeric default outside its declared `minval`/`maxval` or absent from its `options` list, `minval`/`maxval`/`step` combined with `options`, a malformed `options` list, a missing `defval`, too many arguments, an `input.source` default that does not name a builtin series, or an `active` condition with more than 256 parts or 64 nested levels once the variables it reads are replaced by their values. One with more than 64 parts is refused as well after such values have 1,048,576 parts together in one script. (Named-argument binding errors for `input.*` are `E0228`, shared with every other call.) |
 | E0231 | error | Reserved for deferred time-argument errors; never emitted |
 | E0232 | error | Reserved for deferred `request.*` argument errors; never emitted |
-| E0233 | error | A literal history offset exceeds the most history its series keeps: 10,000 bars for `open`, `high`, `low`, `close` and `time`, and 5000 for everything else. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest top-level `max_bars_back(source, N)` call raises it too) to its own depth, at most 5000. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
+| E0233 | error | A literal history offset exceeds the most history its series keeps: 10,000 bars for `open`, `high`, `low`, `close` and `time`, and 5000 for everything else. A literal offset within that limit needs no declaration: it raises the effective `max_bars_back` ceiling (500, or the declaration's `max_bars_back=N`; the largest `max_bars_back(var, N)` call raises it too) to its own depth, at most 5000. An invalid `max_bars_back` argument itself is `E0219`; a too-deep dynamic offset is the structured runtime error `HistoryBufferLimitExceeded`. See [`runtime.md`](runtime.md). |
 | E0234 | error | Collection type-argument / element-type error. This covers malformed/unknown generic types, an element/key/value that does not match its array/map/matrix type, incompatible collection operands, invalid dimensions/index argument types, and unsupported nested shapes. The only implicit element coercion is int → float widening. |
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |

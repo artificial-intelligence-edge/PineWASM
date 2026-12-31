@@ -3,6 +3,7 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::outputs::repeatable;
 use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
@@ -3145,33 +3146,21 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// Analyze a top-level `max_bars_back(series, length)` call. It produces no
-    /// executable statement: its job is to (a) analyze the `series` argument
+    /// Analyze a `max_bars_back(var, num)` statement. It normally produces no
+    /// executable statement: its job is to (a) analyze the `var` argument
     /// so its own errors surface and (b) raise the program-wide history depth
-    /// to its const-int `length`, when that is deeper: the length is the least
+    /// to its const-int `num`, when that is deeper: the length is the least
     /// the series needs, so it never lowers the depth. The ceiling is settled
     /// once the whole program is analyzed (`check_max_bars_back_offsets`), and
     /// both execution tiers use the resulting metadata to size bounded
-    /// user-slot history rings. Not allowed inside a function body (it is a
-    /// script-global setting), mirroring `plot`.
+    /// user-slot history rings. In a function body it does the same at every
+    /// call of the function, and the deepest request counts.
     pub(crate) fn analyze_max_bars_back_call(
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
     ) {
-        if !self.call_stack.is_empty() {
-            self.error(
-                codes::E0214,
-                "`max_bars_back(...)` is not allowed inside a function body",
-                span,
-                "call `max_bars_back` at the top level of the script",
-            );
-            for arg in args {
-                let _ = self.analyze_expr(&arg.value);
-            }
-            return;
-        }
         let func = self
             .registry
             .lookup_function(&callee.name)
@@ -3182,7 +3171,7 @@ impl<'r> Analyzer<'r> {
         };
         // Type-check both arguments (surfaces a bad `series` argument, arity
         // errors, etc.) before reading the length.
-        let Some(_checked) = self.check_call_args(func, &bound, callee.span, span) else {
+        let Some(checked) = self.check_call_args(func, &bound, callee.span, span) else {
             return;
         };
         if let Some(length_arg) = bound.get(1) {
@@ -3196,6 +3185,17 @@ impl<'r> Analyzer<'r> {
                 self.raise_max_bars_back(length as u32);
             }
         }
+        // A variable needs no code. Another `var`, such as `label.new(...)`, may
+        // have an effect, so it still runs. Only a number at the top level is
+        // dropped, which keeps the code of the scripts that wrote one.
+        let dropped = |var: &HirExpr| var.ty == Type::Float && self.call_stack.is_empty();
+        self.pending_stmts.extend(
+            checked
+                .into_iter()
+                .take(1)
+                .filter(|var| !dropped(var) && !repeatable(var))
+                .map(|expr| HirStmt::Eval { expr, span }),
+        );
     }
 }
 

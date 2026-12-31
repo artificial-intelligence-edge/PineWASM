@@ -5482,15 +5482,127 @@ fn max_bars_back_function_inside_expression_is_e0212() {
 }
 
 #[test]
-fn max_bars_back_function_inside_function_body_is_e0214() {
-    let result = analyze_ok(
-        "indicator(\"I\")\nf(x) =>\n    max_bars_back(close, 100)\n    x\nplot(f(close))\n",
-    );
-    assert!(
-        error_codes(&result.diagnostics).contains(&"E0214"),
-        "{:?}",
-        result.diagnostics
-    );
+fn max_bars_back_in_a_function_raises_the_ceiling() {
+    for (body, ceiling) in [
+        (
+            "f(x) =>\n    max_bars_back(x, 700)\n    x\nplot(f(close))",
+            700,
+        ),
+        // The body is all there is, so the function has no value.
+        ("f(x) => max_bars_back(x, 700)\nf(close)\nplot(close)", 700),
+        (
+            "f(x) =>\n    if x > 0\n        max_bars_back(x, 700)\nf(close)\nplot(close)",
+            700,
+        ),
+        (
+            "f(x) =>\n    switch\n        x > 0 => max_bars_back(x, 700)\nf(close)\nplot(close)",
+            700,
+        ),
+        // A function that calls it through another one.
+        (
+            "g(x) =>\n    max_bars_back(var = x, num = 700)\n    x\nf(x) => g(x) + 1\nplot(f(close))",
+            700,
+        ),
+        // Every call counts, and the deepest one wins.
+        (
+            "f(x, int n) =>\n    max_bars_back(x, n)\n    x\nplot(f(close, 600) + f(open, 800) + f(low, 10))",
+            800,
+        ),
+        // A request never lowers the ceiling.
+        (
+            "f(x) =>\n    max_bars_back(x, 10)\n    x\nplot(f(close))",
+            500,
+        ),
+        // A function that is never called asks for nothing.
+        (
+            "f(x) =>\n    max_bars_back(x, 700)\n    x\nplot(close)",
+            500,
+        ),
+    ] {
+        assert_eq!(
+            history_ceiling(&format!("indicator(\"I\")\n{body}\n")),
+            ceiling,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn max_bars_back_in_a_function_keeps_its_argument_rules() {
+    for (body, code) in [
+        ("max_bars_back(x, 5001)\n    x", "E0219"),
+        ("max_bars_back(x, 0)\n    x", "E0219"),
+        ("max_bars_back(x, n)\n    x", "E0206"),
+        ("max_bars_back(x, bar_index)\n    x", "E0206"),
+        ("max_bars_back(x)\n    x", "E0204"),
+        ("max_bars_back(source = x, num = 9)\n    x", "E0228"),
+        ("y = max_bars_back(x, 9)\n    x", "E0212"),
+        // Its value is asked for, and it has none.
+        ("max_bars_back(x, 9)", "E0212"),
+    ] {
+        let source =
+            format!("indicator(\"I\")\nn = input.int(9)\nf(x) =>\n    {body}\nplot(f(close))\n");
+        let result = analyze_ok(&source);
+        assert_eq!(error_codes(&result.diagnostics), [code], "{body}");
+    }
+}
+
+#[test]
+fn max_bars_back_takes_every_type_that_has_history() {
+    let types =
+        "type P\n    float x\n    bool b\nenum D\n    up\n    down\np = P.new(close, true)\n";
+    for value in [
+        "close > open",
+        "bar_index",
+        "str.tostring(close)",
+        "close > open ? color.red : color.blue",
+        "close > open ? D.up : D.down",
+        "P.new(close, true)",
+        "array.new<float>(1, close)",
+        "matrix.new<float>(1, 1, close)",
+        "map.new<string, float>()",
+        "chart.point.now(close)",
+        "label.new(bar_index, close)",
+        "line.new(0, close, 1, close)",
+        "box.new(0, 1, 1, 0)",
+        "table.new(position.top_right, 1, 1)",
+    ] {
+        for body in [
+            format!("v = {value}\nmax_bars_back(v, 700)\nplot(close)"),
+            format!("v = {value}\nmax_bars_back(num = 700, var = (v))\nplot(close)"),
+            format!("max_bars_back({value}, 700)\nplot(close)"),
+            format!("v = {value}\nf(x) =>\n    max_bars_back(x, 700)\n    1\nplot(f(v))"),
+        ] {
+            let source = format!("indicator(\"I\")\n{types}{body}\n");
+            assert_eq!(history_ceiling(&source), 700, "{body}");
+        }
+    }
+    for built_in in ["barstate.islast", "syminfo.ticker", "timeframe.isdaily"] {
+        let source = format!("indicator(\"I\")\nmax_bars_back({built_in}, 700)\nplot(close)\n");
+        assert_eq!(history_ceiling(&source), 700, "{built_in}");
+    }
+}
+
+#[test]
+fn max_bars_back_refuses_what_has_no_history() {
+    let types = "type P\n    float x\n    bool b\nenum D\n    up\n    down\np = P.new(close, true)\na = array.new<float>()\n";
+    for (value, code) in [
+        ("true", "E0209"),
+        ("\"text\"", "E0209"),
+        ("#ff0000", "E0209"),
+        ("color.red", "E0209"),
+        ("(color.red)", "E0209"),
+        ("D.up", "E0209"),
+        ("p.b", "E0209"),
+        ("(p.b)", "E0209"),
+        ("text.format_bold", "E0209"),
+        ("array.clear(a)", "E0205"),
+        ("nope", "E0201"),
+    ] {
+        let source = format!("indicator(\"I\")\n{types}max_bars_back({value}, 700)\nplot(close)\n");
+        let result = analyze_ok(&source);
+        assert_eq!(error_codes(&result.diagnostics), [code], "{value}");
+    }
 }
 
 // ===========================================================================

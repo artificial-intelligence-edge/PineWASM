@@ -298,14 +298,14 @@ struct Analyzer<'r> {
     /// default, [`MAX_BARS_BACK_DEFAULT`].
     declared_max_bars_back: Option<u32>,
     /// The deepest history that one series is known to need: the largest
-    /// top-level `max_bars_back(source, n)` call or (settled at the end of
+    /// `max_bars_back(var, n)` call or (settled at the end of
     /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
     /// offset, 0 without either. It raises the ceiling and never lowers it.
     requested_max_bars_back: u32,
     /// Every literal history offset seen during analysis, paired with its
     /// source span, kept until the whole program is analyzed. Each one is a
     /// buffer requirement known at compile time, and a
-    /// `max_bars_back(source, n)` call or the `indicator(max_bars_back=n)`
+    /// `max_bars_back(var, n)` call or the `indicator(max_bars_back=n)`
     /// declaration may appear anywhere in the source, so the ceiling they
     /// settle together is only final once every item has been visited.
     max_bars_back_offsets: Vec<HistoryOffset>,
@@ -1135,7 +1135,7 @@ struct HistoryOffset {
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
 /// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
-/// top-level `max_bars_back(source, N)` call, or simply a deeper literal
+/// `max_bars_back(var, N)` call, or simply a deeper literal
 /// offset, which states its own requirement.
 ///
 /// Buffers are sized from the history references a script makes, and

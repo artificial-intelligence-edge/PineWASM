@@ -2123,8 +2123,8 @@ non-`varip` slot. Ring reuse and realtime rollback are verified by
 
 `max_bars_back` sets how far history can be read; a history reference beyond
 that limit is a runtime error. `indicator(max_bars_back=N)` sets the limit for
-the references the compiler cannot size by itself, and a top-level
-`max_bars_back(source, N)` call raises it. A constant offset is not one of those: it
+the references the compiler cannot size by itself, and a
+`max_bars_back(var, N)` call raises it. A constant offset is not one of those: it
 states its own depth, and the limit covers it without a declaration.
 
 This VM applies a buffer-limit contract for history reads and uses that limit when sizing
@@ -2133,13 +2133,14 @@ stands for the buffer. The semantic analyzer settles it as the largest of:
 
 - the `max_bars_back=N` argument of `indicator()` or `strategy()`, or `500`
   without one;
-- every top-level `max_bars_back(source, N)` call;
+- every `max_bars_back(var, N)` call, at the top level, in a block, and in every
+  function, method or library function that the script calls;
 - every literal history offset in the script; one deeper than `5000`, which only
   the five series below allow, counts as `5000`.
 
 `N` in a declaration must be in `0..=5000` (`E0219` otherwise). It is the least
 history to keep, so `0` declares nothing and leaves the default. In a call, `N`
-must be in `1..=5000`, and it is the least that `source` needs, so it can
+must be in `1..=5000`, and it is the least that `var` needs, so it can
 raise the ceiling but never lower it: in a script that declares no limit,
 `max_bars_back(x, 10)` leaves every series at `500` (**verified** by
 `a_small_max_bars_back_call_limits_no_series`).
@@ -2178,12 +2179,24 @@ This is where a declaration matters. The compiler cannot see how far a
 computed offset will reach, so a script that needs more than the default, or
 more than its deepest literal offset, says so with `max_bars_back`.
 
-The top-level `max_bars_back(source, N)` call is **effect-only at the call
-site**: it emits no opcode and has no per-bar execution cost. It raises the
+The `max_bars_back(var, N)` call is **effect-only at the call site**: for a
+variable it emits no opcode and has no per-bar execution cost. It raises the
 program's effective ceiling, which controls runtime dynamic-offset checks and
-the user-slot ring capacity. It is `E0212` in expression position and `E0214`
-inside a function body (a script-global setting cannot be per-instantiation),
-mirroring `plot`.
+the user-slot ring capacity. It is a statement that can stand anywhere in the
+script, and is `E0212` in expression position. In a function body it counts once
+for every call of the function, so `N` can be a parameter that receives a
+constant. A function that is never called asks for nothing. A call counts even
+where its branch never runs.
+
+`var` takes a value of every type that `[]` reads: numbers, `bool`, `string`,
+`color`, enums, objects, collections and drawings (**verified** by
+`crates/pinewasm_compiler/tests/max_bars_back_calls.rs`). A `bool`, `string`,
+`color` or enum literal or constant, such as `color.red`, has no history and is
+`E0209`, as it is with `[]`, and so is an object field of a type other than a
+number. The ceiling is one for the whole program, so every numeric value is
+accepted, literals and fields included, and does no harm. A `var` that is not a
+variable, such as `array.pop(flags)`, still runs once where the call stands.
+The exception is a number at the top level, which is type-checked only.
 
 Consequently a _literal_ offset past the hard limit fails to compile (`E0233`),
 while a too-deep _dynamic_ offset fails at runtime with

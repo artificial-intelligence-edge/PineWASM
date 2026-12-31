@@ -3039,6 +3039,20 @@ impl<'r> Analyzer<'r> {
         true
     }
 
+    /// Whether `[]` refuses `target`, whose analyzed value is `value`. Every
+    /// type has history; what has none is a literal, a constant, an object
+    /// field and a built-in `text_format` value. Reports the reason (`E0209`).
+    pub(crate) fn reject_history_target(
+        &mut self,
+        target: &ast::Expr,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        self.reject_text_format_history(value, span)
+            || self.reject_object_field_history(target, value)
+            || self.reject_unmaterializable_history_target(target)
+    }
+
     pub(crate) fn analyze_history(
         &mut self,
         target: &ast::Expr,
@@ -3074,13 +3088,7 @@ impl<'r> Analyzer<'r> {
                 if base.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&base, span) {
-                    return self.error_expr(span);
-                }
-                if self.reject_object_field_history(target_expr, &base) {
-                    return self.error_expr(span);
-                }
-                if self.reject_unmaterializable_history_target(target_expr) {
+                if self.reject_history_target(target_expr, &base, span) {
                     return self.error_expr(span);
                 }
                 // Record the (valid) literal offset for the `max_bars_back`
@@ -3112,13 +3120,7 @@ impl<'r> Analyzer<'r> {
                 if target_hir.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&target_hir, span) {
-                    return self.error_expr(span);
-                }
-                if self.reject_object_field_history(other, &target_hir) {
-                    return self.error_expr(span);
-                }
-                if self.reject_unmaterializable_history_target(other) {
+                if self.reject_history_target(other, &target_hir, span) {
                     return self.error_expr(span);
                 }
                 // Compound-history materialization allocates a per-site hidden
@@ -3204,16 +3206,10 @@ impl<'r> Analyzer<'r> {
         if base.ty.is_error() {
             return self.error_expr(span);
         }
-        if self.reject_text_format_history(&base, span) {
-            return self.error_expr(span);
-        }
-        if self.reject_object_field_history(target_expr, &base) {
-            return self.error_expr(span);
-        }
         // Direct reads already have storage; computed values receive a hidden
         // slot below. Both may carry weaker-than-Series value qualifiers.
         // Reject forbidden source targets rather than constant-folded HIR.
-        if self.reject_unmaterializable_history_target(target_expr) {
+        if self.reject_history_target(target_expr, &base, span) {
             return self.error_expr(span);
         }
         let ty = base.ty.clone();

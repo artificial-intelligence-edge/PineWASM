@@ -2397,10 +2397,10 @@ impl<'r> Analyzer<'r> {
     /// Whether a helper called as a statement runs its body as statements:
     /// its tail is a loop (loop results are not yet modeled as scalar values),
     /// a `once` structure, a declaration of `_`, a call to a void runtime
-    /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders), a call
-    /// to a user function, method or library function, or an `if`/`switch`
-    /// with such a tail. A helper called as a statement may return void; its effects still
-    /// run in the function's local scope. A helper's result is discarded
+    /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders) or to
+    /// `max_bars_back`, a call to a user function, method or library function,
+    /// or an `if`/`switch` with such a tail. A helper called as a statement may
+    /// return void; its effects still run in the function's local scope. A helper's result is discarded
     /// here, so a called helper is analyzed as a statement call too and
     /// decides its own tail when it is expanded: the check never follows
     /// another helper, and its cost is the size of this body's tail.
@@ -2424,7 +2424,8 @@ impl<'r> Analyzer<'r> {
                 .is_none_or(|func| {
                     matches!(
                         func.kind,
-                        BuiltinFunctionKind::Log(_)
+                        BuiltinFunctionKind::MaxBarsBack
+                            | BuiltinFunctionKind::Log(_)
                             | BuiltinFunctionKind::Alert
                             | BuiltinFunctionKind::RuntimeErrorFn
                             | BuiltinFunctionKind::Order(_)
