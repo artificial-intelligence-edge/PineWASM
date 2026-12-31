@@ -3124,7 +3124,7 @@ fn give_back_room<T>(items: &mut Vec<T>) {
 }
 
 /// Whether `instr` gathers its window into `Vm::window_scratch`: the
-/// bar-indexed run-time median, mode and range. A run-time `ta.wma` reads its
+/// run-time median, mode and range. A run-time `ta.wma` reads its
 /// own ring instead.
 fn uses_window_scratch(instr: &CsilInstr) -> bool {
     matches!(instr, CsilInstr::WindowStatisticDynamic { func, .. } if *func != TaFunc::Wma)
@@ -15456,7 +15456,7 @@ impl Vm {
 
     /// A run-time-length `ta.wma`: store nothing but the current cell's
     /// observation in the call site's own ring (`sma::States::weighted_mean`),
-    /// which advances once per execution, as the fixed `ta.wma` state does.
+    /// which advances once for each present source value, like fixed `ta.wma`.
     fn exec_window_weighted_mean_dynamic(
         &mut self,
         slot: u32,
@@ -15488,29 +15488,12 @@ impl Vm {
         let extra = (length as u64).saturating_sub(1);
         self.charge_instructions(budget, extra, pc)?;
         self.profile_extra(pc, extra);
+        let source = self.current_numeric_cell(slot, "dynamic TA statistic", pc)?;
         let mut scratch = std::mem::take(&mut self.window_scratch);
-        scratch.clear();
-        let result = if self.bar + 1 < length {
-            Value::Na
-        } else {
-            let history = self.user_slots.get(slot as usize).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    format!("series slot {slot} out of range"),
-                    pc,
-                )
-            })?;
-            let mut offset = length;
-            while offset > 0 {
-                offset -= 1;
-                let cell = &history[vm_layout::ring_cell(self.bar - offset, history.len())];
-                let Ok(value) = numeric_cell(cell) else {
-                    let error = self.not_numeric("dynamic TA statistic", cell, pc);
-                    self.window_scratch = scratch;
-                    return Err(error);
-                };
-                scratch.push(value.unwrap_or(f64::NAN));
-            }
+        let result = if self
+            .sma
+            .statistic(slot, self.bar, source, length, &mut scratch)
+        {
             match func {
                 TaFunc::Median | TaFunc::MedianInt => {
                     // Select the middle rank(s) instead of sorting the
@@ -15548,23 +15531,11 @@ impl Vm {
                 }
                 TaFunc::Range | TaFunc::RangeInt => {
                     let (mut high, mut low) = (f64::MIN, f64::MAX);
-                    let mut present = false;
                     for &value in &scratch {
-                        present |= !value.is_nan();
                         high = high.max(value);
                         low = low.min(value);
                     }
-                    if present {
-                        // A zero maximum is
-                        // `+0.0`, which fixes the difference whatever the
-                        // sign of a zero minimum.
-                        ta::decode(func, canonical_window_zero(high) - low)
-                    } else {
-                        // A window with no value has no range. Without this
-                        // the fold's start values gave `-inf`, which the int
-                        // form decoded as `i64::MIN`.
-                        Value::Na
-                    }
+                    ta::decode(func, canonical_window_zero(high) - low)
                 }
                 _ => {
                     self.window_scratch = scratch;
@@ -15575,6 +15546,8 @@ impl Vm {
                     ));
                 }
             }
+        } else {
+            Value::Na
         };
         self.window_scratch = scratch;
         self.push(result, pc)

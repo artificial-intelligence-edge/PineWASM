@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "819caa775428d4fa13937f0995c7179dccecea4649fb2d08798639d359a1b69b",
+        "7e5f024685d45fc5f445242052069cf680708e989a68d289fa593414bae5247a",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "9d508efa965a8886e2959ea1bb2099f6cf2e1d144bf5f4067fdb3f854bf42001",
+        "96b854301b7e8a8b271f82b8239fb05cc50196772a269e2a918fe83e32c5a42b",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "90e65b5921c013a4d80638409b42b4d8575ca8cc02b3f494702b6a779fb5292e",
+        "c6f724815c6a7f8653725f7bef262242ccd35d6d2192d300ecaea10783e5933e",
     ),
 ];
 
@@ -665,7 +665,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "996ba7060cbeb160717364cac9057bd7723968e9a5b4a08cdafc958b1be88504".to_owned(),
+        "2eb54e9ab798b870efb263173adbd08ef9c8e4c0ca575724c0856c23cb6ebf2f".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -794,6 +794,31 @@ fn a_strategy_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     // Bar 3 confirms the pivot high of 5 and bar 5 the pivot low of 2. Each
     // order fills on the bar after.
     assert_eq!(lane, [0, 0, 0, 0, 1, 1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_statistics_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse observations")
+x = bar_index == 2 ? na : bar_index + 1.0
+m = ta.median(x, 2)
+r = ta.range(x, 2)
+w = ta.wma(x, 2)
+h = ta.hma(x, 2)
+v = ta.mode(x, 2)
+rising = ta.rising(x, 2)
+if bar_index == 2 and m == 1.5 and r == 1 and w > 1 and h > 2 and v == 1 and not rising
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and m == 3 and r == 2 and w > 3 and h > 4 and v == 2 and rising
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
     assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
 }
 

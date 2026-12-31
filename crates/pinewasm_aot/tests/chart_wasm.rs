@@ -4478,6 +4478,25 @@ plot(str.length(text))
 }
 
 #[test]
+fn sparse_statistics_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse observations")
+x = bar_index % 13 < 7 ? na : close
+n = bar_index % 3 + 1
+plot(ta.wma(x, 3))
+plot(ta.wma(x, n))
+plot(ta.hma(x, 4))
+plot(ta.median(x, 2))
+plot(ta.mode(x, 3))
+plot(ta.range(x, 3))
+plot(ta.mfi(x, 3))
+plot(ta.rising(x, 2) ? 1 : 0)
+plot(ta.falling(x, 2) ? 1 : 0)
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 50]);
+}
+
+#[test]
 fn linked_message_fields_match_the_interpreter() {
     let source = r#"//@version=6
 indicator("Substitutions")

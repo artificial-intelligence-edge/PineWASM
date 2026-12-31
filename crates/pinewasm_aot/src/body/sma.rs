@@ -39,7 +39,7 @@ impl BodyEmitter<'_, '_> {
         self.emit_ta_parameter(pinewasm_hir::TaInputTarget::Sma { slot }, i64::from(length));
         self.f.instruction(&I::LocalSet(self.ctx.locals.ti0));
         self.begin_observation(slot);
-        self.record_observation(slot, true);
+        self.record_observation(slot);
         self.emit_observation_mean(slot);
     }
 
@@ -48,17 +48,15 @@ impl BodyEmitter<'_, '_> {
     pub(super) fn emit_window_mean_dynamic(&mut self, pc: usize, slot: u32) {
         self.emit_window_length(pc as u32);
         self.begin_observation(slot);
-        self.record_observation(slot, true);
+        self.record_observation(slot);
         self.emit_observation_mean(slot);
     }
 
-    /// `ta.wma` whose length is on the stack. Every execution records one
-    /// observation, a missing source as NaN, so a window that reaches one is
-    /// `na`.
+    /// Weight the same present observations as the runtime SMA.
     pub(super) fn emit_window_weighted_mean_dynamic(&mut self, pc: usize, slot: u32) {
         self.emit_window_length(pc as u32);
         self.begin_observation(slot);
-        self.record_observation(slot, false);
+        self.record_observation(slot);
         self.emit_observation_weighted_mean(slot);
     }
 
@@ -141,23 +139,19 @@ impl BodyEmitter<'_, '_> {
     }
 
     /// Append the slot's current value and store the new count, also left in
-    /// t32b. With `skip_missing`, a missing value appends nothing. Save the
+    /// t32b. A missing value appends nothing. Save the
     /// overwritten cell so a second evaluation on this bar can restore the
     /// prior history.
-    pub(super) fn record_observation(&mut self, slot: u32, skip_missing: bool) {
+    pub(super) fn record_observation(&mut self, slot: u32) {
         let l = self.ctx.locals;
         let state = self.ctx.slots.sma(slot);
         self.f.instruction(&l.cur_get(slot));
         self.numeric_cell_as_float(self.ctx.analysis.slot_ty[slot as usize]);
-        if skip_missing {
-            self.f
-                .instruction(&I::LocalTee(l.tf0))
-                .instruction(&I::LocalGet(l.tf0))
-                .instruction(&I::F64Eq)
-                .instruction(&I::If(BlockType::Empty));
-        } else {
-            self.f.instruction(&I::LocalSet(l.tf0));
-        }
+        self.f
+            .instruction(&I::LocalTee(l.tf0))
+            .instruction(&I::LocalGet(l.tf0))
+            .instruction(&I::F64Eq)
+            .instruction(&I::If(BlockType::Empty));
         self.f.instruction(&I::LocalGet(l.t32a));
         let cell = self.observation_cell_addr(l.t32b, state);
         self.f
@@ -171,9 +165,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::I32Const(1))
             .instruction(&I::I32Add)
             .instruction(&I::LocalSet(l.t32b));
-        if skip_missing {
-            self.f.instruction(&I::End);
-        }
+        self.f.instruction(&I::End);
         self.f
             .instruction(&I::LocalGet(l.t32a))
             .instruction(&I::LocalGet(l.t32b))
@@ -283,7 +275,7 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::F64Const(2.0.into()))
             .instruction(&I::F64Div)
             .instruction(&I::F64Div);
-        // A missing observation or an overflow is one canonical na.
+        // A non-finite arithmetic result becomes one canonical na.
         self.canonicalize_carried_f64();
         self.f.instruction(&I::End);
         self.pushed(VTy::F64);

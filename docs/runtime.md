@@ -223,7 +223,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
   dynamic opcodes evaluate length on each bar and check 1..=100000. The
   extrema, run-time SMA and WMA each read the site's own observation ring.
-  The extrema retain the newest present values through gaps. In the
+  These rings retain the newest present values through gaps. In the
   interpreter the ring holds the longest valid window or every bar of the run,
   whichever is less.
   A module normally reserves the longest valid window. Standalone WebAssembly
@@ -231,7 +231,9 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   full-sized window when it prepares the run. A fixed-length SMA also
   reads an observation ring, sized for its length. Chart and standalone WebAssembly
   evaluate all of them natively. Run-time `ta.median`, `ta.mode` and
-  `ta.range` use the hosted VM. Variable-length `ta.pivothigh` and
+  `ta.range` use the hosted VM. Their present-value rings count toward
+  both the live and rollback budgets alongside a shared scratch buffer.
+  Variable-length `ta.pivothigh` and
   `ta.pivotlow` use `WINDOW_PIVOTHIGH_DYNAMIC` / `WINDOW_PIVOTLOW_DYNAMIC`:
   each execution uses its own widths (each 0..=100000) and records the source
   and bar if the value is present. Both forms choose the newest extreme from
@@ -316,8 +318,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   advances **only when its `CALL_TA` instruction executes**. On bars
   where control flow skips the site, the state simply does not see that
   bar: windows and recursions resume over the bars the site actually
-  executed on (this differs subtly from the slot-based story above, where
-  skipped bars leave `na` cells that poison windows — the engine has no
+  executed on (this differs subtly from `ta.change` above, where skipped
+  bars leave `na` cells in the bar history that it reads — the engine has no
   per-bar cells to leave gaps in; **assumed**). `W0004`
   warns at such sites exactly as for the slot-based functions, and a site
   inside a `var` initializer advances exactly once — **verified by tests**
@@ -326,10 +328,16 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_engine_call_inside_a_branch_warns_w0004` /
   `ta_engine_call_in_var_initializer_warns_w0004`
   (`crates/pinewasm_semantics/src/tests.rs`).
-  **Warm-up and seeding.** Window functions return `na` until `length`
-  values have been received at the site, and an `na` input inside the
-  window poisons it (`na` result) — except `ta.mom`/`ta.roc`, which need
-  only the window's two endpoints. Recursive functions (`ta.ema`,
+  **Warm-up and seeding.** `ta.wma`, `ta.median`, `ta.mode` and `ta.range`
+  use the last `length` present values. On a missing value their window
+  remains in place and the call still pays for its full length.
+  `ta.hma` advances both its source and intermediate windows only on a
+  present price, so a held inner average never counts twice.
+  The money-flow sums in `ta.mfi` skip missing products. Direction
+  still compares adjacent bars. `ta.rising` and `ta.falling` compare a
+  present current value with the preceding `length` present values.
+  A missing current value returns false. Other fixed windows can require
+  consecutive values. `ta.mom` and `ta.roc` use the two endpoints. Recursive functions (`ta.ema`,
   `ta.rma`, and their derivatives `ta.rsi`, `ta.atr`) seed with the mean
   of the first `length` **non-na** inputs — equal to the sma on the seed
   bar (**verified by tests** `ta_ema_seeds_with_sma_then_recurses`,

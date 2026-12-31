@@ -4343,10 +4343,9 @@ fn runtime_averages_match_the_vm_through_missing_cells_and_skipped_calls() {
     }
 }
 
-/// A missing source records no SMA observation and leaves the mean alone. It
-/// is one WMA observation, so the WMA is `na` until it leaves the window.
+/// Both runtime means keep their windows until a present source arrives.
 #[test]
-fn a_missing_source_skips_the_runtime_sma_and_blanks_the_runtime_wma() {
+fn a_missing_source_skips_the_runtime_sma_and_wma() {
     let mut data = synthetic_data(8);
     data.close = vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
     let outcome = runtime_averages_match(
@@ -4376,8 +4375,8 @@ fn a_missing_source_skips_the_runtime_sma_and_blanks_the_runtime_wma() {
             None,
             wma(1.0, 2.0),
             wma(2.0, 4.0),
-            None,
-            None,
+            wma(2.0, 4.0),
+            wma(4.0, 16.0),
             wma(16.0, 32.0),
             wma(32.0, 64.0),
             wma(64.0, 128.0)
@@ -16719,6 +16718,36 @@ plot(math.random(0, 1, 7))
             expected.plots[0].values[2 * bar + 1]
         );
     }
+}
+
+#[test]
+fn sparse_statistics_match_in_both_module_paths() {
+    let source = r#"//@version=6
+indicator("Sparse observations")
+x = bar_index % 13 < 7 ? na : close
+n = bar_index % 3 + 1
+plot(ta.wma(x, 3))
+plot(ta.wma(x, n))
+plot(ta.hma(x, 4))
+plot(ta.median(x, 2))
+plot(ta.mode(x, 3))
+plot(ta.range(x, 3))
+plot(ta.mfi(x, 3))
+plot(ta.rising(x, 2) ? 1 : 0)
+plot(ta.falling(x, 2) ? 1 : 0)
+"#;
+    let data = synthetic_data(256);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse statistics");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse statistics");
 }
 
 #[test]

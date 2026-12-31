@@ -655,8 +655,9 @@ fn runtime_wma_length_matches_the_literal_length_bit_for_bit() {
             ),
             "na source" => {
                 let values = floats(&plots[0]);
-                assert_eq!(&values[4..7], &[None, None, None]);
-                assert!(values[7].is_some());
+                assert_eq!(values[4], values[3]);
+                assert_eq!(values[5], Some((5.0 + 2.0 * 12.5 + 3.0 * 5.5) / 6.0));
+                assert_eq!(values[6], Some((12.5 + 2.0 * 5.5 + 3.0 * 7.0) / 6.0));
             }
             "overflow" => {
                 // Every window with two or three 1e308 cells overflows, and
