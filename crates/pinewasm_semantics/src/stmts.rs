@@ -3511,6 +3511,7 @@ impl<'r> Analyzer<'r> {
         }
         self.keep_const_input_value(SymbolId(slot.0), &subject_hir);
         self.temporal_binding(SymbolId(slot.0), &subject_hir);
+        self.note_slot_sources(SymbolId(slot.0), &subject_hir);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: SymbolId(slot.0),
             value: subject_hir,

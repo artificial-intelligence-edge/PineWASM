@@ -2233,8 +2233,9 @@ selector.
   (`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`,
   `security_close_weekly_gaps_on_yields_na_between_closes`).
   The setting can also be a constant that the compiler works out: a name for it, a `?:` with
-  a constant condition, or the result or a parameter of a function that holds these
-  (`constant_settings_equal_the_ones_written_in_the_call`). The same is true of `lookahead`.
+  a condition that it works out too, or the result or a parameter of a function that holds
+  these (`constant_settings_equal_the_ones_written_in_the_call`). The same is true of
+  `lookahead`. **Validation** below names the limits.
 - **`lookahead`.** `barmerge.lookahead_off` (default) exposes only COMPLETED HTF
   buckets — no future leak; `barmerge.lookahead_on` exposes the still-forming
   bucket's final value on its earlier chart bars and therefore **REPAINTS**, as
@@ -2257,8 +2258,10 @@ selector.
   `E0205`, and a value that changes from bar to bar, or in a loop around the call, is
   `E0206`. Pine also takes a choice by an input or by a property of the chart here.
   PineWASM does not: a setting that is not known when the script is compiled is `E0242`.
-  That includes the value of an `if` or a `switch`, a component of a tuple, and a `var`
-  passed to a function, also where they hold only constants
+  That includes a variable that `:=` assigns to, the value of an `if` or a `switch`, a
+  component of a tuple, and a `var` passed to a function, also where they hold only
+  constants. A condition is not worked out either when it calls most built-in functions,
+  such as `str.length()`, `math.round()` or `na()`, also with constant arguments
   (`a_choice_that_the_compiler_does_not_know_is_refused_in_security_only`). `gaps`
   and `lookahead` are honored only for same-feed requests. A host-backed
   external price uses the default merge modes. Requesting either as `_on`
@@ -3051,6 +3054,7 @@ for i = 1 to 3
   before the run. One that the loop changes is refused (`E0206`), in the body, in the
   condition of a `while` and in the end of a `for`
   (`a_setting_that_changes_in_the_run_is_refused`,
+  `a_loop_changes_a_setting_through_a_branch`,
   `the_end_of_a_for_does_not_keep_the_first_setting`).
 - **TradingView.** Its error CE10052 refuses loop variables and mutable variables from the
   loop's own scope in a requested expression. What it does with a variable from outside

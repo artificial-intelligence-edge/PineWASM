@@ -3103,8 +3103,9 @@ impl<'r> Analyzer<'r> {
                 format!("pass `{off_token}` or `{on_token}`, or choose with `?:` and constants"),
             )
             .with_note(
-                "a choice by an input or by a property of the chart is not supported, and the \
-                 value of an `if` or a `switch` is not followed",
+                "a choice by an input or by a property of the chart is not supported. A variable \
+                 that `:=` assigns to, the value of an `if` or a `switch`, and most function \
+                 calls in a condition, such as `str.length()`, are not followed",
             ),
         );
         Err(())

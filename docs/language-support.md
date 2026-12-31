@@ -2951,7 +2951,8 @@ Three points are *assumed*, because the manual does not settle them:
 - History on a setting (`g[1]`) is `E0209`, because the bars before the first one would have
   to give `na`, and `na(g)` is `E0205`.
 - Two values of one setting compare with `==` and `!=`, also as the labels of a `switch`. A
-  comparison with a string or with the other setting is `E0207`.
+  comparison with a string or with the other setting is `E0207`, and one with `na` is
+  `E0220`.
 - `str.length()` still takes a setting, for older scripts that measure the member names.
 
 ### The `input.*` interface — host overrides and controls

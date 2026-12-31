@@ -301,6 +301,58 @@ fn a_loop_changes_a_setting_through_and_or_or() {
     }
 }
 
+/// So does an `if` or a `switch` that gives a value, and a `?:` with such a side.
+#[test]
+fn a_loop_changes_a_setting_through_a_branch() {
+    let helpers = "h(x) =>\n    y = x\n    y > 0\np(x) =>\n    y = x\n    y > 0 ? ON : OFF\n\
+        same(x) =>\n    y = x\n    y\n\
+        by_if(c) =>\n    if c == \"US\"\n        ON\n    else\n        OFF\n\
+        by_label(c) =>\n    switch c\n        \"US\" => ON\n        => OFF\n\
+        by_subject(c) =>\n    switch same(c)\n        \"US\" => ON\n        => OFF\n\
+        by_test(c) =>\n    switch\n        c == \"US\" => ON\n        => OFF\n\
+        by_name(c) =>\n    if c == \"US\"\n        g = ON\n    else\n        g = OFF\n\
+        by_value(c) =>\n    a = c == \"US\" ? ON : OFF\n    if true\n        a\n    else\n        OFF\n\
+        nested(c) =>\n    if true\n        by_if(c)\n    else\n        OFF\n\
+        text(c) =>\n    if c == \"US\"\n        \"a\"\n    else\n        \"b\"\n";
+    for (family, call) in uses() {
+        for value in [
+            "by_if(t)",
+            "by_label(t)",
+            "by_subject(t)",
+            "by_test(t)",
+            "by_name(t)",
+            "by_value(t)",
+            "nested(t)",
+            "text(t) == \"a\" ? ON : OFF",
+            "t == \"US\" ? p(1) : OFF",
+            "t == \"US\" ? ON : p(-1)",
+            "t == \"US\" ? by_if(\"US\") : OFF",
+            "t == \"US\" ? (h(1) ? ON : OFF) : OFF",
+            "(t == \"US\" ? h(1) : false) ? ON : OFF",
+        ] {
+            let call = call.replace("VALUE", value);
+            let start = format!("{helpers}t = \"US\"\n");
+            for changed in [
+                format!("for i = 0 to 1\n    x = {call}\n    t := \"DE\""),
+                format!(
+                    "for i = 0 to 1\n    for j = 0 to nz({call})\n        y = 1\n    t := \"DE\""
+                ),
+                format!("for i = 0 to nz({call})\n    t := \"DE\""),
+                format!("i = 0\nwhile i < 2 and nz({call}) >= 0\n    i += 1\n    t := \"DE\""),
+            ] {
+                rejected(&family.fill(&format!("{start}{changed}")), "E0206");
+            }
+            // Only `request.security` needs to know the value before the run.
+            let kept = family.fill(&format!("{start}for i = 0 to 1\n    x = {call}"));
+            if call.starts_with("request.security") {
+                rejected(&kept, "E0242");
+            } else {
+                accepted(&kept);
+            }
+        }
+    }
+}
+
 /// The same hidden variable, for a name that a request reads in the run.
 #[test]
 fn a_loop_changes_an_identifier_through_and_or_or() {
@@ -510,6 +562,9 @@ fn a_choice_that_the_compiler_does_not_know_is_refused_in_security_only() {
             "g = syminfo.ticker == \"A\" ? ON : OFF\nx = CALL_G",
             "g = ON\ng := OFF\nx = CALL_G",
             "g = ON\nif b\n    g := OFF\nx = CALL_G",
+            "g = str.length(\"ab\") == 2 ? ON : OFF\nx = CALL_G",
+            "g = math.round(2.5) == 3 ? ON : OFF\nx = CALL_G",
+            "n = int(na)\ng = na(n) ? ON : OFF\nx = CALL_G",
             "g = if true\n    ON\nelse\n    OFF\nx = CALL_G",
             "g = switch 1\n    1 => ON\n    => OFF\nx = CALL_G",
             "f() =>\n    if true\n        ON\n    else\n        OFF\ng = f()\nx = CALL_G",
@@ -617,6 +672,8 @@ fn na_cannot_stand_for_a_setting() {
             "[x, y] = switch\n    b => [ON, 1]",
             "f(c) =>\n    if c\n        ON\nx = f(b)",
             "x = ON\nx := na",
+            "x = ON == na",
+            "x = na != ON",
         ] {
             rejected(&family.fill(body), "E0220");
         }
@@ -650,6 +707,8 @@ fn a_setting_is_not_a_string() {
             ("x = input(ON)", "E0230"),
             ("x = input.string(ON)", "E0230"),
             ("log.info(ON)", "E0205"),
+            ("x = timeframe.change(ON)", "E0205"),
+            ("g = ON\nx = timeframe.change(g)", "E0205"),
             ("plot(close, ON)", "E0205"),
             ("x = na(ON)", "E0205"),
             ("x = ON\ny = x[1]", "E0209"),

@@ -320,7 +320,7 @@ impl<'r> Analyzer<'r> {
                     codes::E0220,
                     format!("a {} value cannot be missing", ty.describe()),
                     span,
-                    "give a value on every branch, or leave the argument out",
+                    "use one of its two constants; a choice needs a value on every branch",
                 );
                 self.error_expr(span)
             }
@@ -2352,9 +2352,10 @@ impl<'r> Analyzer<'r> {
         // branch already promotes the join to `Series`.
         self.symbols[slot_symbol.0 as usize].qualifier = qualifier;
 
-        self.temporal_binding(slot_symbol, &cond_hir);
-        self.temporal_binding(slot_symbol, &then_val);
-        self.temporal_binding(slot_symbol, &else_val);
+        for value in [&cond_hir, &then_val, &else_val] {
+            self.temporal_binding(slot_symbol, value);
+            self.note_slot_sources(slot_symbol, value);
+        }
         let selected = [(cond_hir.clone(), then_val.clone())];
         self.record_selected_value(slot_symbol, qualifier, &selected, &else_val, true);
         let branches = crate::branch_prefixes::finish_branches(
@@ -2602,9 +2603,9 @@ impl<'r> Analyzer<'r> {
         let mut plain = true;
         for arm in arms {
             let value = self.coerce_arm_value(arm.value, arm.is_na, &result_ty, span);
-            self.temporal_binding(slot_symbol, &value);
-            if let Some(condition) = &arm.cond {
-                self.temporal_binding(slot_symbol, condition);
+            for value in [&value].into_iter().chain(&arm.cond) {
+                self.temporal_binding(slot_symbol, value);
+                self.note_slot_sources(slot_symbol, value);
             }
             qualifier = qualifier.join(value.qualifier);
             plain &= arm.block.is_empty() && arm.before.is_empty();
