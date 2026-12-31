@@ -321,6 +321,18 @@ impl BodyEmitter<'_, '_> {
                     .collect();
                 // The emitter supplies both zone operands.
                 match zone {
+                    TimestampZone::Exchange => {
+                        let (offset_or_address, tag) =
+                            self.ctx.globals.timestamp_zone.ok_or_else(|| {
+                                AotError::InvalidProgram(format!(
+                                    "missing exchange zone at pc {pc}"
+                                ))
+                            })?;
+                        self.f
+                            .instruction(&I::GlobalGet(offset_or_address))
+                            .instruction(&I::I64ExtendI32U)
+                            .instruction(&I::GlobalGet(tag));
+                    }
                     TimestampZone::Utc => {
                         self.f
                             .instruction(&I::I64Const(0))
@@ -356,7 +368,7 @@ impl BodyEmitter<'_, '_> {
                 for _ in 0..6 {
                     self.consumed();
                 }
-                if !matches!(zone, TimestampZone::Utc) {
+                if matches!(zone, TimestampZone::Fixed(_) | TimestampZone::Rules(_)) {
                     // The module has already used the literal under the six fields.
                     self.f.instruction(&I::LocalSet(l.ti0));
                     self.discard_top();

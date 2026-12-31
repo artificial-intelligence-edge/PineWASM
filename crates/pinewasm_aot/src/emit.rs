@@ -317,6 +317,9 @@ pub(crate) struct Globals {
     fill_color: Vec<Vec<u32>>,
     pub written_base: u32,
     pub scratch_base: u32,
+    /// The exchange's offset or static table address, and its zone tag.
+    /// Internal i32 globals, both replaced on every successful request.
+    pub timestamp_zone: Option<(u32, u32)>,
     /// Base of the linked ta engine's region, present only when the program
     /// has `CallTa` sites. A global rather than a header field: no loader
     /// reads it, so adding one would move every artifact's header for
@@ -414,6 +417,9 @@ impl Globals {
             .collect();
         let written_base = next();
         let scratch_base = next();
+        let timestamp_zone = projection
+            .is_some_and(crate::projection::StandaloneWasmProjection::reads_timestamp_zone)
+            .then(|| (next(), next()));
         let ta_base = layout.links_ta.then(&mut next);
         let heap = layout.native_heap.then(|| heap::HeapGlobals {
             base: next(),
@@ -441,6 +447,7 @@ impl Globals {
             fill_color,
             written_base,
             scratch_base,
+            timestamp_zone,
             ta_base,
             heap,
             base,
@@ -1090,6 +1097,10 @@ fn emit_module(
         (calls_calendar, runtime::standalone_wasm::CALENDAR),
         (calls_timestamp, runtime::standalone_wasm::TIMESTAMP),
         (
+            standalone_wasm.is_some_and(|spec| spec.projection.reads_timestamp_zone()),
+            runtime::standalone_wasm::TIMESTAMP_ZONE,
+        ),
+        (
             standalone_wasm.is_some_and(|spec| spec.projection.reads_period()),
             runtime::standalone_wasm::FILL_PERIOD,
         ),
@@ -1731,9 +1742,13 @@ fn emit_module(
     let period_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "period match table")?;
     let period_len = checked_len_u32(period_table.len(), "period match table")?;
     let period_aligned = checked_align8(period_len, "period match table")?;
-    // Grouped bars and session closes share the exchange zone table.
+    // Grouped bars, session closes and numeric timestamps share the exchange zone table.
     let zone_table: &[u8] = standalone_wasm
-        .filter(|spec| spec.projection.groups_bars() || spec.projection.reads_chart_closes())
+        .filter(|spec| {
+            spec.projection.groups_bars()
+                || spec.projection.reads_chart_closes()
+                || spec.projection.reads_timestamp_zone()
+        })
         .map_or(&[], |_| crate::zones::zone_table());
     let zone_addr = checked_add_u32(period_addr, period_aligned, "zone table")?;
     let zone_len = checked_len_u32(zone_table.len(), "zone table")?;
@@ -4013,6 +4028,28 @@ fn emit_standalone_wasm_evaluate(
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);
         f.instruction(&I::End);
+    }
+    if let Some((offset_or_address, tag)) = globals.timestamp_zone {
+        // Only the runtime resolves a name to a slice of the static table.
+        // Preserve both words in private globals, never in request memory.
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::I32Const(i32::from_ne_bytes(zone_table.0.to_ne_bytes())))
+            .instruction(&I::I32Const(i32::from_ne_bytes(zone_table.1.to_ne_bytes())))
+            .instruction(&blob(standalone_wasm::TIMESTAMP_ZONE))
+            .instruction(&I::LocalTee(scan64))
+            .instruction(&I::I64Eqz)
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End)
+            .instruction(&I::LocalGet(scan64))
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::GlobalSet(offset_or_address))
+            .instruction(&I::LocalGet(scan64))
+            .instruction(&I::I64Const(32))
+            .instruction(&I::I64ShrU)
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::GlobalSet(tag));
     }
     if spec.projection.reads_chart_closes() {
         let lane = *globals

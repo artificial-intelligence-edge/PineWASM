@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "e7b9d35213737ad18c982b585996690e2977429710de8f08b7de9c0c304c9e39",
+        "8b64e9867a855704e7e43cfbd1e2f3a742b054a2beeaf1b02d18ff4ce02eae4c",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "beb7f23299ff09475960344c9d16c62ce07b86e7b08793bc0ce846ab9799810e",
+        "8e7bad99c45f5a2edf6c11cba8b9d0b1b2cfdad4cac4ab1d008e6405e54d6376",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "8285e44f266f3b4d4f893c0c0c840a3ce6d063ffb9abd47d0edd43253bdf2bf6",
+        "343d458ca03ed602637aab01a2e7212f6f2b90663fe4905facf9c91cbd03d77d",
     ),
 ];
 
@@ -736,6 +736,33 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
         saw_zero_event,
         "fixtures produced no close-to-flat (0) event — the flat capability is untested"
     );
+}
+
+#[test]
+fn color_input_comparisons_can_decide_orders_without_a_palette() {
+    let source = r#"//@version=6
+strategy("Color comparisons")
+a = input.color(#123456, "First")
+b = input.color(#123456, "Second")
+c = bar_index % 4 < 2 ? a : color.new(b, 40)
+if c[1] == b
+    strategy.entry("L", strategy.long)
+if c[1] != a
+    strategy.close("L")
+"#;
+    let bars = &synthetic_bars()[..24];
+    let expected = interpreter_posture(source, &market_data(bars));
+    assert!(expected.contains(&1));
+    assert!(expected.windows(2).any(|p| p == [1, 0]));
+    for wasm in [
+        compile_strategy_standalone_wasm(source),
+        compile_strategy_sliced(source),
+    ] {
+        pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
+        let out = StandaloneWasm::new(&wasm).evaluate(&wire(bars)).unwrap();
+        let signals = posture_signals(&out, bars, bars.len());
+        assert_eq!(posture_lane(&signals, bars), expected);
+    }
 }
 
 /// A strategy's standalone artifact links the broker runtime, which carries
@@ -1749,6 +1776,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
     };
     let gated =
         |value: &str| format!("{value}if x > 1\n    strategy.entry(\"L\", strategy.long)\n");
+
+    let drawing = feature_of(&gated(
+        "a = label.new(bar_index, close, \"a\")\nb = a.copy()\nx = a != b ? 2 : 0\n",
+    ));
+    assert!(
+        drawing.contains("drawing ID comparison (== / !=)"),
+        "{drawing}"
+    );
+    assert!(!drawing.contains("string comparison"), "{drawing}");
 
     // An array operation the native heap has no lowering for, was
     // "CallCollection". `array.from` has one and is held back only by

@@ -795,7 +795,10 @@ pub(crate) fn timestamp_at(fields: &[i64], tz_offset_seconds: i64) -> Option<i64
     )
 }
 
-#[derive(Debug, Clone, Copy)]
+mod market_hours;
+pub(crate) use market_hours::MarketHours;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimeSessionPeriod {
     start_minute: i64,
     end_minute: i64,
@@ -1102,93 +1105,12 @@ fn iso_weekday(days: i64) -> Option<i64> {
     Some(shifted.rem_euclid(7) + 1)
 }
 
-/// Format an epoch-ms `time` into a date/time string against a `format`
-/// pattern in the given fixed-offset timezone (`tz_offset_seconds` east of
-/// UTC). Supported tokens are: `yy` for
-/// the last two digits of the year and a four-digit year for any other `y`
-/// run; one- or two-width `M`/`d`/`H`/`h`/`m`/`s`, where `h` is the 12-hour
-/// hour (1 to 12); `a` for `AM`/`PM`; an `S` run for the milliseconds,
-/// zero-padded to the run's length; and the `+HHmm` offset for any `Z` run.
-/// Single-quoted spans are literal text and `''` is an apostrophe. Other
-/// field-letter runs pass through literally. IANA zone names and DST are not
-/// handled.
-pub(crate) fn format_time_string(epoch_ms: i64, format: &str, tz_offset_seconds: i64) -> String {
-    let (year, month, day, hour, minute, second, _dow) =
-        civil_from_epoch_ms(epoch_ms, tz_offset_seconds);
-    // Whole-second offsets never change the millisecond.
-    let millisecond = epoch_ms.rem_euclid(1000);
-    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
-    let mut out = String::with_capacity(format.len());
-    let bytes: Vec<char> = format.chars().collect();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        // Single-quoted literal span. `''` (empty or doubled) is one apostrophe.
-        if c == '\'' {
-            // Doubled quote -> a literal apostrophe.
-            if i + 1 < bytes.len() && bytes[i + 1] == '\'' {
-                out.push('\'');
-                i += 2;
-                continue;
-            }
-            i += 1;
-            while i < bytes.len() && bytes[i] != '\'' {
-                out.push(bytes[i]);
-                i += 1;
-            }
-            // Skip the closing quote (if present; an unterminated span ends).
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
-        }
-        // Count a run of the same field letter.
-        if c.is_ascii_alphabetic() {
-            let mut n = 1usize;
-            while i + n < bytes.len() && bytes[i + n] == c {
-                n += 1;
-            }
-            let run: String = std::iter::repeat_n(c, n).collect();
-            let replaced = match (c, n) {
-                ('y', 2) => Some(format!("{:02}", year.rem_euclid(100))),
-                ('y', _) => Some(format!("{year:04}")),
-                ('M', 2) => Some(format!("{month:02}")),
-                ('M', 1) => Some(format!("{month}")),
-                ('d', 2) => Some(format!("{day:02}")),
-                ('d', 1) => Some(format!("{day}")),
-                ('H', 2) => Some(format!("{hour:02}")),
-                ('H', 1) => Some(format!("{hour}")),
-                ('h', 2) => Some(format!("{hour12:02}")),
-                ('h', 1) => Some(format!("{hour12}")),
-                ('a', _) => Some(if hour < 12 { "AM" } else { "PM" }.to_string()),
-                ('S', n) => Some(format!("{millisecond:0n$}")),
-                ('m', 2) => Some(format!("{minute:02}")),
-                ('m', 1) => Some(format!("{minute}")),
-                ('s', 2) => Some(format!("{second:02}")),
-                ('s', 1) => Some(format!("{second}")),
-                ('Z', _) => {
-                    let sign = if tz_offset_seconds < 0 { '-' } else { '+' };
-                    let magnitude = tz_offset_seconds.unsigned_abs();
-                    Some(format!(
-                        "{sign}{:02}{:02}",
-                        magnitude / 3600,
-                        magnitude % 3600 / 60
-                    ))
-                }
-                _ => None,
-            };
-            match replaced {
-                Some(s) => out.push_str(&s),
-                // Unsupported field letter: pass through literally.
-                None => out.push_str(&run),
-            }
-            i += n;
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
+mod format_time;
+pub(crate) use format_time::{format_time_string, projected_bytes as format_time_bytes};
+
+/// Date and time arguments in a message use English text and UTC.
+pub(crate) fn format_message_time(epoch_ms: i64, format: &str) -> String {
+    format_time_string(epoch_ms, format, &pinewasm_tz::TimeZone::Fixed(0), "UTC")
 }
 
 /// The UNIX time in **milliseconds** of a calendar date/time expressed in a
