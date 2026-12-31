@@ -71,6 +71,56 @@ fn drawing_required_and_optional_parameters_are_enforced() {
 }
 
 #[test]
+fn a_wrong_argument_count_reports_the_documented_code() {
+    let start = "l = label.new(0, 1.0)\nb = box.new(0, 1.0, 2, 0.0)\nn = line.new(0, 1.0, 2, 0.0)\nt = table.new(position.top_right, 1, 1)\n";
+    for (call, code) in [
+        // Setters with an optional value.
+        ("label.set_size()", "E0204"),
+        ("label.set_size(size=size.small)", "E0204"),
+        ("l.set_size(size.small, 2)", "E0204"),
+        ("label.set_text_formatting(l, text.format_bold, 2)", "E0204"),
+        ("box.set_text_formatting()", "E0204"),
+        ("table.set_frame_width(t, 1, 2)", "E0204"),
+        ("table.set_bgcolor()", "E0204"),
+        // Every cell setter, and the setters that take a point.
+        ("table.cell_set_text_formatting(t, 0)", "E0204"),
+        ("table.cell_set_text_font_family(t, 0, 0)", "E0204"),
+        ("label.set_point(l)", "E0204"),
+        ("line.set_first_point(n)", "E0204"),
+        // Constructors and `copy`.
+        ("label.new(0)", "E0204"),
+        ("linefill.new(n, n, color.red, 1)", "E0237"),
+        ("label.copy(l, 1)", "E0237"),
+        // Every other drawing call.
+        ("label.set_style(l)", "E0238"),
+        ("box.set_text_size(b)", "E0238"),
+        ("table.set_position(t)", "E0238"),
+        ("label.set_xy(l, 1)", "E0238"),
+        ("label.get_x(l, 1)", "E0238"),
+        ("label.delete()", "E0238"),
+        ("table.cell(t, 0)", "E0238"),
+        ("chart.point.new(0)", "E0238"),
+        // A wrong receiver keeps its code when the value is optional.
+        ("label.set_size(n)", "E0238"),
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"argument counts\")\n{start}{call}\nplot(close)\n");
+        let result = compile(&source, CompileOptions::default());
+        let errors: Vec<&str> = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .filter_map(|diagnostic| diagnostic.code.as_deref())
+            .collect();
+        assert!(!errors.is_empty(), "unexpectedly accepted: {call}");
+        assert!(
+            errors.iter().all(|found| *found == code),
+            "{call}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn drawing_handles_and_getters_have_series_qualifiers() {
     for body in [
         "simple line l = line.new(0, 1.0, 2, 3.0)",
