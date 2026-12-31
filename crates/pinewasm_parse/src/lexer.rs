@@ -196,6 +196,11 @@ struct Lexer<'s> {
     /// multiples and a column-zero closing delimiter.
     /// The parser remains responsible for reporting unmatched delimiters.
     paren_depth: u32,
+    /// Byte positions of the unmatched opening brackets, for error recovery.
+    brackets: Vec<usize>,
+    /// Enclosing brackets at the start of a value block. The block needs
+    /// normal line endings, but brackets opened in its body can wrap again.
+    block_brackets: usize,
     /// True while no real token has been produced on the current line.
     at_line_start: bool,
 }
@@ -212,6 +217,8 @@ impl<'s> Lexer<'s> {
             diagnostics: Vec::new(),
             indent_stack: vec![0],
             paren_depth: 0,
+            brackets: Vec::new(),
+            block_brackets: 0,
             at_line_start: true,
         }
     }
@@ -228,6 +235,12 @@ impl<'s> Lexer<'s> {
         self.tokens.push(Token::new(kind, self.span(start, end)));
     }
 
+    /// The byte scanner uses only zero versus positive depth. An open
+    /// bracket above a block boundary also enables line continuation.
+    fn wrapping_depth(&self) -> u32 {
+        self.paren_depth + u32::from(self.brackets.len() > self.block_brackets)
+    }
+
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -237,6 +250,19 @@ impl<'s> Lexer<'s> {
     }
 
     fn run(mut self) -> LexResult {
+        self.scan(&[]);
+        if !self.brackets.is_empty() {
+            // A missing ']' would swallow the rest of the script. Retry
+            // once without joining lines at those unmatched openers. The
+            // first scan already excluded comments and string contents.
+            let unmatched = std::mem::take(&mut self.brackets);
+            self = Self::new(self.source, self.source_id);
+            self.scan(&unmatched);
+        }
+        self.finish()
+    }
+
+    fn scan(&mut self, mut unmatched: &[usize]) {
         loop {
             if self.at_line_start && !self.handle_line_start() {
                 break;
@@ -244,9 +270,11 @@ impl<'s> Lexer<'s> {
             if self.pos >= self.bytes.len() {
                 break;
             }
-            self.lex_token();
+            while unmatched.first().is_some_and(|&pos| pos < self.pos) {
+                unmatched = &unmatched[1..];
+            }
+            self.lex_token(unmatched.first() != Some(&self.pos));
         }
-        self.finish()
     }
 
     /// Measure indentation at the start of a line, skipping blank and
@@ -299,15 +327,15 @@ impl<'s> Lexer<'s> {
             let indent_end = self.pos;
             // The lexer handles wrapped lines in two forms:
             //
-            // * inside parentheses, wrapped lines may use any indentation;
-            // * outside parentheses, the indentation must not be a multiple
+            // * inside parentheses or brackets, any indentation is valid;
+            // * otherwise, the indentation must not be a multiple
             //   of the four-column block unit.
             //
             // Retract the Newline emitted by the preceding physical line and
             // keep lexing the same logical statement. Do not mutate the block
             // indent stack for either continuation form. With no preceding
             // Newline (start of input), ordinary indentation handling applies.
-            if (self.paren_depth > 0 || width % TAB_WIDTH != 0)
+            if (self.wrapping_depth() > 0 || width % TAB_WIDTH != 0)
                 && self.tokens.last().map(|t| t.kind) == Some(TokenKind::Newline)
             {
                 self.tokens.pop();
@@ -360,7 +388,7 @@ impl<'s> Lexer<'s> {
     /// Keep the directive that starts here and runs to the end of its line.
     fn lex_directive(&mut self) {
         let start = self.pos;
-        let step = tok_step(self.bytes, start, true, self.paren_depth);
+        let step = tok_step(self.bytes, start, true, self.wrapping_depth());
         self.pos = start + step.len;
         if let StepClass::Lexeme(kind) = step.class {
             self.directives
@@ -390,14 +418,14 @@ impl<'s> Lexer<'s> {
     /// bytes to consume, their class, the diagnostic code and the paren-depth
     /// update; this glue applies the decision (tokens, keyword resolution,
     /// diagnostic messages, spans).
-    fn lex_token(&mut self) {
+    fn lex_token(&mut self, wrap_bracket: bool) {
         let start = self.pos;
         if self.lex_triple_quoted_string(start) {
             return;
         }
         // `handle_line_start` has taken the comments and directives that begin
         // a line, so one met here stands behind something else.
-        let step = tok_step(self.bytes, start, false, self.paren_depth);
+        let step = tok_step(self.bytes, start, false, self.wrapping_depth());
         if step.len == 0 {
             return;
         }
@@ -414,9 +442,28 @@ impl<'s> Lexer<'s> {
             StepClass::Lexeme(TokenKind::Ident) => {
                 let text = &self.source[start..end];
                 let kind = TokenKind::keyword_from_str(text).unwrap_or(TokenKind::Ident);
+                if matches!(
+                    kind,
+                    TokenKind::KwIf | TokenKind::KwSwitch | TokenKind::KwFor | TokenKind::KwWhile
+                ) {
+                    // A block ends the expression, including all enclosing
+                    // tuples and offsets (see Parser::close_bracket). Keep
+                    // the header newline and the indentation of the body.
+                    self.block_brackets = self.brackets.len();
+                }
                 self.push(kind, start, end);
             }
-            StepClass::Lexeme(kind) => self.push(kind, start, end),
+            StepClass::Lexeme(kind) => {
+                match kind {
+                    TokenKind::LBracket if wrap_bracket => self.brackets.push(start),
+                    TokenKind::RBracket => {
+                        self.brackets.pop();
+                        self.block_brackets = self.block_brackets.min(self.brackets.len());
+                    }
+                    _ => {}
+                }
+                self.push(kind, start, end);
+            }
         }
         match step.diag {
             None => {}
@@ -678,9 +725,9 @@ fn number_end(bytes: &[u8], pos: usize) -> usize {
 }
 
 /// Return the first byte of a nonblank wrapped string line, consuming its
-/// newline and indentation. Outside parentheses PineWASM requires continuation
-/// indentation that is not a multiple of the four-column block width; inside
-/// parentheses any indentation is valid. The string value receives one space
+/// newline and indentation. Outside both kinds of delimiters, continuation
+/// indentation must not be a multiple of four. Inside parentheses or square
+/// brackets any width is valid. The string value receives one space
 /// at this boundary, independent of the source indentation width.
 fn wrapped_string_line(bytes: &[u8], newline: usize, paren_depth: u32) -> Option<usize> {
     let mut i = newline;
