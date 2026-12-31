@@ -30,7 +30,14 @@ fn drawing_required_and_optional_parameters_are_enforced() {
         "overlay = close > open\nt = table.new(position.top_right, 1, 1, force_overlay=overlay)",
         "overlay = close > open\npts = array.new<chart.point>()\npolyline.new(pts, force_overlay=overlay)",
         "overlay = close > open\np1 = chart.point.from_index(0, 1.0)\np2 = chart.point.from_index(1, 2.0)\nline.new(p1, p2, force_overlay=overlay)",
-        "t = table.new(position.top_right, 1, 1)\ntable.cell_set_text_formatting(t, 0, 0)",
+        "label.set_text_formatting()",
+        "label.set_size()",
+        "l = label.new(0, 1.0)\nlabel.set_size(l, size.large, size.small)",
+        "l = label.new(0, 1.0)\nlabel.set_text_font_family(l)",
+        "l = label.new(0, 1.0)\nlabel.set_style(l)",
+        "b = box.new(0, 1.0, 2, 0.0)\nbox.set_text_size(b)",
+        "b = box.new(0, 1.0, 2, 0.0)\nlabel.set_text_formatting(b)",
+        "t = table.new(position.top_right, 1, 1)\ntable.cell_set_text_font_family(t, 0, 0)",
     ] {
         assert!(source_has_errors(body), "unexpectedly accepted: {body}");
     }
@@ -49,6 +56,10 @@ fn drawing_required_and_optional_parameters_are_enforced() {
         "t = table.new(position.top_right, 1, 1)\ntable.set_bgcolor(table_id=t)",
         "t = table.new(position.top_right, 1, 1)\ntable.cell_set_text(t, 0, 0)",
         "t = table.new(position.top_right, 1, 1)\ntable.cell_set_text(table_id=t, column=0, row=0)",
+        "l = label.new(0, 1.0)\nlabel.set_text_formatting(l)",
+        "l = label.new(0, 1.0)\nlabel.set_size(l)",
+        "b = box.new(0, 1.0, 2, 0.0)\nbox.set_text_formatting(b)",
+        "t = table.new(position.top_right, 1, 1)\ntable.cell_set_text_formatting(t, 0, 0)",
         "line.new(0, 1.0, 2, 3.0, force_overlay=true)",
         "box.new(0, 1.0, 2, 0.0, force_overlay=true)",
         "label.new(0, 1.0, \"x\", force_overlay=true)",

@@ -69,6 +69,22 @@ fn native_text_format_value_lanes_preserve_dynamic_union_and_drawings() {
 }
 
 #[test]
+fn omitted_setter_values_write_the_same_defaults_in_a_module() {
+    let source = "//@version=6\nindicator(\"Setter defaults\",overlay=true)\nvar l=label.new(0,10,\"L\")\nvar b=box.new(0,12,1,9,text=\"B\")\nvar t=table.new(position.top_right,1,1)\nif barstate.isfirst\n    table.cell(t,0,0,\"C\")\nif bar_index%2==0\n    l.set_size(30)\n    l.set_text_formatting(text.format_bold)\n    b.set_text_formatting(text.format_bold)\n    t.set_frame_width(3)\n    t.set_border_width(4)\n    t.cell_set_text_size(0,0,30)\n    t.cell_set_text_formatting(0,0,text.format_bold)\nelse\n    l.set_size()\n    l.set_text_formatting()\n    b.set_text_formatting()\n    t.set_frame_width()\n    t.set_border_width()\n    t.cell_set_text_size(0,0)\n    t.cell_set_text_formatting(0,0)\nplot(close)\n";
+    let program = compile_csil(source);
+    let module = compile_program_to_wasm(&program).expect("the setters remain executable");
+    for bars in [1, 2, 17, 18] {
+        let data = synthetic_data(bars);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{bars}");
+        assert_eq!(Some(reference.drawings), actual.vm_drawings, "{bars}");
+    }
+}
+
+#[test]
 fn native_v6_color_accessors_return_float_channels_and_preserve_na() {
     let program = compile_csil("//@version=6\nindicator(\"Float color channels\")\nc = bar_index % 2 == 0 ? color.rgb(18,52,86,40) : na\nplot(color.r(c))\nplot(color.g(c))\nplot(color.b(c))\nplot(color.t(c))\n");
     let module = compile_program(&program).expect("color channels remain native");

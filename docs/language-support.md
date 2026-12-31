@@ -2151,6 +2151,14 @@ handle, so a `<ns>.new(...)` receiver is never re-registered):
   `text_font_family`/`text_wrap`/`text_formatting`, and `label` carries
   `tooltip`/`text_font_family`/`text_formatting`; their single-field setters (`box.set_text`,
   `label.set_tooltip`, …) surface in the corresponding `drawings.*` DTO.
+- **Setter defaults** — a setter called without a value that Pine documents as
+  optional writes the documented default: `label.set_text_formatting(id)`,
+  `box.set_text_formatting(id)` and `table.cell_set_text_formatting(table, column,
+  row)` write `text.format_none`, `label.set_size(id)` and
+  `table.cell_set_text_size(table, column, row)` write `size.normal`,
+  `table.set_frame_width(table)` and `table.set_border_width(table)` write 0, and
+  the three table colors become `na` (no color). See the
+  [focused test](../crates/pinewasm_compiler/tests/v6_drawing_default_contracts.rs).
 
 An `na` receiver (or, for the point setters, an `na` point) is a structured
 runtime error, never a panic.
@@ -2841,8 +2849,13 @@ have no history):
 The three `text.format_*` constants have the `const text_format` type,
 not `string`. Addition unions the bold and italic flags; `format_none` is the
 identity, and union is commutative and idempotent. Label, box, and table-cell
-constructors/setters consume these values. Ordinary strings, nullable values,
-string conversions, and history are rejected for this domain. `text_format` is
+constructors/setters consume these values. Ordinary strings, `na`,
+string conversions, and history are rejected for this domain. A choice of a
+format needs every branch: an `if` without `else` and a `switch` without a
+default arm are `E0220`, as the
+[migration guide](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/)
+says of unique types. Inside a tuple a missing branch is still accepted and
+gives `na`, which a host receives as `null`. `text_format` is
 not an explicit type-annotation keyword. See the [focused contract tests](../crates/pinewasm_compiler/tests/v6_text_format_contracts.rs)
 and local regression tests.
 
