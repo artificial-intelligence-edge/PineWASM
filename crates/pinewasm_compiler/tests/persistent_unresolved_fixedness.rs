@@ -846,6 +846,17 @@ fn empty_request_symbols_and_sort_fields_stay_fixed_only_for_dead_writes() {
         let script = |condition: &str| format!(
             "//@version=6\nindicator(\"Selector\")\n{setup}f(change) =>\n    var string choice = \"{value}\"\n    {call}\n    if change\n        choice := \"{replacement}\"\n    x\nplot(f({condition}))\n"
         );
+        // The run checks a lower-timeframe symbol that changes, unless requests are fixed.
+        let script = |condition: &str| {
+            let fixed = "indicator(\"Selector\", dynamic_requests = false)";
+            let source = script(condition);
+            if call.contains("security_lower_tf") {
+                assert!(compile(&source, options()).success, "{source}");
+                source.replace("indicator(\"Selector\")", fixed)
+            } else {
+                source
+            }
+        };
         let dead = compile(&script("false"), options());
         assert!(dead.success, "{arg}: {:?}", dead.diagnostics);
         let live = compile(&script("bar_index == 1"), options());
