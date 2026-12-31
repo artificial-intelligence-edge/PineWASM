@@ -4,8 +4,9 @@
 //! `str.format_time` (skipping `format` by name), `log.*` (`message`, or
 //! `formatString` with its values), the numbered names of the built-ins that
 //! repeat their last parameter (`arg0`, `number0`) and the
-//! `footprint.*`/`volume_row.*` accessors (`id`, `price`). Every named form must behave exactly like its positional form,
-//! and an unknown name is still rejected.
+//! `footprint.*`/`volume_row.*` accessors (`id`, `price`). Every named form must
+//! behave exactly like its positional form, and an unknown name is still
+//! rejected. The one exception is a value that must be known at compile time.
 use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions};
 
 fn source(body: &str) -> String {
@@ -255,9 +256,10 @@ fn str_format_values_bind_by_numbered_name() {
          log.info(str.format(arg2 = 3, arg0 = 1, formatString = \"{2}{1}{0}\", arg1 = 2))\n\
          log.info(str.format(\"{0}{1}{2}\", 7, 8, arg2 = 9))\n\
          log.info(str.format(\"{0}\", arg = 6))\n\
+         log.info(str.format(\"{0}{1}\", arg1 = 5, arg = 4))\n\
          plot(close)",
     );
-    assert_eq!(messages, ["1-x", "321", "789", "6"]);
+    assert_eq!(messages, ["1-x", "321", "789", "6", "45"]);
 }
 
 #[test]
@@ -387,7 +389,15 @@ fn numbered_names_must_be_consecutive_known_and_unique() {
         ),
         (
             "x = str.format(\"{0}\", arg0 = 1, arg = 2)",
-            "E0228 `str.format` has no parameter named `arg0`",
+            "E0228 `str.format` argument `arg` is bound more than once",
+        ),
+        (
+            "x = str.format(\"{0}\", arg = 1, arg0 = 2)",
+            "E0228 `str.format` argument `arg0` is bound more than once",
+        ),
+        (
+            "x = str.format(\"{0}\", 1, arg = 2)",
+            "E0228 `str.format` argument `arg` is bound more than once",
         ),
         (
             "x = str.format(\"{1}\", arg0 = 1, arg1 = color.red)",
@@ -416,6 +426,85 @@ fn numbered_names_must_be_consecutive_known_and_unique() {
     ] {
         assert_eq!(error_messages(&format!("{call}\nplot(close)")), [expected]);
     }
+}
+
+/// A different number is no correction for a number past the limit. A misspelled
+/// name still gets its suggestion.
+#[test]
+fn a_number_past_the_limit_gets_no_suggestion() {
+    for (call, suggestion) in [
+        ("log.info(\"a\", arg31 = 1)", None),
+        ("x = str.format(\"a\", arg32 = 1)", None),
+        ("x = array.from(arg255 = 1)", None),
+        ("x = math.max(1, 2, number10 = 3)", None),
+        (
+            "x = math.max(1, nmber1 = 2)",
+            Some("did you mean `number1`?"),
+        ),
+        (
+            "log.info(formatStrin = \"a\")",
+            Some("did you mean `formatString`?"),
+        ),
+    ] {
+        assert_eq!(first_note(call), suggestion.map(String::from), "{call}");
+    }
+}
+
+fn first_note(body: &str) -> Option<String> {
+    let result = compile(
+        &source(&format!("{body}\nplot(close)")),
+        CompileOptions::default(),
+    );
+    assert!(!result.success, "unexpectedly accepted: {body}");
+    result.diagnostics[0].notes.first().cloned()
+}
+
+/// A value that must be known at compile time is not read from a call with
+/// argument names. The error says so. A length that can be read at run time gives
+/// the same values in both forms.
+#[test]
+fn fixed_arguments_need_calls_without_names() {
+    for (named, positional, callee) in [
+        (
+            "plot(ta.rsi(close, math.max(1, 2, number2 = 3)))",
+            "plot(ta.rsi(close, math.max(1, 2, 3)))",
+            "math.max",
+        ),
+        (
+            "plot(ta.rsi(close, 1 + nz(source = 2)))",
+            "plot(ta.rsi(close, 1 + nz(2)))",
+            "nz",
+        ),
+        (
+            "max_bars_back(close, math.min(number0 = 5, number1 = 3))",
+            "max_bars_back(close, math.min(5, 3))",
+            "math.min",
+        ),
+        (
+            "plot(ta.sar(-(float(x = -0.02)), 0.02, 0.2))",
+            "plot(ta.sar(-(float(-0.02)), 0.02, 0.2))",
+            "float",
+        ),
+    ] {
+        assert_runs(&format!("{positional}\nplot(close)"));
+        assert_rejected(named, "E0219");
+        assert_eq!(
+            first_note(named),
+            Some(format!(
+                "`{callee}` is calculated at compile time only when its arguments have no names"
+            )),
+            "{named}"
+        );
+    }
+    assert_eq!(first_note("plot(ta.rsi(close, bar_index + 1))"), None);
+    let plots = |call: &str| {
+        let body = format!("n = input.int(3)\nplot(ta.sma(close, {call}))");
+        format!("{:?}", assert_runs(&body).plots)
+    };
+    assert_eq!(
+        plots("math.max(n, 1, number2 = 2)"),
+        plots("math.max(n, 1, 2)")
+    );
 }
 
 #[test]

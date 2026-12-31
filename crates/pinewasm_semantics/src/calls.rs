@@ -2953,16 +2953,7 @@ impl<'r> Analyzer<'r> {
         } else {
             func
         };
-        let mut param_names: Vec<&str> = func.params.iter().map(|p| p.name).collect();
-        // `arg` without a number was accepted for the first value before the
-        // numbered names were. Scripts that use it still compile.
-        if pure == PureFunc::StrFormat
-            && args
-                .iter()
-                .any(|arg| arg.name.as_ref().is_some_and(|name| name.name == "arg"))
-        {
-            param_names[1] = "arg";
-        }
+        let param_names: Vec<&str> = func.params.iter().map(|p| p.name).collect();
         // A named argument may bind a later parameter and leave an earlier
         // optional one unbound. The emitted `CallPure` needs a dense argument
         // list, so fill each such interior gap with the parameter's declared

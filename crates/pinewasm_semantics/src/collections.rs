@@ -1540,7 +1540,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `array.from(v0, v1, ...)` — element type inferred from the args; all
+    /// `array.from(arg0, arg1, ...)` — element type inferred from the args; all
     /// must share one scalar element type (int widening to float when mixed).
     pub(crate) fn analyze_array_from(
         &mut self,

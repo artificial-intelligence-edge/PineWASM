@@ -432,6 +432,7 @@ Notes on the grammar:
   numbers count from 0 without a gap. The reference shows no call with these
   names, so accepting them is *assumed*
   ([`log_values_bind_by_numbered_name`](../crates/pinewasm_compiler/tests/v6_named_binding_completion.rs)).
+  `str.format` also accepts `arg`, without a number, for its first value.
   `request.footprint` and a few bespoke
   host interfaces remain explicitly positional. The generic
   `array.new<UDT>`, `array.new<MyEnum>` and drawing array constructors bind
@@ -443,7 +444,14 @@ Notes on the grammar:
   signature); a named argument that leaves an earlier required parameter
   unbound is `E0204`. Named binding is a purely front-end rewrite to the
   positional form, so a named call and the equivalent positional call produce
-  identical HIR/MIR/CSIL and identical runtime output.
+  identical HIR/MIR/CSIL and identical runtime output. The exception is a value
+  that the compiler calculates itself, such as a fixed `ta.*` length. It reads
+  `math.max(n, 1)` there, but not `math.max(number0 = n, number1 = 1)`, and the
+  same goes for `nz`, `int` and the other built-ins under
+  [Calculated fixed arguments](#calculated-fixed-arguments). So
+  `ta.rsi(close, math.max(number0 = n, number1 = 1))` is `E0219`. A function that
+  can read its length at run time, such as `ta.sma`, does so for the named form
+  ([`fixed_arguments_need_calls_without_names`](../crates/pinewasm_compiler/tests/v6_named_binding_completion.rs)).
 - `var` always declares with `=`; `var x := 1` is a parse error (`E0110`,
   "`var` declares with `=`, not `:=`"). Conversely, `x := 1` always
   *parses* — whether `x` exists is a semantic question (`E0217`), not a
@@ -2435,7 +2443,8 @@ Shared rules:
 - **Lengths with `math.max`, `math.min` and `nz`.** An int length written
   with these calls (`math.max(n, 2)`, `math.min(n, 50)`, `nz(n)`), in the call
   itself or through a name or a helper parameter, follows the selected inputs
-  as well. An int input always has a value, so `nz(n)` is `n`.
+  as well. An int input always has a value, so `nz(n)` is `n`. This is about calls
+  without argument names.
 
   Most functions, such as `ta.rsi` and `ta.atr`, carry the calculation like any
   other, and so does a request for the chart's own symbol that does not run as a
@@ -2570,9 +2579,10 @@ whose value is fixed at compile time. The length of a top-level
 - variables that hold an `input.int`, `input.float` or `input.price` value;
 - `+ - * / %` and unary `-`;
 - the built-ins `int`, `float`, `math.floor`, `math.ceil`, `math.round`
-  (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`;
+  (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`, called
+  without argument names;
 - in an int length, `nz` together with `+ - * %`, signs, `math.min` and
-  `math.max` only.
+  `math.max` only, also without argument names.
 
 The compiler computes the value as the program would at run time and uses
 the result as if it were written as a literal: `int / int` keeps its
@@ -2802,8 +2812,8 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 | `math.floor(x)` / `math.ceil(x)` | int | Identity on int input; a float outside the i64 range → `na`. |
 | `math.round(x)` | int | Rounds **half away from zero**; identity on int input; outside the i64 range → `na`. |
 | `math.round(x, precision)` | float | Rounded to `precision` decimal digits (half away from zero). `precision` is an int (`E0205` if float). A statically known value outside `[0, 100]` is `E0248`; a runtime-computed value is clamped into that range, so a negative runtime value rounds to 0 digits. |
-| `math.min(v0, v1, ...)` / `math.max(v0, v1, ...)` | int when **all** args are int, else float | 2–10 arguments; any `na` argument → `na`. |
-| `math.avg(v0, v1, ...)` | float | 2–10 arguments. |
+| `math.min(number0, number1, ...)` / `math.max(number0, number1, ...)` | int when **all** args are int, else float | 2–10 arguments; any `na` argument → `na`. |
+| `math.avg(number0, number1, ...)` | float | 2–10 arguments. |
 | `math.todegrees(x)` / `math.toradians(x)` | float | |
 | `math.random(min = 0, max = 1, seed?)` | float | Uniform in `[min, max)` (*assumed*: the bound's openness is not pinned by tests), drawn from the VM's deterministic per-run PRNG — see [`runtime.md`](runtime.md) for the determinism contract. `seed` must be an int. |
 | `math.round_to_mintick(x)` | float | Rounds to the nearest multiple of the market data's `mintick` (default 0.01; see [`runtime.md`](runtime.md) and [`browser.md`](browser.md)). |

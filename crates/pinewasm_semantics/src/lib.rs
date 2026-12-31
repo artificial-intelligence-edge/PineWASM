@@ -1895,16 +1895,38 @@ impl<'r> Analyzer<'r> {
             .map(|index| repeated_param_name(param_names, index))
             .collect();
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        match binder::bind(max, &binder::arg_shapes(&names, args), &[]) {
-            Ok(choices) => Some(Self::dense_exprs(args, &[], &choices)),
-            Err(mut err) => {
-                if let binder::BindErr::Gaps(gaps) = &mut err {
-                    gaps.truncate(1);
+        let mut shapes = binder::arg_shapes(&names, args);
+        if callee_name == "str.format" {
+            // `arg` without a number named the first value before the numbered
+            // names did. Scripts that use it still compile.
+            for (shape, arg) in shapes.iter_mut().zip(args) {
+                if arg.name.as_ref().is_some_and(|name| name.name == "arg") {
+                    *shape = binder::ArgShape::Named(Some(1));
                 }
-                self.report_bind_error(callee_name, &names, args, callee_span, err);
-                None
             }
         }
+        match binder::bind(max, &shapes, &[]) {
+            Ok(choices) => return Some(Self::dense_exprs(args, &[], &choices)),
+            Err(binder::BindErr::Slots(errors)) => {
+                // Another number is no correction for a number past the limit.
+                let stem = split_number(names[max - 1]).0;
+                for error in errors {
+                    let (binder::SlotErr::Duplicate(j) | binder::SlotErr::UnknownName(j)) = error;
+                    let numbered = args[j].name.as_ref().is_some_and(|name| {
+                        let (name, number) = split_number(&name.name);
+                        name == stem && !number.is_empty()
+                    });
+                    let candidates = if numbered { &[] } else { names.as_slice() };
+                    self.report_slot_errors(callee_name, candidates, args, &[error]);
+                }
+            }
+            Err(binder::BindErr::Gaps(mut gaps)) => {
+                gaps.truncate(1);
+                let err = binder::BindErr::Gaps(gaps);
+                self.report_bind_error(callee_name, &names, args, callee_span, err);
+            }
+        }
+        None
     }
 
     /// The dense positional argument list for [`binder::bind`]'s choices:
@@ -3497,9 +3519,14 @@ fn repeated_param_name<'a>(declared: &[&'a str], index: usize) -> Cow<'a, str> {
         return Cow::Borrowed(name);
     }
     let last = declared.last().copied().unwrap_or_default();
-    let stem = last.trim_end_matches(|c: char| c.is_ascii_digit());
-    let first: usize = last[stem.len()..].parse().unwrap_or(0);
+    let (stem, number) = split_number(last);
+    let first: usize = number.parse().unwrap_or(0);
     Cow::Owned(format!("{stem}{}", first + index + 1 - declared.len()))
+}
+
+/// A parameter name and the number at its end, which can be empty.
+fn split_number(name: &str) -> (&str, &str) {
+    name.split_at(name.trim_end_matches(|c: char| c.is_ascii_digit()).len())
 }
 
 /// How [`binder::arg_shapes`] reads a call argument: its name, compared with

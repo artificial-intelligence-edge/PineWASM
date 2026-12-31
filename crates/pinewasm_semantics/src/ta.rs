@@ -2198,6 +2198,53 @@ impl<'r> Analyzer<'r> {
         );
     }
 
+    /// [`Self::e0219`] for an argument without a value at compile time. A call
+    /// that would have one without its argument names gets a note, because the
+    /// names are easy to miss as the reason.
+    fn e0219_not_known(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        reason: &str,
+        arg: &ast::Expr,
+    ) {
+        let mut diag = Diagnostic::error(
+            codes::E0219,
+            format!("invalid `{func_name}` argument `{param_name}`: {reason}"),
+        )
+        .with_label(arg.span(), "this argument is fixed at compile time");
+        if let Some(callee) = Self::folding_call_with_names(arg) {
+            diag = diag.with_note(format!(
+                "`{callee}` is calculated at compile time only when its arguments have no names"
+            ));
+        }
+        self.diagnostics.push(diag);
+    }
+
+    /// The first call in a calculation that [`Self::ast_known_int`] or
+    /// [`Self::ast_foldable_number`] does not read because of an argument name.
+    fn folding_call_with_names(expr: &ast::Expr) -> Option<&str> {
+        match expr {
+            ast::Expr::Group { inner, .. } => Self::folding_call_with_names(inner),
+            ast::Expr::Unary { operand, .. } => Self::folding_call_with_names(operand),
+            ast::Expr::Binary { lhs, rhs, .. } => {
+                Self::folding_call_with_names(lhs).or_else(|| Self::folding_call_with_names(rhs))
+            }
+            ast::Expr::Call { callee, args, .. } => match callee.name.as_str() {
+                name @ ("int" | "float" | "nz" | "math.abs" | "math.ceil" | "math.floor"
+                | "math.max" | "math.min" | "math.round" | "math.sqrt") => {
+                    if args.iter().any(|arg| arg.name.is_some()) {
+                        return Some(name);
+                    }
+                    args.iter()
+                        .find_map(|arg| Self::folding_call_with_names(&arg.value))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Unwrap grouping parentheses and one leading unary minus around a
     /// const-literal argument; returns `(negated, literal_expr)`.
     pub(crate) fn unwrap_const_literal(arg: &ast::Expr) -> (bool, &ast::Expr) {
@@ -2738,7 +2785,11 @@ impl<'r> Analyzer<'r> {
         if let Some(hir) = &deferred {
             self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
         }
-        self.e0219(func_name, param_name, error, arg.span());
+        if value.is_none() {
+            self.e0219_not_known(func_name, param_name, &error, arg);
+        } else {
+            self.e0219(func_name, param_name, error, arg.span());
+        }
         IntArgument::Rejected
     }
 
@@ -2864,12 +2915,8 @@ impl<'r> Analyzer<'r> {
             }
         };
         let Some(value) = value else {
-            self.e0219(
-                func_name,
-                param_name,
-                "must be a number literal or unchanged numeric input".to_string(),
-                arg.span(),
-            );
+            let reason = "must be a number literal or unchanged numeric input";
+            self.e0219_not_known(func_name, param_name, reason, arg);
             return None;
         };
         let value = if negated { -value } else { value };
