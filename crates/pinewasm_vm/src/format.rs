@@ -583,23 +583,20 @@ pub(crate) fn group_separated(digits: &str, group: usize) -> String {
     out
 }
 
-/// A missing argument is shown as NaN. A pattern applied to an
-/// incompatible type remains visible in the resulting text.
+/// Expand a message whose arguments are all scalars. A message with an
+/// array argument has stricter limits, see `Vm::format_message`.
 pub(crate) fn message(fmt: &str, subs: &[Value], mintick: f64) -> Option<String> {
     let result = format_placeholders(fmt, subs, |out, value, pattern| {
-        if matches!(pattern, Some(Pattern::Utc(_))) && !matches!(value, Value::Int(_) | Value::Na) {
-            return Ok(false);
-        }
         if let Value::String(text) = value {
             if text.len() > MAX_STRING_LEN.saturating_sub(out.len()) {
                 return Err(());
             }
         }
-        append_scalar(out, value, pattern, mintick);
+        let written = append_scalar(out, value, pattern, mintick);
         if out.len() > MAX_STRING_LEN {
             return Err(());
         }
-        Ok(true)
+        Ok(written)
     })
     .ok()?;
     (result.len() <= MAX_STRING_LEN).then_some(result)
@@ -908,30 +905,39 @@ fn placeholder(body: &str) -> Option<(usize, Option<Pattern<'_>>)> {
     Some((index, Some(Pattern::Number(pattern))))
 }
 
-/// Append a scalar while keeping all digits of an integer.
+/// Append a scalar argument or one array element. An integer keeps all its
+/// digits and is never rounded through a float. A missing value is shown as
+/// NaN. Returns false without writing when a date or time pattern meets
+/// another type, so the complete field stays visible.
 pub(crate) fn append_scalar(
     out: &mut String,
     value: &Value,
     pattern: Option<Pattern<'_>>,
     mintick: f64,
-) {
+) -> bool {
+    let plain = pattern.is_none();
     let pattern = match pattern {
-        Some(Pattern::Utc(style)) => {
-            if let Value::Int(ms) = value {
+        Some(Pattern::Utc(style)) => match value {
+            Value::Int(ms) => {
                 out.push_str(&crate::session::format_message_time(*ms, style));
-                return;
+                return true;
             }
-            None
-        }
+            Value::Na => None,
+            _ => return false,
+        },
         Some(Pattern::Number(style)) => Some(style),
         None => Some(MESSAGE_NUMBER),
     };
     match (value, pattern) {
         (Value::String(s), _) => out.push_str(s),
+        // Arithmetic can leave a negative zero. The size of a flat position
+        // is one, for example. A plain field shows it without the sign.
+        (Value::Float(v), _) if plain && *v == 0.0 => out.push('0'),
         (Value::Float(v), Some(pattern)) => out.push_str(&format_pattern(*v, pattern)),
         (Value::Int(i), Some(pattern)) => out.push_str(&format_pattern_int(*i, pattern)),
         _ => out.push_str(&tostring_value(value, pattern, mintick)),
     }
+    true
 }
 
 /// Byte length of the UTF-8 character whose leading byte is `b`.
@@ -1008,15 +1014,9 @@ pub(crate) fn str_substring(source: &str, begin: f64, end: Option<f64>) -> Resul
 /// loop like `s := s + s` yields `na` instead of exhausting memory.
 pub(crate) const MAX_STRING_LEN: usize = 1_000_000;
 
-/// `str.replace_all`: replace every non-overlapping occurrence. An empty
-/// target is a no-op (avoids an infinite match). A result that would exceed
-/// the defensive size cap yields `na` rather
-/// than allocating unboundedly — otherwise `s := str.replace_all(s, "a", "aa")`
-/// in a loop doubles the string every iteration.
+/// The empty pattern matches each Unicode scalar boundary once, including
+/// both ends. A match count made before allocation bounds the expansion.
 pub(crate) fn str_replace_all(source: &str, target: &str, replacement: &str) -> Value {
-    if target.is_empty() {
-        return Value::String(source.to_string());
-    }
     // Project the grown length without allocating (only grows when the
     // replacement is longer than the target).
     if replacement.len() > target.len() {
@@ -1029,47 +1029,29 @@ pub(crate) fn str_replace_all(source: &str, target: &str, replacement: &str) -> 
     Value::String(source.replace(target, replacement))
 }
 
-/// `str.replace`: replace the `occurrence`-th (0-based) non-overlapping
-/// occurrence of `target`. A missing occurrence or empty target returns the
-/// source unchanged. A single replacement grows the string by at most
-/// `replacement.len() - target.len()`; a result past the defensive size cap
-/// yields `na` so a `var` string cannot grow without bound across bars.
+/// Replace a single non-overlapping match. The iterator advances even
+/// for a zero-width target and only produces valid UTF-8 boundaries.
 pub(crate) fn str_replace_nth(
     source: &str,
     target: &str,
     replacement: &str,
     occurrence: f64,
 ) -> Value {
-    if target.is_empty() || occurrence < 0.0 {
-        return Value::String(source.to_string());
+    if occurrence < 0.0 {
+        return Value::String(source.to_owned());
     }
-    let occ = occurrence as usize;
-    let mut count = 0;
-    let mut search_from = 0;
-    while let Some(rel) = source[search_from..].find(target) {
-        let at = search_from + rel;
-        if count == occ {
-            // Only cap once a match is actually found: a missing occurrence
-            // returns the source unchanged (no growth), so the cap must not
-            // pre-empt that case with `na`.
-            if replacement.len() > target.len()
-                && source
-                    .len()
-                    .saturating_add(replacement.len() - target.len())
-                    > MAX_STRING_LEN
-            {
-                return Value::Na;
-            }
-            let mut out = String::with_capacity(source.len());
-            out.push_str(&source[..at]);
-            out.push_str(replacement);
-            out.push_str(&source[at + target.len()..]);
-            return Value::String(out);
-        }
-        count += 1;
-        search_from = at + target.len();
+    let Some((at, _)) = source.match_indices(target).nth(occurrence as usize) else {
+        return Value::String(source.to_owned());
+    };
+    let bytes = (source.len() - target.len()).saturating_add(replacement.len());
+    if bytes > MAX_STRING_LEN && bytes > source.len() {
+        return Value::Na;
     }
-    Value::String(source.to_string())
+    let mut out = String::with_capacity(bytes);
+    out.push_str(&source[..at]);
+    out.push_str(replacement);
+    out.push_str(&source[at + target.len()..]);
+    Value::String(out)
 }
 
 /// `str.repeat(source, count[, separator])`. `count = 0` → empty string;

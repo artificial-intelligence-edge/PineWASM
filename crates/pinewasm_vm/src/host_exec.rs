@@ -100,7 +100,7 @@ impl Vm {
             CsilInstr::SetCell { attrs } => self.exec_set_cell(attrs, pc),
             CsilInstr::ClearCells => self.exec_clear_cells(pc),
             CsilInstr::MergeCells => self.exec_merge_cells(pc, budget),
-            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc),
+            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc, budget),
             CsilInstr::Alert => self.exec_alert(pc),
             CsilInstr::AlertCondition => self.exec_alert_condition(pc),
             CsilInstr::StrConcat => self.exec_str_concat(pc, budget),
@@ -299,14 +299,17 @@ impl Vm {
         let projected = self.charge_pure_string_work(func, args, pc, budget)?;
         let value = self.call_pure(func, args, pc, budget)?;
         if let Value::String(text) = &value {
-            if func == PureFunc::StrFormat {
+            match projected {
                 // A wide fixed-point value or long month can exceed the
                 // estimate even for a single placeholder.
-                let extra = text.len().saturating_sub(projected.unwrap_or(0));
-                self.charge_extra_work(budget, extra as u64, pc)?;
-                self.reserve_string_bytes(extra, pc)?;
-            } else if projected.is_none() {
-                self.reserve_string_bytes(text.len(), pc)?;
+                Some(bytes) if func == PureFunc::StrFormat => {
+                    let extra = text.len().saturating_sub(bytes);
+                    self.charge_extra_work(budget, extra as u64, pc)?;
+                    self.reserve_string_bytes(extra, pc)?;
+                }
+                Some(_) => {}
+                // `format_message` has charged the work of an array expansion.
+                None => self.reserve_string_bytes(text.len(), pc)?,
             }
         }
         Ok(value)
@@ -467,14 +470,14 @@ impl Vm {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            self.call_collection(func, args, pc)?
+            self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
             if func.is_linear_cost() {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            let result = self.call_collection(func, &args, pc);
+            let result = self.call_collection_with_budget(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
@@ -1246,6 +1249,7 @@ impl Vm {
         level: LogLevel,
         argc: u8,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         // Pop the argc operands (top-first), reverse to argument
         // order (format string first), then render the message with
@@ -1267,7 +1271,12 @@ impl Vm {
             Value::Na | Value::DisplacedTable(_) => String::new(),
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
-            Value::String(f) => self.format_message(f, subs, pc)?,
+            Value::String(f) => {
+                if subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+                    self.charge_extra_work(budget, f.len() as u64, pc)?;
+                }
+                self.format_message(f, subs, pc, budget)?
+            }
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -1444,6 +1453,14 @@ impl Vm {
     pub(crate) fn exec_cmp_eq(&mut self, negate: bool, pc: usize) -> Result<(), RuntimeError> {
         let rhs = self.pop(pc)?;
         let lhs = self.pop(pc)?;
+        // Deletion or eviction leaves stale handles in aliases and history.
+        // As with na(id), consult the live list. Either missing operand makes
+        // both equality and inequality false, even for the same stale handle.
+        if matches!((&lhs, &rhs), (Value::Ref(_), Value::Ref(_)))
+            && (self.drawing_retired(&lhs) || self.drawing_retired(&rhs))
+        {
+            return self.push(Value::Bool(false), pc);
+        }
         let value = match crate::vm_ops::cmp_eq(negate, lhs.na_observation(), rhs.na_observation())
         {
             Ok(value) => value,
