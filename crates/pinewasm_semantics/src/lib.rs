@@ -861,9 +861,10 @@ pub struct LibUnit {
 /// The full set of libraries linked into one compile, as a flat arena.
 /// `units` is the arena (a library may appear once and be referenced by several
 /// importers); `main_aliases` maps each *main-script* import alias to its unit.
-/// An import whose path was not in the source map has no entry (the analyzer
-/// reports that alias as `E0243`). Built by the compiler's `resolve_imports`
-/// and handed to [`analyze_with_libraries`].
+/// A main-script import whose path was not in the source map has no entry (the
+/// analyzer reports that alias as `E0243`). A library import without a source
+/// stops the compile earlier. Built by the compiler's `resolve_imports` and
+/// handed to [`analyze_with_libraries`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportedLibraries {
     /// The library arena. A unit's index is stable and referenced by
@@ -2404,18 +2405,26 @@ impl<'r> Analyzer<'r> {
             }
             seen.insert(decl.alias.name.as_str(), decl.span);
             if !self.libs.main_aliases.contains_key(&decl.alias.name) {
-                self.error(
-                    codes::E0243,
-                    format!(
-                        "unresolved import `{}/{}/{}`",
-                        decl.publisher.name, decl.library.name, decl.version
-                    ),
-                    decl.span,
-                    "the library is not in the provided source map; imports never reach the network",
-                );
+                self.diagnostics.push(unresolved_import(decl));
             }
         }
     }
+}
+
+/// The error (`E0243`) for an `import` whose path is not in the provided source
+/// map. The analyzer reports it for the main script, the compiler for a library.
+pub fn unresolved_import(decl: &ast::ImportDecl) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!(
+            "unresolved import `{}/{}/{}`",
+            decl.publisher.name, decl.library.name, decl.version
+        ),
+    )
+    .with_label(
+        decl.span,
+        "the library is not in the provided source map; imports never reach the network",
+    )
 }
 
 /// Validate parameter declaration rules shared by local scripts and imported

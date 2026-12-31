@@ -26,6 +26,12 @@ for the main script and `i + 1` for `libraries[i]`, so a host can route each
 diagnostic to the correct source buffer. An import with no matching map entry
 fails with `E0243`.
 
+The map must also hold every library that an imported library imports itself, even
+if no called function uses it. A missing one is `E0243`, `unresolved import` with its
+path, on the import in the library, with a second label on the script's import
+that led there. A host can therefore collect libraries in rounds: compile, add
+the paths that these errors name, and compile again until none is left.
+
 Library source may carry `// @function`, `// @param`, and
 `// @returns` annotations above an `export`. An embedding application may use
 those comments for documentation or editor assistance.

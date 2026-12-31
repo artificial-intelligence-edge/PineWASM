@@ -2263,6 +2263,70 @@ mod tests {
     }
 
     #[test]
+    fn an_error_in_a_library_is_published_at_the_import_line() {
+        let (sandbox, root) = scratch_workspace("library-error");
+        let folder = root.join("library/me/L");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("1.pine");
+        let library = |call: &str| format!("//@version=6\nlibrary(\"L\")\nexport g() => {call}\n");
+        std::fs::write(&file, library("nosuch(1)")).unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        let source = "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n";
+        state.update_document(uri.clone(), 1, source.to_string());
+        let published = |state: &ServerState| {
+            let (server, client) = Connection::memory();
+            publish_one(&server, &uri, &state.documents[&uri]).unwrap();
+            let Message::Notification(sent) = client.receiver.recv().unwrap() else {
+                panic!("expected a notification");
+            };
+            serde_json::from_value::<PublishDiagnosticsParams>(sent.params)
+                .unwrap()
+                .diagnostics
+        };
+
+        let found = published(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(found[0].code, Some(NumberOrString::String("E0243".into())));
+        assert_eq!(
+            found[0].message,
+            "error in library `me/L/1`: unknown function `nosuch`\n\nimported here"
+        );
+        assert_eq!(
+            found[0].range,
+            Range::new(Position::new(2, 0), Position::new(2, 18))
+        );
+        assert_eq!(
+            found[0].related_information,
+            Some(vec![DiagnosticRelatedInformation {
+                location: Location::new(
+                    Url::from_file_path(file.canonicalize().unwrap()).unwrap(),
+                    Range::new(Position::new(2, 14), Position::new(2, 20)),
+                ),
+                message: "unknown function `nosuch`".into(),
+            }])
+        );
+
+        // A library that the client supplies has no file to point at.
+        let supply = |state: &mut ServerState, call: &str| {
+            state.set_client_libraries(vec![ClientLibrary {
+                import_path: "me/L/1".into(),
+                source: library(call),
+            }]);
+            state.reanalyze_all();
+        };
+        supply(&mut state, "other(1)");
+        let found = published(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("unknown function `other`"));
+        assert_eq!(found[0].related_information, None);
+        supply(&mut state, "1");
+        assert_eq!(published(&state), []);
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    #[test]
     fn in_memory_lsp_session_publishes_diagnostics_and_answers_hover() {
         let workspace = Workspace::new(env!("CARGO_MANIFEST_DIR")).unwrap();
         let (server, client) = Connection::memory();

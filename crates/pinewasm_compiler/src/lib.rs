@@ -565,10 +565,10 @@ fn compile_stages(
     // Resolve each `import` against the provided source map (no network) into a
     // flat library arena, compiling each library as an INDEPENDENT unit in its
     // own namespace (private + exported functions with bodies, top-level
-    // globals, and its own resolved imports). Resolution diagnostics (a bad
-    // import path, a library source that fails to parse) surface here; an
-    // *unresolved* import (alias absent from the arena) is reported by the
-    // analyzer as `E0243`.
+    // globals, and its own resolved imports). Resolution diagnostics (a library
+    // source that fails to parse, an unresolved import inside a library) surface
+    // here; an unresolved import of the main script alone (alias absent from the
+    // arena) is reported by the analyzer as `E0243`.
     let resolved = resolve_imports(&parsed.program, libraries);
     sw.timings.libraries_ms = sw.lap();
     let libs = match resolved {
@@ -746,10 +746,14 @@ fn internal_error(message: String) -> Diagnostic {
 /// names against the library, never the importer. Libraries resolve
 /// transitively (a library may itself `import` another), deduplicated by path so
 /// the arena holds each library once; an import **cycle** terminates (the
-/// in-progress path is reused rather than re-parsed). An import whose path is
-/// **not** in the map produces no arena entry — the analyzer reports the missing
-/// alias as `E0243`. A library whose source fails to parse, or is oversized, is
-/// a hard error returned in `Err`.
+/// in-progress path is reused rather than re-parsed). An import of the main
+/// script whose path is **not** in the map produces no arena entry — the
+/// analyzer reports the missing alias as `E0243`. The same import inside a
+/// library is an `E0243` returned in `Err`, whether or not anything uses it: a
+/// built-in with the same name must not take its place. A library whose source
+/// fails to parse, or is oversized, is also a hard error returned in `Err`.
+/// `Err` then holds the main script's own unresolved imports as well, because
+/// the analyzer does not run.
 ///
 /// Each library is parsed under a **distinct** [`SourceId`] derived from its
 /// position in the `libraries` slice — `libraries[i]` is source id `i + 1`
@@ -800,6 +804,7 @@ fn resolve_imports(
 
     let main_aliases = resolve_import_items(
         &program.items,
+        None,
         &map,
         &src_ids,
         &mut arena,
@@ -813,16 +818,38 @@ fn resolve_imports(
             main_aliases,
         })
     } else {
+        let mut seen = std::collections::HashSet::new();
+        for item in &program.items {
+            // A repeated alias is a different error, as in the analyzer.
+            if let pinewasm_syntax::Item::Import(decl) = item {
+                if seen.insert(decl.alias.name.as_str())
+                    && !map.contains_key(import_path(decl).as_str())
+                {
+                    errors.push(pinewasm_semantics::unresolved_import(decl));
+                }
+            }
+        }
         Err(errors.finish())
     }
+}
+
+/// The key of an `import` in the provided source map.
+fn import_path(decl: &pinewasm_syntax::ImportDecl) -> String {
+    format!(
+        "{}/{}/{}",
+        decl.publisher.name, decl.library.name, decl.version
+    )
 }
 
 /// Resolve the `import` items of one script (the main script or a library) into
 /// an alias → arena-index map, appending any newly-resolved library units to
 /// `arena`. Shared by the main script and every library so imports resolve
-/// transitively; `by_path` deduplicates and breaks cycles.
+/// transitively; `by_path` deduplicates and breaks cycles. `script_import` is
+/// the main script's import that led to this library, or `None` for the main
+/// script itself.
 fn resolve_import_items(
     items: &[pinewasm_syntax::Item],
+    script_import: Option<pinewasm_span::Span>,
     map: &HashMap<&str, &str>,
     src_ids: &HashMap<&str, SourceId>,
     arena: &mut Vec<LibUnit>,
@@ -836,13 +863,15 @@ fn resolve_import_items(
         let Item::Import(decl) = item else {
             continue;
         };
-        let path = format!(
-            "{}/{}/{}",
-            decl.publisher.name, decl.library.name, decl.version
-        );
+        let path = import_path(decl);
         let Some(&lib_source) = map.get(path.as_str()) else {
-            // Not in the map: the importer's alias is reported unresolved
-            // (`E0243`) by the analyzer; nothing to resolve here.
+            // The main script's own missing import is left to the analyzer.
+            if let Some(script_import) = script_import {
+                errors.push(
+                    pinewasm_semantics::unresolved_import(decl)
+                        .with_label(script_import, "reached through this import"),
+                );
+            }
             continue;
         };
         // Every library in `map` has a reserved source id; default to MAIN only
@@ -852,7 +881,16 @@ fn resolve_import_items(
             .copied()
             .unwrap_or(SourceId::MAIN);
         match resolve_library(
-            &path, lib_source, source_id, decl.span, map, src_ids, arena, by_path, errors,
+            &path,
+            lib_source,
+            source_id,
+            decl.span,
+            script_import.unwrap_or(decl.span),
+            map,
+            src_ids,
+            arena,
+            by_path,
+            errors,
         ) {
             Some(idx) => {
                 // Duplicate alias among these imports: the analyzer reports it
@@ -871,12 +909,15 @@ fn resolve_import_items(
 /// is oversized (a hard error pushed to `errors`). Cycle-safe: the arena slot is
 /// reserved and cached *before* the library's own imports are resolved, so a
 /// re-entrant request for a library already in progress returns its index.
+/// `import_span` is the statement that names the library; `script_import` is the
+/// main script's import that led there.
 #[allow(clippy::too_many_arguments)]
 fn resolve_library(
     path: &str,
     lib_source: &str,
     source_id: SourceId,
     import_span: pinewasm_span::Span,
+    script_import: pinewasm_span::Span,
     map: &HashMap<&str, &str>,
     src_ids: &HashMap<&str, SourceId>,
     arena: &mut Vec<LibUnit>,
@@ -910,8 +951,8 @@ fn resolve_library(
     if has_errors(&parsed.diagnostics) {
         // The library's diagnostics already carry the library's source id and
         // offsets, so surface them verbatim (a host renders them on that
-        // buffer). Also emit a summary anchored at the import site so a host
-        // that only inspects the main buffer still sees *something* went wrong.
+        // buffer). Also emit a summary anchored at the import statement, which
+        // is in another library when the import is indirect.
         errors.push(
             Diagnostic::error(codes::E0243, format!("library `{path}` failed to parse"))
                 .with_label(import_span, "imported here")
@@ -985,7 +1026,15 @@ fn resolve_library(
 
     // Resolve this library's own imports (transitive), mapping each alias to an
     // arena index.
-    let imports = resolve_import_items(&parsed.program.items, map, src_ids, arena, by_path, errors);
+    let imports = resolve_import_items(
+        &parsed.program.items,
+        Some(script_import),
+        map,
+        src_ids,
+        arena,
+        by_path,
+        errors,
+    );
 
     let bodies: Vec<&pinewasm_syntax::FuncDef> =
         functions.values().flatten().chain(&methods).collect();

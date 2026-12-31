@@ -598,6 +598,46 @@ mod tests {
                 .any(|label| label["location"]["documentId"] == "library-😀")));
     }
     #[test]
+    fn an_error_in_a_library_is_also_at_the_import_line() {
+        let request = |capability: &str, call: &str| -> Request {
+            serde_json::from_value(json!({
+                "schemaVersion": 1,
+                "capability": capability,
+                "document": { "id": "main", "version": "m1", "source": "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n" },
+                "libraries": [{ "id": "lib", "version": "v1", "importPath": "me/L/1", "source": format!("//@version=6\nlibrary(\"L\")\nexport g() => {call}\n") }],
+                "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 18 } },
+            }))
+            .unwrap()
+        };
+        let analyzed = query(request("analyze", "nosuch(1)")).unwrap();
+        assert_eq!(analyzed.data["success"], false);
+        let found = analyzed.data["diagnostics"].as_array().unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            found[0],
+            json!({
+                "severity": "error",
+                "code": "E0243",
+                "message": "error in library `me/L/1`: unknown function `nosuch`",
+                "labels": [
+                    { "message": "imported here", "location": { "documentId": "main", "documentVersion": "m1",
+                        "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 18 } } } },
+                    { "message": "unknown function `nosuch`", "location": { "documentId": "lib", "documentVersion": "v1",
+                        "range": { "start": { "line": 2, "character": 14 }, "end": { "line": 2, "character": 20 } } } },
+                ],
+                "notes": [],
+            })
+        );
+
+        // The library's own error suggests a name. That is no fix for the import.
+        let analyzed = query(request("analyze", "clos")).unwrap();
+        assert!(analyzed.data["diagnostics"]
+            .to_string()
+            .contains("did you mean `close`?"));
+        let actions = query(request("codeActions", "clos")).unwrap();
+        assert_eq!(actions.data, json!([]));
+    }
+    #[test]
     fn two_library_source_ids_definitions_and_references_keep_request_identity() {
         let analyzed = query(fixture("analyze-two-library-order")).unwrap();
         let diagnostics = analyzed.data["diagnostics"].as_array().unwrap();
