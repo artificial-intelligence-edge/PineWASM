@@ -133,7 +133,8 @@ impl Vm {
     /// The host's daily close at each bar, for either session calendar.
     pub(super) fn daily_closes(&self) -> Option<&[i64]> {
         let key = self.daily_clock.as_ref()?;
-        self.data.request_time_close.get(key).map(Vec::as_slice)
+        let closes = self.requested_feed().request_time_close.get(key)?;
+        closes.get(self.chart_offset()..)
     }
 
     /// The first or last bar flag of a chart without separate regular hours.

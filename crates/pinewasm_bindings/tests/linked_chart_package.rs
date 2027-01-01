@@ -142,8 +142,79 @@ const plain = (value) =>
       typeof entry === 'bigint' ? Number(entry) : entry instanceof Map ? Object.fromEntries(entry) : entry,
     ),
   );
+
+// An indicator can need the batch interpreter even when the only source
+// expression is a price. Never start a chart loop with that declaration.
+{
+  const m = {
+    open: [1, 2, 3], high: [2, 3, 4], low: [0, 1, 2], close: [1, 2, 3],
+    volume: [1, 1, 1], timeframe: '1', time: [0, 60000, 120000],
+    timeClose: [60000, 120000, 180000], syminfo: { session_hours: '24x7', timezone: 'UTC' },
+  };
+  for (const gaps of [true, false]) {
+    const src = [
+      '//@version=6',
+      `indicator("Two minutes", timeframe="2", timeframe_gaps=${gaps})`,
+      'plot(close)',
+    ].join('\n');
+    const built = api.compileWithLibraries(src, []);
+    assert.equal(built.success, true, JSON.stringify(built.diagnostics));
+    const p = built.program;
+    const snapshot = plain(p);
+    assert.equal(snapshot.header.runtime_abi_version, api.renderingContract().programRuntimeAbi.indicatorTimeframe);
+    assert.equal(snapshot.metadata.indicator.timeframe, '2');
+    assert.equal(snapshot.metadata.indicator.timeframe_gaps, gaps);
+    assert.equal(api.compileProgramToWasm(p).executionMode, 'hosted');
+    assert.match(api.compileChartWasmProgram(p).unsupported, /indicator timeframe/);
+    const result = plain(api.runProgram(p, m, null));
+    assert.deepEqual(result.runtimeErrors, []);
+    assert.equal(result.barsExecuted, 3);
+    assert.deepEqual(result.plots[0].values, [null, 2, gaps ? null : 2]);
+  }
+}
+
 const interpret = (runOptions) =>
   plain(api.runProgram(program, { ...data, mintick: 0.01 }, runOptions));
+
+// A symbol evaluated at the call site needs the interpreter. A chart
+// can read the same series by its fixed key. Check that it also constructs
+// exactly that key and recovers the standard symbol.
+const modifiedId = '@ticker1+Z|A|extended||||heikinashi';
+const tickerSource = (symbol) => [
+  '//@version=6',
+  'indicator("Ticker")',
+  's = ticker.heikinashi(ticker.new("Z", "A", session.extended))',
+  `v = request.security(${symbol}, "1W", close)`,
+  `plot(s == "${modifiedId}" and ticker.standard(s) == "Z:A" ? v : -1)`,
+].join('\n');
+const dynamicSource = tickerSource('s');
+const ticker = api.compile(dynamicSource);
+assert.equal(ticker.success, true, JSON.stringify(ticker.diagnostics));
+assert.match(api.compileChartWasmProgram(ticker.program).unsupported, /symbol or timeframe/);
+const fixed = api.compile(tickerSource(JSON.stringify(modifiedId)));
+assert.equal(fixed.success, true, JSON.stringify(fixed.diagnostics));
+const tickerWasm = api.compileChartWasmProgram(fixed.program);
+assert.equal(tickerWasm.unsupported, undefined);
+assert.equal(tickerWasm.linkedVm, true);
+const tickerModule = new WebAssembly.Module(tickerWasm.wasm);
+for (const supply of [false, true]) {
+  const requestData = { 'security/Z:A/1W/close': Array(bars).fill(99) };
+  const prices = Array.from({length: bars}, (_, i) => i + 3);
+  if (supply) requestData[`security/${modifiedId}/1W/close`] = prices;
+  const feed = { ...data, requestData };
+  const expected = supply ? prices : Array(bars).fill(null);
+  for (const outcome of [api.runProgram(ticker.program, feed, null),
+                         api.compileAndRun(dynamicSource, feed, null, null),
+                         api.runProgram(fixed.program, feed, null)]) {
+    assert.deepEqual(outcome.runtimeErrors, []);
+    assert.deepEqual(outcome.plots[0].values, expected);
+  }
+  const r = runLinked({}, tickerModule, JSON.stringify({ data: feed, runOptions: {}, bars }));
+  assert.equal(r.status, 0, JSON.stringify(r.command(1)));
+  const offset = new DataView(r.memory.buffer).getUint32(0x18, true);
+  const values = new Float64Array(r.memory.buffer, offset, bars);
+  assert.deepEqual(Array.from(values, n => Number.isNaN(n) ? null : n), expected);
+}
 
 const { status, command, memory } = runLinked({});
 assert.equal(status, 0, JSON.stringify(command(1)));

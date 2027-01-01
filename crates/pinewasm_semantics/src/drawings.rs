@@ -12,6 +12,14 @@ type PointForm = (
     &'static [&'static str],
 );
 
+/// The drawings that `name` lists, if it is `line.all`, `label.all`,
+/// `box.all`, `linefill.all`, `polyline.all` or `table.all`.
+pub(crate) fn drawing_list(name: &str) -> Option<DrawKind> {
+    name.strip_suffix(".all")
+        .and_then(DrawKind::from_tag)
+        .filter(|kind| kind.is_registered())
+}
+
 impl<'r> Analyzer<'r> {
     /// Analyze an object field read: read object variable `head_id`, then follow the
     /// dot-separated `path` (e.g. `child.x`) as a chain of field accesses. A
@@ -88,6 +96,7 @@ impl<'r> Analyzer<'r> {
             .get(&type_name)
             .expect("object type is always collected");
         let Some((idx, field)) = info.field(segment) else {
+            let type_name = ObjectTypeDecl::display_name(&type_name);
             self.error(
                 codes::E0237,
                 format!("type `{type_name}` has no field `{segment}`"),
@@ -165,6 +174,7 @@ impl<'r> Analyzer<'r> {
             .get(&type_name)
             .expect("object type is always collected");
         let Some((idx, field)) = info.field(last) else {
+            let type_name = ObjectTypeDecl::display_name(&type_name);
             self.error(
                 codes::E0237,
                 format!("type `{type_name}` has no field `{last}`"),
@@ -211,6 +221,7 @@ impl<'r> Analyzer<'r> {
                 name: name.clone(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types
                 .insert(name.clone(), TypeInfo::new(type_id, fields, Span::dummy()));
@@ -254,6 +265,7 @@ impl<'r> Analyzer<'r> {
                 name: name.to_string(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types.insert(
                 name.to_string(),
@@ -424,7 +436,8 @@ impl<'r> Analyzer<'r> {
     /// namespace member; otherwise `None`.
     pub(crate) fn split_drawing_callee(&self, name: &str) -> Option<(DrawKind, String)> {
         if let Some(rest) = name.strip_prefix("chart.point.") {
-            if !rest.contains('.') {
+            // A library under the alias `chart` may export a type `point`.
+            if !rest.contains('.') && self.names_built_in_point("chart.point") {
                 return Some((DrawKind::Point, rest.to_string()));
             }
         }
@@ -697,7 +710,9 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                 );
             }
-            if *name == "force_overlay" && hir.qualifier != Qualifier::Const {
+            if *name == "force_overlay"
+                && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
+            {
                 self.error(
                     codes::E0206,
                     format!(
@@ -1102,16 +1117,36 @@ impl<'r> Analyzer<'r> {
         };
         let obj = self.analyze_drawing_receiver(kind, member, &args[0].value);
         let mut writes = Vec::with_capacity(fields.len());
+        let mut anchor_args = Vec::new();
         let mut any_error = obj.ty.is_error();
         for ((field_idx, field_ty), arg) in fields.iter().zip(&args[1..]) {
             let hir = self.analyze_expr_expecting(&arg.value, Some(field_ty));
             match self.coerce_to_field(hir, field_ty, arg.value.span(), Span::dummy()) {
+                Some(v) if member == "set_xloc" => {
+                    let arg = self.capture_drawing_operand(v, &mut anchor_args);
+                    writes.push((*field_idx, arg));
+                }
                 Some(v) => writes.push((*field_idx, v)),
                 None => any_error = true,
             }
         }
         if any_error {
             return self.error_expr(span);
+        }
+        if !anchor_args.is_empty() {
+            // Stage both coordinates under the unrestricted time anchor. The
+            // final xloc write checks the new pair together, just like a
+            // direct field write. The last write of the list runs first, so
+            // the list holds them backwards, and its first value evaluates
+            // every argument once, in signature order.
+            let field = kind.field_index("xloc").expect("set_xloc anchor");
+            let time =
+                self.drawing_field_default(&DrawDefault::Str("xloc.bar_time"), &Type::String);
+            writes.reverse();
+            let (anchor, value) = writes.remove(0);
+            let value = Self::drawing_eval_sequence(anchor_args, value);
+            writes.insert(0, (anchor, value));
+            writes.push((field, time));
         }
         let recv_slot =
             self.allocate_synthetic_slot(Type::Object(kind.type_name().to_string()), span);
@@ -1270,8 +1305,8 @@ impl<'r> Analyzer<'r> {
                 format!(
                     "`{}.{member}` expects a {} object, found {}",
                     kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
+                    expected.describe_beside(&obj.ty),
+                    obj.ty.describe_beside(&expected)
                 ),
                 receiver.span(),
                 "wrong receiver type",
@@ -1525,8 +1560,9 @@ impl<'r> Analyzer<'r> {
             self.error(
                 codes::E0245,
                 format!(
-                    "`{ns}.{member}` expects a {ns} object, found {}",
-                    obj.ty.describe()
+                    "`{ns}.{member}` expects a {} object, found {}",
+                    expected.describe_beside(&obj.ty),
+                    obj.ty.describe_beside(&expected)
                 ),
                 receiver.span(),
                 "wrong receiver type",
@@ -1683,13 +1719,14 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             }
-            if value.qualifier > Qualifier::Simple {
+            let found = self.limited_qualifier(&value, Qualifier::Simple);
+            if found > Qualifier::Simple {
                 self.error(
                     codes::E0206,
                     format!(
                         "`{CALL}` argument `{name}` must be {} or weaker, found {}",
                         Qualifier::Simple.describe(),
-                        value.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     format!("expected a {} value", Qualifier::Simple.describe()),
@@ -2253,14 +2290,15 @@ impl<'r> Analyzer<'r> {
         }
 
         let name_refs: Vec<&str> = field_names.iter().map(String::as_str).collect();
-        let Some((bound, overflow)) = self.bind_call_args(type_name, &name_refs, args) else {
+        let display_name = ObjectTypeDecl::display_name(type_name);
+        let Some((bound, overflow)) = self.bind_call_args(display_name, &name_refs, args) else {
             return self.error_expr(span);
         };
         if !overflow.is_empty() {
             self.error(
                 codes::E0237,
                 format!(
-                    "too many arguments for `{type_name}.new` (type `{type_name}` has {} field(s))",
+                    "too many arguments for `{display_name}.new` (type `{display_name}` has {} field(s))",
                     field_names.len()
                 ),
                 span,
@@ -2312,7 +2350,7 @@ impl<'r> Analyzer<'r> {
                     }
                     if is_drawing_object
                         && field_names[i] == "force_overlay"
-                        && hir.qualifier != Qualifier::Const
+                        && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
                     {
                         self.error(
                             codes::E0206,
@@ -2399,6 +2437,8 @@ impl<'r> Analyzer<'r> {
             .get(type_name)
             .expect("caller checked membership")
             .type_id;
+        let expected = Type::Object(type_name.to_string());
+        let type_name = ObjectTypeDecl::display_name(type_name);
         let callee = format!("{type_name}.copy");
         let Some((bound, overflow)) = self.bind_call_args(&callee, &["id"], args) else {
             return self.error_expr(span);
@@ -2408,7 +2448,7 @@ impl<'r> Analyzer<'r> {
                 codes::E0237,
                 format!("`{type_name}.copy` takes exactly one argument"),
                 span,
-                "call it as `{type_name}.copy(id)`",
+                format!("call it as `{type_name}.copy(id)`"),
             );
             for expr in overflow {
                 let _ = self.analyze_expr(expr);
@@ -2424,7 +2464,6 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         };
-        let expected = Type::Object(type_name.to_string());
         let obj = self.analyze_expr_expecting(obj_expr, Some(&expected));
         if obj.ty.is_error() {
             return self.error_expr(span);
@@ -2433,8 +2472,9 @@ impl<'r> Analyzer<'r> {
             self.error(
                 codes::E0237,
                 format!(
-                    "`{type_name}.copy` expects a `{type_name}`, found {}",
-                    obj.ty.describe()
+                    "`{type_name}.copy` expects a `{}`, found {}",
+                    expected.describe_beside(&obj.ty),
+                    obj.ty.describe_beside(&expected)
                 ),
                 obj_expr.span(),
                 format!("expected an object of type `{type_name}`"),
@@ -2477,8 +2517,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0237,
                 format!(
                     "field expects {}, found {}",
-                    field_ty.describe(),
-                    value.ty.describe()
+                    field_ty.describe_beside(&value.ty),
+                    value.ty.describe_beside(field_ty)
                 ),
             )
             .with_label(

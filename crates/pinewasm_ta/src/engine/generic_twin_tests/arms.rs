@@ -775,7 +775,7 @@ fn generic_oscillator_and_trend_twins_match_the_shipped_engine() {
                 .iter()
                 .map(|d| {
                     let cap = length_of(d);
-                    let site = WindowSite::new(cap, 0, cells_for(d).max(2 * cap));
+                    let site = WindowSite::new(cap, cap, cells_for(d).max(2 * cap));
                     let rec = RecursiveSite {
                         prev: f64::NAN,
                         ..RecursiveSite::default()
@@ -801,7 +801,8 @@ fn generic_oscillator_and_trend_twins_match_the_shipped_engine() {
                     let (site, rec) = &mut sites[k];
                     let twin = match func {
                         TaFunc::Stoch => nan3(stoch_arm_generic(
-                            &mut site.pring,
+                            &mut site.ring,
+                            &mut site.ring2,
                             &mut site.cells,
                             args[0],
                             args[1],

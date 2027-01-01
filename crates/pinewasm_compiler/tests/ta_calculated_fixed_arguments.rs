@@ -1133,7 +1133,11 @@ fn a_series_parameter_cannot_freeze_the_previous_bars_length() {
                 "g(series int q) => ta.{name}(close, q)\nh(series int r) => g(r)\n\
                  f() =>\n    var int v = 3\n    x = {inner}\n    if bar_index == 9\n        v := 6\n    x\nplot(f())\n"
             );
-            if matches!(name, "ema" | "rsi" | "stdev") {
+            if matches!(name, "ema" | "rsi") {
+                // These lengths reject a declared series before the
+                // temporal check for a mutable value is needed.
+                assert_single_error(&script(&source), None, "E0219", &[name, "length", "series"]);
+            } else if name == "stdev" {
                 assert_single_error(&script(&source), None, "E0252", &[name, "length"]);
             } else {
                 assert_pairs_equal(

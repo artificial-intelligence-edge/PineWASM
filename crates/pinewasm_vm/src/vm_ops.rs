@@ -3,7 +3,7 @@
 //! conditional-jump tests, the operand decoders behind `pop_float`/`pop_bool`,
 //! the dynamic user-slot read, and the operand check of string `+`; and the
 //! pure parts of the source-read arms: the market-feed builtin series
-//! ([`feed_series_read`]), the `max_bars_back` check of `ReadBuiltinDynamic`
+//! ([`feed_series_read`]), the limit check of `ReadBuiltinDynamic`
 //! ([`dynamic_offset_limit`]), the scalar input values
 //! ([`input_scalar_value`]) and `Pop` ([`discard`]).
 //!
@@ -446,7 +446,9 @@ pub(crate) fn cmp_eq(negate: bool, lhs: &Value, rhs: &Value) -> Result<Value, Op
                 ..
             },
         ) => *lr == *rr && *lg == *rg && *lb == *rb && *lt == *rt,
-        (Value::Ref(l), Value::Ref(r)) => l.0 == r.0,
+        (Value::Ref(l) | Value::HistoricalRef(l), Value::Ref(r) | Value::HistoricalRef(r)) => {
+            l.0 == r.0
+        }
         _ => return Err(OpMismatch),
     };
     Ok(Value::Bool(if negate { !eq } else { eq }))
@@ -513,7 +515,7 @@ pub(crate) fn jump_if_exact_taken(cond: Option<bool>, on: bool) -> bool {
 
 /// `ReadUserSlotDynamic` after the offset pop: decode the offset
 /// ([`history_offset`]), enforce
-/// `limit` (`max_bars_back`; `Err(offset)` is the structured error), and
+/// `limit` (the history buffer; `Err(offset)` when it is too small), and
 /// read the ring cell (`None`, i.e. `na`, before bar 0, for a non-integer or
 /// negative offset, and for a slot or cell out of range).
 #[inline(always)]
@@ -690,7 +692,7 @@ pub(crate) fn feed_series_value(
     }
 }
 
-/// `ReadBuiltinDynamic`'s `max_bars_back` check on a decoded offset
+/// `ReadBuiltinDynamic`'s limit check on a decoded offset
 /// ([`history_offset`]): `Some(offset)` (the arm reads the series that many
 /// bars back) when it is at most `limit`, `None` (the structured error)
 /// otherwise.

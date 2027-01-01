@@ -10,7 +10,7 @@ use pinewasm_compiler::{
 use std::collections::HashMap;
 
 const DEFINITIONS: &str = "f(x) =>\n    y = x * 2\n    y\nshort(x) => x * 2\n\
-    method twice(int x) =>\n    y = x * 2\n    y\n\
+    method twice(simple int x) =>\n    y = x * 2\n    y\n\
     int three = 3\nshown = input.bool(true)\n";
 
 fn market() -> MarketData {
@@ -328,6 +328,7 @@ fn live_ticks_give_the_values_of_a_run_over_the_finished_bars() {
             trading_day: None,
             time_now: None,
             is_bar_close: closes_bar,
+            standard_ohlc: None,
         }]);
         assert!(
             result.runtime_errors.is_empty(),

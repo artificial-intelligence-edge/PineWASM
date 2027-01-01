@@ -79,7 +79,7 @@ pub(crate) struct Carried {
     /// The `math.floor` this pass put before each history offset it carries
     /// as a float. The interpreter reads such an offset as a number below
     /// 2^64, and the cell the `math.floor` fills holds one below 2^63. An offset
-    /// between the two is past every `max_bars_back`, so the interpreter
+    /// between the two is past what any series keeps, so the interpreter
     /// stops the run there, and a linked chart module hands the run back
     /// (`BodyEmitter::emit_carried_offset_guard`).
     pub offset_floors: BTreeSet<usize>,

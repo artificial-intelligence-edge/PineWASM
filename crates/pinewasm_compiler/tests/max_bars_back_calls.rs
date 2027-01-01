@@ -56,6 +56,45 @@ fn execute(source: &str, libraries: &[(String, String)], options: &RunOptions) -
     run
 }
 
+/// [`execute`] with the last bars live. The history ends before the first deep
+/// read, and a live bar cannot make a history buffer larger, so only the call
+/// makes that read possible.
+fn execute_live(source: &str, libraries: &[(String, String)]) -> RunResult {
+    const HISTORY: usize = 600;
+    let whole = market(BARS);
+    let ticks = (HISTORY..BARS)
+        .map(|bar| Tick {
+            bar_index: bar,
+            time: whole.time[bar],
+            open: whole.open[bar],
+            high: whole.high[bar],
+            low: whole.low[bar],
+            close: whole.close[bar],
+            volume: whole.volume[bar],
+            standard_ohlc: None,
+            trading_day: None,
+            is_bar_close: true,
+            time_now: None,
+        })
+        .collect();
+    let run = compile_and_run_with_libraries(
+        source,
+        libraries,
+        &market(HISTORY),
+        CompileOptions::default(),
+        &RunOptions {
+            realtime: Some(RealtimeSim { ticks }),
+            ..RunOptions::default()
+        },
+    );
+    assert!(
+        !run.diagnostics.iter().any(Diagnostic::is_error),
+        "{source}: {:?}",
+        run.diagnostics
+    );
+    run
+}
+
 fn number(value: &Value) -> Option<f64> {
     match value {
         Value::Float(value) => Some(*value),
@@ -123,15 +162,14 @@ fn a_variable_of_every_kind_reads_as_far_back_as_the_call_asks() {
             ))
         };
         let source = body("max_bars_back(v, 650)");
-        assert_reads_back(
-            &execute(&source, &[], &RunOptions::default()),
-            &source,
-            expected,
-        );
-        // Without the call, or with a shorter one, the same read stops the run.
+        assert_reads_back(&execute_live(&source, &[]), &source, expected);
+        // Without the call, or with a shorter one, the same read stops a live
+        // bar. On a historical bar the buffer grows instead.
         for call in ["", "max_bars_back(v, 649)"] {
             let source = body(call);
             let run = execute(&source, &[], &RunOptions::default());
+            assert_reads_back(&run, &source, expected);
+            let run = execute_live(&source, &[]);
             assert_eq!(run.runtime_errors.len(), 1, "{source}");
             assert_eq!(
                 run.runtime_errors[0].kind,
@@ -149,18 +187,14 @@ fn a_call_in_a_function_reaches_its_parameters_and_locals() {
         let source = script(&format!(
             "{TYPES}{OFFSET}f() =>\n    {declaration}\n    max_bars_back(v, 650)\n    {read}\nplot(f())"
         ));
-        assert_reads_back(
-            &execute(&source, &[], &RunOptions::default()),
-            &source,
-            expected,
-        );
+        assert_reads_back(&execute_live(&source, &[]), &source, expected);
     }
     for body in [
         "f(float x) =>\n    max_bars_back(x, 650)\n    x[n]\nplot(f(close))",
         // Two calls keep separate histories.
         "f(float x) =>\n    max_bars_back(x, 650)\n    x[n]\nplot(f(close) + f(open) - f(open))",
         // The length comes with the call.
-        "f(float x, int num) =>\n    max_bars_back(x, num)\n    x[n]\nplot(f(close, 650) + 0 * f(open, 700))",
+        "f(float x, const int num) =>\n    max_bars_back(x, num)\n    x[n]\nplot(f(close, 650) + 0 * f(open, 700))",
         // In a loop and under a condition that never holds.
         "f(float x) =>\n    s = 0.0\n    for i = 1 to 2\n        max_bars_back(x, 650)\n        s += x[n]\n    s / 2\nplot(f(close))",
         "f(float x) =>\n    if false\n        max_bars_back(x, 650)\n    x[n]\nplot(f(close))",
@@ -175,7 +209,7 @@ fn a_call_in_a_function_reaches_its_parameters_and_locals() {
         "f(float x) =>\n    max_bars_back(x, 650)\n    y = x + 0\n    y[bar_index >= 650 ? 650 : 0]\nplot(request.security(syminfo.tickerid, timeframe.period, f(close)))",
     ] {
         let source = script(&format!("{OFFSET}{body}"));
-        assert_reads_back(&execute(&source, &[], &RunOptions::default()), &source, close);
+        assert_reads_back(&execute_live(&source, &[]), &source, close);
     }
 }
 
@@ -214,6 +248,7 @@ fn live_ticks_read_the_committed_bars() {
         trading_day: None,
         is_bar_close: last,
         time_now: None,
+        standard_ohlc: None,
     };
     let ticks = (BARS..BARS + 3)
         .flat_map(|bar| [tick(bar, 7.0, false), tick(bar, close(bar), true)])

@@ -670,6 +670,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 

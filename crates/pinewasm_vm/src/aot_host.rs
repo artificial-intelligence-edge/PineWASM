@@ -19,7 +19,7 @@ use crate::{
     AlertEvent, AotVmState, Drawings, LogEntry, MarketData, RunOptions, RuntimeError,
     StrategyOutcome,
 };
-use pinewasm_csil::{CsilInstr, CsilProgram};
+use pinewasm_csil::{CsilInstr, CsilProgram, MAX_BARS_BACK_LIMIT};
 use pinewasm_hir::PureFunc;
 use pinewasm_mir::{HandleId, Value};
 use std::sync::Arc;
@@ -139,16 +139,18 @@ pub mod pre_bar_status {
     pub const INVALID_TA_LENGTH: i32 = 12;
 }
 
-/// The statuses a module stops with from its own code that are final
-/// errors, not requests for the interpreter. Equal to `pinewasm_aot`'s
-/// `status::BUDGET_EXCEEDED`, `status::HISTORY_LIMIT` and
+/// The statuses a module stops with from its own code. Equal to
+/// `pinewasm_aot`'s `status::BUDGET_EXCEEDED`, `status::HISTORY_LIMIT` and
 /// `status::RUN_BUDGET_EXCEEDED`. The loader of a module that imports its
-/// host builds the error of such a stop from the header. A linked module
-/// asks its host what the stop becomes ([`VmHost::native_stop`]).
+/// host builds the error of a budget stop from the header, and runs the
+/// program on the interpreter after a history stop. A linked module asks its
+/// host what the stop becomes ([`VmHost::native_stop`]).
 pub mod native_status {
     /// A bar spent its instruction budget.
     pub const BUDGET_EXCEEDED: i32 = 1;
-    /// A history offset computed at run time is past `max_bars_back`.
+    /// A history offset computed at run time is past the history that the
+    /// module keeps. The interpreter can start again with a larger buffer, so
+    /// this is not its verdict.
     pub const HISTORY_LIMIT: i32 = 4;
     /// The run spent its cumulative instruction budget.
     pub const RUN_BUDGET_EXCEEDED: i32 = 9;
@@ -171,6 +173,11 @@ const BUDGET_STOP_REASON: &str =
 /// handed back is right whatever order the module's code makes them in.
 const NATIVE_BUDGET_STOP_REASON: &str =
     "an instruction budget stop in the module's own code is the interpreter's to report";
+
+/// Why a history stop is handed back: the interpreter gives the script a
+/// larger history buffer and starts again, and a module's buffers are fixed.
+const HISTORY_GROWTH_REASON: &str =
+    "a read past a history buffer needs the interpreter, which starts again with a larger one";
 
 /// One `host.vm` call site: the instruction offset it executes and the
 /// static cell encodings of its stack operands (argument order — deepest
@@ -438,6 +445,9 @@ impl VmHost {
             .enter(&self.core.program, &self.core.options, self.core.bars, 0)
             .resolve_input(input, 0)
             .map_err(|error| error.message)?;
+        if matches!(&value, Value::String(text) if pinewasm_hir::exceeds_string_limit(text)) {
+            return Err("string input above the character limit requires interpreter".into());
+        }
         self.encode(value, tag).map(Some)
     }
 
@@ -768,6 +778,12 @@ impl VmHost {
             self.core.error = None;
             return vm_status::HEAP_REROUTE;
         }
+        if status == vm_status::HOST_ERROR && self.core.state.take_history_overrun() {
+            // A request program needs a larger history buffer.
+            self.core.error = None;
+            self.core.mismatch = Some(HISTORY_GROWTH_REASON.to_string());
+            return vm_status::ABI_MISMATCH;
+        }
         if status == vm_status::HOST_ERROR && self.budget_stop_needs_interpreter() {
             // Drop the error: its source location is the stopped
             // instruction's, which is not always the one the interpreter
@@ -908,11 +924,13 @@ impl VmHost {
     /// The status a linked module stops with after its own code stopped the
     /// run with `code` on bar `bar` at instruction `pc`.
     ///
-    /// A history stop ([`native_status::HISTORY_LIMIT`]) becomes
-    /// [`vm_status::HOST_ERROR`], and [`VmHost::take_error`] returns the
-    /// error the interpreter raises for it, built by the interpreter's own
-    /// constructor from the offending offset, which the module left in
-    /// `cells[1]`. An instruction budget stop becomes
+    /// A history stop ([`native_status::HISTORY_LIMIT`]) at an offset that
+    /// no series keeps becomes [`vm_status::HOST_ERROR`], and
+    /// [`VmHost::take_error`] returns the error the interpreter raises for
+    /// it, built by the interpreter's own constructor from the offending
+    /// offset, which the module left in `cells[1]`. Any other history stop
+    /// becomes [`vm_status::ABI_MISMATCH`]: the interpreter starts again with
+    /// a larger buffer. An instruction budget stop becomes
     /// [`vm_status::ABI_MISMATCH`]: its error is the interpreter's to
     /// report, since its kind follows the order of an instruction's own
     /// checks and its location can come from the interpreter's second run.
@@ -926,22 +944,28 @@ impl VmHost {
             native_status::HISTORY_LIMIT => {
                 // The module stops only on an offset past the limit of the
                 // series that the instruction reads.
-                let max_bars_back = self.core.program.metadata.max_bars_back;
-                let limit = match self.core.program.main().code.get(pc as usize) {
+                let (kept, limit) = match self.core.program.main().code.get(pc as usize) {
                     Some(CsilInstr::ReadBuiltinDynamic { source }) => {
-                        source.history_limit(max_bars_back)
+                        (source.history_limit(), source.history_limit())
                     }
-                    _ => max_bars_back,
+                    _ => (
+                        self.core.program.metadata.max_bars_back,
+                        MAX_BARS_BACK_LIMIT,
+                    ),
                 };
                 let offset = cells
                     .get(1)
                     .and_then(|&cell| u64::try_from(cell).ok())
-                    .filter(|&offset| offset > u64::from(limit));
+                    .filter(|&offset| offset > u64::from(kept));
                 let Some(offset) = offset else {
                     self.core.mismatch =
                         Some("a history stop without an offset past max_bars_back".to_string());
                     return vm_status::ABI_MISMATCH;
                 };
+                if offset <= u64::from(limit) {
+                    self.core.mismatch = Some(HISTORY_GROWTH_REASON.to_string());
+                    return vm_status::ABI_MISMATCH;
+                }
                 let error = self
                     .core
                     .state
@@ -2036,7 +2060,7 @@ mod tests {
 
     /// An order through a linked module spends the module's instruction budget
     /// for the order book it goes through, as in the interpreter: one more
-    /// unit for each waiting order.
+    /// unit for every four waiting orders.
     #[test]
     fn a_linked_host_charges_an_order_call_for_the_book_it_goes_through() {
         let (mut host, _, _) = order_host(1);
@@ -2044,7 +2068,7 @@ mod tests {
             host.core.strings.push(format!("N{orders}"));
             let id = host.core.strings.len() as i64 - 1;
             let left = order_call(&mut host, 0, 0, id, 1_000);
-            assert_eq!(1_000 - left, orders, "{orders} waiting orders");
+            assert_eq!(1_000 - left, orders / 4, "{orders} waiting orders");
         }
     }
 
@@ -2212,7 +2236,7 @@ mod tests {
     fn repeated_max_length_concatenations_charge_every_hit() {
         let source = "//@version=6\nindicator(\"t\")\nx = \"a\" + \"b\"\nplot(str.length(x))\n";
         let mut host = concat_host(source).linked();
-        let bytes = crate::MAX_STRING_LEN;
+        let bytes = crate::format::MAX_STRING_CHARS * 2;
         let half = "λ".repeat(bytes / 4);
         assert_eq!(half.len() * 2, bytes);
         let operand = host.encode(Value::String(half), tag::STR).unwrap();
@@ -2233,10 +2257,24 @@ mod tests {
             assert_eq!(host.core.strings.len(), result + 1);
             assert_eq!(host.core.strings[result].capacity(), bytes);
         }
-        // Over the single-string limit, return na without a reservation.
-        let mut too_large = [0, operand, result as i64];
-        assert_eq!(host.vm_call_metered(0, 0, &mut too_large, 0), 0);
-        assert_eq!(too_large[1], -1);
+        // A separately funded host must reject a concatenation past the
+        // character limit even when its budget covers every UTF-8 byte.
+        let mut over = concat_host(source).linked();
+        let full = over
+            .encode(
+                Value::String("λ".repeat(crate::format::MAX_STRING_CHARS)),
+                tag::STR,
+            )
+            .unwrap();
+        let mut too_large = [i64::try_from(bytes * 2).unwrap(), full, full];
+        let room = over.string_room();
+        assert_eq!(
+            over.vm_call_metered(0, 0, &mut too_large, room),
+            -i64::from(vm_status::HOST_ERROR)
+        );
+        let error = over.take_error().unwrap();
+        assert_eq!(error.kind, RuntimeErrorKind::StringLimitExceeded);
+        assert!(error.message.contains("40960"));
         // A repeated result at the limit still needs fresh string budget.
         let mut cells = [bytes as i64 - 1, operand, operand];
         assert_eq!(
@@ -2452,14 +2490,22 @@ mod tests {
         }
     }
 
-    /// A history stop a linked module makes in its own code becomes the
-    /// interpreter's error for it, built from the bar, the instruction and
-    /// the offset the module names, and the error is the one the interpreter
-    /// raises for the same request.
+    /// A history stop a linked module makes in its own code, at an offset
+    /// that no buffer holds, becomes the interpreter's error for it, built
+    /// from the bar, the instruction and the offset the module names. The
+    /// interpreter starts again with a larger buffer for any other offset
+    /// into a series of the script, so that run is handed back.
     #[test]
     fn a_native_history_stop_becomes_the_interpreters_error() {
-        let source = "//@version=6\nindicator(\"t\")\nplot(close[bar_index])\n";
-        for reference in [false, true] {
+        let own =
+            "//@version=6\nindicator(\"t\")\nx = close * 2\nplot(x[bar_index < 3 ? 0 : 5001])\n";
+        let built_in = "//@version=6\nindicator(\"t\")\nplot(close[bar_index < 3 ? 0 : 10001])\n";
+        for (source, kept, limit, reference) in [
+            (own, 2, 5_000, false),
+            (own, 2, 5_000, true),
+            (built_in, 10_000, 10_000, false),
+            (built_in, 10_000, 10_000, true),
+        ] {
             let (mut program, data) = with_reference(source, reference);
             program.metadata.max_bars_back = 2;
             let bars = data.bars();
@@ -2468,7 +2514,10 @@ mod tests {
             assert_eq!(expected.kind, RuntimeErrorKind::HistoryBufferLimitExceeded);
             assert_eq!(
                 expected.message,
-                "history offset 3 exceeds the max_bars_back limit of 2"
+                format!(
+                    "history offset {} exceeds the max_bars_back limit of {limit}",
+                    limit + 1
+                )
             );
             let host = || {
                 VmHost::new(
@@ -2486,14 +2535,14 @@ mod tests {
             );
             let mut linked = host();
             assert_eq!(
-                linked.native_stop(native_status::HISTORY_LIMIT, pc, bar, &[0, 3]),
+                linked.native_stop(native_status::HISTORY_LIMIT, pc, bar, &[0, limit + 1]),
                 vm_status::HOST_ERROR
             );
             assert_eq!(linked.take_error().as_ref(), Some(expected));
             assert!(linked.abi_mismatch().is_none());
             // The module stops only on an offset past the limit, so any
             // other cell is no history stop, and neither is a missing one.
-            for cells in [&[0i64, 2][..], &[0, -1], &[0, i64::MIN], &[0]] {
+            for cells in [&[0i64, kept][..], &[0, -1], &[0, i64::MIN], &[0]] {
                 let mut linked = host();
                 assert_eq!(
                     linked.native_stop(native_status::HISTORY_LIMIT, pc, bar, cells),
@@ -2505,6 +2554,19 @@ mod tests {
                     Some("a history stop without an offset past max_bars_back")
                 );
                 assert!(linked.take_error().is_none());
+            }
+            // A larger buffer holds these.
+            for offset in [kept + 1, limit] {
+                if offset > kept && offset <= limit {
+                    let mut linked = host();
+                    assert_eq!(
+                        linked.native_stop(native_status::HISTORY_LIMIT, pc, bar, &[0, offset]),
+                        vm_status::ABI_MISMATCH,
+                        "{offset}"
+                    );
+                    assert_eq!(linked.abi_mismatch(), Some(super::HISTORY_GROWTH_REASON));
+                    assert!(linked.take_error().is_none());
+                }
             }
             // Every status that is not a stop of the module's own code is
             // the module's to return as it is.
@@ -2668,6 +2730,32 @@ mod tests {
                 input_origin: Some(0),
             })
         );
+    }
+
+    #[test]
+    fn oversized_string_inputs_do_not_bypass_the_character_limit() {
+        let (program, data) = differential_host(
+            "//@version=6\nindicator(\"Input\")\ns = input.string(\"\")\nplot(str.length(s))\n",
+        );
+        for n in [40_960, 40_961] {
+            let mut options = RunOptions::default();
+            options
+                .inputs
+                .insert(0, pinewasm_hir::InputValue::String("🌲".repeat(n)));
+            let result = crate::run(&program, &data, &options);
+            let mut host =
+                VmHost::new(program.clone(), data.clone(), options, 4, Vec::new()).linked();
+            if n == 40_960 {
+                assert!(result.errors.is_empty());
+                assert!(host.input_cell(0).unwrap().is_some());
+            } else {
+                assert_eq!(result.errors[0].kind, RuntimeErrorKind::StringLimitExceeded);
+                assert!(host
+                    .input_cell(0)
+                    .unwrap_err()
+                    .contains("requires interpreter"));
+            }
+        }
     }
 
     /// `input_cell` is the hosted `ReadInput` of a string or color input,

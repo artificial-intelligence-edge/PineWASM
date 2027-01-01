@@ -167,7 +167,7 @@ fn an_exit_that_takes_the_rest_of_an_entry_hides_later_exits() {
         stop_exit(&mut broker, id, Some("L"), Some(30.0));
     }
     let entry = 2560 + 1 + 2;
-    let recipe = 1536 + 2 + 16;
+    let recipe = 1536 + 2 + 1 + 16;
     let later = 2560 + 2 + 1 + 2;
     let partial = entry + 3 * recipe + 3 * later;
     assert_eq!(now(&broker), partial);
@@ -211,6 +211,128 @@ fn an_exit_that_takes_the_rest_of_an_entry_hides_later_exits() {
     assert_eq!(now(&broker), entry + recipe);
     stop_exit(&mut broker, "X1", Some("L"), Some(100.0));
     assert_eq!(now(&broker), entry + 2 * recipe + later);
+}
+
+/// One exit id for two entries is two exits: a call for one entry replaces and
+/// counts only its own.
+#[test]
+fn one_exit_id_for_two_entries_counts_twice() {
+    let recipe = 1536 + 1 + 1 + 16;
+    let later = 2560 + 1 + 1 + 1;
+    let mut broker = default_broker();
+    wait(&mut broker, "L");
+    wait(&mut broker, "S");
+    let entries = 2 * (2560 + 1 + 1);
+    for _ in 0..3 {
+        for from in ["L", "S"] {
+            let call = broker.order_memory_bytes(exit_growth("X", Some(from)), 1, 1);
+            stop_exit(&mut broker, "X", Some(from), None);
+            assert_eq!(now(&broker), call, "{from}");
+        }
+        assert_eq!(now(&broker), entries + 2 * (recipe + later));
+    }
+    let cancelled = broker.order_memory_bytes(OrderGrowth::Cancel("X"), 0, 0);
+    assert_eq!(cancelled, entries);
+
+    // The same with open trades. A call for one entry leaves the trail of the
+    // other one in place.
+    let mut broker = default_broker();
+    open_lot(&mut broker, 0, "L");
+    open_lot(&mut broker, 0, "S");
+    trail_exit(&mut broker, "X");
+    broker.process_fills(1, 100.0, 100.0, 100.0, 100.0, false);
+    broker.begin_script_execution();
+    let steady = 2 * (2048 + 1 + 1) + 2 * (2560 + 1 + 1 + 1) + 1536 + 1;
+    assert_eq!(now(&broker), steady);
+    let call = broker.order_memory_bytes(exit_growth("X", Some("L")), 1, 1);
+    assert_eq!(call, steady + 96 + 1);
+    stop_exit(&mut broker, "X", Some("L"), None);
+    assert_eq!(now(&broker), call);
+    let trails: Vec<_> = broker.pending.iter().map(|o| o.trail_best).collect();
+    assert_eq!(trails, [Some(100.0), None]);
+}
+
+/// A waiting entry takes the exits with and without its name in the order of
+/// their calls, and the last call with an id counts. The stored calls without a
+/// name can also end before the entry fills. Each case lists the calls, then
+/// the exit orders of the fill and what the size must cover.
+#[test]
+fn waiting_exits_count_in_the_order_of_their_calls() {
+    type Calls<'a> = &'a [(&'a str, bool, Option<f64>)];
+    let cases: [(Calls<'_>, usize, usize); 8] = [
+        (&[("A", true, Some(50.0)), ("B", false, None)], 2, 2),
+        (&[("A", false, None), ("B", true, None)], 1, 1),
+        (&[("A", true, None), ("B", false, None)], 1, 1),
+        // Without the first two, the entry gets both named exits.
+        (
+            &[
+                ("A", false, None),
+                ("B", true, Some(50.0)),
+                ("C", true, Some(50.0)),
+            ],
+            1,
+            2,
+        ),
+        // The last call with the id "A" is no exit for the whole trade.
+        (
+            &[
+                ("A", false, None),
+                ("B", false, Some(30.0)),
+                ("C", false, Some(30.0)),
+                ("A", true, Some(30.0)),
+            ],
+            3,
+            3,
+        ),
+        (
+            &[
+                ("A", true, None),
+                ("B", true, Some(30.0)),
+                ("C", true, Some(30.0)),
+                ("A", false, Some(30.0)),
+            ],
+            3,
+            3,
+        ),
+        (
+            &[
+                ("A", false, Some(30.0)),
+                ("B", true, None),
+                ("A", true, Some(30.0)),
+            ],
+            1,
+            1,
+        ),
+        (
+            &[
+                ("A", true, Some(30.0)),
+                ("B", true, Some(30.0)),
+                ("A", false, None),
+            ],
+            2,
+            2,
+        ),
+    ];
+    for (calls, created, counted) in cases {
+        let mut broker = default_broker();
+        let metadata = OrderMetadata::default();
+        broker.place_entry("L".into(), 1.0, Some(10.0), Some(1.0), None, metadata);
+        for &(id, named, percent) in calls {
+            let from = named.then_some("L");
+            let reserved = broker.order_memory_bytes(exit_growth(id, from), 1, 1);
+            stop_exit(&mut broker, id, from, percent);
+            assert!(now(&broker) <= reserved, "{calls:?}");
+        }
+        let stored: usize = broker.persistent_exits.len() * (1536 + 1)
+            + broker.deferred_named_exits.len() * (1536 + 1 + 1 + 16);
+        assert_eq!(
+            now(&broker),
+            (2560 + 1 + 1) + stored + counted * (2560 + 1 + 1 + 1),
+            "{calls:?}"
+        );
+        assert_eq!(broker.process_fills(0, 1.0, 1.0, 1.0, 1.0, false), 1);
+        assert_eq!(broker.pending.len(), created, "{calls:?}");
+    }
 }
 
 #[test]
@@ -390,6 +512,75 @@ fn an_order_call_goes_through_a_large_book_only_a_few_times() {
     );
 }
 
+/// The fill of an entry, and the size of the state, go through the stored exits
+/// a fixed number of times, not once for each exit or for each waiting entry.
+#[test]
+#[cfg(feature = "std")]
+#[cfg_attr(miri, ignore = "measures time")]
+fn many_waiting_exits_are_gone_through_only_a_few_times() {
+    // Half of the exits are for every entry, and half name one entry each.
+    let book = |parts: u64| {
+        let mut broker = default_broker();
+        open_lot(&mut broker, 0, "L");
+        wait(&mut broker, "E");
+        stop_exit(&mut broker, "X", None, Some(50.0));
+        stop_exit(&mut broker, "N", Some("E"), Some(50.0));
+        broker.pending.retain(|order| !order.reduce_only);
+        let entry = broker.pending[0].clone();
+        let first = entry.opening_placement_id.unwrap();
+        broker.pending = (0..parts)
+            .map(|n| super::PendingOrder {
+                opening_placement_id: Some(first + n),
+                ..entry.clone()
+            })
+            .collect();
+        let (every, named) = (
+            broker.persistent_exits[0].clone(),
+            broker.deferred_named_exits[0].clone(),
+        );
+        let recipe = |from: &super::PersistentExit, kind: &str, call: u64| super::PersistentExit {
+            id: format!("{kind}{call}"),
+            call,
+            ..from.clone()
+        };
+        broker.persistent_exits = (0..parts).map(|n| recipe(&every, "X", 2 * n)).collect();
+        broker.deferred_named_exits = (0..parts)
+            .map(|n| super::DeferredNamedExit {
+                template: recipe(&named.template, "N", 2 * n + 1),
+                eligible_opening_placements: [first + n].into(),
+            })
+            .collect();
+        broker
+    };
+    let time = |parts: u64, call: &dyn Fn(&mut Broker)| {
+        (0..5)
+            .map(|_| {
+                let mut broker = book(parts);
+                let start = std::time::Instant::now();
+                call(&mut broker);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let fill: &dyn Fn(&mut Broker) = &|broker| {
+        let (lot, placement) = (broker.lots[0].id, broker.pending[7].opening_placement_id);
+        // Each exit looks through the waiting orders, so leave only a few.
+        broker.pending.truncate(8);
+        broker.attach_waiting_exits_to_lot(lot, placement);
+    };
+    let size: &dyn Fn(&mut Broker) = &|broker| {
+        core::hint::black_box(now(broker));
+    };
+    for (what, call) in [("fill", fill), ("size", size)] {
+        let (small, large) = (time(500, call), time(8_000, call));
+        assert!(
+            large < small * 80,
+            "{what}: {small:?} for 500 exits, {large:?} for 8,000"
+        );
+    }
+}
+
 /// A closed trade keeps only its sample and texts once its row leaves the
 /// window, and a bar that is run again starts from the size at its start.
 #[test]
@@ -421,6 +612,82 @@ fn eviction_and_a_restored_bar_start_change_the_size_exactly() {
     assert_eq!(now(&broker), size(bars + 1));
     assert!(broker.restore_bar_start(&checkpoint));
     assert_eq!(now(&broker), size(bars));
+}
+
+/// The size comes from running totals. It is the one that a scan of every part
+/// gives, whatever a call adds, replaces or cancels in a large book.
+#[test]
+fn the_running_totals_of_a_large_book_match_a_scan() {
+    let check = |broker: &Broker| {
+        for growth in [
+            OrderGrowth::None,
+            OrderGrowth::Opening,
+            OrderGrowth::Closing,
+            OrderGrowth::Risk,
+            exit_growth("new", None),
+            exit_growth("new", Some("E7")),
+            exit_growth("X7", Some("E7")),
+            exit_growth("X7", Some("E8")),
+            exit_growth("X7", None),
+            exit_growth("Y", None),
+            exit_growth("Z", Some("L")),
+            OrderGrowth::Cancel("E7"),
+            OrderGrowth::Cancel("X7"),
+            OrderGrowth::Cancel("Y"),
+        ] {
+            assert_eq!(
+                broker.order_memory_bytes(growth, 9, 4),
+                broker.scan_order_memory(growth, 9, 4),
+                "{growth:?}"
+            );
+        }
+    };
+    let entries = if cfg!(miri) { 10 } else { 100 };
+    let mut broker = default_broker();
+    open_lot(&mut broker, 0, "L");
+    open_lot(&mut broker, 0, "a longer entry id");
+    stop_exit(&mut broker, "Z", Some("L"), None);
+    for n in 0..entries {
+        wait(&mut broker, &format!("E{n}"));
+        let percent = (n % 3 == 0).then_some(40.0);
+        stop_exit(
+            &mut broker,
+            &format!("X{n}"),
+            Some(&format!("E{n}")),
+            percent,
+        );
+        stop_exit(&mut broker, &format!("W{n}"), Some(&format!("E{n}")), None);
+    }
+    check(&broker);
+    // Replace an exit, name another entry, turn an entry around, and cancel.
+    stop_exit(&mut broker, "X7", Some("E7"), Some(30.0));
+    stop_exit(&mut broker, "X6", Some("E5"), Some(30.0));
+    check(&broker);
+    broker.place_entry(
+        "E4".into(),
+        -1.0,
+        None,
+        Some(900.0),
+        None,
+        OrderMetadata::default(),
+    );
+    broker.cancel("W3");
+    broker.cancel("E2");
+    check(&broker);
+    // An exit for every entry too, and then without the named ones.
+    stop_exit(&mut broker, "Y", None, Some(20.0));
+    check(&broker);
+    for n in 0..entries {
+        broker.cancel(&format!("X{n}"));
+        broker.cancel(&format!("W{n}"));
+    }
+    assert!(broker.deferred_named_exits.is_empty());
+    check(&broker);
+    // The entries fill, and each trade gets the exit for every entry.
+    broker.process_fills(1, 1.0, 1.0, 1.0, 1.0, false);
+    check(&broker);
+    broker.cancel_all();
+    check(&broker);
 }
 
 struct Rng(Cell<u64>);

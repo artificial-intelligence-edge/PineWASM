@@ -1168,6 +1168,272 @@ export get() => nz(level) + total
     }
 }
 
+/// The warnings of `body`, which compiles.
+fn warnings(body: &str) -> Vec<Diagnostic> {
+    let result = compile(&script(body), CompileOptions::default());
+    assert!(result.success, "{body}\n{:?}", result.diagnostics);
+    result.diagnostics
+}
+
+/// The close of `symbol` in `timeframe`, or zero.
+fn price(symbol: &str, timeframe: &str) -> String {
+    format!("nz(request.security({symbol}, {timeframe}, close))")
+}
+
+const OF_TF: &str = "sum += nz(request.security(syminfo.tickerid, tf, close))";
+
+/// Every pass requests the string from before the loop, so a loop that changes what
+/// the string comes from gets `W0016`, also through an alias, an operator, a choice or
+/// a parameter. The values are the ones that the first string gives on every pass.
+#[test]
+fn a_loop_that_changes_a_fixed_string_after_the_request_is_warned_about() {
+    let helper = "f(string t) => nz(request.security(syminfo.tickerid, t, close))";
+    let long = "f(t) =>\n    x = t + \"\"\n    nz(request.security(syminfo.tickerid, x, close))";
+    let weekly = plotted(&format!(
+        "plot(2 * {})",
+        price("syminfo.tickerid", "\"1W\"")
+    ));
+    for (shared, before, body, argument, name) in [
+        (
+            "",
+            "string tf = \"1W\"",
+            vec![OF_TF, "tf := \"1D\""],
+            "tf",
+            "tf",
+        ),
+        (
+            "",
+            "string tf = input.timeframe(\"1W\")",
+            vec![OF_TF, "tf := \"1D\""],
+            "tf",
+            "tf",
+        ),
+        (
+            "",
+            "string tf = \"1W\"",
+            vec![OF_TF, "if close > open", "    tf := \"1D\""],
+            "tf",
+            "tf",
+        ),
+        (
+            "",
+            "string tf = \"1W\"",
+            vec![
+                OF_TF,
+                "if close > 0",
+                "    tf := \"1D\"",
+                "    continue",
+                "tf := \"1W\"",
+            ],
+            "tf",
+            "tf",
+        ),
+        (
+            "",
+            "string tf = \"1W\"",
+            vec![
+                "for j = 0 to 0",
+                "    sum += nz(request.security(syminfo.tickerid, tf, close))",
+                "tf := \"1D\"",
+            ],
+            "tf",
+            "tf",
+        ),
+        (
+            "",
+            "string tf = \"1W\"",
+            vec![
+                "string held = tf",
+                "sum += nz(request.security(syminfo.tickerid, held, close))",
+                "tf := \"1D\"",
+            ],
+            "held",
+            "tf",
+        ),
+        (
+            "",
+            "string tf = \"1W\"",
+            vec![
+                "sum += nz(request.security(syminfo.tickerid, tf + \"\", close))",
+                "tf := \"1D\"",
+            ],
+            "tf + \"\"",
+            "tf",
+        ),
+        (
+            "",
+            "int k = 0",
+            vec![
+                "b = k < 1",
+                "sum += nz(request.security(syminfo.tickerid, b ? \"1W\" : \"1M\", close))",
+                "k := 1",
+            ],
+            "b ? \"1W\" : \"1M\"",
+            "k",
+        ),
+        (
+            helper,
+            "string tf = \"1W\"",
+            vec!["sum += f(tf)", "tf := \"1D\""],
+            "t",
+            "tf",
+        ),
+        // Two calls of a helper give one warning.
+        (
+            long,
+            "string tf = \"1W\"",
+            vec!["sum += f(tf) / 2", "sum += f(tf) / 2", "tf := \"1D\""],
+            "x",
+            "tf",
+        ),
+    ] {
+        for source in loops(shared, before, &body) {
+            let found = warnings(&source);
+            let [warning] = &found[..] else {
+                panic!("{source}\n{found:?}");
+            };
+            assert_eq!(warning.code.as_deref(), Some("W0016"), "{source}");
+            assert_eq!(
+                warning.message,
+                format!("`request.security` timeframe comes from `{name}`, which the loop changes after the request"),
+                "{source}"
+            );
+            let script = script(&source);
+            let at = |index: usize| {
+                let span = warning.labels[index].span;
+                &script[span.start as usize..span.end as usize]
+            };
+            assert_eq!(at(0), argument, "{source}");
+            assert!(at(1).starts_with(&format!("{name} := ")), "{source}");
+            assert_eq!(plotted(&source), weekly, "{source}");
+        }
+    }
+    for symbol in ["input.symbol(\"X:Y\")", "syminfo.tickerid", "\"X:Y\""] {
+        for source in loops(
+            "",
+            &format!("string sym = {symbol}"),
+            &[SYMBOL, "sym := \"Y:Z\""],
+        ) {
+            let found = warnings(&source);
+            assert_eq!(found.len(), 1, "{source}\n{found:?}");
+            assert_eq!(
+                found[0].message,
+                "`request.security` symbol comes from `sym`, which the loop changes after the request"
+            );
+        }
+    }
+    // The end of a `for` is worked out again after each pass.
+    let end = format!(
+        "string tf = \"1W\"\nint n = 0\nfor i = 0 to ({} > 0 ? 2 : 1)\n    tf := \"1D\"\n    n += 1\nplot(n)",
+        price("syminfo.tickerid", "tf")
+    );
+    let found = warnings(&end);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].code.as_deref(), Some("W0016"));
+}
+
+/// No pass would request another string here, or the request reads the string on each
+/// pass, so there is no warning.
+#[test]
+fn a_loop_that_leaves_a_fixed_string_alone_is_not_warned_about() {
+    let daily = "tf := \"1D\"";
+    for (before, body) in [
+        // The write cannot run, or no pass follows it.
+        ("", vec![OF_TF, "break", daily]),
+        ("", vec![OF_TF, "continue", daily]),
+        ("", vec![OF_TF, daily, "break"]),
+        (
+            "",
+            vec![
+                OF_TF,
+                "if close > open",
+                "    break",
+                "else",
+                "    break",
+                daily,
+            ],
+        ),
+        ("", vec![OF_TF, "if false", "    tf := \"1D\""]),
+        ("debug = false", vec![OF_TF, "if debug", "    tf := \"1D\""]),
+        // The next pass starts with the first value.
+        ("", vec![OF_TF, "tf := \"1W\""]),
+        ("", vec![OF_TF, "tf := tf"]),
+        (
+            "",
+            vec![OF_TF, daily, "sum += str.length(tf)", "tf := \"1W\""],
+        ),
+        // The request has a string of its own.
+        (
+            "string held = tf",
+            vec![
+                "sum += nz(request.security(syminfo.tickerid, held, close))",
+                daily,
+            ],
+        ),
+        (
+            "string other = \"1M\"",
+            vec![
+                "string held = tf",
+                "sum += nz(request.security(syminfo.tickerid, held, close))",
+                "held := other",
+                "other := \"1D\"",
+            ],
+        ),
+        // The string is read on each pass.
+        ("", vec!["tf := sum > 0 ? \"1D\" : \"1W\"", OF_TF, daily]),
+    ] {
+        for source in loops("", &format!("string tf = \"1W\"\n{before}"), &body) {
+            assert_eq!(warnings(&source), [], "{source}");
+        }
+    }
+    for source in loops("", "", &["string tf = \"1W\"", OF_TF, daily]) {
+        assert_eq!(warnings(&source), [], "{source}");
+    }
+    let input = "base = input.timeframe(\"1W\")\nstring tf = base";
+    for source in loops("", input, &[OF_TF, daily, "tf := base"]) {
+        assert_eq!(warnings(&source), [], "{source}");
+    }
+    for head in [
+        "for i = 1 to 1",
+        "for i = 1 to 2 by 5",
+        "for tf in array.from(\"1D\", \"1W\")",
+    ] {
+        let change = if head.contains("in array") {
+            "sum += 1"
+        } else {
+            daily
+        };
+        let source = format!(
+            "string tf = \"1W\"\nfloat sum = 0.0\n{head}\n    {OF_TF}\n    {change}\nplot(sum)"
+        );
+        assert_eq!(warnings(&source), [], "{source}");
+    }
+    // A single pass of an inner loop leaves the change to the loop around it.
+    let nested = format!("string tf = \"1W\"\nfloat sum = 0.0\nfor i = 1 to 2\n    for j = 1 to 1\n        {OF_TF}\n        {daily}\nplot(sum)");
+    assert_eq!(warnings(&nested).len(), 1, "{nested}");
+}
+
+/// The advice of `W0016` is right: a copy from before the loop keeps the first value
+/// without a warning, and a loop over an array reads the price of each timeframe.
+#[test]
+fn the_advice_about_a_changed_fixed_string_works() {
+    let price = |timeframe: &str| price("syminfo.tickerid", timeframe);
+    let first = format!("float sum = 0.0\nstring tf = \"1W\"\nheld = tf\nfor i = 1 to 2\n    sum += {}\n    tf := \"1D\"\nplot(sum)", price("held"));
+    let array = format!(
+        "float sum = 0.0\nfor tf in array.from(\"1W\", \"1D\")\n    sum += {}\nplot(sum)",
+        price("tf")
+    );
+    let both = format!("plot({} + {})", price("\"1W\""), price("\"1D\""));
+    assert_eq!(warnings(&first), []);
+    assert_eq!(
+        plotted(&first),
+        plotted(&format!("plot(2 * {})", price("\"1W\"")))
+    );
+    assert_eq!(warnings(&array), []);
+    assert_eq!(plotted(&array), plotted(&both));
+    assert_ne!(plotted(&first), plotted(&array));
+}
+
 /// A constant, an input, the chart's timeframe and symbol and a string built from
 /// constants and inputs keep the value from before the loop on every pass.
 #[test]

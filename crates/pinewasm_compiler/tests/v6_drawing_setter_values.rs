@@ -428,7 +428,10 @@ fn every_value_runs_before_a_missing_drawing_stops_the_script() {
             RuntimeErrorKind::CollectionIndexOutOfBounds,
         ),
     ] {
-        let result = execute(&format!("line l = na\nl.set_xy2(1, {second})"), &[]);
+        let result = execute(
+            &format!("line l = na\nl.set_xy2(1, {second})\nplot(close)"),
+            &[],
+        );
         let kinds: Vec<_> = result.runtime_errors.iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [stops_with], "{second}");
     }

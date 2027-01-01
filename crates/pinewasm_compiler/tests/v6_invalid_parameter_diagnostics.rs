@@ -696,6 +696,7 @@ fn timeframe_change_with_an_input_timeframe_matches_the_literal_on_realtime_tick
                     trading_day: None,
                     time_now: None,
                     is_bar_close: tick == 2,
+                    standard_ohlc: None,
                 };
                 let sample = session
                     .advance_samples(std::slice::from_ref(&forming))

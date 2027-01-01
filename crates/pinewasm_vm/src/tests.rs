@@ -1,3 +1,5 @@
+mod history_access;
+
 use crate::{ExternalSourceLane, MarketData, RequestTimeframeBars, RunOptions, RuntimeErrorKind};
 use pinewasm_csil::{
     lower_mir, validate, CollectionFunc, CsilProgram, DisplayKind, PlotColorRole, PlotDisplay,
@@ -14,6 +16,7 @@ mod array_math;
 mod array_math_store_read;
 mod constant_pow;
 mod dispatch_profile;
+mod int_aggregate;
 mod kernel_edges;
 mod loop_bound;
 mod map_na_keys;
@@ -22,13 +25,16 @@ mod math_chain;
 mod matrix_vectors;
 mod numeric_stack;
 mod read_builtin_residual;
+mod regex_patterns;
 mod session_flags;
 mod slot_branch;
 mod slot_pairs;
 mod store_read;
+#[path = "string_length_tests.rs"]
+mod string_length_tests;
 mod table_displacement;
 
-fn compile(source: &str) -> CsilProgram {
+pub(super) fn compile(source: &str) -> CsilProgram {
     let parsed = parse(source);
     assert!(
         !has_errors(&parsed.diagnostics),
@@ -48,7 +54,7 @@ fn compile(source: &str) -> CsilProgram {
 }
 
 /// Market data where only `close` matters; other series mirror close.
-fn data_from_close(close: &[f64]) -> MarketData {
+pub(super) fn data_from_close(close: &[f64]) -> MarketData {
     MarketData {
         open: close.to_vec(),
         high: close.to_vec(),
@@ -206,8 +212,8 @@ fn collection_strings_reserve_exactly_what_they_write() {
             None
         );
     }
-    // Past `MAX_STRING_LEN` the result is `na` and nothing is reserved, as
-    // for `str.repeat`. With a format the writer stops at the cap instead of
+    // Past `MAX_STRING_LEN` the call fails without reserving the result.
+    // With a format the writer stops at the cap instead of
     // building the whole text first.
     let long = vm
         .heap
@@ -221,7 +227,10 @@ fn collection_strings_reserve_exactly_what_they_write() {
         vm.projected_pure_string_bytes(PureFunc::StrTostring, &args),
         Some(0)
     );
-    assert_eq!(vm.str_tostring(&args[0], None, 0).unwrap(), Value::Na);
+    assert_eq!(
+        vm.str_tostring(&args[0], None, 0).unwrap_err().kind,
+        RuntimeErrorKind::StringLimitExceeded
+    );
     let wide = vm
         .heap
         .alloc(HeapObj::Array {
@@ -230,7 +239,7 @@ fn collection_strings_reserve_exactly_what_they_write() {
         })
         .unwrap();
     // A zero-column matrix holds no cells to charge, so its rows must not be
-    // walked: past the cap it is `na` at once, in the projection and the writer.
+    // walked. Both the projection and the writer can stop immediately.
     let tall = vm
         .heap
         .alloc(HeapObj::Matrix {
@@ -245,12 +254,16 @@ fn collection_strings_reserve_exactly_what_they_write() {
         vm.projected_pure_string_bytes(PureFunc::StrTostring, &args),
         Some(0)
     );
-    assert_eq!(vm.str_tostring(&args[0], None, 0).unwrap(), Value::Na);
+    assert_eq!(
+        vm.str_tostring(&args[0], None, 0).unwrap_err().kind,
+        RuntimeErrorKind::StringLimitExceeded
+    );
     let pattern = Value::String("0".repeat(crate::MAX_STRING_LEN / 100));
     assert_eq!(
         vm.str_tostring(&Value::Ref(wide), Some(&pattern), 0)
-            .unwrap(),
-        Value::Na
+            .unwrap_err()
+            .kind,
+        RuntimeErrorKind::StringLimitExceeded
     );
 }
 
@@ -1179,7 +1192,7 @@ fn history_offsets_between_minus_one_and_zero_read_as_minus_one() {
         "-1",
         "-1.5",
     ] {
-        for target in ["bar_index", "close", "twice", "(close + 1)", "close[1]"] {
+        for target in ["bar_index", "close", "twice", "(close + 1)", "(close[1])"] {
             let plots = run_close(
                 &format!("//@version=6\nindicator(\"down\")\nf(float v) => v\nx = -0.5\noff = input.float(-0.001)\nn = input.int(1)\ntwice = close * 2\nplot({target}[{offset}])\n"),
                 &feed,
@@ -1342,16 +1355,25 @@ fn dynamic_history_offset_on_compound_expression() {
     );
 }
 
+/// The bars hold every value of `close`, so no declared buffer bounds the
+/// read. The most history that the series can have does.
 #[test]
-fn dynamic_builtin_history_offset_beyond_max_bars_back_errors() {
-    let program = compile(
-        "indicator(\"Dyn\", max_bars_back=2)\n\
-offset = bar_index\n\
-plot(close[offset])\n",
-    );
+fn dynamic_builtin_history_offset_ignores_max_bars_back() {
+    let source = |offset: &str| {
+        format!("indicator(\"Dyn\", max_bars_back=2)\noffset = {offset}\nplot(close[offset])\n")
+    };
+    let data = data_from_close(&[10.0, 20.0, 30.0, 40.0]);
     let outcome = run(
-        &program,
-        &data_from_close(&[10.0, 20.0, 30.0, 40.0]),
+        &compile(&source("bar_index")),
+        &data,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(10.0); 4]);
+
+    let outcome = run(
+        &compile(&source("bar_index < 3 ? bar_index : 10001")),
+        &data,
         &RunOptions::default(),
     );
     assert_eq!(outcome.bars_executed, 3);
@@ -1360,20 +1382,14 @@ plot(close[offset])\n",
         outcome.errors[0].kind,
         RuntimeErrorKind::HistoryBufferLimitExceeded
     );
-    assert!(
-        outcome.errors[0]
-            .message
-            .contains("history offset 3 exceeds the max_bars_back limit of 2"),
-        "error: {:?}",
-        outcome.errors[0]
-    );
     assert_eq!(
-        floats(&outcome.plots[0].values),
-        vec![Some(10.0), Some(10.0), Some(10.0)]
+        outcome.errors[0].message,
+        "history offset 10001 exceeds the max_bars_back limit of 10000"
     );
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(10.0); 3]);
 }
 
-/// A dynamic slot read is the one read `max_bars_back` bounds, so it alone
+/// A dynamic slot read is the one read that needs the `max_bars_back` buffer, so it alone
 /// keeps the declared buffer: reading exactly `max_bars_back` back must see
 /// the right bar long after the ring has wrapped, while the same program
 /// without the dynamic read keeps only the two-cell floor.
@@ -1638,17 +1654,25 @@ plot(y[bar_index % 50])\nplot(x[bar_index % 50])\nplot(open[bar_index % 50])\n",
     }
 }
 
+/// The declared buffer is a minimum: a historical bar that reads past it
+/// starts the run again with a larger one, up to the most a series can have.
 #[test]
-fn dynamic_user_slot_history_offset_beyond_max_bars_back_errors() {
-    let program = compile(
-        "indicator(\"DynVar\", max_bars_back = 1)\n\
-x = close + 1.0\n\
-offset = bar_index\n\
-plot(x[offset])\n",
-    );
+fn dynamic_user_slot_history_offset_grows_the_buffer() {
+    let source = |offset: &str| {
+        format!("indicator(\"DynVar\", max_bars_back = 1)\nx = close + 1.0\noffset = {offset}\nplot(x[offset])\n")
+    };
+    let data = data_from_close(&[10.0, 20.0, 30.0]);
     let outcome = run(
-        &program,
-        &data_from_close(&[10.0, 20.0, 30.0]),
+        &compile(&source("bar_index")),
+        &data,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(11.0); 3]);
+
+    let outcome = run(
+        &compile(&source("bar_index < 2 ? bar_index : 5001")),
+        &data,
         &RunOptions::default(),
     );
     assert_eq!(outcome.bars_executed, 2);
@@ -1657,17 +1681,75 @@ plot(x[offset])\n",
         outcome.errors[0].kind,
         RuntimeErrorKind::HistoryBufferLimitExceeded
     );
-    assert!(
-        outcome.errors[0]
-            .message
-            .contains("history offset 2 exceeds the max_bars_back limit of 1"),
-        "error: {:?}",
-        outcome.errors[0]
-    );
     assert_eq!(
-        floats(&outcome.plots[0].values),
-        vec![Some(11.0), Some(11.0)]
+        outcome.errors[0].message,
+        "history offset 5001 exceeds the max_bars_back limit of 5000"
     );
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(11.0); 2]);
+}
+
+/// Each step uses all the cells of the ring it needs, is past the buffer that
+/// was too small, and never passes the most history of a series.
+#[test]
+fn a_history_buffer_grows_in_four_steps() {
+    for (offset, bars) in [
+        (1, 1023),
+        (501, 1023),
+        (1023, 1023),
+        (1024, 2047),
+        (2047, 2047),
+        (2048, 4095),
+        (4096, 5000),
+        (5000, 5000),
+    ] {
+        assert_eq!(crate::grown_history(offset), bars, "{offset}");
+    }
+}
+
+/// The memory that a host of the run holds stays counted.
+#[test]
+fn a_run_that_starts_again_keeps_what_its_host_reserved() {
+    let data = data_from_close(&(0..2_000).map(f64::from).collect::<Vec<_>>());
+    let program = compile("indicator(\"R\")\nx = close * 2\nplot(x[bar_index])\n");
+    let reserved = |host| {
+        let (vm, bars, _) = crate::run_history_with_room(
+            &program,
+            None,
+            &data,
+            &RunOptions::default(),
+            false,
+            host,
+        )
+        .unwrap();
+        assert_eq!(bars, 2_000);
+        vm.bytes_reserved
+    };
+    assert_eq!(reserved(4_096), reserved(0) + 4_096);
+}
+
+/// The run that starts again allocates the larger rings of the declared run,
+/// and a run that never reads past its buffer keeps the small ones.
+#[test]
+fn only_a_read_past_the_buffer_makes_the_rings_larger() {
+    let data = data_from_close(&(0..2_000).map(f64::from).collect::<Vec<_>>());
+    let options = RunOptions::default();
+    let plan = |arguments: &str, offset: &str| {
+        let program = compile(&format!(
+            "indicator(\"R\"{arguments})\nx = close * 2\nplot(x[{offset}])\n"
+        ));
+        let (vm, bars, errors) =
+            crate::run_history_with_room(&program, None, &data, &options, false, 0).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bars, 2_000);
+        let longest = vm.user_slots.iter().map(Vec::len).max().unwrap();
+        (longest, vm.bytes_reserved)
+    };
+    let small = plan("", "bar_index % 400");
+    assert_eq!(small.0, 512);
+    let grown = plan("", "bar_index % 1500");
+    assert_eq!(grown.0, 2_048);
+    assert_eq!(grown, plan(", max_bars_back = 2047", "bar_index % 1500"));
+    assert!(grown.1 > small.1);
 }
 
 #[test]
@@ -1805,21 +1887,21 @@ fn and_short_circuits_a_false_lhs_before_a_faulting_rhs() {
 #[test]
 fn lazy_or_skips_a_stateful_ta_call_in_the_rhs() {
     // W0008 covers a stateful `ta.*` call in a lazily-evaluated rhs: it does
-    // not execute on bars where the lhs decides, so its per-site series slot
-    // keeps na for those bars and later executions see the gap.
+    // not execute on bars where the lhs decides, so later executions compare
+    // with the last value it stored.
     let src = "indicator(\"SC\")\n\
-               x = close >= 5.0 or ta.change(close, 1) > -100.0\n\
+               x = close >= 5.0 or ta.change(close, 1) > 0.0\n\
                plot(x ? 1.0 : 0.0)\n";
     let outcome = run_outcome(src, &[1.0, 5.0, 2.0, 6.0], &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
-    // Bar 0: lhs false, rhs runs, change = 1 - na = na, and `na > -100` is
+    // Bar 0: lhs false, rhs runs, change = 1 - na = na, and `na > 0` is
     //   false → 0. Bar 1: lhs true, rhs skipped (no slot store) → 1.
-    // Bar 2: lhs false, rhs runs, change = 2 - na(bar 1's unstored cell) =
-    //   na, so false → 0 (eager evaluation would have stored 5.0 on bar 1 and
-    //   plotted 1). Bar 3: lhs true → 1.
+    // Bar 2: lhs false, rhs runs, change = 2 - 1 (bar 0's value, the last
+    //   stored) = 1 → 1. Eager evaluation would have stored 5.0 on bar 1,
+    //   and 2 - 5 would plot 0. Bar 3: lhs true → 1.
     assert_eq!(
         floats(&outcome.plots[0].values),
-        vec![Some(0.0), Some(1.0), Some(0.0), Some(1.0)]
+        vec![Some(0.0), Some(1.0), Some(1.0), Some(1.0)]
     );
 }
 
@@ -2363,8 +2445,8 @@ fn non_var_declaration_still_resets_per_bar() {
         vec![Some(10.0), Some(12.0), Some(11.0)]
     );
 
-    // ...and a non-persistent cell whose assignment is skipped by control
-    // flow stays na (no carry-forward for plain declarations).
+    // ...and the outer current and previous values reset to na whenever
+    // the branch that would replace them is skipped.
     let program = compile(
         "indicator(\"NV2\")\nfloat current = na\nfloat previous = na\nif bar_index % 2 == 0\n    x = close\n    current := x\n    previous := x[1]\nplot(current)\nplot(previous)\n",
     );
@@ -2378,10 +2460,11 @@ fn non_var_declaration_still_resets_per_bar() {
         floats(&outcome.plots[0].values),
         vec![Some(10.0), None, Some(11.0), None]
     );
-    // x[1] reads the previous bar's cell, which the skipped branch left na.
+    // The local x has its own history. Bar 1 skipped the branch, so
+    // x[1] on bar 2 still sees the value committed on bar 0.
     assert_eq!(
         floats(&outcome.plots[1].values),
-        vec![None, None, None, None]
+        vec![None, None, Some(10.0), None]
     );
 }
 
@@ -2505,14 +2588,14 @@ fn compound_history_is_na_on_bar_zero() {
 
 #[test]
 fn history_of_history_composes_like_a_deeper_offset() {
-    // close[1][2] behaves like close[3]: the hidden slot for close[1]
+    // (close[1])[2] behaves like close[3]: the hidden slot for close[1]
     // holds, at bar b, close[b-1]; reading it at offset 2 gives close[b-3].
     // close = [10, 20, 30, 40, 50]
     //   close[1]     = [na, 10, 20, 30, 40]  (stored per bar in %h0)
-    //   close[1][2]  = [na, na, na, 10, 20]
+    //   (close[1])[2]  = [na, na, na, 10, 20]
     //   close[3]     = [na, na, na, 10, 20]  (same values)
     let data = data_from_close(&[10.0, 20.0, 30.0, 40.0, 50.0]);
-    let program = compile("indicator(\"HH\")\nplot(close[1][2])\nplot(close[3])\n");
+    let program = compile("indicator(\"HH\")\nplot((close[1])[2])\nplot(close[3])\n");
     let outcome = run(&program, &data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     let expected = vec![None, None, None, Some(10.0), Some(20.0)];
@@ -2540,14 +2623,9 @@ fn nested_compound_history_hand_computed() {
 }
 
 #[test]
-fn compound_history_in_a_branch_reads_gaps_as_na() {
-    // The hidden slots are stored only on bars where the branch executes
-    // (even bars). close - open = [9, 18, 27, 36]:
-    //   %h0 (offset 1 site) = [9, na, 27, na] → [1] reads bar-1: na on
-    //     bar 0 (before the data) and na on bar 2 (bar 1 is a gap).
-    //   %h1 (offset 2 site) = [9, na, 27, na] → [2] reads bar-2: na on
-    //     bar 0, but 9 on bar 2 (bar 0 was stored).
-    // This is the W0004 gap behavior, pinned end to end.
+fn compound_history_in_a_branch_carries_its_last_commit() {
+    // On bar 2, [1] reaches the skipped bar and [2] the original one.
+    // Both have the same last committed close - open, which is 9.
     let mut data = data_from_close(&[10.0, 20.0, 30.0, 40.0]);
     data.open = vec![1.0, 2.0, 3.0, 4.0];
     let program = compile(
@@ -2557,7 +2635,7 @@ fn compound_history_in_a_branch_reads_gaps_as_na() {
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     assert_eq!(
         floats(&outcome.plots[0].values),
-        vec![None, None, None, None]
+        vec![None, None, Some(9.0), None]
     );
     assert_eq!(
         floats(&outcome.plots[1].values),
@@ -2886,9 +2964,23 @@ fn math_abs_preserves_int_and_float() {
 }
 
 #[test]
+fn legacy_math_sign_integer_operands_keep_their_lane() {
+    // Earlier compilers emitted integer operands directly. Current
+    // compilers insert a conversion before the same operation.
+    let program = compile("indicator('Sign')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
+    let mut budget = u64::MAX;
+    for (input, expected) in [(i64::MIN, -1), (0, 0), (i64::MAX, 1)] {
+        let result = vm.call_pure(PureFunc::MathSign, &[Value::Int(input)], 0, &mut budget);
+        assert_eq!(result.unwrap(), Value::Int(expected));
+    }
+}
+
+#[test]
 fn math_sign_hand_computed() {
-    // sign(-5) is int -1: exact int remainder proves the type (the result
-    // takes the sign of the dividend).
+    // An integer source also produces a floating-point sign. The
+    // remainder takes the sign of the dividend.
     assert_eq!(
         plot_one_bar("indicator(\"S\")\nplot(math.sign(-5) % 3)\n"),
         vec![Some(-1.0)]
@@ -2927,16 +3019,11 @@ fn math_sqrt_pow_exp_log_hand_computed() {
         plot_one_bar("indicator(\"M\")\nplot(math.pow(2, 10))\n"),
         vec![Some(1024.0)]
     );
-    // One ulp above `std::f64::consts::E`, and deliberately spelled out.
-    // `math.exp` is `pinewasm_num`'s, i.e. the `libm` crate's, whose
-    // documented bound is 1 ulp rather than correct rounding. That is already
-    // the answer the browser gives — `f64::exp` on `wasm32-unknown-unknown`
-    // resolves to the same implementation — so pinning it here makes the
-    // native tests use the same math implementation as the wasm build, not
-    // whatever libm the host platform happens to ship. See `pinewasm_num`'s module docs.
+    // exp(1) rounds to the nearest binary64 value of e. Keep this
+    // expectation independent of the platform's exponential function.
     assert_eq!(
         plot_one_bar("indicator(\"M\")\nplot(math.exp(1))\n"),
-        vec![Some(2.7182818284590455)]
+        vec![Some(std::f64::consts::E)]
     );
     // math.log is the NATURAL logarithm: log(e) = 1.
     assert_eq!(
@@ -3764,6 +3851,61 @@ fn nested_market_data_and_run_options_are_rejected_before_vm_cloning() {
 }
 
 #[test]
+fn standard_prices_are_included_in_the_preallocation_budget() {
+    let program = compile("strategy(\"M\", fill_orders_on_standard_ohlc=true)\nplot(close)\n");
+    let plain = data_from_close(&[1.0, 2.0, 3.0]);
+    let with_prices = crate::MarketData {
+        standard_ohlc: Some(crate::StandardOhlc {
+            open: plain.open.clone(),
+            high: plain.high.clone(),
+            low: plain.low.clone(),
+            close: plain.close.clone(),
+        }),
+        ..plain.clone()
+    };
+    let bytes = |data: &crate::MarketData, options: &RunOptions| {
+        let ring = program.history_ring() as usize;
+        crate::vm_preallocation_bytes(&program, data, options, data.bars(), ring).unwrap()
+    };
+    let options = RunOptions::default();
+    let exact = bytes(&with_prices, &options);
+    // Four numbers for each of the three bars.
+    assert_eq!(exact - bytes(&plain, &options), 4 * 8 * 3);
+
+    let limited = |max_vm_bytes_per_run| RunOptions {
+        max_vm_bytes_per_run,
+        ..RunOptions::default()
+    };
+    assert!(run(&program, &with_prices, &limited(exact))
+        .errors
+        .is_empty());
+    let refused = run(&program, &with_prices, &limited(exact - 1));
+    assert_eq!(
+        refused.errors[0].kind,
+        RuntimeErrorKind::VmMemoryLimitExceeded
+    );
+
+    // A live tick can append a bar, which has four more numbers too.
+    let live = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![tick(3, 4.0, true), tick(4, 5.0, true)],
+        }),
+        ..RunOptions::default()
+    };
+    assert_eq!(
+        bytes(&with_prices, &live) - bytes(&plain, &live),
+        4 * 8 * (3 + 2)
+    );
+    let mut vm = crate::Vm::new(&program, &with_prices, &options).unwrap();
+    let grown = vm.realtime_append_reservation_bytes(false).unwrap();
+    vm.data.standard_ohlc = None;
+    assert_eq!(
+        grown - vm.realtime_append_reservation_bytes(false).unwrap(),
+        4 * 8
+    );
+}
+
+#[test]
 fn realtime_trace_is_included_in_the_preallocation_budget() {
     let program = compile("indicator(\"RT\")\nplot(close)\n");
     let data = data_from_close(&[1.0]);
@@ -3780,6 +3922,7 @@ fn realtime_trace_is_included_in_the_preallocation_budget() {
                 trading_day: None,
                 time_now: None,
                 is_bar_close: true,
+                standard_ohlc: None,
             }],
         }),
         realtime_trace: true,
@@ -3834,6 +3977,7 @@ fn realtime_preallocation_reserves_synthesized_identity_lanes() {
             trading_day: Some(synthetic.fallback_trading_day_for_time(next_time)),
             time_now: None,
             is_bar_close: true,
+            standard_ohlc: None,
         }],
     };
     let options = RunOptions {
@@ -5907,40 +6051,332 @@ fn ta_wvad_and_iii_per_bar_formulas() {
     );
 }
 
+/// Bars every `hours` hours from Monday 2024-01-01 00:00 UTC whose `hlc3` is
+/// `prices` while their close is 3 higher.
+fn vwap_feed(hours: i64, prices: &[f64], volume: &[f64]) -> MarketData {
+    let above: Vec<f64> = prices.iter().map(|p| p + 3.0).collect();
+    let below: Vec<f64> = prices.iter().map(|p| p - 6.0).collect();
+    let mut data = ohlcv(prices, &above, &below, &above, volume);
+    data.timeframe = (hours * 60).to_string();
+    data.time = (0..prices.len() as i64)
+        .map(|bar| 1_704_067_200_000 + bar * hours * 3_600_000)
+        .collect();
+    data
+}
+
+/// Three days of four 6-hour bars, with a bar without volume on the second day
+/// and on the third, and a bar whose volume is missing on the third.
+fn three_vwap_days() -> MarketData {
+    vwap_feed(
+        6,
+        &[
+            10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
+        ],
+        &[
+            1.0,
+            3.0,
+            2.0,
+            2.0,
+            2.0,
+            2.0,
+            4.0,
+            0.0,
+            0.0,
+            f64::NAN,
+            1.0,
+            3.0,
+        ],
+    )
+}
+
 #[test]
-fn ta_vwap_cumulative_from_bar_zero_and_constant_identity() {
-    // hlc3 mirrors close here; cumulative from bar 0, with no session anchor.
-    let data = ohlcv(
+fn ta_vwap_variable_restarts_each_day_and_starts_on_the_first_bar() {
+    let data = three_vwap_days();
+    let plots = run_data(
+        "indicator(\"VW\")\nplot(ta.vwap)\nplot(ta.vwap[1])\nplot(ta.vwap(hlc3))\n\
+         plot(ta.vwap(hlc3, timeframe.change(\"1D\")))\n\
+         f() => ta.vwap\nplot(f())\nplot(f())\nplot(close > ta.vwap ? 1 : 0)\n\
+         var first = ta.vwap\nplot(first)\n",
+        &data,
+    );
+    // Sums of price times volume over sums of volume, for each day.
+    let expected = vec![
+        Some(10.0),
+        Some(43.0 / 4.0),
+        Some(67.0 / 6.0),
+        Some(93.0 / 8.0),
+        Some(20.0),
+        Some(82.0 / 4.0),
+        Some(170.0 / 8.0),
+        Some(170.0 / 8.0),
+        None,
+        None,
+        Some(32.0),
+        Some(131.0 / 4.0),
+    ];
+    assert_eq!(plots[0], expected);
+    assert_eq!(plots[1][0], None);
+    assert_eq!(plots[1][1..], expected[..11]);
+    // The function has no value before its first anchor, on the second day.
+    for function in &plots[2..4] {
+        assert_eq!(function[..4], [None; 4]);
+        assert_eq!(function[4..], expected[4..]);
+    }
+    assert_eq!(plots[4], expected);
+    assert_eq!(plots[5], expected);
+    let above: Vec<_> = expected
+        .iter()
+        .zip(&data.close)
+        .map(|(vwap, close)| Some(f64::from(u8::from(vwap.is_some_and(|v| *close > v)))))
+        .collect();
+    assert_eq!(plots[6], above);
+    assert_eq!(plots[7], [Some(10.0); 12]);
+}
+
+#[test]
+fn ta_vwap_variable_is_hlc3_on_charts_of_a_day_and_longer() {
+    let source = "indicator(\"VW\")\nplot(ta.vwap)\n";
+    // Without times or a timeframe the bars are days.
+    let days = ohlcv(
         &[0.0; 2],
         &[10.0, 20.0],
         &[10.0, 20.0],
         &[10.0, 20.0],
         &[1.0, 3.0],
     );
-    let plots = run_data("indicator(\"VW\")\nplot(ta.vwap)\n", &data);
-    assert_eq!(plots[0], vec![Some(10.0), Some(17.5)]);
-
-    // A constant price is its own vwap under any volumes.
-    let data = ohlcv(&[0.0; 3], &[7.0; 3], &[7.0; 3], &[7.0; 3], &[2.0, 9.0, 4.0]);
-    let plots = run_data("indicator(\"VW\")\nplot(ta.vwap)\n", &data);
-    assert_eq!(plots[0], vec![Some(7.0), Some(7.0), Some(7.0)]);
+    assert_eq!(run_data(source, &days)[0], [Some(10.0), Some(20.0)]);
+    let mut data = vwap_feed(
+        24,
+        &[7.0, 7.0, 10.0, 20.0, 30.0],
+        &[2.0, 9.0, 4.0, 0.0, 3.0],
+    );
+    for (timeframe, days) in [("", 1), ("1D", 1), ("1W", 7), ("1M", 31)] {
+        data.timeframe = timeframe.into();
+        data.time = (0..5)
+            .map(|bar| 1_704_067_200_000 + bar * days * 86_400_000)
+            .collect();
+        assert_eq!(
+            run_data(source, &data)[0],
+            [Some(7.0), Some(7.0), Some(10.0), None, Some(30.0)],
+            "{timeframe}"
+        );
+    }
 }
 
 #[test]
-fn ta_vwap_source_overload_weights_the_supplied_source() {
-    let data = ohlcv(
+fn ta_vwap_variable_skips_a_bar_with_a_missing_price() {
+    let mut data = vwap_feed(6, &[10.0, 11.0, 12.0], &[1.0; 3]);
+    data.high[1] = f64::NAN;
+    let plots = run_data("indicator(\"VW\")\nplot(ta.vwap)\n", &data);
+    assert_eq!(plots[0], [Some(10.0), None, Some(11.0)]);
+}
+
+/// Each mention keeps its own state, which advances only when the mention runs.
+/// Its first run starts a segment, also in the middle of a day.
+#[test]
+fn ta_vwap_variable_in_skipped_code_averages_the_bars_it_runs_on() {
+    let prices = [
+        10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
+    ];
+    let data = vwap_feed(6, &prices, &[1.0; 12]);
+    let mut expected = [None; 12];
+    expected[2] = Some(12.0);
+    expected[5] = Some(21.0);
+    expected[8] = Some(30.0);
+    expected[11] = Some(31.5);
+    for body in [
+        "x = bar_index % 3 == 2 ? ta.vwap : na\n",
+        "float x = na\nif bar_index % 3 == 2\n    x := ta.vwap\n",
+        "x = switch bar_index % 3\n    2 => ta.vwap\n    => na\n",
+        "f() => bar_index % 3 == 2 ? ta.vwap : na\nx = f()\n",
+    ] {
+        let source = format!("indicator(\"VW\")\n{body}plot(x)\n");
+        assert_eq!(run_data(&source, &data)[0], expected, "{body}");
+    }
+}
+
+#[test]
+fn ta_vwap_variable_restarts_on_a_live_bar_that_opens_a_day() {
+    // The second plot keeps what the last tick of an open bar showed.
+    let program = compile(
+        "indicator(\"VW\")\nv = ta.vwap\nvarip float open = na\n\
+         if not barstate.isconfirmed\n    open := v\nplot(v)\nplot(open)\n",
+    );
+    let live = |bar_index: usize, price: f64, hour: i64, is_bar_close: bool| Tick {
+        time: 1_704_067_200_000 + hour * 3_600_000,
+        ..tick(bar_index, price, is_bar_close)
+    };
+    // The last two hours of the first day, then two live bars of the second.
+    let mut data = ohlcv(
+        &[10.0, 20.0],
+        &[10.0, 20.0],
+        &[10.0, 20.0],
+        &[10.0, 20.0],
+        &[1.0; 2],
+    );
+    data.timeframe = "60".into();
+    data.time = vec![
+        1_704_067_200_000 + 22 * 3_600_000,
+        1_704_067_200_000 + 23 * 3_600_000,
+    ];
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![
+                live(2, 40.0, 24, false),
+                live(2, 50.0, 24, true),
+                live(3, 60.0, 25, false),
+                live(3, 70.0, 25, true),
+            ],
+        }),
+        ..RunOptions::default()
+    };
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        floats(&outcome.plots[0].values),
+        [Some(10.0), Some(15.0), Some(50.0), Some(60.0)]
+    );
+    assert_eq!(
+        floats(&outcome.plots[1].values),
+        [None, None, Some(40.0), Some(55.0)]
+    );
+}
+
+/// The day of `ta.vwap` is the trading day. Where it is not settled the run
+/// stops, with the message of the `time("1D")` that the daily start reads.
+#[test]
+fn ta_vwap_variable_follows_the_trading_day_of_the_session() {
+    let source = "indicator(\"VW\")\nplot(ta.vwap)\n";
+    // 15:00 to 18:00 in New York on Tuesday 2024-01-02, without the hour from
+    // 16:00 in which the market is closed.
+    let hour = 3_600_000;
+    let start = 1_704_225_600_000;
+    let mut data = ohlcv(
         &[0.0; 3],
         &[10.0, 20.0, 30.0],
         &[10.0, 20.0, 30.0],
         &[10.0, 20.0, 30.0],
-        &[1.0, 3.0, 4.0],
+        &[1.0; 3],
     );
+    data.timeframe = "60".into();
+    data.time = vec![start, start + 2 * hour, start + 3 * hour];
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "1700-1600:23456".into();
+    let outcome = run(&compile(source), &data, &RunOptions::default());
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    let error = &outcome.errors[0];
+    assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
+    assert!(
+        error
+            .message
+            .contains("`time(\"1D\")`: PineWASM does not group these bars into 1D buckets"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("a tradingDay lane"));
+
+    // The evening bars belong to the next trading day.
+    let tuesday = 1_704_153_600_000;
+    data.trading_day = vec![tuesday, tuesday + 24 * hour, tuesday + 24 * hour];
+    assert_eq!(
+        run_data(source, &data)[0],
+        [Some(10.0), Some(20.0), Some(25.0)]
+    );
+
+    // On daily bars each bar is a day of its own, whatever the session.
+    data.trading_day.clear();
+    data.timeframe = "1D".into();
+    data.time = (0..3).map(|bar| start + bar * 24 * hour).collect();
+    assert_eq!(
+        run_data(source, &data)[0],
+        [Some(10.0), Some(20.0), Some(30.0)]
+    );
+
+    // A session within one day needs no lane: 14:30 and 15:30 on Tuesday, then
+    // 09:30 and 10:30 on Wednesday.
+    let mut data = ohlcv(
+        &[0.0; 4],
+        &[10.0, 20.0, 30.0, 50.0],
+        &[10.0, 20.0, 30.0, 50.0],
+        &[10.0, 20.0, 30.0, 50.0],
+        &[1.0; 4],
+    );
+    data.timeframe = "60".into();
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "0930-1600:23456".into();
+    data.time = [-1, 1, 37, 39]
+        .map(|half_hours| start + half_hours * hour / 2)
+        .to_vec();
+    assert_eq!(
+        run_data(source, &data)[0],
+        [Some(10.0), Some(15.0), Some(30.0), Some(40.0)]
+    );
+}
+
+/// The price and the day are the built-in ones, whatever the script names.
+#[test]
+fn ta_vwap_variable_ignores_script_names() {
+    let data = three_vwap_days();
     let plots = run_data(
-        "indicator(\"VW\")\nplot(ta.vwap(close))\nplot(ta.vwap)\n",
+        "indicator(\"VW\")\nhlc3 = 1.0\ntime = 5\nplot(ta.vwap)\nplot(hlc3 + time)\n",
         &data,
     );
-    assert_eq!(plots[0], vec![Some(10.0), Some(17.5), Some(23.75)]);
-    assert_eq!(plots[1], plots[0]);
+    assert_eq!(plots[0][3..6], [Some(93.0 / 8.0), Some(20.0), Some(20.5)]);
+    assert_eq!(plots[1][0], Some(6.0));
+}
+
+#[test]
+fn ta_vwap_source_overload_weights_the_supplied_source() {
+    // A preceding day lets the first daily pulse start the measured segment.
+    // Keep the original three unequal weights and also test a second pulse.
+    let prices = [90.0, 10.0, 20.0, 30.0, 50.0, 60.0];
+    let mut data = ohlcv(
+        &prices,
+        &prices,
+        &prices,
+        &prices,
+        &[1.0, 1.0, 3.0, 4.0, 1.0, 1.0],
+    );
+    data.timeframe = "60".into();
+    data.time = vec![
+        0,
+        86_400_000,
+        90_000_000,
+        93_600_000,
+        172_800_000,
+        176_400_000,
+    ];
+    let plots = run_data(
+        "indicator(\"VW\")\nplot(ta.vwap(close))\nplot(ta.vwap)\n\
+         plot(ta.vwap(close, timeframe.change(\"1D\")))\n\
+         [v, u, l] = ta.vwap(stdev_mult=bar_index % 2, source=close)\n\
+         plot(v)\nplot(u)\nplot(l)\n",
+        &data,
+    );
+    assert_eq!(
+        plots[0],
+        vec![
+            None,
+            Some(10.0),
+            Some(17.5),
+            Some(23.75),
+            Some(50.0),
+            Some(55.0)
+        ]
+    );
+    assert_eq!(plots[0], plots[2]);
+    assert_eq!(plots[0], plots[3]);
+    // The variable differs only on the first day, where it has a value.
+    assert_eq!(plots[1][0], Some(90.0));
+    assert_eq!(plots[1][1..], plots[0][1..]);
+    assert_eq!(plots[4][2], Some(17.5));
+    assert_eq!(plots[4][5], Some(60.0));
+    assert_eq!(plots[5][5], Some(50.0));
+
+    // If a reset sees no volume, the previous day's sum cannot leak in.
+    data.volume[4] = 0.0;
+    let plots = run_data("indicator(\"VW\")\nplot(ta.vwap(close))\n", &data);
+    assert_eq!(&plots[0][4..], &[None, Some(60.0)]);
 }
 
 #[test]
@@ -7131,7 +7567,6 @@ fn d1_drawing_style_constants_round_trip_as_distinct_strings() {
         "extend.both",
         "line.style_solid",
         "line.style_arrow_both",
-        "hline.style_dashed",
         "label.style_none",
         "label.style_label_up",
         "label.style_text_outline",
@@ -7595,6 +8030,21 @@ fn pushing_owned_string_constants_is_charged_before_each_clone() {
 }
 
 #[test]
+fn pine_strings_consume_one_escape_before_the_regex_parser_runs() {
+    // A regex escape must reach the engine as a backslash and a token.
+    // A single backslash before d in Pine source instead gives plain d.
+    for (expr, expected) in [
+        (r#"str.match("123ddd", "\\d+")"#, "123"),
+        (r#"str.match("123ddd", "\d+")"#, "ddd"),
+        (r#"str.match("123...", "\\.+")"#, "..."),
+        (r#"str.match("C:\\Users\\logs", "\\\\Users")"#, r"\\Users"),
+        (r#""a\qb""#, "aqb"),
+    ] {
+        assert_eq!(str_eq_check(expr, expected), Some(1.0), "{expr}");
+    }
+}
+
+#[test]
 fn str_match_returns_first_regex_match() {
     assert_eq!(
         str_eq_check("str.match(\"abc 123 def 456\", \"\\\\d+\")", "123"),
@@ -7680,7 +8130,7 @@ fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
         .unwrap_err();
     assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
     assert_eq!(vm.string_bytes_allocated, 0);
-    assert!(vm.regex_memo.is_empty());
+    assert_eq!(vm.regex_memo.entries, 0);
 
     let pattern = r"\Q.+\E";
     let args = [Value::String(String::new()), Value::String(pattern.into())];
@@ -7690,7 +8140,7 @@ fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
         vm.call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
             .unwrap();
         assert_eq!(vm.string_bytes_allocated, needed);
-        assert_eq!(vm.regex_memo_bytes, pattern.len());
+        assert_eq!(vm.regex_memo.bytes, pattern.len());
     }
     let options = RunOptions {
         max_string_bytes_per_run: needed - 1,
@@ -7701,7 +8151,7 @@ fn str_match_bounds_translated_patterns_and_only_charges_cache_misses() {
         .call_pure(PureFunc::StrMatch, &args, 0, &mut budget)
         .unwrap_err();
     assert_eq!(err.kind, RuntimeErrorKind::StringLimitExceeded);
-    assert!(limited.regex_memo.is_empty());
+    assert_eq!(limited.regex_memo.entries, 0);
 }
 
 #[test]
@@ -7741,8 +8191,8 @@ fn str_match_unique_patterns_keep_memo_entries_and_bytes_bounded() {
             .expect("bounded regex call");
     }
 
-    assert_eq!(vm.regex_memo.len(), crate::MAX_REGEX_MEMO_ENTRIES);
-    assert!(vm.regex_memo_bytes <= crate::MAX_REGEX_MEMO_BYTES);
+    assert_eq!(vm.regex_memo.entries, crate::MAX_REGEX_MEMO_ENTRIES);
+    assert!(vm.regex_memo.bytes <= crate::MAX_REGEX_MEMO_BYTES);
 }
 
 #[test]
@@ -7850,6 +8300,22 @@ fn str_format_time_resolves_the_local_date_and_name_at_the_instant() {
         let call = format!(r#"str.format_time({epoch}, "{pattern}", "{id}")"#);
         assert_eq!(str_eq_check(&call, expected), Some(1.0), "{call}");
     }
+}
+
+#[test]
+fn str_tonumber_requires_an_explicit_trim_for_padding() {
+    let source = r#"//@version=6
+indicator("Conversion")
+s = bar_index == 0 ? " 11 " : "-11.25"
+plot(str.tonumber(s))
+plot(str.tonumber(str.trim(s)))
+plot(str.tonumber("1\t"))
+"#;
+    let outcome = run_outcome(source, &[1.0, 2.0], &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), [None, Some(-11.25)]);
+    assert_eq!(floats(&outcome.plots[1].values), [Some(11.0), Some(-11.25)]);
+    assert_eq!(floats(&outcome.plots[2].values), [None, None]);
 }
 
 #[test]
@@ -8342,11 +8808,13 @@ fn messages_bound_wide_fields_and_repeated_arguments() {
 
     let args = [Value::String("é".repeat(1_000))];
     assert_eq!(
-        crate::format::message(&"{0}".repeat(500), &args, 0.01)
+        crate::format::message(&"{0}".repeat(40), &args, 0.01)
             .unwrap()
-            .len(),
-        1_000_000
+            .chars()
+            .count(),
+        40_000
     );
+    assert!(crate::format::message(&"{0}".repeat(41), &args, 0.01).is_none());
     assert!(crate::format::message(&"{0}".repeat(501), &args, 0.01).is_none());
 }
 
@@ -8638,7 +9106,14 @@ fn unit_format_pattern_int_is_exact_beyond_f64_range() {
 #[test]
 fn unit_parse_pine_number_grammar() {
     assert_eq!(crate::parse_pine_number("3.5"), Value::Float(3.5));
-    assert_eq!(crate::parse_pine_number(" -7 "), Value::Float(-7.0));
+    assert_eq!(crate::parse_pine_number("-7"), Value::Float(-7.0));
+    assert_eq!(crate::parse_pine_number("-.5"), Value::Float(-0.5));
+    assert_eq!(crate::parse_pine_number("5."), Value::Float(5.0));
+    for text in [
+        " -7 ", "+3 ", "\t2", "1\n", "\u{a0}7", "1 2", "−2", "１", "+.",
+    ] {
+        assert_eq!(crate::parse_pine_number(text), Value::Na, "{text:?}");
+    }
     assert_eq!(crate::parse_pine_number("+2"), Value::Float(2.0));
     assert_eq!(crate::parse_pine_number(""), Value::Na);
     assert_eq!(crate::parse_pine_number("1.2.3"), Value::Na);
@@ -8829,14 +9304,20 @@ fn str_concat_metering_charges_result_length() {
 
 #[test]
 fn str_concat_caps_length_instead_of_growing_unbounded() {
-    // A concatenation whose result would exceed MAX_STRING_LEN (1M bytes)
-    // yields `na` instead of allocating — this is what stops `s := s + s` from
-    // doubling into gigabytes. 600k + 600k = 1.2M > cap → na (str.length(na) is
-    // na, so the guard plots -1). The point is it terminates without OOM.
-    let out = plot_one_bar(
-        "indicator(\"D\")\na = str.repeat(\"x\", 600000)\nb = a + a\nn = str.length(b)\nplot(na(n) ? -1.0 : n)\n",
+    // Each operand fits by itself. The first doubling past the character
+    // limit stops the bar, long before it can reach the allocation guard.
+    let out = run_outcome(
+        r#"indicator("D")
+s = str.repeat("x", 20481)
+s := s + s
+plot(str.length(s))
+"#,
+        &[1.0],
+        &RunOptions::default(),
     );
-    assert_eq!(out, vec![Some(-1.0)]);
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(out.errors[0].kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(out.bars_executed, 0);
 }
 
 #[test]
@@ -10153,6 +10634,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 
@@ -10181,6 +10663,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         trading_day: Some(1_699_920_000_000),
                         time_now: None,
                         is_bar_close: true,
+                        standard_ohlc: None,
                     },
                     Tick {
                         bar_index: 2,
@@ -10193,6 +10676,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         trading_day: None,
                         time_now: None,
                         is_bar_close: true,
+                        standard_ohlc: None,
                     },
                 ],
             }),
@@ -10743,16 +11227,22 @@ mod collection_sizes;
 mod daily_closes;
 #[path = "tests/day_session_buckets.rs"]
 mod day_session_buckets;
+mod dynamic_identifiers;
 mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
 mod host_clock;
+#[path = "tests/lower_tf_runs.rs"]
+mod lower_tf_runs;
 #[path = "tests/order_memory.rs"]
 mod order_memory;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
 #[path = "tests/random_seed.rs"]
 mod random_seed;
+mod request_currency;
+#[path = "tests/request_limits.rs"]
+mod request_limits;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
 #[path = "tests/request_selectors.rs"]
@@ -10761,12 +11251,16 @@ mod request_selectors;
 mod run_sized_buffers;
 #[path = "tests/strategy_replaced_orders.rs"]
 mod strategy_replaced_orders;
+#[path = "tests/strategy_shared_exit_ids.rs"]
+mod strategy_shared_exit_ids;
 #[path = "tests/time_htf_realtime.rs"]
 mod time_htf_realtime;
 mod vm_session_group;
 
 #[path = "tests/drawing_na_getters.rs"]
 mod drawing_na_getters;
+#[path = "tests/line_price_anchor.rs"]
+mod line_price_anchor;
 
 /// ta.sma state rolls back across ticks: feeding the SAME tick twice yields
 /// the same output (no state leakage into the engine).
@@ -11474,15 +11968,237 @@ fn array_concat_appends_and_aliases_receiver() {
 }
 
 #[test]
-fn array_slice_is_shallow_copy_of_range() {
-    // a=[1,2,3,4]; slice(1,3) -> [2,3]; mutating the slice does not touch a.
-    let src = "indicator(\"C\")\n\
-               a = array.from(1.0, 2.0, 3.0, 4.0)\n\
-               s = array.slice(a, 1, 3)\n\
-               array.set(s, 0, 99.0)\n\
-               plot(array.get(s, 0) + array.get(a, 1) + array.size(s))\n";
-    // s=[99,3], a[1] still 2, size(s)=2 -> 99+2+2=103.
+fn array_slice_writes_through_and_tracks_the_live_range() {
+    let src = r#"indicator("Views")
+a = array.from(1, 2, 3, 4)
+s = array.slice(a, 1, 3)
+s.set(0, 9)
+a.set(2, 8)
+s.push(7)
+s.reverse()
+plot(a.get(1) * 1000 + s.get(1) * 100 + a.get(3) * 10 + a.get(4))
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(7894.0)]);
+}
+
+#[test]
+fn array_slice_shrinks_and_recovers_after_parent_resize() {
+    let src = r#"indicator("Views")
+a = array.from(0, 1, 2, 3)
+s = a.slice(1, 4)
+a.pop()
+n = s.size()
+a.clear()
+empty = s.size()
+a.push(4)
+a.push(5)
+plot(n * 1000 + empty * 100 + s.size() * 10 + s.first())
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(2015.0)]);
+}
+
+#[test]
+fn array_slice_edits_only_its_own_span() {
+    let setup = r#"indicator("Slice")
+a = array.from(7, 3, 1, 2, 8)
+s = a.slice(1, 4)
+b = s.copy()
+s.sort()
+s.insert(2, 4)
+s.unshift(6)
+s.set(-1, 5)
+s.remove(1)
+s.pop()
+s.shift()
+"#;
+    // s contains [2, 4], a contains [7, 2, 4, 8] and b contains [3, 1, 2].
+    let src = format!("{setup}plot(a.first()*1000 + s.get(0)*100 + a.get(2)*10 + a.last())");
+    assert_eq!(run_plot(&src, &[1.0]), vec![Some(7248.0)]);
+    let src =
+        format!("{setup}s.concat(s)\ns.fill(9, 1, 3)\nplot(a.sum()*100 + s.mode()*10 + b.first())");
+    assert_eq!(run_plot(&src, &[1.0]), vec![Some(3993.0)]);
+    let src = format!("{setup}s.clear()\nplot(a.size()*100 + a.last()*10 + s.size())");
+    assert_eq!(run_plot(&src, &[1.0]), vec![Some(280.0)]);
+}
+
+#[test]
+fn array_slice_keeps_the_backing_array_and_formats_visible_values() {
+    let src = r#"indicator("Slice")
+a = array.from(0, 1, 2, 3)
+s = a.slice(1, 4)
+t = s.slice(1, 3)
+a := array.from(5, 6)
+t.set(0, 8)
+plot(str.tostring(t) == "[8, 3]" and s.get(1) == 8 and a.first() == 5 ? 1 : 0)
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+    let src = r#"indicator("Slice")
+a = array.from("x", "y", "z", "w")
+s = a.slice(1, 3)
+s.reverse()
+plot(s.join(",") == "z,y" and a.join("") == "xzyw" ? 1 : 0)
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+}
+
+#[test]
+fn array_slice_matrix_consumers_use_only_the_selected_cells() {
+    let src = r#"indicator("Rows")
+a = array.from(8.0, 1.0, 3.0, 9.0)
+s = a.slice(1, 3)
+m = matrix.new<float>(1, 2, 2.0)
+m.add_row(1, s)
+plot(m.get(1, 0) * 100 + m.get(1, 1))
+"#;
     assert_eq!(run_plot(src, &[1.0]), vec![Some(103.0)]);
+}
+
+#[test]
+fn array_slice_checks_both_ends_and_keeps_legacy_copy_semantics() {
+    for (lo, hi) in [
+        (1, 1),
+        (-1, 1),
+        (2, 1),
+        (0, 4),
+        (0, 4_294_967_297),
+        (4_294_967_296_i64, 4_294_967_298_i64),
+    ] {
+        let src =
+            format!("indicator('M')\na = array.from(1, 2, 3)\nplot(a.slice({lo}, {hi}).size())\n");
+        let out = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert_eq!(
+            out.errors[0].kind,
+            RuntimeErrorKind::CollectionIndexOutOfBounds
+        );
+    }
+    let src = "indicator('M')\na = array.from(1, 2, 3)\ns = a.slice(0, 2)\ns.set(0, 8)\nplot(a.first())\n";
+    let current = compile(src);
+    let json = serde_json::to_string(&current).unwrap();
+    assert!(json.contains("ArrayView"));
+    let legacy = serde_json::from_str(&json.replace("ArrayView", "ArraySlice")).unwrap();
+    for (program, expected) in [(&current, 8.0), (&legacy, 1.0)] {
+        let out = run(program, &data_from_close(&[1.0]), &RunOptions::default());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values), [Some(expected)]);
+    }
+}
+
+#[test]
+fn array_slice_overlap_copies_the_visible_source_before_moving_the_suffix() {
+    let src = r#"indicator("Overlap")
+a = array.from(0, 1, 2, 3, 4)
+left = a.slice(1, 3)
+right = a.slice(2, 5)
+alias = left.concat(right)
+alias.set(2, 9)
+plot(a.join("") == "01293434" and left.join("") == "12934" and right.join("") == "293" ? 1 : 0)
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+    for edit in ["push(1)", "unshift(2)", "insert(0, 3)", "concat(a)"] {
+        let src = format!("indicator('Gap')\na = array.from(1,2,3)\ns = a.slice(2,3)\na.clear()\ns.{edit}\nplot(a.size())\n");
+        let out = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert_eq!(
+            out.errors[0].kind,
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn array_slice_reserves_only_the_edge_and_failed_writes_are_atomic() {
+    use CollectionFunc as F;
+    let program = compile("indicator('Meter')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let options = RunOptions {
+        max_collection_elements: 8,
+        max_string_bytes_per_run: 4,
+        ..RunOptions::default()
+    };
+    let mut vm = crate::Vm::new(&program, &data, &options).unwrap();
+    let values = [Value::String("a".into()), Value::String("中".into())];
+    let parent = vm.call_collection(F::ArrayFrom, &values, 0).unwrap();
+    let view = vm
+        .call_collection(
+            F::ArrayView,
+            &[parent.clone(), Value::Int(1), Value::Int(2)],
+            0,
+        )
+        .unwrap();
+    let before = vm.heap.clone();
+    for (func, args) in [
+        (F::ArrayPush, vec![view.clone(), values[0].clone()]),
+        (
+            F::ArraySet,
+            vec![view.clone(), Value::Int(0), values[0].clone()],
+        ),
+        (F::ArrayConcat, vec![view.clone(), parent]),
+        (F::ArrayCopy, vec![view.clone()]),
+        (F::ArrayGet, vec![view.clone(), Value::Int(0)]),
+    ] {
+        let error = vm.call_collection(func, &args, 0).unwrap_err();
+        assert_eq!(
+            error.kind,
+            RuntimeErrorKind::StringLimitExceeded,
+            "{func:?}"
+        );
+        assert_eq!(vm.heap, before);
+        assert_eq!(vm.heap.live_elements(), 3);
+        assert_eq!(vm.string_bytes_allocated, 4);
+    }
+}
+
+#[test]
+fn array_slice_cannot_move_a_large_parent_for_the_price_of_one_cell() {
+    let src = r#"indicator("Meter")
+a = array.new_int(1000, 1)
+s = a.slice(0, 1)
+for i = 1 to 10
+    s.push(7)
+    s.pop()
+plot(a.size())
+"#;
+    let options = RunOptions {
+        max_instructions_per_bar: 5000,
+        ..RunOptions::default()
+    };
+    let outcome = run_outcome(src, &[1.0], &options);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1000.0)]);
+}
+
+/// Every function that reads an array reads the cells of a slice, and a write
+/// reaches the parent.
+#[test]
+fn array_slice_works_in_every_array_consumer() {
+    for (body, expected) in [
+        // Sorting and searching by a field of the elements.
+        ("s = objects.slice(0, 3)\ns.sort(order.ascending, \"k\")\nn = objects.get(0).k * 1000 + objects.get(1).k * 100 + objects.get(2).k * 10 + objects.get(3).k", 1230.0),
+        ("n = objects.slice(0, 3).sort_indices(order.ascending, \"k\").get(0)", 1.0),
+        ("s = objects.slice(0, 3)\ns.sort(order.ascending, \"k\")\nn = s.binary_search(3, \"k\")", 2.0),
+        // Formatting.
+        ("n = str.format(\"{0}\", ints.slice(0, 3)) == \"[-3, 1, 2]\" ? 1 : 0", 1.0),
+        // A column vector.
+        ("m = matrix.new<int>(1, 3, 2)\nn = m.mult(ints.slice(0, 3)).get(0)", 0.0),
+        ("m = matrix.new<float>(1, 2, 2.0)\nn = m.mult(ints.slice(1, 3)).get(0)", 6.0),
+        // The integer forms of the aggregates.
+        ("n = ints.slice(0, 3).sum()", 0.0),
+        ("n = ints.slice(0, 3).max()", 2.0),
+        ("n = ints.slice(0, 3).max(1)", 1.0),
+        ("n = ints.slice(1, 3).min()", 1.0),
+        ("n = ints.slice(0, 3).range()", 5.0),
+        ("n = ints.slice(1, 3).mode()", 1.0),
+        ("n = ints.slice(0, 3).percentile_nearest_rank(50)", 1.0),
+        ("b = ints.slice(0, 2).abs()\nb.set(1, 8)\nn = b.get(0) * 10 + ints.get(1)", 31.0),
+        // A negative insertion position counts from the end of the slice.
+        ("s = ints.slice(0, 3)\ns.insert(-1, 7)\nn = ints.get(2) * 100 + ints.get(3) * 10 + s.size()", 724.0),
+    ] {
+        let src = format!("indicator(\"Slices\")\ntype P\n    int k\nobjects = array.from(P.new(3), P.new(1), P.new(2), P.new(0))\nints = array.from(-3, 1, 2, 9)\n{body}\nplot(n)\n");
+        assert_eq!(run_plot(&src, &[1.0]), vec![Some(expected)], "{body}");
+    }
 }
 
 #[test]
@@ -11896,8 +12612,9 @@ fn array_sum_of_empty_is_na_like_the_others() {
 }
 
 #[test]
-fn array_sum_over_int_array_returns_float() {
-    let src = "indicator(\"C\")\na = array.from(1, 2, 3, 4)\nplot(array.sum(a))\n";
+fn array_sum_over_int_array_widens_at_plot() {
+    let src =
+        "indicator(\"C\")\na = array.from(1, 2, 3, 4)\nint total = array.sum(a)\nplot(total)\n";
     assert_eq!(run_plot(src, &[1.0]), vec![Some(10.0)]);
 }
 
@@ -11956,20 +12673,20 @@ fn array_every_and_some_empty_array_vacuous_cases() {
 
 #[test]
 fn backadjustment_and_settlement_consts_are_usable_in_ticker_new() {
-    // A backadjustment const folds into the canonical ticker id as the
-    // `adjustment` positional arg (const-string tokens carry their own name).
+    // Named modifiers must fill their own slot when preceding options
+    // are omitted.
     assert_eq!(
         str_eq_check(
-            "ticker.new(\"EXCHANGE\", \"ACME\", \"regular\", backadjustment.on)",
-            "new:EXCHANGE:ACME:regular:backadjustment.on"
+            "ticker.new(\"EXCHANGE\", \"ACME\", \"regular\", backadjustment = backadjustment.on)",
+            "@ticker1+EXCHANGE|ACME|regular||on||"
         ),
         Some(1.0)
     );
     // A settlement_as_close const likewise (via ticker.modify).
     assert_eq!(
         str_eq_check(
-            "ticker.modify(\"ACME\", \"regular\", settlement_as_close.inherit)",
-            "modify:ACME:regular:settlement_as_close.inherit"
+            "ticker.modify(\"ACME\", \"regular\", settlement_as_close = settlement_as_close.inherit)",
+            "@ticker1+|ACME|regular||||"
         ),
         Some(1.0)
     );
@@ -13426,6 +14143,57 @@ fn matrix_submatrix_extracts_region() {
                plot(matrix.rows(s) * 100 + matrix.columns(s) * 10 + matrix.get(s, 0, 0) + matrix.get(s, 0, 1))\n";
     // 1x2 region -> rows=1, cols=2, cells 5 and 6 -> 100+20+11 = 131.
     assert_eq!(run_plot(src, &[1.0]), vec![Some(131.0)]);
+}
+
+#[test]
+fn matrix_submatrix_rejects_empty_ranges_on_either_axis() {
+    for bounds in [
+        "0, 0, 0, 1",
+        "0, 1, 1, 1",
+        "2, 2, 2, 2",
+        "1, 0, 0, 1",
+        "0, 2, -1, 0",
+        "0, 4294967297, 0, 1",
+        "0, 1, 0, 4294967297",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"M\")\n\
+             m = matrix.new_float(2, 2, 7.0)\n\
+             s = matrix.submatrix(m, {bounds})\n\
+             plot(matrix.elements_count(s))\n"
+        );
+        let outcome = run_outcome(&source, &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{bounds}: {:?}", outcome.errors);
+        assert_eq!(
+            outcome.errors[0].kind,
+            RuntimeErrorKind::MatrixDimensionMismatch,
+            "{bounds}"
+        );
+    }
+}
+
+#[test]
+fn matrix_submatrix_of_an_empty_matrix_stops() {
+    for call in ["submatrix()", "submatrix(0, e.rows(), 0, e.columns())"] {
+        let source =
+            format!("indicator(\"M\")\ne = matrix.new<float>()\ns = e.{call}\nplot(s.rows())\n");
+        let outcome = run_outcome(&source, &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
+        assert_eq!(
+            outcome.errors[0].kind,
+            RuntimeErrorKind::MatrixDimensionMismatch,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn matrix_submatrix_accepts_one_cell_at_the_upper_edge() {
+    let source = "//@version=6\nindicator(\"M\")\n\
+                  m = matrix.new_float(2, 2, 7.0)\n\
+                  s = matrix.submatrix(m, 1, 2, 1, 2)\n\
+                  plot(matrix.get(s, 0, 0))\n";
+    assert_eq!(run_plot(source, &[1.0]), vec![Some(7.0)]);
 }
 
 #[test]
@@ -17645,6 +18413,42 @@ fn polyline_new_snapshots_array_and_point_coordinates() {
             vec![Value::Float(30.0), Value::Float(40.0)]
         ]
     );
+}
+
+/// A polyline takes the points that a slice shows, and checks only those.
+#[test]
+fn a_polyline_takes_the_points_of_a_slice() {
+    let setup = "indicator(\"slice\")\n\
+        far = chart.point.from_index(bar_index + 501, 9.0)\n\
+        points = array.from(far, chart.point.from_index(0, 1.0), chart.point.from_index(1, 2.0), far)\n";
+    for (body, expected) in [
+        ("shape = polyline.new(points.slice(1, 3))\n", vec![1.0, 2.0]),
+        (
+            "shape = polyline.new(array.from(chart.point.from_index(0, 5.0)))\n\
+             shape.set_points(points.slice(1, 3))\n\
+             point = array.get(points, 1)\n\
+             point.price := 7.0\n",
+            vec![1.0, 2.0],
+        ),
+    ] {
+        let outcome = run_outcome(&format!("{setup}{body}"), &[1.0], &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{body}: {:?}", outcome.errors);
+        let prices: Vec<Value> = outcome.drawings.polylines[0]
+            .points
+            .iter()
+            .map(|point| point.price.clone())
+            .collect();
+        let expected: Vec<Value> = expected.into_iter().map(Value::Float).collect();
+        assert_eq!(prices, expected, "{body}");
+    }
+    for body in [
+        "shape = polyline.new(points.slice(1, 4))\n",
+        "shape = polyline.new(points.slice(1, 3))\nshape.set_points(points.slice(0, 2))\n",
+    ] {
+        let outcome = run_outcome(&format!("{setup}{body}"), &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{body}");
+        assert_eq!(outcome.errors[0].bar_index, Some(0), "{body}");
+    }
 }
 
 #[test]
@@ -25781,11 +26585,10 @@ fn request_splits_earnings_economic_default_na_and_read_host_value() {
 }
 
 #[test]
-fn request_non_constant_identifier_is_e0242() {
-    // The identifying arguments must be constant string literals so the VM can
-    // fold them into a selector; a runtime expression is rejected.
+fn request_changing_identifier_is_e0242_without_dynamic_requests() {
+    // Only dynamic requests can change what they ask for.
     let codes = security_error_codes(
-        "//@version=6\nindicator(\"E\")\ns = syminfo.ticker\nplot(request.economic(s, \"GDP\"))\n",
+        "//@version=6\nindicator(\"E\", dynamic_requests = false)\ns = close > open ? \"US\" : \"EU\"\nplot(request.economic(s, \"GDP\"))\n",
     );
     assert!(codes.iter().any(|c| c == "E0242"), "got {codes:?}");
 }
@@ -26310,6 +27113,133 @@ fn input_time_returns_defval_and_host_override() {
     let outcome = run(&program, &data_from_close(&[1.0]), &options);
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     assert_eq!(floats(&outcome.plots[0].values), vec![Some(2000.0)]);
+}
+
+#[test]
+fn lower_tf_checks_the_runtime_chart_before_reading_the_host() {
+    let mut data = data_from_close(&[10.0, 11.0, 12.0]);
+    data.security_lower_tf_data.insert(
+        "security_lower_tf/syminfo.tickerid/60/Close".into(),
+        vec![vec![5.0], vec![7.0], vec![11.0]],
+    );
+    for flag in [
+        "",
+        ", ignore_invalid_timeframe=false",
+        ", true, currency.NONE, false",
+    ] {
+        let program = compile(&format!(
+            "indicator(\"L\")\nxs=request.security_lower_tf(\"\", \"60\", close{flag})\nplot(xs.size())\n"
+        ));
+        data.timeframe = "15".into();
+        let run = run(&program, &data, &RunOptions::default());
+        assert_eq!(run.errors.len(), 1);
+        assert_eq!(run.errors[0].kind, RuntimeErrorKind::UserError);
+        assert!(run.errors[0].message.contains("higher than the chart"));
+        assert_eq!(run.errors[0].bar_index, Some(0));
+    }
+    let program = compile(
+        "indicator(\"L\")\nxs=request.security_lower_tf(ignore_invalid_timeframe=input.bool(true), expression=close, timeframe=\"60\", symbol=syminfo.tickerid)\nplot(na(xs) ? -1 : xs.get(0))\n",
+    );
+    for (period, expected) in [
+        ("60", [5.0, 7.0, 11.0]),
+        ("15", [-1.0; 3]),
+        ("1D", [5.0, 7.0, 11.0]),
+    ] {
+        data.timeframe = period.into();
+        let result = run(&program, &data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{period}: {:?}", result.errors);
+        assert_eq!(floats(&result.plots[0].values), expected.map(Some));
+    }
+    data.timeframe = "15".into();
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, pinewasm_hir::InputValue::Bool(false));
+    assert_eq!(run(&program, &data, &options).errors.len(), 1);
+}
+
+#[test]
+fn lower_tf_guard_runs_once_per_executed_tuple_and_respects_skips() {
+    let mut data = data_from_close(&[10.0, 11.0, 12.0]);
+    data.timeframe = "60".into();
+    let program = compile(
+        "indicator(\"L\")\nflags = array.from(true)\n[h, l] = request.security_lower_tf(\"\", \"1D\", [high, low], ignore_invalid_timeframe=flags.pop())\nplot(na(h) and na(l) ? flags.size() : 9)\n",
+    );
+    for (period, expected) in [("60", 0.0), ("1D", 9.0)] {
+        data.timeframe = period.into();
+        let result = run(&program, &data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(floats(&result.plots[0].values), vec![Some(expected); 3]);
+    }
+    data.timeframe = "60".into();
+    let program = compile(
+        "indicator(\"L\")\nplot(bar_index >= 0 ? 7 : array.size(request.security_lower_tf(\"\", \"1D\", close)))\n",
+    );
+    let result = run(&program, &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), vec![Some(7.0); 3]);
+}
+
+#[test]
+fn lower_tf_selected_period_cannot_read_a_stale_key() {
+    use pinewasm_hir::InputValue;
+    let mut data = data_from_close(&[10.0, 11.0, 12.0]);
+    data.timeframe = "60".into();
+    data.security_lower_tf_data.insert(
+        "security_lower_tf/syminfo.tickerid/5/Close".into(),
+        vec![vec![88.0]; 3],
+    );
+    let program = compile(
+        "indicator(\"L\")\ntf=input.timeframe(\"5\")\nxs=request.security_lower_tf(\"\",tf,close,ignore_invalid_timeframe=true)\nplot(na(xs) ? -1 : xs.get(0))\n",
+    );
+    let mut options = RunOptions::default();
+    for (tf, expected) in [("5", 88.0), ("1D", -1.0)] {
+        options.inputs.insert(0, InputValue::String(tf.into()));
+        let result = run(&program, &data, &options);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(floats(&result.plots[0].values), vec![Some(expected); 3]);
+    }
+    options.inputs.insert(0, InputValue::String("15".into()));
+    let result = run(&program, &data, &options);
+    assert!(result.errors[0].message.contains("fixed host selector"));
+}
+
+#[test]
+fn lower_tf_preserves_earlier_reads_before_a_guard_mutates_an_array() {
+    let program = compile(
+        "indicator(\"L\")\na=array.from(true)\nplot(array.size(a) + array.size(request.security_lower_tf(\"\",\"1\",close,ignore_invalid_timeframe=array.pop(a))))\nplot(a.size())\n",
+    );
+    let data = data_from_close(&[1.0]);
+    let result = run(&program, &data, &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), vec![Some(1.0)]);
+    assert_eq!(floats(&result.plots[1].values), vec![Some(0.0)]);
+}
+
+#[test]
+fn lower_tf_compares_durations_and_treats_blank_as_the_chart_period() {
+    for (requested, chart, expected) in [
+        ("", "1S", 0.0),
+        ("  ", "1S", 0.0),
+        ("1", "30S", -1.0),
+        ("30S", "1", 0.0),
+        ("7D", "1W", 0.0),
+        ("1M", "30D", -1.0),
+        ("1M", "31D", 0.0),
+    ] {
+        let mut data = data_from_close(&[1.0]);
+        data.timeframe = chart.into();
+        let program = compile(&format!(
+            "indicator(\"L\")\nxs=request.security_lower_tf(\"\", \"{requested}\", close, ignore_invalid_timeframe=true)\nplot(na(xs) ? -1 : xs.size())\n"
+        ));
+        let result = run(&program, &data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            floats(&result.plots[0].values),
+            vec![Some(expected)],
+            "{requested} on {chart}"
+        );
+    }
 }
 
 #[test]
@@ -27635,28 +28565,106 @@ fn timestamp_na_field_is_na() {
 // ---- ticker.* interface functions -----------------------------------------
 
 #[test]
+fn ticker_composition_flattens_modifiers_and_preserves_the_base_symbol() {
+    let program = compile(
+        r#"//@version=6
+indicator("ID")
+a = ticker.new("X","A|%/β",session.extended,adjustment.splits,backadjustment.on,settlement_as_close.off)
+b = ticker.modify(ticker.heikinashi(a), session=session.regular, backadjustment=backadjustment.inherit)
+c = ticker.inherit(b, "Z:B")
+plot(ticker.standard(a) == "X:A|%/β" ? 1 : 0)
+plot(syminfo.prefix(b) == "X" and syminfo.ticker(b) == "A|%/β" ? 1 : 0)
+plot(b == "@ticker1+X|A%7C%25%2Fβ|regular|adjustment.splits|on|off|heikinashi" ? 1 : 0)
+plot(c == "@ticker1+Z|B|regular|adjustment.splits|on|off|heikinashi" ? 1 : 0)
+plot(ticker.standard(c) == "Z:B" and ticker.heikinashi(c) == c ? 1 : 0)
+plot(ticker.standard("heikinashi:ABC") == "heikinashi:ABC" ? 1 : 0)
+plot(ticker.standard("@ticker1+X|Y|||bad||") == "@ticker1+X|Y|||bad||" ? 1 : 0)
+plot(ticker.standard("@ticker1+X|%QQ|||||") == "@ticker1+X|%QQ|||||" ? 1 : 0)
+plot(ticker.standard("@ticker2+X|Y|||||") == "@ticker2+X|Y|||||" ? 1 : 0)
+plot(ticker.new("Z","A|B") != ticker.new("Z|A","B") ? 1 : 0)
+"#,
+    );
+    let out = run(
+        &program,
+        &data_from_close(&[1., 2.]),
+        &RunOptions::default(),
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.plots.len(), 10);
+    for (i, plot) in out.plots.iter().enumerate() {
+        assert_eq!(floats(&plot.values), vec![Some(1.); 2], "plot {i}");
+    }
+}
+
+#[test]
+fn ticker_encoding_enforces_the_string_limit_after_escaping() {
+    let out = run_outcome(
+        "indicator(\"ID\")\nplot(str.length(ticker.new(\"Z\", str.repeat(\"/\", 14000))))\n",
+        &[1.],
+        &RunOptions {
+            max_string_bytes_per_run: 40_960,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(out.errors[0].kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(out.bars_executed, 0);
+}
+
+#[test]
+fn a_constructed_symbol_does_not_fall_back_to_unmodified_prices() {
+    let program = compile(
+        r#"//@version=6
+indicator("ID")
+a = ticker.heikinashi(ticker.new("Z", "A", session.extended))
+plot(request.security(a, "1W", close))
+plot(request.security(ticker.standard(a), "1W", close))
+"#,
+    );
+    let mut data = nine_daily_closes();
+    data.request_data
+        .insert("security/Z:A/1W/close".into(), vec![5.; 9]);
+    let first = run(&program, &data, &RunOptions::default());
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert_eq!(floats(&first.plots[0].values), vec![None; 9]);
+    assert_eq!(floats(&first.plots[1].values), vec![Some(5.); 9]);
+    data.request_data.insert(
+        "security/@ticker1+Z|A|extended||||heikinashi/1W/close".into(),
+        vec![6.; 9],
+    );
+    let second = run(&program, &data, &RunOptions::default());
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    for (i, n) in [6., 5.].into_iter().enumerate() {
+        assert_eq!(floats(&second.plots[i].values), vec![Some(n); 9]);
+    }
+}
+
+#[test]
 fn ticker_heikinashi_returns_deterministic_string() {
     // A non-empty, deterministic canonical ticker-id string.
     assert_eq!(
-        str_eq_check("ticker.heikinashi(\"ACME\")", "heikinashi:ACME"),
+        str_eq_check(
+            "ticker.heikinashi(\"ACME\")",
+            "@ticker1+|ACME|||||heikinashi"
+        ),
         Some(1.0)
     );
     // Standard/renko/kagi fold their args deterministically too.
+    assert_eq!(str_eq_check("ticker.standard(\"ACME\")", "ACME"), Some(1.0));
     assert_eq!(
-        str_eq_check("ticker.standard(\"ACME\")", "standard:ACME"),
+        str_eq_check(
+            "ticker.renko(\"ACME\", \"ATR\", 10)",
+            "@ticker1+|ACME|||||renko|ATR|10"
+        ),
         Some(1.0)
     );
     assert_eq!(
-        str_eq_check("ticker.renko(\"ACME\", \"ATR\", 10)", "renko:ACME:ATR:10"),
-        Some(1.0)
-    );
-    assert_eq!(
-        str_eq_check("ticker.kagi(\"ACME\", 3)", "kagi:ACME:3"),
+        str_eq_check("ticker.kagi(\"ACME\", 3)", "@ticker1+|ACME|||||kagi|3"),
         Some(1.0)
     );
     // new joins prefix + ticker.
     assert_eq!(
-        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "new:EXCHANGE:ACME"),
+        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
 }
@@ -28185,10 +29193,141 @@ fn calendar_function_of_na_time_is_na() {
 }
 
 #[test]
-fn request_quandl_returns_na() {
-    // request.quandl is deprecated; this implementation always yields na.
-    let src = "indicator(\"Q\")\nq = request.quandl(\"CFTC/SB_FO_ALL\", barmerge.gaps_off, 0)\nplot(na(q) ? -1.0 : q)\n";
+fn request_quandl_stops_only_on_a_bar_that_evaluates_it() {
+    let call = r#"request.quandl("DATASET/SERIES", barmerge.gaps_off, 0)"#;
+    for (expression, first) in [
+        (call.to_string(), 0),
+        (format!("close < 3 ? close : {call}"), 2),
+        (format!("close > 2 and na({call}) ? 1.0 : close"), 2),
+        (format!("close < 3 or na({call}) ? close : 1.0"), 2),
+    ] {
+        let src = format!("//@version=6\nindicator(\"Deprecated\")\nplot({expression})\n");
+        let result = run_outcome(&src, &[1.0, 2.0, 3.0, 4.0], &RunOptions::default());
+        assert_eq!(result.errors.len(), 1, "{expression}");
+        let error = &result.errors[0];
+        assert_eq!(error.kind, RuntimeErrorKind::UserError);
+        assert!(error.message.contains("request.quandl"));
+        assert_eq!(error.bar_index, Some(first));
+        assert_eq!(result.bars_executed, first);
+        if first == 2 {
+            assert_eq!(floats(&result.plots[0].values), vec![Some(1.0), Some(2.0)]);
+        }
+    }
+}
+
+#[test]
+fn request_quandl_stops_even_when_its_value_is_unused_or_requested() {
+    let call = r#"request.quandl("DATASET/SERIES", barmerge.gaps_off, 0)"#;
+    for body in [
+        format!("q = {call}\nplot(close)"),
+        format!(r#"plot(request.security(syminfo.tickerid, "1D", {call}))"#),
+    ] {
+        let src = format!("//@version=6\nindicator(\"Deprecated\")\n{body}\n");
+        let result = run_outcome(&src, &[1.0, 2.0], &RunOptions::default());
+        assert_eq!(result.errors.len(), 1, "{body}");
+        assert_eq!(result.errors[0].kind, RuntimeErrorKind::UserError, "{body}");
+        assert_eq!(result.errors[0].bar_index, Some(0), "{body}");
+        assert!(
+            result.errors[0].message.contains("request.quandl"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn request_quandl_honors_ignore_invalid_symbol_at_run_time() {
+    let src = r#"//@version=6
+indicator("Deprecated")
+ignore = input.bool(true)
+q = request.quandl(index=0, ticker="DATASET/SERIES", ignore_invalid_symbol=ignore, gaps=barmerge.gaps_off)
+plot(na(q) ? -1.0 : q)
+"#;
     assert_eq!(plot_one_bar(src), vec![Some(-1.0)]);
+    let options = RunOptions {
+        inputs: std::collections::HashMap::from([(0, pinewasm_hir::InputValue::Bool(false))]),
+        ..RunOptions::default()
+    };
+    let result = run_outcome(src, &[1.0], &options);
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].kind, RuntimeErrorKind::UserError);
+    let ignored = src.replace("input.bool(true)", "true");
+    assert_eq!(plot_one_bar(&ignored), vec![Some(-1.0)]);
+    let rejected = src.replace("input.bool(true)", "false");
+    assert_eq!(
+        run_outcome(&rejected, &[1.0], &RunOptions::default())
+            .errors
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn request_quandl_keeps_argument_effects_inside_the_selected_branch() {
+    let src = r#"//@version=6
+indicator("Effects")
+var a = array.from(4, 5, 6)
+q = close > 2 ? request.quandl("DATASET/SERIES", barmerge.gaps_off, array.pop(a), true) : close
+plot(array.size(a))
+plot(q)
+"#;
+    let result = run_outcome(src, &[1.0, 2.0, 3.0, 4.0], &RunOptions::default());
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        floats(&result.plots[0].values),
+        vec![Some(3.0), Some(3.0), Some(2.0), Some(1.0)]
+    );
+    assert_eq!(
+        floats(&result.plots[1].values),
+        vec![Some(1.0), Some(2.0), None, None]
+    );
+}
+
+#[test]
+fn request_quandl_evaluates_helper_arguments_before_the_feed_error() {
+    let source = r#"//@version=6
+indicator("Deferred arguments")
+read(a) =>
+    request.quandl("DATASET/SERIES", barmerge.gaps_off, array.get(a, 1))
+a = array.from(0)
+plot(close > 2 ? read(a) : close)
+"#;
+    for program in [
+        source.to_string(),
+        source.replace("array.get(a, 1)", "array.get(a, 1), true"),
+    ] {
+        let out = run_outcome(&program, &[1.0, 2.0, 3.0], &RunOptions::default());
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert_eq!(
+            out.errors[0].kind,
+            RuntimeErrorKind::CollectionIndexOutOfBounds
+        );
+        assert_eq!(out.errors[0].bar_index, Some(2));
+        assert_eq!(floats(&out.plots[0].values), vec![Some(1.0), Some(2.0)]);
+    }
+}
+
+#[test]
+fn request_quandl_evaluates_its_index_after_the_arguments_before_it() {
+    let source = r#"indicator("Order")
+a = array.from(1, 2)
+b = array.from(float(a.pop()), request.quandl("DATASET/SERIES", barmerge.gaps_off, a.pop(), true))
+plot(b.first())
+"#;
+    assert_eq!(run_plot(source, &[1.0]), vec![Some(2.0)]);
+}
+
+#[test]
+fn request_quandl_inlines_a_mutating_argument_exactly_once() {
+    let source = r#"//@version=6
+indicator("Index")
+indexOf(a) =>
+    array.push(a, close)
+    0
+a = array.new<float>()
+q = request.quandl("DATASET/SERIES", barmerge.gaps_off, indexOf(a), true)
+plot(na(q) ? array.size(a) : -1)
+"#;
+    assert_eq!(plot_one_bar(source), vec![Some(1.0)]);
 }
 
 #[test]
@@ -29501,6 +30640,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     trading_day: None,
                     time_now: None,
                     is_bar_close: false,
+                    standard_ohlc: None,
                 },
                 Tick {
                     bar_index: 1,
@@ -29513,6 +30653,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     trading_day: None,
                     time_now: None,
                     is_bar_close: true,
+                    standard_ohlc: None,
                 },
             ],
         }),
@@ -29709,39 +30850,34 @@ fn ticker_optional_arguments_fill_gaps_without_changing_trailing_ids() {
     assert_eq!(
         str_eq_check(
             "ticker.renko(symbol = \"ACME\", style = \"ATR\", param = 14, source = \"Close\")",
-            "renko:ACME:ATR:14:false:Close"
+            "@ticker1+|ACME|||||renko|ATR|14|false|Close"
         ),
         Some(1.0)
     );
     // A *trailing* omission still emits no argument, so the canonical id of an
     // existing call is unchanged by the added optional parameters.
     assert_eq!(
-        str_eq_check("ticker.renko(\"ACME\", \"ATR\", 14)", "renko:ACME:ATR:14"),
+        str_eq_check(
+            "ticker.renko(\"ACME\", \"ATR\", 14)",
+            "@ticker1+|ACME|||||renko|ATR|14"
+        ),
         Some(1.0)
     );
     assert_eq!(
-        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "new:EXCHANGE:ACME"),
+        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
-    assert_eq!(
-        str_eq_check("ticker.modify(\"ACME\")", "modify:ACME"),
-        Some(1.0)
-    );
+    assert_eq!(str_eq_check("ticker.modify(\"ACME\")", "ACME"), Some(1.0));
 }
 
 #[test]
 fn ticker_standard_without_a_symbol_reads_the_chart_ticker_id() {
-    // `symbol` defaults to the chart's own symbol. The canonical id cannot
-    // say "current", so the omitted argument materializes a `syminfo.tickerid`
-    // read rather than folding to a bare `standard` prefix.
+    // The omitted symbol comes from the chart's current ticker ID.
     let src = "indicator(\"T\")\n\
-               plot(ticker.standard() == \"standard:\" + syminfo.tickerid ? 1.0 : 0.0)\n";
+               plot(ticker.standard() == syminfo.tickerid ? 1.0 : 0.0)\n";
     assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
     assert_eq!(
-        str_eq_check(
-            "ticker.standard(\"EXCHANGE:ACME\")",
-            "standard:EXCHANGE:ACME"
-        ),
+        str_eq_check("ticker.standard(\"EXCHANGE:ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
 }
@@ -30895,6 +32031,9 @@ mod ta_int_forms;
 #[path = "tests/linefill_lifetimes.rs"]
 mod linefill_lifetimes;
 
+#[path = "tests/strategy_cancelled_entries.rs"]
+mod strategy_cancelled_entries;
+
 #[test]
 fn prepared_float_overrides_install_resolved_params() {
     use crate::{PreparedProgram, Vm};
@@ -31199,7 +32338,8 @@ fn runtime_wma_ring_rolls_back_with_realtime_ticks() {
 }
 
 /// Bar 4 executes all three calls on two ticks and skips them on its
-/// closing tick. Bar 5 sees a missing chart cell but an observation of 12.5.
+/// closing tick. So bar 5 sees the 12.5 that bar 3 stored, one bar back and
+/// two bars back alike.
 #[test]
 fn runtime_lags_keep_only_committed_observations() {
     let program = compile(
@@ -31209,6 +32349,9 @@ n = close > 9 ? 1 : 2
 plot(close > 5 ? ta.change(close, n) : na)
 plot(close > 5 ? ta.mom(close, n) : na)
 plot(close > 5 ? ta.roc(close, n) : na)
+plot(close > 5 ? ta.change(close) : na)
+plot(close > 5 ? ta.mom(close, 2) : na)
+plot(close > 5 ? ta.roc(close, 2) : na)
 ",
     );
     let history = data_from_close(&[1.0, 8.5, 6.0, 12.5]);
@@ -31237,9 +32380,9 @@ plot(close > 5 ? ta.roc(close, n) : na)
     assert!(historical.errors.is_empty(), "{:?}", historical.errors);
     let values = plot_bits(&realtime);
     assert_eq!(values, plot_bits(&historical));
-    assert_eq!(values[0][5], None);
-    assert_eq!(values[1][5], Some((-1.5f64).to_bits()));
-    assert_eq!(values[2][5], Some((-12.0f64).to_bits()));
+    for (plot, expected) in [-1.5f64, -1.5, -12.0, -1.5, -1.5, -12.0].iter().enumerate() {
+        assert_eq!(values[plot][5], Some(expected.to_bits()), "plot {plot}");
+    }
 }
 
 #[test]
@@ -31715,4 +32858,338 @@ plot(ta.correlation(x, 1, n))"#
         }
         assert_eq!(plots[2], [None; 8]);
     }
+}
+
+/// Compare a plot with hand-computed values; `None` is na.
+fn assert_lane(actual: &[Option<f64>], expected: &[Option<f64>], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}");
+    for (bar, (a, e)) in actual.iter().zip(expected).enumerate() {
+        match (a, e) {
+            (Some(a), Some(e)) => assert!((a - e).abs() < 1e-9, "{what} bar {bar}: {a} != {e}"),
+            _ => assert_eq!(a, e, "{what} bar {bar}"),
+        }
+    }
+}
+
+/// The sources of the next two tests. Their windows of three present values
+/// are [4, 1, 3], [1, 3, 9] (held for three bars), [3, 9, 6] and [9, 6, 2].
+const GAPPED_CLOSES: [f64; 10] = [
+    f64::NAN,
+    4.,
+    1.,
+    f64::NAN,
+    3.,
+    9.,
+    f64::NAN,
+    f64::NAN,
+    6.,
+    2.,
+];
+
+/// Four warm-up bars, then one value per window of [`GAPPED_CLOSES`].
+fn gapped_lane(windows: [f64; 4]) -> Vec<Option<f64>> {
+    let [a, b, c, d] = windows.map(Some);
+    vec![None, None, None, None, a, b, b, b, c, d]
+}
+
+#[test]
+fn deviation_windows_count_present_observations() {
+    for length in ["3", "input.int(3)"] {
+        let plots = run_close(
+            &format!(
+                "//@version=6\nindicator(\"Gaps\")\nn = {length}\nplot(ta.variance(close, n))\n\
+                 plot(ta.variance(close, n, false))\nplot(ta.stdev(close, n))\n\
+                 plot(ta.stdev(length=n, source=close, biased=false))\n"
+            ),
+            &GAPPED_CLOSES,
+        );
+        let population = [14. / 9., 104. / 9., 6., 74. / 9.];
+        let sample = [7. / 3., 52. / 3., 9., 37. / 3.];
+        assert_lane(&plots[0], &gapped_lane(population), "variance");
+        assert_lane(&plots[1], &gapped_lane(sample), "sample variance");
+        assert_lane(&plots[2], &gapped_lane(population.map(f64::sqrt)), "stdev");
+        assert_lane(
+            &plots[3],
+            &gapped_lane(sample.map(f64::sqrt)),
+            "sample stdev",
+        );
+    }
+    // One observation has no spread, and no sample form.
+    let plots = run_close(
+        "indicator(\"One\")\nplot(ta.variance(close, 1))\nplot(ta.variance(close, 1, false))\n",
+        &GAPPED_CLOSES,
+    );
+    assert_eq!(plots[0][0], None);
+    assert_eq!(plots[0][1..], [Some(0.); 9]);
+    assert_eq!(plots[1], [None; 10]);
+}
+
+#[test]
+fn nearest_rank_counts_present_observations() {
+    for length in ["3", "input.int(3)"] {
+        let plots = run_close(
+            &format!(
+                "//@version=6\nindicator(\"Gaps\")\nn = {length}\n\
+                 plot(ta.percentile_nearest_rank(close, n, 0))\n\
+                 plot(ta.percentile_nearest_rank(close, n, 50))\n\
+                 plot(ta.percentile_nearest_rank(close, n, input.float(100)))\n"
+            ),
+            &GAPPED_CLOSES,
+        );
+        assert_lane(&plots[0], &gapped_lane([1., 1., 3., 2.]), "0%");
+        assert_lane(&plots[1], &gapped_lane([3., 3., 6., 6.]), "50%");
+        assert_lane(&plots[2], &gapped_lane([4., 9., 9., 9.]), "100%");
+    }
+}
+
+#[test]
+fn momentum_sums_measure_changes_between_present_values() {
+    for length in ["3", "input.int(3)"] {
+        let plots = run_close(
+            &format!("//@version=6\nindicator(\"Gaps\")\nn = {length}\nplot(ta.cmo(close, n))\n"),
+            &[10., 12., 11., 13., f64::NAN, 14., 13., 15., 18., 17.],
+        );
+        // The step from 13 to 14 across the gap is one of the three changes.
+        assert_lane(
+            &plots[0],
+            &[
+                None,
+                None,
+                None,
+                Some(60.),
+                Some(60.),
+                Some(50.),
+                Some(50.),
+                Some(50.),
+                Some(200. / 3.),
+                Some(200. / 3.),
+            ],
+            "cmo",
+        );
+    }
+    let flat = run_close(
+        "indicator(\"Flat\")\nplot(ta.cmo(close, 2))\n",
+        &[5., 5., f64::NAN, 5.],
+    );
+    assert_eq!(flat[0], [None; 4]);
+}
+
+#[test]
+fn stoch_and_wpr_keep_highs_and_lows_apart() {
+    let na = f64::NAN;
+    let data = ohlcv(
+        &[1.; 8],
+        &[10., 12., na, 11., 13., na, na, 14.],
+        &[2., na, 4., 3., 1., na, 5., 3.],
+        &[5., 6., 7., 8., na, 6., 9., 4.],
+        &[1.; 8],
+    );
+    for length in ["2", "input.int(2)"] {
+        let plots = run_data(
+            &format!(
+                "//@version=6\nindicator(\"Gaps\")\nn = {length}\n\
+                 plot(ta.stoch(close, high, low, n))\nplot(ta.wpr(n))\n\
+                 plot(ta.stoch(length=n, low=low, high=high, source=close))\n"
+            ),
+            &data,
+        );
+        // Bar 2 reads the highs [10, 12] and the lows [2, 4]. Bar 5 reads
+        // the high and the low of bar 4, whose own source is missing.
+        let stoch = [
+            None,
+            None,
+            Some(50.),
+            Some(500. / 9.),
+            None,
+            Some(125. / 3.),
+            Some(200. / 3.),
+            Some(100. / 11.),
+        ];
+        assert_lane(&plots[0], &stoch, "stoch");
+        assert_lane(&plots[1], &stoch.map(|v| v.map(|v| v - 100.)), "wpr");
+        assert_lane(&plots[2], &stoch, "named stoch");
+    }
+}
+
+#[test]
+fn stoch_and_wpr_wait_for_full_windows_of_highs_and_lows() {
+    let mut data = ohlcv(
+        &[1.; 4],
+        &[10., 12., f64::NAN, 11.],
+        &[2., 3., 4., 3.],
+        &[5., 6., 7., 8.],
+        &[1.; 4],
+    );
+    let source = "//@version=6\nindicator(\"Warm-up\")\nplot(ta.stoch(close, high, low, 3))\n\
+                  plot(ta.wpr(3))\n";
+    // Two highs do not fill the window on bar 2. Bar 3 reads the highs
+    // [10, 12, 11] and the lows [3, 4, 3].
+    let plots = run_data(source, &data);
+    assert_lane(&plots[0], &[None, None, None, Some(500. / 9.)], "stoch");
+    assert_lane(&plots[1], &[None, None, None, Some(-400. / 9.)], "wpr");
+
+    // A call that runs on every other bar counts its own calls.
+    data.high[2] = 9.;
+    let plots = run_data(
+        "//@version=6\nindicator(\"Calls\")\nfloat k = na\nif bar_index % 2 == 0\n    \
+         k := ta.stoch(close, high, low, 2)\nplot(k)\n",
+        &data,
+    );
+    assert_lane(&plots[0], &[None, None, Some(62.5), None], "calls");
+}
+
+#[test]
+fn bands_equal_average_and_deviation_across_gaps() {
+    // Single gaps, and one gap of nine bars that is longer than the window.
+    let missing = |bar: usize| bar % 7 == 3 || (20..29).contains(&bar);
+    let closes: Vec<f64> = (0..48)
+        .map(|bar| {
+            if missing(bar) {
+                f64::NAN
+            } else {
+                100. + ((bar * bar * 7) % 23) as f64
+            }
+        })
+        .collect();
+    let plots = run_close(
+        "//@version=6\nindicator(\"Identity\")\n[m, u, l] = ta.bb(close, 5, 1.5)\n\
+         a = ta.sma(close, 5)\nd = ta.stdev(close, 5)\n\
+         plot(m)\nplot(u)\nplot(l)\nplot(ta.bbw(close, 5, 1.5))\n\
+         plot(a)\nplot(a + 1.5 * d)\nplot(a - 1.5 * d)\nplot(300 * d / a)\n\
+         plot(d * d)\nplot(ta.variance(close, 5))\n",
+        &closes,
+    );
+    for (band, composed) in [(0, 4), (1, 5), (2, 6), (3, 7), (8, 9)] {
+        assert_lane(&plots[band], &plots[composed], &format!("plot {band}"));
+    }
+    // Bar 5 has the fifth present close. Every later bar has a value.
+    for plot in &plots {
+        assert_eq!(plot.iter().position(Option::is_some), Some(5));
+        assert!(plot[5..].iter().all(Option::is_some));
+        assert_eq!(plot[19..29], [plot[19]; 10], "the long gap holds");
+    }
+}
+
+#[test]
+fn an_all_missing_source_gives_no_statistic() {
+    let plots = run_close(
+        "//@version=6\nindicator(\"Missing\")\nplot(ta.stdev(close, 2))\n\
+         plot(ta.variance(close, 2))\nplot(ta.cmo(close, 2))\n\
+         plot(ta.percentile_nearest_rank(close, 2, 50))\n\
+         plot(ta.stoch(1, close, close, 2))\nplot(ta.wpr(2))\n",
+        &[f64::NAN; 6],
+    );
+    assert_eq!(plots, vec![vec![None; 6]; 6]);
+}
+
+#[test]
+fn requested_statistics_skip_missing_sources_like_direct_calls() {
+    let plots = run_data(
+        "//@version=6\nindicator(\"Requests\")\nx = bar_index == 5 ? na : close\n\
+         d = ta.stdev(x, 3)\nk = ta.stoch(close, x, low, 3)\nplot(d)\nplot(k)\n\
+         plot(request.security(syminfo.tickerid, timeframe.period, d))\n\
+         plot(request.security(syminfo.tickerid, timeframe.period, k))\n",
+        &nine_daily_closes(),
+    );
+    assert_eq!(plots[0], plots[2]);
+    assert_eq!(plots[1], plots[3]);
+    assert!(plots.iter().all(|p| p[2..].iter().all(Option::is_some)));
+}
+
+#[test]
+fn sparse_windows_roll_back_across_ticks() {
+    let program = compile(
+        "//@version=6\nindicator(\"Ticks\")\nx = close > 50 ? na : close\n\
+         plot(ta.variance(x, 2))\nplot(ta.stoch(close, x, -close, 2))\n",
+    );
+    let options = RunOptions {
+        realtime_trace: true,
+        realtime: Some(RealtimeSim {
+            ticks: vec![tick(2, 99., false), tick(2, 7., false), tick(2, 99., true)],
+        }),
+        ..RunOptions::default()
+    };
+    let outcome = run(&program, &data_from_close(&[1., 3.]), &options);
+    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+    let trace = outcome.realtime_trace.expect("trace requested");
+    assert_eq!(trace.len(), 3);
+    // At 99 the highs stay [1, 3] while the lows become [-3, -99].
+    let held = [Some(1.), Some(100. * 198. / 102.)];
+    for (update, expected) in trace.iter().zip([held, [Some(4.), Some(100.)], held]) {
+        assert_lane(&floats(&update.values), &expected, "tick");
+    }
+}
+
+#[test]
+fn a_missing_source_costs_a_full_window() {
+    for call in ["ta.stdev(x, 100)", "ta.stoch(1, x, x, 100)"] {
+        let program = compile(&format!(
+            "//@version=6\nindicator(\"Cost\")\nx = close\nplot({call})\n"
+        ));
+        let cost = |close: f64| {
+            (0..400u64).find(|&limit| {
+                let options = RunOptions {
+                    max_instructions_per_bar: limit,
+                    ..RunOptions::default()
+                };
+                run(&program, &data_from_close(&[close]), &options)
+                    .errors
+                    .is_empty()
+            })
+        };
+        let missing = cost(f64::NAN).expect("the budget is large enough");
+        assert!(missing > 100, "{call}: {missing}");
+        assert_eq!(Some(missing), cost(1.), "{call}");
+    }
+}
+
+#[test]
+fn cached_ticker_calls_keep_their_original_text_and_split_rules() {
+    use pinewasm_csil::CsilInstr;
+    let mut program = compile(
+        r#"//@version=6
+indicator("Cached ticker")
+s = ticker.heikinashi("X:Y")
+plot(s == "heikinashi:X:Y" ? 1 : 0)
+plot(syminfo.prefix(s) == "heikinashi" ? 1 : 0)
+plot(syminfo.ticker(s) == "X:Y" ? 1 : 0)"#,
+    );
+    let data = data_from_close(&[1.]);
+    let check = |program: &CsilProgram, expected: f64| {
+        let out = run(program, &data, &RunOptions::default());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.plots.len(), 3);
+        for plot in &out.plots {
+            assert_eq!(floats(&plot.values), [Some(expected)]);
+        }
+    };
+    check(&program, 0.);
+    for op in program.functions.iter_mut().flat_map(|f| &mut f.code) {
+        if let CsilInstr::CallPure { func, .. } = op {
+            *func = match *func {
+                PureFunc::StructuredTicker(f) => PureFunc::Ticker(f),
+                PureFunc::TickerPrefix => PureFunc::SyminfoPrefix,
+                PureFunc::TickerSymbol => PureFunc::SyminfoTicker,
+                f => f,
+            };
+        }
+    }
+    check(&program, 1.);
+}
+
+#[test]
+fn ticker_inheritance_changes_only_specified_fields_and_chart_kind() {
+    let plots = run_close(
+        r#"//@version=6
+indicator("Inheritance")
+src = ticker.modify("X:X", backadjustment=backadjustment.off)
+target = ticker.heikinashi(ticker.new("Z","A","night",adjustment.splits,backadjustment.on))
+s = ticker.inherit(src,target)
+plot(s == "@ticker1+Z|A|night|adjustment.splits|off||heikinashi" ? 1 : 0)
+k = ticker.kagi(style="ATR", symbol=s, param=3.5)
+plot(k == "@ticker1+Z|A|night|adjustment.splits|off||kagi|3.5|ATR" ? 1 : 0)
+plot(ticker.standard(k) == "Z:A" ? 1 : 0)"#,
+        &[10.],
+    );
+    assert_eq!(plots, vec![vec![Some(1.)]; 3]);
 }

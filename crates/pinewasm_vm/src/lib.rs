@@ -26,14 +26,14 @@
 //! tick and committing on `is_bar_close` (see [`run`] and docs/runtime.md).
 #![forbid(unsafe_code)]
 
-use fancy_regex::{Regex, RegexBuilder};
 use pinewasm_csil::{
     CalendarField, CsilInstr, CsilProgram, DisplayStyle, OrderKind, PlotColorRole, PureFunc,
-    TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
+    TickerFunc, TradeAccessor, MAX_BARS_BACK_LIMIT, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
 };
 use pinewasm_hir::{
-    BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr, InputActiveExpr,
-    InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget,
+    text_functions, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr,
+    InputActiveExpr, InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc,
+    TaInputTarget,
 };
 use pinewasm_mir::heap::{
     CollectionKind, ElemType, Heap, HeapLimitKind, HeapObj, HeapRestoreError,
@@ -265,9 +265,12 @@ mod broker {
 mod array_get;
 mod array_math;
 mod bar_magnifier;
+mod calculation_window;
 mod constant_pow;
 mod display_binding;
 mod format;
+mod indicator_timeframe;
+mod int_aggregate;
 mod linalg;
 mod live_security;
 mod loop_bound;
@@ -276,6 +279,7 @@ mod numeric_call;
 mod numeric_stack;
 mod random_streams;
 mod regex_pattern;
+mod request_limit;
 mod request_program;
 mod request_selector;
 mod session;
@@ -288,6 +292,7 @@ mod ta;
 mod ta_input_install;
 mod ta_params;
 mod ta_site;
+mod ticker;
 
 /// Aeneas root for the current VM's bounded Color push transition.
 #[cfg(feature = "aeneas")]
@@ -439,6 +444,16 @@ pub struct MarketData {
     )]
     pub request_feeds:
         std::collections::HashMap<String, std::collections::HashMap<String, RequestTimeframeBars>>,
+    /// Actual prices of the chart bars, for a Heikin Ashi chart. A strategy
+    /// that sets `fill_orders_on_standard_ohlc` fills its orders at them; the
+    /// script still sees the chart's own bars. Absent: orders fill at the
+    /// chart's bars. Each array has one entry per chart bar.
+    #[serde(
+        default,
+        rename = "standardOhlc",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub standard_ohlc: Option<StandardOhlc>,
     /// Host-supplied trading-day identity for each bar, expressed as the
     /// epoch-millisecond start of that symbol trading day. Empty uses the
     /// deterministic exchange-timezone calendar fallback. A supplied lane
@@ -454,9 +469,11 @@ pub struct MarketData {
     pub syminfo: SymInfo,
     /// Optional per-run host tables backing the scalar `request.*` interfaces
     /// (`request.dividends/splits/earnings/financial/economic/
-    /// currency_rate`). Keyed by the request's compile-time selector (e.g.
-    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`); the
-    /// value is a per-bar float series. A missing key (the default: an empty
+    /// currency_rate`). Keyed by the name that the run looks up, with the chart's
+    /// symbol and currency in it where the request asks for them (e.g.
+    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`, or
+    /// `"currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ"` for a request in a
+    /// currency); the value is a per-bar float series. A missing key (the default: an empty
     /// map) makes the interface return `na` every bar, so the language surface
     /// is complete without the VM needing a second data feed. A present series
     /// shorter than the bar count reads `na` on the uncovered bars.
@@ -762,7 +779,9 @@ pub struct SymInfo {
     /// and higher timeframes depends on where a session's day starts, so
     /// such a grouping is computed only for a session whose day start is
     /// unambiguous (see "Exchange time zones and sessions" in
-    /// `docs/runtime.md`). Empty (the default) declares none.
+    /// `docs/runtime.md`). A single daytime period may have a first-weekday
+    /// prefix, e.g. `1;1000-1500`, and one dated change of weekdays.
+    /// Empty (the default) declares none.
     #[serde(default)]
     pub session_hours: String,
     /// Optional regular trading windows within the visible session.
@@ -950,6 +969,7 @@ mod chart_request_tests;
 /// object, which the caller's `Map` cannot do by itself, and JSON has no
 /// spelling for an infinite primary sample, so `"Infinity"` and
 /// `"-Infinity"` stand in for it. A NaN sample is written as `null`. The
+/// arrays of `standardOhlc` are written the same way. The other
 /// auxiliary lanes (`requestData`, `requestFeeds`, `requestBars`, `securityLowerTfData`, `bid`,
 /// `ask`, and the footprint fields) take
 /// no token, so a non-finite value there makes the loader decline the run
@@ -984,15 +1004,8 @@ pub fn chart_request_json(data: &MarketData, options: &RunOptions, bars: usize) 
             }
         }
     }
-    let lanes = [
-        ("open", &data.open),
-        ("high", &data.high),
-        ("low", &data.low),
-        ("close", &data.close),
-        ("volume", &data.volume),
-    ];
-    for (name, lane) in lanes {
-        if let Some(samples) = value["data"][name].as_array_mut() {
+    fn write_infinities(samples: &mut serde_json::Value, lane: &[f64]) {
+        if let Some(samples) = samples.as_array_mut() {
             for (sample, &number) in samples.iter_mut().zip(lane) {
                 if number == f64::INFINITY {
                     *sample = "Infinity".into();
@@ -1000,6 +1013,25 @@ pub fn chart_request_json(data: &MarketData, options: &RunOptions, bars: usize) 
                     *sample = "-Infinity".into();
                 }
             }
+        }
+    }
+    for (name, lane) in [
+        ("open", &data.open),
+        ("high", &data.high),
+        ("low", &data.low),
+        ("close", &data.close),
+        ("volume", &data.volume),
+    ] {
+        write_infinities(&mut value["data"][name], lane);
+    }
+    if let Some(standard) = &data.standard_ohlc {
+        for (name, lane) in [
+            ("open", &standard.open),
+            ("high", &standard.high),
+            ("low", &standard.low),
+            ("close", &standard.close),
+        ] {
+            write_infinities(&mut value["data"]["standardOhlc"][name], lane);
         }
     }
     value.to_string()
@@ -1019,6 +1051,7 @@ impl Default for MarketData {
             request_time_close: std::collections::HashMap::new(),
             request_bars: std::collections::HashMap::new(),
             request_feeds: std::collections::HashMap::new(),
+            standard_ohlc: None,
             trading_day: Vec::new(),
             timeframe: default_timeframe(),
             syminfo: SymInfo::default(),
@@ -1060,6 +1093,96 @@ pub struct RequestTimeframeBars {
     /// Requested-bar volumes.
     #[serde(default)]
     pub volume: Vec<f64>,
+}
+
+/// Actual prices of the chart bars ([`MarketData::standard_ohlc`]), one entry
+/// per chart bar. JSON accepts `null` for a missing price.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandardOhlc {
+    /// Actual opening prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub open: Vec<f64>,
+    /// Actual high prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub high: Vec<f64>,
+    /// Actual low prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub low: Vec<f64>,
+    /// Actual closing prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub close: Vec<f64>,
+}
+
+impl StandardOhlc {
+    fn at(&self, bar: usize) -> StandardPrices {
+        StandardPrices {
+            open: self.open[bar],
+            high: self.high[bar],
+            low: self.low[bar],
+            close: self.close[bar],
+        }
+    }
+
+    fn set(&mut self, bar: usize, prices: StandardPrices) {
+        self.open[bar] = prices.open;
+        self.high[bar] = prices.high;
+        self.low[bar] = prices.low;
+        self.close[bar] = prices.close;
+    }
+
+    /// Add a bar, whose prices the caller sets.
+    fn grow(&mut self) {
+        for lane in [
+            &mut self.open,
+            &mut self.high,
+            &mut self.low,
+            &mut self.close,
+        ] {
+            lane.push(0.0);
+        }
+    }
+}
+
+/// Actual prices of one bar ([`Tick::standard_ohlc`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StandardPrices {
+    /// Actual opening price.
+    pub open: f64,
+    /// Actual high price.
+    pub high: f64,
+    /// Actual low price.
+    pub low: f64,
+    /// Actual latest price.
+    pub close: f64,
+}
+
+impl StandardPrices {
+    /// The first price that a bar with this chart close cannot have. A price
+    /// may be missing only where the chart close is: a Heikin Ashi close is
+    /// the average of the four actual prices, so it is missing with any of
+    /// them.
+    fn malformed(self, chart_close: f64) -> Option<&'static str> {
+        [
+            ("open", self.open),
+            ("high", self.high),
+            ("low", self.low),
+            ("close", self.close),
+        ]
+        .into_iter()
+        .find(|(_, price)| !(price.is_finite() || price.is_nan() && chart_close.is_nan()))
+        .map(|(name, _)| name)
+    }
+}
+
+/// Whether this run's orders fill at [`MarketData::standard_ohlc`] when the
+/// host supplies it.
+fn uses_standard_prices(program: &CsilProgram, options: &RunOptions) -> bool {
+    program.metadata.strategy.as_ref().is_some_and(|declared| {
+        options
+            .strategy
+            .fill_orders_on_standard_ohlc
+            .unwrap_or(declared.fill_orders_on_standard_ohlc)
+    })
 }
 
 /// First bar's synthesized open time: 2020-01-01T00:00:00Z in epoch ms.
@@ -1135,6 +1258,27 @@ impl MarketData {
         self.close.len()
     }
 
+    /// The prices the broker uses on `bar`: the actual prices when the run
+    /// keeps them ([`uses_standard_prices`]), otherwise the chart's.
+    fn broker_bar(&self, bar: usize) -> StandardPrices {
+        match &self.standard_ohlc {
+            Some(standard) => standard.at(bar),
+            None => StandardPrices {
+                open: self.open[bar],
+                high: self.high[bar],
+                low: self.low[bar],
+                close: self.close[bar],
+            },
+        }
+    }
+
+    /// The price an open position has at the end of a run of `bars` bars.
+    fn final_broker_close(&self, bars: usize) -> Option<f64> {
+        bars.checked_sub(1)
+            .filter(|&bar| bar < self.bars())
+            .map(|bar| self.broker_bar(bar).close)
+    }
+
     /// Validate the host-supplied lanes and metadata before execution.
     ///
     /// The interpreter and incremental sessions call this automatically.
@@ -1162,6 +1306,30 @@ impl MarketData {
                 self.close.len(),
                 self.volume.len()
             )));
+        }
+        if let Some(standard) = &self.standard_ohlc {
+            let lanes = [
+                &standard.open,
+                &standard.high,
+                &standard.low,
+                &standard.close,
+            ];
+            if lanes.iter().any(|lane| lane.len() != n) {
+                return Err(malformed(format!(
+                    "standardOhlc arrays must have one entry per chart bar (open {}, high {}, low {}, close {}, bars {n})",
+                    standard.open.len(),
+                    standard.high.len(),
+                    standard.low.len(),
+                    standard.close.len()
+                )));
+            }
+            for (bar, &close) in self.close.iter().enumerate() {
+                if let Some(name) = standard.at(bar).malformed(close) {
+                    return Err(malformed(format!(
+                        "standardOhlc.{name} must be a finite price at bar {bar}: it can be missing only where the chart close is missing"
+                    )));
+                }
+            }
         }
         if !(self.mintick.is_finite() && self.mintick > 0.0) {
             return Err(malformed(format!(
@@ -1689,6 +1857,12 @@ pub struct Tick {
     pub volume: f64,
     /// The bar's open time (epoch ms). Used when the tick appends a new bar.
     pub time: i64,
+    /// The bar's actual prices, for a run whose orders fill at
+    /// [`MarketData::standard_ohlc`]. Such a run needs them on every tick. It
+    /// refuses them when the history came without them. Any other run ignores
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_ohlc: Option<StandardPrices>,
     /// Optional host-supplied trading-day identity for an appended bar.
     /// Existing-bar reruns retain their committed lane value. When absent on
     /// an append, the VM derives the day from this tick's `time` and the symbol
@@ -1852,13 +2026,16 @@ pub struct RunOptions {
     /// Cumulative instruction budget across historical bars and realtime
     /// ticks. Exceeding it aborts with
     /// [`RuntimeErrorKind::RunInstructionLimitExceeded`]. An explicit `0`
-    /// rejects the first instruction, independently of the per-bar limit.
+    /// rejects the first instruction, independently of the per-bar limit. A
+    /// run that starts again with larger history buffers continues this
+    /// count: it does not get a new budget.
     #[serde(default = "default_max_instructions_per_run")]
     pub max_instructions_per_run: u64,
     /// Cumulative bytes reserved for runtime-created scalar strings and regex
     /// pattern storage. Exceeding the limit aborts the run with a structured
     /// [`RuntimeErrorKind::StringLimitExceeded`] error. The counter never
-    /// decreases: this bounds allocation churn as well as live memory.
+    /// decreases: this bounds allocation churn as well as live memory. A run
+    /// that starts again with larger history buffers begins this count anew.
     #[serde(default = "default_max_string_bytes_per_run")]
     pub max_string_bytes_per_run: usize,
     /// Deterministic logical bytes reserved for metered VM-owned slot rings,
@@ -1890,7 +2067,8 @@ pub struct RunOptions {
     pub realtime_trace: bool,
     /// When true, the interpreter collects per-instruction profiling counters
     /// and returns them as [`RunOutcome::profile`]. Counters accumulate
-    /// across every historical bar and every realtime tick. Off by default;
+    /// across every historical bar and every realtime tick. A run that starts
+    /// again with larger history buffers profiles only its last start. Off by default;
     /// the only cost when off is one predictable branch per dispatched
     /// instruction.
     #[serde(default)]
@@ -2015,7 +2193,7 @@ pub struct StrategyRunOverrides {
     pub close_entries_rule: Option<String>,
     /// Whether the strategy recalculates on each realtime tick.
     pub calc_on_every_tick: Option<bool>,
-    /// Whether a fill triggers an additional strategy calculation.
+    /// Whether the strategy also calculates on each tick that fills an order.
     pub calc_on_order_fills: Option<bool>,
     /// Whether historical bars replay their available intrabar ticks.
     pub calc_on_every_history_tick: Option<bool>,
@@ -2028,7 +2206,8 @@ pub struct StrategyRunOverrides {
     /// Whether historical fills follow the lower-timeframe bars that the host
     /// supplies in [`MarketData::request_bars`].
     pub use_bar_magnifier: Option<bool>,
-    /// Whether fills on synthetic chart types use standard OHLC prices.
+    /// Whether orders fill at [`MarketData::standard_ohlc`] when the host
+    /// supplies it.
     pub fill_orders_on_standard_ohlc: Option<bool>,
     /// Host override for the `calc_bars_count` value taken from the declaration.
     pub calc_bars_count: Option<u32>,
@@ -2166,10 +2345,19 @@ impl PlotColorSeries {
         values: &[Value],
         palette: &[pinewasm_hir::StyleColorPaletteEntry],
     ) -> Self {
+        Self::from_window(role, values, palette, 0)
+    }
+
+    fn from_window(
+        role: PlotColorRole,
+        values: &[Value],
+        palette: &[pinewasm_hir::StyleColorPaletteEntry],
+        origin: usize,
+    ) -> Self {
         use pinewasm_hir::StyleColorSource;
+        let values = calculation_window::prefixed(origin, Value::Na, values);
         Self {
             role,
-            values: values.to_vec(),
             palette_indices: values
                 .iter()
                 .map(|value| {
@@ -2198,6 +2386,7 @@ impl PlotColorSeries {
                         .and_then(|index| u32::try_from(index).ok())
                 })
                 .collect(),
+            values,
         }
     }
 }
@@ -2429,8 +2618,9 @@ pub enum RuntimeErrorKind {
     MatrixDimensionMismatch,
     /// `matrix.inv` was called on a singular (non-invertible) matrix.
     MatrixSingular,
-    /// A dynamic history offset exceeded the effective `max_bars_back` buffer
-    /// ceiling carried in the CSIL metadata.
+    /// A dynamic history offset is past the most history that its series can
+    /// keep, or, on a live bar, past the history buffer that the historical
+    /// bars settled. On a historical bar a buffer grows up to that limit.
     HistoryBufferLimitExceeded,
     /// A `request.security` call requested a timeframe lower than the actual
     /// chart feed's timeframe. The compile-time check can only sanity-bound
@@ -2622,7 +2812,8 @@ pub struct BarMagnifierReport {
 /// main script, `i + 1` is `libraries[i]`), `count` is how many times the
 /// instruction executed logically, and `units` is the total budget units it charged
 /// (`1` per logical instruction plus the documented "honest metering" extras, exactly
-/// mirroring [`RunOptions::max_instructions_per_bar`] accounting). Counts are
+/// mirroring [`RunOptions::max_instructions_per_bar`] accounting). Work that was
+/// given up to start again with larger history buffers is not in it. Counts are
 /// `f64` on the wire so JS hosts never see `BigInt`; instruction counts cannot
 /// reach 2^53 in practice (the per-bar budget bounds them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2707,12 +2898,31 @@ pub struct RequestedFeed {
     pub supplied: bool,
 }
 
+/// One series that a scalar `request.*` call named while the script ran, such as
+/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`, or a series in a currency, such as
+/// `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+///
+/// A host can supply a missing one under this name in [`MarketData::request_data`]
+/// and rerun the program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedData {
+    /// The key of [`MarketData::request_data`], as constant arguments give it.
+    pub name: String,
+    /// Whether the host supplied the series. A bar of it can still be `na`.
+    pub supplied: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOutcome {
     /// Unique per-bar request contexts in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
+    /// Host series that requests named in the run or in a currency, in historical
+    /// first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_data: Vec<RequestedData>,
     /// Numeric plot outputs in compiled slot order.
     pub plots: Vec<PlotSeries>,
     /// Color-only chart outputs in compiled slot order.
@@ -2800,6 +3010,62 @@ impl PreparedProgram {
     }
 }
 
+/// Whether a one-shot run replays live ticks after its history.
+fn has_ticks(options: &RunOptions) -> bool {
+    let live = options.realtime.as_ref();
+    live.is_some_and(|sim| !sim.ticks.is_empty())
+}
+
+/// The history buffer for a run that a read `offset` bars back stopped, where
+/// `offset` is at most [`MAX_BARS_BACK_LIMIT`]. A ring has a power of two of
+/// cells, so each step uses all the cells of the ring it needs. The result is
+/// at least `offset`, which is past the buffer so far, so a run starts again
+/// at most four times: with 1023, 2047, 4095 and 5000 bars.
+fn grown_history(offset: u32) -> u32 {
+    let ring = offset.saturating_add(1).next_power_of_two();
+    (ring - 1).clamp(GROWN_HISTORY_MIN, MAX_BARS_BACK_LIMIT)
+}
+
+/// The first buffer that [`grown_history`] gives.
+const GROWN_HISTORY_MIN: u32 = 1023;
+
+/// `program` with history buffers that hold a read `offset` bars back.
+fn with_grown_history(program: &CsilProgram, offset: u32) -> Arc<CsilProgram> {
+    let mut grown = program.clone();
+    grown.metadata.max_bars_back = grown_history(offset);
+    Arc::new(grown)
+}
+
+/// Run the historical bars. When a read on one of them is past the history
+/// buffer of its series, start again from the first bar with a larger one.
+/// Nothing of the earlier start stays, except the instructions it used: all
+/// starts share the instruction budget of the run. `live` says whether live
+/// bars follow, which do not grow a buffer. `reserved` is memory that the host of
+/// the run already holds.
+fn run_history_with_room(
+    program: &CsilProgram,
+    owner: Option<&Arc<CsilProgram>>,
+    data: &MarketData,
+    options: &RunOptions,
+    live: bool,
+    reserved: usize,
+) -> Result<(Vm, u32, Vec<RuntimeError>), RuntimeError> {
+    let mut vm = Vm::new_reserved(program, owner, data, options, reserved)?;
+    loop {
+        vm.has_realtime = live;
+        let (bars_executed, errors) = vm.run_history();
+        let Some(offset) = vm.history_overrun.filter(|_| !errors.is_empty()) else {
+            return Ok((vm, bars_executed, errors));
+        };
+        let instructions = vm.instructions_remaining;
+        // The memory budget holds one of the two.
+        drop(vm);
+        let grown = with_grown_history(program, offset);
+        vm = Vm::new_reserved(&grown, Some(&grown), data, options, reserved)?;
+        vm.instructions_remaining = instructions;
+    }
+}
+
 fn run_owned(
     program: &CsilProgram,
     owner: Option<&Arc<CsilProgram>>,
@@ -2837,12 +3103,42 @@ fn run_owned(
         });
     }
 
-    let mut vm = match Vm::new_owned(program, owner, data, options) {
-        Ok(vm) => vm,
-        Err(error) => return empty_outcome(error),
-    };
+    if let Err(error) = indicator_timeframe::validate(program) {
+        return empty_outcome(error);
+    }
+    if let Some(info) = program
+        .metadata
+        .indicator
+        .as_ref()
+        .filter(|i| i.timeframe.is_some())
+    {
+        match indicator_timeframe::Plan::prepare(program, info, data, options) {
+            Ok(Some(plan)) => {
+                let outcome = run_frame(program, owner, &plan.data, options, plan.reserved);
+                return plan.project(outcome);
+            }
+            Ok(None) => {}
+            Err(error) => return empty_outcome(error),
+        }
+    }
+    run_frame(program, owner, data, options, 0)
+}
 
-    let (mut bars_executed, mut errors) = vm.run_history();
+// A budget replay evaluates the same frame. Projection onto chart bars
+// happens only after comparing the committed prefixes of those executions.
+fn run_frame(
+    program: &CsilProgram,
+    owner: Option<&Arc<CsilProgram>>,
+    data: &MarketData,
+    options: &RunOptions,
+    reserved: usize,
+) -> RunOutcome {
+    let live = has_ticks(options);
+    let (mut vm, mut bars_executed, mut errors) =
+        match run_history_with_room(program, owner, data, options, live, reserved) {
+            Ok(run) => run,
+            Err(error) => return empty_outcome(error),
+        };
 
     // Realtime segment: replay ticks on the last bar(s), committing only
     // on bar-close. Skipped if history already aborted.
@@ -2882,7 +3178,7 @@ fn run_owned(
         main.code = reference.code;
         main.source_map = reference.source_map;
         main.max_stack = reference.max_stack;
-        let reference_outcome = run_owned(&original, None, data, options);
+        let reference_outcome = run_frame(&original, None, data, options, reserved);
         let matching_failure = reference_outcome.errors.len() == 1
             && reference_outcome.errors[0].kind == outcome.errors[0].kind
             && reference_outcome.errors[0].bar_index == outcome.errors[0].bar_index;
@@ -2974,13 +3270,13 @@ impl IncrementalSession {
             });
         }
 
+        indicator_timeframe::refuse_other_frame(program, data)?;
         let mut session_options = options.clone();
         session_options.realtime = None;
-        let mut vm = Vm::new(program, data, &session_options)?;
         // The historical prefix precedes a realtime segment, so its barstate
         // truth table must match a one-shot run that has realtime ticks.
-        vm.has_realtime = true;
-        let (bars_executed, errors) = vm.run_history();
+        let (vm, bars_executed, errors) =
+            run_history_with_room(program, None, data, &session_options, true, 0)?;
         if let Some(error) = errors.into_iter().next() {
             return Err(error);
         }
@@ -3011,10 +3307,9 @@ impl IncrementalSession {
                 .vm
                 .outcome(vec![error], self.bars_executed, self.vm.bars, None);
         }
-        if ticks
-            .iter()
-            .any(|tick| tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.vm.bars)
-        {
+        if ticks.iter().any(|tick| {
+            tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.resident_bars()
+        }) {
             let error = session_limit_error(MAX_INCREMENTAL_BARS.saturating_add(1));
             self.failed = Some(error.clone());
             return self
@@ -3080,10 +3375,9 @@ impl IncrementalSession {
         if let Some(error) = self.failed.clone() {
             return Err(error);
         }
-        if ticks
-            .iter()
-            .any(|tick| tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.vm.bars)
-        {
+        if ticks.iter().any(|tick| {
+            tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.resident_bars()
+        }) {
             let error = session_limit_error(MAX_INCREMENTAL_BARS.saturating_add(1));
             self.failed = Some(error.clone());
             return Err(error);
@@ -3109,11 +3403,11 @@ impl IncrementalSession {
     }
 
     pub fn committed_bars(&self) -> u32 {
-        self.bars_executed
+        self.vm.window.chart_u32(self.bars_executed)
     }
 
     pub fn resident_bars(&self) -> usize {
-        self.vm.bars
+        self.vm.window.chart(self.vm.bars)
     }
 
     pub fn is_failed(&self) -> bool {
@@ -3136,6 +3430,7 @@ fn session_limit_error(attempted_bars: usize) -> RuntimeError {
 fn empty_outcome(error: RuntimeError) -> RunOutcome {
     RunOutcome {
         requested_feeds: Vec::new(),
+        requested_data: Vec::new(),
         plots: Vec::new(),
         visuals: Vec::new(),
         fills: Vec::new(),
@@ -3166,6 +3461,10 @@ struct PivotPointState {
 /// so headroom costs cycles. Wider calls (5+ args: alert-style plumbing,
 /// variadic tails) spill to the heap scratch vector.
 const INLINE_CALL_ARGS: usize = 4;
+
+/// What a `strategy.exit` call costs for each open trade that it makes an exit
+/// order for, after the first.
+const INSTRUCTIONS_PER_EXIT_ORDER: usize = 4;
 
 /// Arena size below which the heap is never collected. A script holding a few
 /// `var` collections stays under this for its whole run and pays nothing;
@@ -3408,6 +3707,7 @@ struct DynamicEmaState {
 }
 
 struct Vm {
+    window: calculation_window::Window,
     program: Arc<CsilProgram>,
     /// Owned working copy of the market data. Historical execution never
     /// mutates it; the realtime driver overwrites the realtime bar's
@@ -3433,7 +3733,8 @@ struct Vm {
     ///
     /// A ring rather than one cell per bar because nothing deeper than
     /// [`CsilProgram::history_depth`] is observable: dynamic offsets past
-    /// `max_bars_back` abort, literal offsets and `WindowMean` lengths are
+    /// `max_bars_back` stop the bars, and a historical run then starts again
+    /// with larger rings ([`run_history_with_room`]), literal offsets and `WindowMean` lengths are
     /// compile-time constants the ring is sized to cover, and a
     /// runtime-length window with a history observer (`WindowMeanDynamic`,
     /// or `WindowStatisticDynamic` for median, mode and range) is rejected above [`MAX_WINDOW_LENGTH`], so
@@ -3512,6 +3813,13 @@ struct Vm {
     /// local per-bar counter this is never reset at a bar or realtime-tick
     /// boundary.
     instructions_remaining: u64,
+    /// The offset of the read that stopped the bars because the history
+    /// buffer of its series is too small, when a larger one would hold it.
+    /// Set together with the error.
+    history_overrun: Option<u32>,
+    /// Whether this VM executes single instructions for a compiled module
+    /// ([`Vm::from_aot_state`]).
+    hosted: bool,
     /// Draw count shared by the calls that pass no seed and the calls that
     /// pass the built-in one. Its scalar checkpoint is part of the existing
     /// bar-start snapshot. Other keys have their own undo log.
@@ -3550,6 +3858,8 @@ struct Vm {
     /// committed run has filled and placed the bar's orders and sampled its
     /// equity, and the per-tick rollback deliberately leaves the broker alone.
     committed_bar_start: Option<CommittedBarStart>,
+    // Only objects created after the bar snapshot need an undo log.
+    field_undo: Option<udt_rollback::FieldUndo>,
     /// The broker's start of the open realtime bar, recorded when its first
     /// tick opens it and moved into `committed_bar_start` when it commits.
     /// Ticks on the open bar do not restore it: orders, fills and the
@@ -3613,10 +3923,12 @@ struct Vm {
     /// The `Order` opcode places orders into it; the bar loop drives its fill
     /// engine and per-bar equity recording. `None` for indicator scripts.
     broker: Option<Broker>,
-    /// The tick price an immediate order fills at while a historical bar is
-    /// recalculated after a fill. That recalculation sees the whole bar's
-    /// prices in `data`, so `close` there is not the current tick.
-    fill_recalculation_price: Option<f64>,
+    /// The price an immediate order fills at now: the broker's price at the
+    /// current step of the bar. It can differ from the `close` in `data`: a
+    /// recalculation after a fill sees the whole bar there, and the broker can
+    /// use the bar's actual prices. `None` in a compiled chart module, whose
+    /// script runs only at the end of the bar.
+    order_price: Option<f64>,
     /// Memoized same-feed `request.security` back-mapped series, keyed
     /// by the call site's `(source, htf_seconds, gaps_on, lookahead_on)`. Each
     /// entry is one value per chart bar (`None` = na / not-yet-available),
@@ -3639,6 +3951,11 @@ struct Vm {
     /// (see [`request_program`]), kept like the two memos above.
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    /// The values of the `request.security_lower_tf` expressions that are programs of
+    /// their own.
+    intrabar_memo: request_program::IntrabarMemo,
+    /// How many bars the requests with a `calc_bars_count` read.
+    request_limits: request_limit::RequestLimits,
     /// The request programs that have run, shared by their runs.
     request_programs: HashMap<u32, request_program::SharedProgram>,
     /// While live ticks can follow: the engine of each request program, kept so
@@ -3690,15 +4007,14 @@ struct Vm {
     /// How far the feed has been checked against its day session, for a chart
     /// bar past its end ([`Vm::session_bar_open`]).
     session_scan: resample::SessionScan,
-    /// Memoized compiled regex patterns for `str.match`. Most patterns are
-    /// const strings; caching keeps the per-bar pure-call path cheap while
-    /// still allowing dynamic series string patterns.
-    regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
-    /// UTF-8 bytes held by keys and cached compile-error strings in
-    /// `regex_memo`. Compiled automata have separate builder size limits.
-    regex_memo_bytes: usize,
+    /// Reads of a polyline's points that need no copy, by instruction
+    /// ([`Vm::only_reads_a_number`]).
+    number_reads: HashMap<usize, bool>,
+    /// Memoized compiled regex patterns for `str.match`.
+    regex_memo: regex_pattern::RegexMemo,
     /// Cumulative runtime string bytes reserved during this run. This is an
-    /// allocation-churn bound, so bytes are intentionally never returned.
+    /// allocation-churn bound, so bytes are intentionally never returned,
+    /// except those of a request program that starts again for more history.
     string_bytes_allocated: usize,
     /// Predictable preallocation plus cumulative dynamic VM-owned table/event
     /// reservations. Like the string counter this never decreases. The
@@ -3746,7 +4062,8 @@ const REGISTERED_DRAW_KINDS: usize = 6;
 /// Regex limits are intentionally independent of host input. Patterns remain
 /// expressive enough for Pine-style lookaround while malformed or adversarial
 /// dynamic patterns cannot grow an unbounded compile cache or backtrack
-/// indefinitely.
+/// indefinitely. The pattern limit applies again after the translation in
+/// [`regex_pattern`].
 const MAX_REGEX_PATTERN_BYTES: usize = 16 * 1024;
 const MAX_REGEX_MEMO_ENTRIES: usize = 64;
 const MAX_REGEX_MEMO_BYTES: usize = 256 * 1024;
@@ -3970,6 +4287,8 @@ impl DrawingRegistry {
 /// [`RunOptions::max_vm_bytes_per_run`].
 #[derive(Clone)]
 struct StateSnapshot {
+    /// Objects visible at bar start whose `varip` fields survive rollback.
+    field_roots: Vec<HandleId>,
     base: vm_rollback::Snapshot<Value, ta::TaStates, Heap, DrawingRegistry, HashSet<usize>>,
     // Dynamic EMA state is restored alongside the other non-cell state; keep the
     // extracted rollback kernel's generic interface intact while restoring it.
@@ -3990,12 +4309,14 @@ struct CommittedBarStart {
     magnified: Option<BarMagnifierReport>,
 }
 
+mod udt_rollback;
+
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
 /// over the cell type and over the non-cell state (`Vm` itself is outside the
 /// Aeneas subset: it holds `f64`, `String`, `BTreeMap` and `dyn` state, and
 /// inherent methods cannot be extraction roots). `Vm::snapshot`/`Vm::restore`
-/// only pass their fields; the mask, the ring cell, the cell kernels and the
-/// non-cell restore are here.
+/// handle UDT field persistence separately. The slot mask, ring cell, cell
+/// kernels and non-cell restore are here.
 /// Extracted by Aeneas.
 pub(crate) mod vm_rollback {
     use crate::vm_snapshot::{self, CellSnapshot};
@@ -4236,7 +4557,7 @@ pub(crate) mod vm_heap_ops {
             Value::Float(f) => ValueView::Float(f.to_bits()),
             Value::String(s) => ValueView::Str(s.len()),
             Value::Color { .. } => ValueView::Color,
-            Value::Ref(h) => ValueView::Ref(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => ValueView::Ref(*h),
         }
     }
 
@@ -4851,7 +5172,7 @@ pub(crate) mod vm_offset {
     pub(crate) enum DynamicRead {
         /// The offset is not a non-negative integer, or reaches before bar 0.
         Na,
-        /// The offset exceeds `max_bars_back`: a structured runtime error.
+        /// The offset exceeds the history buffer (`max_bars_back`).
         TooDeep(u64),
         /// The ring cell holding the value `offset` bars back.
         Cell(usize),
@@ -5199,7 +5520,7 @@ fn elem_type_of_value(value: &Value) -> Option<ElemType> {
         Value::Bool(_) => Some(ElemType::Bool),
         Value::String(_) => Some(ElemType::String),
         Value::Color { .. } => Some(ElemType::Color),
-        Value::Na | Value::DisplacedTable(_) | Value::Ref(_) => None,
+        Value::Na | Value::DisplacedTable(_) | Value::Ref(_) | Value::HistoricalRef(_) => None,
     }
 }
 
@@ -5406,15 +5727,23 @@ fn percentrank(items: &[Value], index: usize) -> f64 {
 /// `ceil(percentage/100 * n)` (1-based), clamped to `1..=n`. Empty → `NaN`.
 /// Rounding: nearest-rank ordinal `ceil(p/100 * n)`.
 fn percentile_nearest_rank(mut xs: Vec<f64>, percentage: f64) -> f64 {
-    if xs.is_empty() || !percentage.is_finite() {
+    let Some(index) = nearest_rank_index(xs.len(), percentage) else {
         return f64::NAN;
-    }
+    };
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = xs.len();
+    xs[index]
+}
+
+/// The 0-based position of the nearest rank among `n` sorted elements. The
+/// float and the integer percentile both use it, so they select the same one.
+fn nearest_rank_index(n: usize, percentage: f64) -> Option<usize> {
+    if n == 0 || !percentage.is_finite() {
+        return None;
+    }
     let p = percentage.clamp(0.0, 100.0);
     // 1-based ordinal rank; `ceil`, with rank 0 promoted to 1.
     let rank = (p / 100.0 * n as f64).ceil().max(1.0) as usize;
-    xs[rank.min(n) - 1]
+    Some(rank.min(n) - 1)
 }
 
 /// The value at `percentage` (0..=100) by linear interpolation between the two
@@ -5675,7 +6004,7 @@ fn render_join_element(value: &Value) -> String {
         Value::Float(f) => Value::from_f64(*f).render(),
         Value::String(s) => s.clone(),
         Value::Color { r, g, b, t, .. } => Value::color_hex(*r, *g, *b, *t),
-        Value::Ref(_) => value.render(),
+        Value::Ref(_) | Value::HistoricalRef(_) => value.render(),
     }
 }
 
@@ -5896,6 +6225,16 @@ fn vm_preallocation_bytes_with_ta(
     )
 }
 
+/// The `f64` lanes of `data` that an appended bar can extend: OHLCV, bid and
+/// ask, and the bars' actual prices when it carries them.
+fn price_lanes(data: &MarketData) -> usize {
+    if data.standard_ohlc.is_some() {
+        11
+    } else {
+        7
+    }
+}
+
 /// The preflight for a given slot-ring plan. `slot_rings` must be
 /// [`planned_slot_rings`] for the same program, TA values and program ring;
 /// `Vm::new_owned` computes that plan once and passes it both here and to the
@@ -5965,6 +6304,27 @@ fn vm_preallocation_bytes_for_rings(
     // The VM retains the spelling of the daily host key.
     if let Some(key) = data.daily_clock_key() {
         bytes = bytes.checked_add(key.len())?;
+    }
+    // The full chart and both output copies remain charged. Also budget the
+    // script's own copy of its bars and preserved idle broker rates.
+    let origin = calculation_window::start(program, options, bars);
+    if origin > 0 {
+        let script_bars = data.bars().checked_sub(origin)?;
+        bytes = bytes.checked_add(calculation_window::feed_bytes(data, script_bars)?)?;
+        add_product(
+            &mut bytes,
+            realtime_ticks,
+            calculation_window::APPENDED_FEED_BYTES,
+        )?;
+        let days = |tick: &Tick| tick.trading_day.is_some();
+        if data.trading_day.is_empty()
+            && (options.realtime.as_ref()).is_some_and(|sim| sim.ticks.iter().any(days))
+        {
+            add_product(&mut bytes, data.bars(), size_of::<i64>())?;
+        }
+        if program.metadata.strategy.is_some() {
+            add_product(&mut bytes, origin, size_of::<Option<f64>>())?;
+        }
     }
     let declarations = plots.checked_add(visuals)?.checked_add(fills)?;
 
@@ -6058,11 +6418,12 @@ fn vm_preallocation_bytes_for_rings(
     if let Some(sim) = &options.realtime {
         bytes = bytes.checked_add(std::mem::size_of_val(sim.ticks.as_slice()))?;
         // Appended realtime bars extend nine scalar lanes (OHLCV, time,
-        // trading-day, bid, ask) in the VM-owned feed.
+        // trading-day, bid, ask) in the VM-owned feed, and four more when it
+        // carries the bars' actual prices.
         add_product(
             &mut bytes,
             realtime_ticks,
-            7usize
+            price_lanes(data)
                 .checked_mul(size_of::<f64>())?
                 .checked_add(2usize.checked_mul(size_of::<i64>())?)?,
         )?;
@@ -6103,6 +6464,16 @@ fn vm_preallocation_bytes_for_rings(
         data.ask.len(),
     ] {
         add_product(&mut bytes, len, size_of::<f64>())?;
+    }
+    if let Some(standard) = &data.standard_ohlc {
+        for lane in [
+            &standard.open,
+            &standard.high,
+            &standard.low,
+            &standard.close,
+        ] {
+            add_product(&mut bytes, lane.len(), size_of::<f64>())?;
+        }
     }
     for len in [
         data.time.len(),
@@ -6274,6 +6645,9 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
         bytes = bytes.checked_add(constant.len())?;
     }
     bytes = bytes.checked_add(std::mem::size_of_val(program.series_slots.as_slice()))?;
+    for ty in &program.object_types {
+        bytes = bytes.checked_add(std::mem::size_of_val(ty.varip_fields.as_slice()))?;
+    }
     bytes = bytes.checked_add(std::mem::size_of_val(program.plots.as_slice()))?;
     bytes = bytes.checked_add(std::mem::size_of_val(program.visuals.as_slice()))?;
     bytes = bytes.checked_add(std::mem::size_of_val(program.fills.as_slice()))?;
@@ -6297,6 +6671,10 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
     }
     for request in &program.request_programs {
         bytes = bytes.checked_add(vm_program_bytes(&request.program)?)?;
+        if let Some(feed) = &request.intrabars {
+            bytes = bytes.checked_add(feed.symbol.len())?;
+            bytes = bytes.checked_add(feed.timeframe.len())?;
+        }
     }
     Some(bytes)
 }
@@ -6368,6 +6746,7 @@ impl vm_dispatch::DispatchHost for RunBarHost<'_> {
 }
 
 impl Vm {
+    #[cfg(test)]
     fn new(
         program: &CsilProgram,
         data: &MarketData,
@@ -6382,6 +6761,29 @@ impl Vm {
         data: &MarketData,
         options: &RunOptions,
     ) -> Result<Self, RuntimeError> {
+        indicator_timeframe::refuse_other_frame(program, data)?;
+        Self::new_reserved(program, owner, data, options, 0)
+    }
+
+    fn new_reserved(
+        program: &CsilProgram,
+        owner: Option<&Arc<CsilProgram>>,
+        data: &MarketData,
+        options: &RunOptions,
+        reserved: usize,
+    ) -> Result<Self, RuntimeError> {
+        if let Err(message) = pinewasm_csil::validate_varip_fields(program)
+            .and_then(|()| pinewasm_csil::validate_calculated_bars(program))
+        {
+            return Err(RuntimeError {
+                kind: RuntimeErrorKind::InvalidProgram,
+                message: message.into(),
+                bar_index: None,
+                instruction_offset: None,
+                span: None,
+            });
+        }
+        indicator_timeframe::validate(program)?;
         if vm_program_bytes(program).is_none_or(|bytes| bytes > options.max_vm_bytes_per_run) {
             return Err(vm_memory_limit_error(
                 options.max_vm_bytes_per_run,
@@ -6446,6 +6848,7 @@ impl Vm {
         });
         let invalid_ta_calls = resolver.invalid_calls();
         let state_bytes = planned_bytes
+            .and_then(|bytes| bytes.checked_add(reserved))
             .and_then(|bytes| {
                 invalid_ta_calls
                     .reserved_bytes()
@@ -6484,6 +6887,8 @@ impl Vm {
             .strategy
             .as_ref()
             .map(|base| options.strategy.applied_to(base));
+        let origin = calculation_window::start(program, options, bars);
+        let bars = bars - origin;
         let layout = vm_layout::alloc_layout(
             &slot_rings,
             history_ring,
@@ -6493,8 +6898,13 @@ impl Vm {
         );
         let heap = Heap::with_limit(options.max_collection_elements);
         let mut run_data = data.clone();
+        // From here on, the presence of actual prices is the whole switch.
+        if !uses_standard_prices(program, options) {
+            run_data.standard_ohlc = None;
+        }
         let magnifier_bars = run_data.take_magnifier_bars();
-        Ok(Vm {
+        let mut vm = Vm {
+            window: calculation_window::Window::default(),
             program: Arc::clone(&program_owner),
             daily_clock: data.daily_clock_key().cloned(),
             session_clock: session_flags::SessionClock::default(),
@@ -6541,18 +6951,18 @@ impl Vm {
             bar: 0,
             bars,
             instructions_remaining: options.max_instructions_per_run,
+            history_overrun: None,
+            hosted: false,
             random_draws: 0,
             seeded_draws: random_streams::SeededDraws::default(),
             realtime_active: false,
-            has_realtime: options
-                .realtime
-                .as_ref()
-                .is_some_and(|rt| !rt.ticks.is_empty()),
+            has_realtime: has_ticks(options),
             bar_is_new: true,
             bar_is_confirmed: true,
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            field_undo: None,
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: 0,
@@ -6586,7 +6996,7 @@ impl Vm {
             alerts: Vec::new(),
             alert_fired_sites: HashSet::new(),
             closing_alerts: Vec::new(),
-            fill_recalculation_price: None,
+            order_price: None,
             broker: strategy_info.as_ref().map(|strategy| {
                 Broker::new_with_symbol(
                     strategy,
@@ -6600,6 +7010,8 @@ impl Vm {
             security_expr_memo: HashMap::new(),
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: HashMap::new(),
+            intrabar_memo: request_program::IntrabarMemo::default(),
+            request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -6617,8 +7029,8 @@ impl Vm {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
-            regex_memo: HashMap::new(),
-            regex_memo_bytes: 0,
+            number_reads: HashMap::new(),
+            regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: state_bytes,
             transient_vm_bytes: 0,
@@ -6635,7 +7047,9 @@ impl Vm {
             }),
             external_lane_verdicts: new_external_lane_verdicts(options),
             run_inputs: std::cell::OnceCell::new(),
-        })
+        };
+        vm.install_window(origin);
+        Ok(vm)
     }
 
     /// Execute the immutable history prefix once. This is shared by one-shot
@@ -6648,8 +7062,11 @@ impl Vm {
             .strategy
             .as_ref()
             .map(|base| self.options.strategy.applied_to(base));
+        // Cached strategies without the marker and host-only legacy overrides retain
+        // the old absolute numbering. A marked program was trimmed before this loop.
         let strategy_start_bar = strategy_info
             .as_ref()
+            .filter(|_| !program.metadata.rebase_calculated_bars)
             .map(|info| info.calc_bars_count as usize)
             .filter(|count| *count > 0)
             .map_or(0, |count| self.bars.saturating_sub(count));
@@ -6661,7 +7078,7 @@ impl Vm {
             self.sync_broker_currency_rate(bar, false);
             if bar < strategy_start_bar {
                 if let Some(broker) = self.broker.as_mut() {
-                    broker.record_equity(bar, self.data.close[bar]);
+                    broker.record_equity(bar, self.data.broker_bar(bar).close);
                 }
                 bars_executed += 1;
                 continue;
@@ -6689,7 +7106,7 @@ impl Vm {
             }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
-                broker.begin_session(key, bar, self.data.open[bar]);
+                broker.begin_session(key, bar, self.data.broker_bar(bar).open);
             }
             if self.broker.is_some() {
                 if let Err(error) = self.run_strategy_history_bar(bar) {
@@ -6739,11 +7156,15 @@ impl Vm {
         }
         // As after each tick.
         self.fit_kept_elements();
+        for error in &mut errors {
+            error.bar_index = error.bar_index.map(|bar| self.window.chart_u32(bar));
+        }
         (bars_executed, errors)
     }
 
     /// Start `bar`, a bar that has not run yet: its cells, then the heap.
     fn begin_bar(&mut self, bar: usize) {
+        self.field_undo = None;
         self.alert_fired_sites.clear();
         // Per-bar slot preamble. Persistent slots carry the previous
         // bar's value forward; everything else starts the bar as na.
@@ -6766,7 +7187,7 @@ impl Vm {
                 let depth = self.gc_history_depths[slot] as usize;
                 if depth < mask && bar > depth {
                     let expired = vm_layout::ring_cell(bar - depth - 1, row.len());
-                    if matches!(row[expired], Value::Ref(_)) {
+                    if row[expired].as_ref().is_some() {
                         row[expired] = Value::Na;
                     }
                 }
@@ -6842,14 +7263,19 @@ impl Vm {
                     .copied()
                     .zip(&self.plot_colors[i])
                     .map(|(role, values)| {
-                        PlotColorSeries::from_values(
+                        PlotColorSeries::from_window(
                             role,
                             vm_output_prefix::visible_prefix(values, visible_bars),
                             &program.plots[i].style.color_palette,
+                            self.window.start,
                         )
                     })
                     .collect(),
-                values: vm_output_prefix::visible_prefix(values, visible_bars).to_vec(),
+                values: calculation_window::prefixed(
+                    self.window.start,
+                    Value::Na,
+                    vm_output_prefix::visible_prefix(values, visible_bars),
+                ),
             })
             .collect();
         let visuals = self
@@ -6866,10 +7292,11 @@ impl Vm {
                     .copied()
                     .zip(channels)
                     .map(|(role, values)| {
-                        PlotColorSeries::from_values(
+                        PlotColorSeries::from_window(
                             role,
                             vm_output_prefix::visible_prefix(values, visible_bars),
                             &program.visuals[i].style.color_palette,
+                            self.window.start,
                         )
                     })
                     .collect(),
@@ -6891,10 +7318,11 @@ impl Vm {
                     .copied()
                     .zip(channels)
                     .map(|(role, values)| {
-                        PlotColorSeries::from_values(
+                        PlotColorSeries::from_window(
                             role,
                             vm_output_prefix::visible_prefix(values, visible_bars),
                             &program.fills[i].style.color_palette,
+                            self.window.start,
                         )
                     })
                     .collect(),
@@ -6911,14 +7339,11 @@ impl Vm {
         if let Some(broker) = broker.as_mut() {
             merge_order_fill_alerts(&mut alerts, broker);
         }
-        let strategy = strategy_info.as_ref().map(|strategy| {
-            let final_close = visible_bars
-                .checked_sub(1)
-                .and_then(|bar| self.data.close.get(bar).copied());
+        let mut strategy = strategy_info.as_ref().map(|strategy| {
             strategy_outcome(
                 strategy.initial_capital,
                 broker.expect("strategy scripts construct a broker"),
-                final_close,
+                self.data.final_broker_close(visible_bars),
                 self.bar_magnifier.as_ref().map(|it| it.report.clone()),
             )
         });
@@ -6958,16 +7383,29 @@ impl Vm {
             }
         });
 
+        let mut logs = self.logs.clone();
+        if self.window.start > 0 {
+            for entry in &mut logs {
+                entry.bar = self.window.chart_u32(entry.bar);
+            }
+            for event in &mut alerts {
+                event.bar = self.window.chart_u32(event.bar);
+            }
+            if let Some(outcome) = strategy.as_mut() {
+                self.window.strategy(outcome);
+            }
+        }
         RunOutcome {
             requested_feeds: self.request_feeds.discovered.clone(),
+            requested_data: self.request_feeds.requested_data.clone(),
             plots,
             visuals,
             fills,
             errors,
-            bars_executed,
+            bars_executed: self.window.chart_u32(bars_executed),
             realtime_trace,
             drawings: self.serialize_drawings(),
-            logs: self.logs.clone(),
+            logs,
             alerts,
             strategy,
             profile,
@@ -7086,6 +7524,18 @@ impl Vm {
                 Err(self.heap_limit_err(error, pc))
             }
         }
+    }
+
+    #[cold]
+    fn string_length_error(&self, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::StringLimitExceeded,
+            format!(
+                "string exceeds the limit of {} characters",
+                format::MAX_STRING_CHARS
+            ),
+            pc,
+        )
     }
 
     /// The `StringLimitExceeded` error for a failed cumulative-string charge.
@@ -7329,9 +7779,13 @@ impl Vm {
     fn realtime_append_reservation_bytes(&self, tick_trading_day: bool) -> Option<usize> {
         use std::mem::size_of;
 
-        let mut bytes = 7usize
+        let mut bytes = price_lanes(&self.data)
             .checked_mul(size_of::<f64>())?
             .checked_add(2usize.checked_mul(size_of::<i64>())?)?;
+        let chart = self.requesting_chart.as_ref();
+        let averages = chart.and_then(|chart| chart.averages.as_ref());
+        let averages = averages.map_or(0, |lanes| lanes.iter().flatten().count());
+        bytes = bytes.checked_add(averages.checked_mul(size_of::<f64>())?)?;
         let output_lanes = self
             .plot_colors
             .iter()
@@ -7350,6 +7804,13 @@ impl Vm {
         bytes = bytes.checked_add(color_roles.checked_mul(size_of::<Option<u32>>())?)?;
         if self.broker.is_some() {
             bytes = bytes.checked_add(STRATEGY_BAR_RESERVATION_BYTES)?;
+        }
+        if self.window.start > 0 {
+            bytes = bytes.checked_add(calculation_window::APPENDED_FEED_BYTES)?;
+            if self.data.trading_day.is_empty() && tick_trading_day {
+                let lane = self.window.chart(self.bars).checked_mul(size_of::<i64>())?;
+                bytes = bytes.checked_add(lane)?;
+            }
         }
         let synthesized_identity_lanes = usize::from(self.data.time.is_empty()).checked_add(
             usize::from(self.data.trading_day.is_empty() && tick_trading_day),
@@ -7459,14 +7920,21 @@ impl Vm {
     }
 
     /// Drop every `request.security` memo, because a tick has changed the feed they
-    /// were built from. Their memory stays reserved for the next ones.
+    /// were built from. Their memory stays reserved for the next ones. The rows of
+    /// `request.security_lower_tf` do not follow the ticks of a history bar, so its
+    /// memo stays here ([`request_program::IntrabarMemo`]).
     fn drop_request_memos(&mut self) {
         self.security_memo.clear();
         self.security_expr_memo.clear();
         self.request_program_memo.clear();
         self.request_memo.used = 0;
         self.request_memo.idle = self.live_security.next_tick();
-        self.request_runs.forget_first_reads(self.bar);
+        // Requests count the bars of the chart.
+        let bar = self.window.chart(self.bar);
+        self.request_limits.forget_first_reads(bar);
+        let intrabars = &self.intrabar_memo;
+        (self.request_runs)
+            .forget_first_reads(bar, |read| intrabars.holds(read.program, read.limit));
     }
 
     /// Strategies that recalculate on every historical tick have only the
@@ -7630,6 +8098,20 @@ impl Vm {
 
     #[inline(always)]
     fn push(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
+        if let Value::String(s) = &value {
+            if format::exceeds_string_limit(s) {
+                return Err(self.string_length_error(pc));
+            }
+        }
+        self.push_unlimited_text(value, pc)
+    }
+
+    /// Push what a built-in variable or a slot holds. The host supplies texts
+    /// such as the chart's timeframe, so their length is not the script's to
+    /// answer for. The limit applies to each string the script makes from one.
+    /// A slot holds such a text or a string that was checked when it was made.
+    #[inline(always)]
+    fn push_unlimited_text(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
         if !vm_stack_push::push_within_limit(&mut self.stack, self.options.max_stack_depth, value) {
             return Err(self.overflow(pc));
         }
@@ -7665,15 +8147,16 @@ impl Vm {
         })
     }
 
-    /// `source` is the built-in series the offset reads, if it reads one.
+    /// The check of an offset into values that the run keeps for every bar:
+    /// those of the built-in series `source`, or of a requested calculation.
+    /// No buffer bounds them, only the most history that a series may have.
     fn check_dynamic_history_offset(
         &self,
         source: Option<BuiltinSeries>,
         offset: u64,
         pc: usize,
     ) -> Result<u32, RuntimeError> {
-        let max_bars_back = self.program.metadata.max_bars_back;
-        let limit = source.map_or(max_bars_back, |source| source.history_limit(max_bars_back));
+        let limit = source.map_or(MAX_BARS_BACK_LIMIT, BuiltinSeries::history_limit);
         match vm_ops::dynamic_offset_limit(offset, limit) {
             Some(offset) => Ok(offset),
             None => Err(self.dynamic_history_too_deep(offset, limit, pc)),
@@ -7681,7 +8164,7 @@ impl Vm {
     }
 
     /// The structured error of a dynamic history offset above `limit`, the
-    /// most the series it reads allows.
+    /// most history that the series it reads can have.
     #[cold]
     fn dynamic_history_too_deep(&self, offset: u64, limit: u32, pc: usize) -> RuntimeError {
         self.fail(
@@ -7691,10 +8174,43 @@ impl Vm {
         )
     }
 
+    /// Why `ReadUserSlotDynamic` cannot read `offset` bars back. If a larger
+    /// history buffer would hold the read, note the offset: a historical run
+    /// starts again with one ([`run_history_with_room`]). The error itself
+    /// then reaches a host only from a live bar.
+    #[cold]
+    #[inline(never)]
+    fn history_buffer_overrun(&mut self, offset: u64, pc: usize) -> RuntimeError {
+        let Some(within) = vm_ops::dynamic_offset_limit(offset, MAX_BARS_BACK_LIMIT) else {
+            return self.dynamic_history_too_deep(offset, MAX_BARS_BACK_LIMIT, pc);
+        };
+        self.history_overrun = Some(within);
+        let buffer = self.program.metadata.max_bars_back;
+        self.fail(
+            RuntimeErrorKind::HistoryBufferLimitExceeded,
+            format!("history offset {offset} exceeds the max_bars_back limit of {buffer}, which the historical bars settled. It does not grow on a live bar: declare a larger max_bars_back"),
+            pc,
+        )
+    }
+
     /// A feed series `offset` bars back (`vm_ops::feed_series_read`).
     #[inline(always)]
     fn read_feed(&self, series: vm_ops::FeedSeries, offset: u32) -> Value {
         vm_ops::feed_series_read(series, self.bar, offset, self.bars, &self.feed_cols())
+    }
+
+    /// [`Self::read_feed`], for one of the four averages. On lower-timeframe bars the host
+    /// supplies them, as lane `lane` of [`request_program::RequestingChart::averages`].
+    #[inline(always)]
+    fn read_average(&self, series: vm_ops::FeedSeries, lane: usize, offset: u32) -> Value {
+        let chart = self.requesting_chart.as_ref();
+        let Some(averages) = chart.and_then(|chart| chart.averages.as_ref()) else {
+            return self.read_feed(series, offset);
+        };
+        let () = debug_assert!(averages[lane].is_some(), "{series:?} is a price it reads");
+        vm_ops::history_index(self.bar, offset)
+            .and_then(|bar| averages[lane].as_ref()?.get(bar))
+            .map_or(Value::Na, |value| Value::from_f64(*value))
     }
 
     /// The market-data lanes of the feed kernel.
@@ -7734,10 +8250,10 @@ impl Vm {
             BuiltinSeries::High => return self.read_feed(vm_ops::FeedSeries::High, offset),
             BuiltinSeries::Low => return self.read_feed(vm_ops::FeedSeries::Low, offset),
             BuiltinSeries::Volume => return self.read_feed(vm_ops::FeedSeries::Volume, offset),
-            BuiltinSeries::Hl2 => return self.read_feed(vm_ops::FeedSeries::Hl2, offset),
-            BuiltinSeries::Hlc3 => return self.read_feed(vm_ops::FeedSeries::Hlc3, offset),
-            BuiltinSeries::Ohlc4 => return self.read_feed(vm_ops::FeedSeries::Ohlc4, offset),
-            BuiltinSeries::Hlcc4 => return self.read_feed(vm_ops::FeedSeries::Hlcc4, offset),
+            BuiltinSeries::Hl2 => return self.read_average(vm_ops::FeedSeries::Hl2, 0, offset),
+            BuiltinSeries::Hlc3 => return self.read_average(vm_ops::FeedSeries::Hlc3, 1, offset),
+            BuiltinSeries::Ohlc4 => return self.read_average(vm_ops::FeedSeries::Ohlc4, 2, offset),
+            BuiltinSeries::Hlcc4 => return self.read_average(vm_ops::FeedSeries::Hlcc4, 3, offset),
             BuiltinSeries::BarIndex => return self.read_feed(vm_ops::FeedSeries::BarIndex, offset),
             BuiltinSeries::Time => return self.read_feed(vm_ops::FeedSeries::Time, offset),
             BuiltinSeries::LastBarTime => {
@@ -8084,7 +8600,12 @@ impl Vm {
         }
         let run_clock = self.options.time_now;
         match self.live_bars.as_ref().filter(|live| live.has_clock()) {
-            Some(live) => live.timenow(&self.data, run_clock, index),
+            // The live bars count the bars of the chart.
+            Some(live) => {
+                let offset = self.chart_offset();
+                let close = |bar: usize| self.data.time_close_at(bar - offset);
+                live.timenow(close, run_clock, index + offset)
+            }
             None => run_clock.unwrap_or_else(|| self.data.time_close_at(self.bars - 1)),
         }
     }
@@ -8349,7 +8870,7 @@ impl Vm {
         let timeframe = (seconds, calendar);
         let own = relative
             || (resample::host_timeframe_key(&self.data.timeframe) == Some(timeframe)
-                && !self.data.has_requested_clock(seconds, calendar));
+                && !self.requested_feed().has_requested_clock(seconds, calendar));
         (seconds, calendar, own)
     }
 
@@ -9384,11 +9905,12 @@ impl Vm {
         selector: &str,
         pc: usize,
     ) -> Result<Value, RuntimeError> {
+        let chart_bar = self.window.chart(self.bar);
         let items: Vec<Value> = self
-            .data
+            .requested_feed()
             .security_lower_tf_data
             .get(selector)
-            .and_then(|series| series.get(self.bar))
+            .and_then(|series| series.get(chart_bar))
             .map(|values| values.iter().map(|v| Value::from_f64(*v)).collect())
             .unwrap_or_default();
         let h = self
@@ -9508,14 +10030,10 @@ impl Vm {
         if !Self::valid_time_offset(bars_back) || !Self::valid_time_offset(timeframe_bars_back) {
             return Ok(Value::Na);
         }
-        let Some((open, nominal_close)) = self.time_function_open_close(
-            requested_tf,
-            bars_back,
-            timeframe_bars_back,
-            pc,
-            budget,
-        )?
-        else {
+        let times = self.on_chart_feed(|vm| {
+            vm.time_function_open_close(requested_tf, bars_back, timeframe_bars_back, pc, budget)
+        })?;
+        let Some((open, nominal_close)) = times else {
             return Ok(Value::Na);
         };
         let close = match self.session_close_for_open(open, nominal_close, session, timezone, pc)? {
@@ -9637,7 +10155,8 @@ impl Vm {
         }
         let steps = timeframe_bars_back.saturating_neg();
         if steps != 0
-            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n) if n > 1)
+            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n)
+                if n > 1 || self.data.session_shape().week_calendar().changes())
         {
             self.charge_projection(budget, steps, pc)?;
         }
@@ -9777,7 +10296,7 @@ impl Vm {
 
     fn chart_open_for_offset(&self, bars_back: i64, step_ms: i64) -> Option<(Option<usize>, i64)> {
         let target_index = i64::try_from(self.bar).ok()?.checked_sub(bars_back)?;
-        if target_index < 0 {
+        if target_index < i64::try_from(self.window.first_bar()).ok()? {
             return None;
         }
         if let Ok(index) = usize::try_from(target_index) {
@@ -10315,7 +10834,10 @@ impl Vm {
                     .get(&input)
                     .filter(|lane| self.external_lane_is_valid(input, lane, source))
                 {
-                    return Ok(vm_ops::external_sample_value(&lane.values, self.bar));
+                    return Ok(vm_ops::external_sample_value(
+                        &lane.values,
+                        self.window.chart(self.bar),
+                    ));
                 }
             }
             return Ok(match &decl.defval {
@@ -10412,7 +10934,7 @@ impl Vm {
         pc: usize,
     ) -> Result<HandleId, RuntimeError> {
         match value {
-            Value::Ref(h) => Ok(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Ok(*h),
             Value::Na | Value::DisplacedTable(_) => Err(self.fail_with(
                 RuntimeErrorKind::NaMethodReceiver,
                 || {
@@ -10444,7 +10966,7 @@ impl Vm {
     #[inline]
     fn object_handle(&self, value: &Value, pc: usize) -> Result<HandleId, RuntimeError> {
         match value {
-            Value::Ref(h) => Ok(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Ok(*h),
             Value::Na | Value::DisplacedTable(_) => Err(self.fail_with(
                 RuntimeErrorKind::NaFieldAccess,
                 || {
@@ -10537,8 +11059,8 @@ impl Vm {
         h: HandleId,
         pc: usize,
     ) -> Result<(ElemType, usize), RuntimeError> {
-        match self.heap.get(h) {
-            Some(HeapObj::Array { elem_ty, items }) => Ok((*elem_ty, items.len())),
+        match self.heap.array(h) {
+            Some((elem_ty, items)) => Ok((*elem_ty, items.len())),
             _ => Err(self.fail(
                 RuntimeErrorKind::InvalidProgram,
                 format!("`{}` receiver is not an array", func.name()),
@@ -10732,7 +11254,10 @@ impl Vm {
     /// * `broker` holds no `Value` at all.
     /// * A [`StateSnapshot`] carries its own `Heap` clone, so a realtime
     ///   rollback restores a self-consistent heap and its slot cells are not
-    ///   roots of the live one.
+    ///   roots of the live one. Its `field_roots` and [`Vm::field_undo`] do name
+    ///   objects of the live heap. A bar boundary drops both, so a collection
+    ///   there needs neither; one while the bar can still run again adds them
+    ///   ([`Vm::push_rollback_roots`]).
     fn gc_roots(&self) -> Vec<HandleId> {
         let mut roots = Vec::new();
         // Mark only cells a future instruction can read. Collection slots
@@ -10802,7 +11327,7 @@ impl Vm {
     /// rebased cell holds one only if a store put one in its slot.
     #[inline(always)]
     fn store_slot(&mut self, slot: usize, value: Value) -> bool {
-        if matches!(value, Value::Ref(_)) {
+        if value.as_ref().is_some() {
             if let Some(holds_refs) = self.holds_refs.get_mut(slot) {
                 *holds_refs = true;
             }
@@ -10847,11 +11372,43 @@ impl Vm {
         // length, matrix cell count, or map entry count), or 1 if `v` is not a
         // live collection handle.
         let recv_len = |v: &Value| -> u64 {
+            if let Some((_, items)) = v.as_ref().and_then(|h| self.heap.array(h)) {
+                return items.len() as u64;
+            }
             match v.as_ref().and_then(|h| self.heap.get(h)) {
                 Some(obj) => obj.element_count() as u64,
                 _ => 1,
             }
         };
+        // A resize through a small window can move a long parent suffix.
+        // Charge for the backing array once, including for push and pop.
+        if matches!(
+            func,
+            F::ArrayPush
+                | F::ArrayPop
+                | F::ArrayShift
+                | F::ArrayUnshift
+                | F::ArrayInsert
+                | F::ArrayRemove
+                | F::ArrayClear
+                | F::ArrayConcat
+        ) {
+            if let Some(HeapObj::ArrayView { parent, .. }) = args
+                .first()
+                .and_then(Value::as_ref)
+                .and_then(|h| self.heap.get(h))
+            {
+                let other = if func == F::ArrayConcat {
+                    args.get(1).map_or(0, recv_len)
+                } else {
+                    0
+                };
+                return recv_len(parent).saturating_add(other);
+            }
+            if !func.is_linear_cost() {
+                return 1;
+            }
+        }
         // The (rows, columns) of the live matrix `v` refers to, if any. Used
         // by the superlinear matrix costs below; a non-matrix operand falls
         // back to the linear cost (the op aborts with a structured error).
@@ -10944,6 +11501,29 @@ impl Vm {
         }
     }
 
+    // Mark the reference on a positive history read, including reads whose
+    // offset came from an input. The backing object may still have writable
+    // aliases. Object history (including drawings) keeps its own semantics.
+    fn collection_history(&self, value: Value, historical: bool) -> Value {
+        match value {
+            Value::Ref(id)
+                if historical
+                    && matches!(
+                        self.heap.get(id),
+                        Some(
+                            HeapObj::Array { .. }
+                                | HeapObj::ArrayView { .. }
+                                | HeapObj::Matrix { .. }
+                                | HeapObj::Map { .. }
+                        )
+                    ) =>
+            {
+                Value::HistoricalRef(id)
+            }
+            other => other,
+        }
+    }
+
     #[cfg(test)]
     fn call_collection(
         &mut self,
@@ -10967,7 +11547,34 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
+        let historical = matches!(args.first(), Some(Value::HistoricalRef(_)));
+        if historical && func.writes_receiver() {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "{} cannot modify a collection through a previous-bar ID",
+                    func.name()
+                ),
+                pc,
+            ));
+        }
+        let result = self.dispatch_collection(func, args, pc, budget)?;
+        Ok(self.collection_history(
+            result,
+            historical && matches!(func, F::ArraySlice | F::ArrayView),
+        ))
+    }
+
+    fn dispatch_collection(
+        &mut self,
+        func: CollectionFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        use CollectionFunc as F;
         match func {
+            F::IntAggregate(kind) => self.int_aggregate(kind, args, pc),
             F::InternalDistanceScanEligible => Ok(Value::Bool(self.distance_scan_eligible(args))),
             F::InternalDistanceScan => Err(self.fail(
                 RuntimeErrorKind::InvalidProgram,
@@ -11846,10 +12453,8 @@ impl Vm {
                         )
                     })?;
                 self.reserve_cells(h, width, pc)?;
-                let clone_bytes = match line_h.and_then(|line_h| self.heap.get(line_h)) {
-                    Some(HeapObj::Array { items, .. }) => {
-                        self.projected_string_clone_bytes(items.iter(), pc)?
-                    }
+                let clone_bytes = match line_h.and_then(|line_h| self.heap.array(line_h)) {
+                    Some((_, items)) => self.projected_string_clone_bytes(items.iter(), pc)?,
                     _ => 0,
                 };
                 if let Err(error) = self.reserve_string_bytes(clone_bytes, pc) {
@@ -11930,14 +12535,9 @@ impl Vm {
                 // cell plus every inserted column cell.
                 let clone_bytes = match (
                     self.heap.get(h),
-                    line_h.and_then(|line_h| self.heap.get(line_h)),
+                    line_h.and_then(|line_h| self.heap.array(line_h)),
                 ) {
-                    (
-                        Some(HeapObj::Matrix { items, .. }),
-                        Some(HeapObj::Array {
-                            items: line_items, ..
-                        }),
-                    ) => self
+                    (Some(HeapObj::Matrix { items, .. }), Some((_, line_items))) => self
                         .projected_string_clone_bytes(items.iter().chain(line_items.iter()), pc)?,
                     (Some(HeapObj::Matrix { items, .. }), None) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -12164,20 +12764,21 @@ impl Vm {
                 let tr = self.index_arg(func, &args[2], pc)?;
                 let fc = self.index_arg(func, &args[3], pc)?;
                 let tc = self.index_arg(func, &args[4], pc)?;
-                if fr < 0
-                    || tr < fr
-                    || tr as u64 > rows as u64
-                    || fc < 0
-                    || tc < fc
-                    || tc as u64 > cols as u64
-                {
+                // Validate the signed endpoints before forming any indices.
+                // A large positive Pine int can exceed usize on WebAssembly.
+                let axis = |from: i64, to: i64, limit: usize| {
+                    let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+                    (from < to && to <= limit).then_some(from..to)
+                };
+                let (Some(row_range), Some(col_range)) = (axis(fr, tr, rows), axis(fc, tc, cols))
+                else {
                     return Err(self.dim_err(
                         func,
                         &format!("range ({fr}..{tr}, {fc}..{tc}) out of bounds for {rows}x{cols}"),
                         pc,
                     ));
-                }
-                let (nr, nc) = ((tr - fr) as usize, (tc - fc) as usize);
+                };
+                let (nr, nc) = (row_range.len(), col_range.len());
                 let count = nr.checked_mul(nc).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::CollectionLimitExceeded,
@@ -12188,9 +12789,9 @@ impl Vm {
                 self.check_capacity(CollectionKind::Matrix, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => self.projected_string_clone_bytes(
-                        (fr as usize..tr as usize).flat_map(|r| {
-                            (fc as usize..tc as usize).map(move |c| &items[r * cols + c])
-                        }),
+                        row_range
+                            .clone()
+                            .flat_map(|r| col_range.clone().map(move |c| &items[r * cols + c])),
                         pc,
                     )?,
                     _ => 0,
@@ -12199,8 +12800,8 @@ impl Vm {
                 self.reserve_string_bytes(clone_bytes, pc)?;
                 let mut out = Vec::with_capacity(count);
                 if let Some(HeapObj::Matrix { items, .. }) = self.heap.get(h) {
-                    for r in fr as usize..tr as usize {
-                        for c in fc as usize..tc as usize {
+                    for r in row_range {
+                        for c in col_range.clone() {
                             out.push(items[r * cols + c].clone());
                         }
                     }
@@ -12291,7 +12892,7 @@ impl Vm {
                 } else {
                     1.0
                 };
-                let out: Vec<f64> = if let Value::Ref(h2) = &args[1] {
+                let out: Vec<f64> = if let Value::Ref(h2) | Value::HistoricalRef(h2) = &args[1] {
                     let (r2, c2, b) = self
                         .matrix_floats(*h2)
                         .ok_or_else(|| self.dim_err(func, "second operand is not a matrix", pc))?;
@@ -12314,13 +12915,8 @@ impl Vm {
             // ---- mult (matrix by column vector) -------------------------
             F::MatrixMultVectorInt | F::MatrixMultVectorFloat => {
                 let vector = self.receiver_handle(func, &args[1], pc)?;
-                let (
-                    Some(HeapObj::Matrix { items: cells, .. }),
-                    Some(HeapObj::Array {
-                        elem_ty: vector_ty,
-                        items: values,
-                    }),
-                ) = (self.heap.get(h), self.heap.get(vector))
+                let (Some(HeapObj::Matrix { items: cells, .. }), Some((vector_ty, values))) =
+                    (self.heap.get(h), self.heap.array(vector))
                 else {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,
@@ -12419,7 +13015,7 @@ impl Vm {
             // ---- mult (matrix product or scalar) ------------------------
             F::MatrixMult => {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                if let Value::Ref(h2) = &args[1] {
+                if let Value::Ref(h2) | Value::HistoricalRef(h2) = &args[1] {
                     let (r2, c2, b) = self
                         .matrix_floats(*h2)
                         .ok_or_else(|| self.dim_err(func, "second operand is not a matrix", pc))?;
@@ -12803,10 +13399,8 @@ impl Vm {
             Value::Int(index) => usize::try_from(*index).unwrap_or(usize::MAX),
             _ => usize::MAX,
         };
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => {
-                self.object_sort_keys(func, items.iter(), None, field, pc)
-            }
+        match self.heap.array(h) {
+            Some((_, items)) => self.object_sort_keys(func, items.iter(), None, field, pc),
             _ => Ok(Vec::new()),
         }
     }
@@ -12922,11 +13516,11 @@ impl Vm {
         pc: usize,
     ) -> Result<Vec<Value>, RuntimeError> {
         let h = self.receiver_handle(func, value, pc)?;
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => {
+        match self.heap.array(h) {
+            Some((_, items)) => {
                 let mut out = Vec::with_capacity(items.len());
-                for v in items.clone() {
-                    out.push(self.coerce_element(func, elem_ty, v, pc)?);
+                for v in items {
+                    out.push(self.coerce_element(func, elem_ty, v.clone(), pc)?);
                 }
                 Ok(out)
             }
@@ -12967,6 +13561,16 @@ impl Vm {
         }
     }
 
+    /// Only edits made through this handle change its saved upper bound.
+    /// An edit on a sibling view is equivalent to editing the backing array.
+    fn resize_view(&mut self, h: HandleId, added: usize, removed: usize) {
+        if matches!(self.heap.get(h), Some(HeapObj::ArrayView { .. })) {
+            if let Some(HeapObj::ArrayView { end, .. }) = self.heap.get_mut(h) {
+                *end = end.saturating_add(added).saturating_sub(removed);
+            }
+        }
+    }
+
     /// The receiver-taking array operations (everything except the
     /// constructors). Split out to keep `call_collection` readable.
     fn call_array_op(
@@ -12979,9 +13583,72 @@ impl Vm {
         let h = self.receiver_handle(func, &args[0], pc)?;
         let (elem_ty, len) = self.array_meta(func, h, pc)?;
 
+        let (root, span) = self.heap.array_span(h).expect("validated array");
+        if root != h {
+            if matches!(
+                func,
+                F::ArrayPush | F::ArrayUnshift | F::ArrayInsert | F::ArrayConcat
+            ) && matches!(self.heap.get(h), Some(HeapObj::ArrayView { start, .. }) if *start > span.start)
+            {
+                return Err(self.fail(
+                    RuntimeErrorKind::CollectionIndexOutOfBounds,
+                    "array slice starts beyond the end of its parent".to_owned(),
+                    pc,
+                ));
+            }
+            if matches!(
+                func,
+                F::ArrayPush | F::ArrayUnshift | F::ArrayInsert | F::ArraySet
+            ) {
+                let local = match func {
+                    F::ArrayPush => len,
+                    F::ArrayUnshift => 0,
+                    F::ArraySet if args[1].is_na() => return Ok(Value::Na),
+                    F::ArraySet => self.resolve_access_index(
+                        func,
+                        self.index_arg(func, &args[1], pc)?,
+                        len,
+                        pc,
+                    )?,
+                    _ => {
+                        let idx = self.index_arg(func, &args[1], pc)?;
+                        crate::array_get::insertion_index(idx, len).ok_or_else(|| {
+                            self.heap_op_error(
+                                func,
+                                vm_heap_ops::HeapOpError::OutOfBounds { index: idx, len },
+                                args,
+                                2,
+                                pc,
+                            )
+                        })?
+                    }
+                };
+                let index = Value::Int((span.start + local) as i64);
+                let receiver = Value::Ref(root);
+                let value = args.len() - 1;
+                let write = if func == F::ArraySet {
+                    vm_heap_ops::array_set
+                } else {
+                    vm_heap_ops::array_insert
+                };
+                write(
+                    &mut self.heap,
+                    &mut self.string_bytes_allocated,
+                    self.options.max_string_bytes_per_run,
+                    &receiver,
+                    &index,
+                    &args[value],
+                )
+                .map_err(|error| self.heap_op_error(func, error, args, value, pc))?;
+                if func != F::ArraySet {
+                    self.resize_view(h, 1, 0);
+                }
+                return Ok(Value::Na);
+            }
+        }
         match func {
-            F::InternalDistanceScanEligible | F::InternalDistanceScan => {
-                unreachable!("internal scan has its own dispatcher")
+            F::InternalDistanceScanEligible | F::InternalDistanceScan | F::IntAggregate(_) => {
+                unreachable!("handled by the collection dispatcher")
             }
             F::ArraySize => Ok(Value::Int(len as i64)),
 
@@ -13011,28 +13678,30 @@ impl Vm {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    let value = items.pop().unwrap_or(Value::Na);
+                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    let value = items.remove(span.end - 1);
                     give_back_room(items);
                     value
                 } else {
                     Value::Na
                 };
                 self.heap.release(1);
+                self.resize_view(h, 0, 1);
                 Ok(out)
             }
             F::ArrayShift => {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    let value = items.remove(0);
+                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    let value = items.remove(span.start);
                     give_back_room(items);
                     value
                 } else {
                     Value::Na
                 };
                 self.heap.release(1);
+                self.resize_view(h, 0, 1);
                 Ok(out)
             }
             F::ArrayGet => {
@@ -13042,15 +13711,15 @@ impl Vm {
                 }
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_repeated_string_clone_bytes(&items[i], 1, pc)?
                     }
                     _ => 0,
                 };
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                Ok(match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[i].clone(),
+                Ok(match self.heap.array(h) {
+                    Some((_, items)) => items[i].clone(),
                     _ => Value::Na,
                 })
             }
@@ -13086,37 +13755,39 @@ impl Vm {
             F::ArrayRemove => {
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
-                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    let value = items.remove(i);
+                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    let value = items.remove(span.start + i);
                     give_back_room(items);
                     value
                 } else {
                     Value::Na
                 };
                 self.heap.release(1);
+                self.resize_view(h, 0, 1);
                 Ok(out)
             }
             F::ArrayClear => {
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.clear();
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    items.drain(span.clone());
                     give_back_room(items);
                 }
                 self.heap.release(len);
+                self.resize_view(h, 0, len);
                 Ok(Value::Na)
             }
             F::ArrayFirst => {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_repeated_string_clone_bytes(&items[0], 1, pc)?
                     }
                     _ => 0,
                 };
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                Ok(match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[0].clone(),
+                Ok(match self.heap.array(h) {
+                    Some((_, items)) => items[0].clone(),
                     _ => Value::Na,
                 })
             }
@@ -13124,20 +13795,20 @@ impl Vm {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_repeated_string_clone_bytes(&items[len - 1], 1, pc)?
                     }
                     _ => 0,
                 };
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                Ok(match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[len - 1].clone(),
+                Ok(match self.heap.array(h) {
+                    Some((_, items)) => items[len - 1].clone(),
                     _ => Value::Na,
                 })
             }
             F::ArrayReverse => {
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                if let Some(items) = self.heap.array_mut(h) {
                     items.reverse();
                 }
                 Ok(Value::Na)
@@ -13146,10 +13817,8 @@ impl Vm {
                 let clone_bytes = self.projected_repeated_string_clone_bytes(&args[1], 1, pc)?;
                 let target = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let found = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
-                        items.iter().any(|v| values_equal(v, &target))
-                    }
+                let found = match self.heap.array(h) {
+                    Some((_, items)) => items.iter().any(|v| values_equal(v, &target)),
                     _ => false,
                 };
                 Ok(Value::Bool(found))
@@ -13158,8 +13827,8 @@ impl Vm {
                 let clone_bytes = self.projected_repeated_string_clone_bytes(&args[1], 1, pc)?;
                 let target = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let idx = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let idx = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .position(|v| values_equal(v, &target))
                         .map_or(-1, |i| i as i64),
@@ -13172,15 +13841,15 @@ impl Vm {
             // Empty arrays follow the vacuous-truth convention (`every` → true,
             // `some` → false); the na/empty rules are defined in docs/ir.md.
             F::ArrayEvery => {
-                let all = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items.iter().all(element_is_true),
+                let all = match self.heap.array(h) {
+                    Some((_, items)) => items.iter().all(element_is_true),
                     _ => true,
                 };
                 Ok(Value::Bool(all))
             }
             F::ArraySome => {
-                let any = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items.iter().any(element_is_true),
+                let any = match self.heap.array(h) {
+                    Some((_, items)) => items.iter().any(element_is_true),
                     _ => false,
                 };
                 Ok(Value::Bool(any))
@@ -13189,8 +13858,8 @@ impl Vm {
                 let clone_bytes = self.projected_repeated_string_clone_bytes(&args[1], 1, pc)?;
                 let target = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let idx = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let idx = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .rposition(|v| values_equal(v, &target))
                         .map_or(-1, |i| i as i64),
@@ -13200,16 +13869,14 @@ impl Vm {
             }
             F::ArrayCopy => {
                 self.check_capacity(CollectionKind::Array, len, pc)?;
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
-                        self.projected_string_clone_bytes(items.iter(), pc)?
-                    }
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => self.projected_string_clone_bytes(items.iter(), pc)?,
                     _ => 0,
                 };
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let items = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items.clone(),
+                let items = match self.heap.array(h) {
+                    Some((_, items)) => items.to_vec(),
                     _ => Vec::new(),
                 };
                 // `alloc` charges the copied elements against the budget.
@@ -13220,25 +13887,48 @@ impl Vm {
                 )?;
                 Ok(Value::Ref(new_h))
             }
+            F::ArrayView => {
+                let from = self.index_arg(func, &args[1], pc)?;
+                let to = self.index_arg(func, &args[2], pc)?;
+                if from >= to {
+                    return Err(self.fail(
+                        RuntimeErrorKind::CollectionIndexOutOfBounds,
+                        format!(
+                            "`{}` needs `index_from` below `index_to`, found {from} and {to}",
+                            func.name()
+                        ),
+                        pc,
+                    ));
+                }
+                let (from, to) = crate::array_get::checked_range(from, to, len)
+                    .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
+                let id = self
+                    .heap
+                    .alloc(HeapObj::ArrayView {
+                        parent: Value::Ref(root),
+                        start: span.start + from,
+                        end: span.start + to,
+                    })
+                    .map_err(|e| self.heap_limit_err(e, pc))?;
+                Ok(Value::Ref(id))
+            }
             F::ArraySlice => {
                 let from = self.index_arg(func, &args[1], pc)?;
                 let to = self.index_arg(func, &args[2], pc)?;
-                if from < 0 || to < 0 || from > to || to as usize > len {
-                    return Err(self.slice_error(func, from, to, len, pc));
-                }
-                let (from, to) = (from as usize, to as usize);
+                let (from, to) = crate::array_get::checked_range(from, to, len)
+                    .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
                 let count = to - from;
                 self.check_capacity(CollectionKind::Array, count, pc)?;
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_string_clone_bytes(items[from..to].iter(), pc)?
                     }
                     _ => 0,
                 };
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let items: Vec<Value> = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[from..to].to_vec(),
+                let items: Vec<Value> = match self.heap.array(h) {
+                    Some((_, items)) => items[from..to].to_vec(),
                     _ => Vec::new(),
                 };
                 // `alloc` charges the sliced elements against the budget.
@@ -13251,8 +13941,8 @@ impl Vm {
             }
             F::ArrayConcat => {
                 let src = self.receiver_handle(func, &args[1], pc)?;
-                let (src_len, clone_bytes) = match self.heap.get(src) {
-                    Some(HeapObj::Array { items, .. }) => (
+                let (src_len, clone_bytes) = match self.heap.array(src) {
+                    Some((_, items)) => (
                         items.len(),
                         self.projected_string_clone_bytes(items.iter(), pc)?,
                     ),
@@ -13264,17 +13954,18 @@ impl Vm {
                         ));
                     }
                 };
-                self.reserve_cells(h, src_len, pc)?;
+                self.reserve_cells(root, src_len, pc)?;
                 if let Err(error) = self.reserve_string_bytes(clone_bytes, pc) {
                     self.heap.release(src_len);
                     return Err(error);
                 }
-                let src_items = match self.heap.get(src) {
-                    Some(HeapObj::Array { items, .. }) => items.clone(),
+                let src_items = match self.heap.array(src) {
+                    Some((_, items)) => items.to_vec(),
                     _ => Vec::new(),
                 };
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.extend(src_items);
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    items.splice(span.end..span.end, src_items);
+                    self.resize_view(h, src_len, 0);
                 }
                 // concat returns the (mutated) receiver handle.
                 Ok(Value::Ref(h))
@@ -13291,10 +13982,8 @@ impl Vm {
                     Some(value) if !value.is_na() => self.index_arg(func, value, pc)?,
                     _ => len as i64,
                 };
-                if from < 0 || to < 0 || from > to || to as usize > len {
-                    return Err(self.slice_error(func, from, to, len, pc));
-                }
-                let (from, to) = (from as usize, to as usize);
+                let (from, to) = crate::array_get::checked_range(from, to, len)
+                    .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
                 // One clone creates the temporary `v`; the loop clones it
                 // once per assigned cell. Account for both allocation paths.
                 let copies = to.saturating_sub(from).saturating_add(1);
@@ -13302,7 +13991,7 @@ impl Vm {
                     self.projected_repeated_string_clone_bytes(&args[1], copies, pc)?;
                 let v = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                if let Some(items) = self.heap.array_mut(h) {
                     for slot in items.iter_mut().take(to).skip(from) {
                         *slot = v.clone();
                     }
@@ -13318,13 +14007,13 @@ impl Vm {
                 } else {
                     ""
                 };
-                // `render_join_element` allocates one temporary string per
-                // cell and `join` then allocates the result. Reserve an upper
-                // bound for both before either allocation. Direct string
+                // Charge the rendered elements and the final string before
+                // allocating either. Preserve the existing conservative
+                // charge even for elements we can borrow. Direct string
                 // cells use their exact byte length; floats are counted without
                 // allocation. Remaining scalar variants fit in 64 bytes.
-                let (item_count, rendered_bytes) = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let (item_count, rendered_bytes) = match self.heap.array(h) {
+                    Some((_, items)) => {
                         let rendered = items.iter().try_fold(0usize, |bytes, value| {
                             let len = match value {
                                 Value::String(s) => s.len(),
@@ -13364,14 +14053,29 @@ impl Vm {
                         )
                     })?;
                 self.reserve_string_bytes(allocation_bytes, pc)?;
-                let joined = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
-                        .iter()
-                        .map(render_join_element)
-                        .collect::<Vec<_>>()
-                        .join(sep),
-                    _ => String::new(),
-                };
+                // The reservation can overestimate numbers and the host may
+                // allow a very large byte budget. Bound the actual output as
+                // it grows, without collecting temporary copies of the array.
+                let byte_limit = format::MAX_STRING_CHARS * 4;
+                let mut joined = String::with_capacity(joined_bytes.min(byte_limit));
+                if let Some((_, items)) = self.heap.array(h) {
+                    for (index, item) in items.iter().enumerate() {
+                        let rendered;
+                        let text = match item {
+                            Value::String(text) => text.as_str(),
+                            _ => {
+                                rendered = render_join_element(item);
+                                rendered.as_str()
+                            }
+                        };
+                        let separator = if index == 0 { "" } else { sep };
+                        if joined.len() + separator.len() + text.len() > byte_limit {
+                            return Err(self.string_length_error(pc));
+                        }
+                        joined.push_str(separator);
+                        joined.push_str(text);
+                    }
+                }
                 Ok(Value::String(joined))
             }
 
@@ -13461,8 +14165,8 @@ impl Vm {
             F::ArrayPercentRank => {
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.check_access_index(func, idx, len, pc)?;
-                let out = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => percentrank(items, i),
+                let out = match self.heap.array(h) {
+                    Some((_, items)) => percentrank(items, i),
                     _ => f64::NAN,
                 };
                 Ok(Value::from_f64(out))
@@ -13493,17 +14197,48 @@ impl Vm {
                     // A non-numeric / `na` target: nothing can match it.
                     None => return Ok(Value::Int(-1)),
                 };
-                let idx = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => binary_search(items, target, mode),
+                let idx = match self.heap.array(h) {
+                    Some((_, items)) => binary_search(items, target, mode),
                     _ => -1,
                 };
                 Ok(Value::Int(idx))
             }
 
             // ---- numeric transforms --------------------------------------
+            F::ArrayAbsInt => {
+                let Some((ElemType::Int, items)) = self.heap.array(h) else {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "`array.abs` requires an integer array for this overload".to_owned(),
+                        pc,
+                    ));
+                };
+                self.check_capacity(CollectionKind::Array, items.len(), pc)?;
+                let mut values = Vec::with_capacity(items.len());
+                for value in items {
+                    values.push(match value {
+                        Value::Int(n) => n.checked_abs().map_or(Value::Na, Value::Int),
+                        v if v.is_na() => Value::Na,
+                        _ => {
+                            return Err(self.fail(
+                                RuntimeErrorKind::TypeMismatch,
+                                "`array.abs` found a non-integer element".to_owned(),
+                                pc,
+                            ))
+                        }
+                    });
+                }
+                self.heap
+                    .alloc(HeapObj::Array {
+                        elem_ty: ElemType::Int,
+                        items: values,
+                    })
+                    .map(Value::Ref)
+                    .map_err(|e| self.heap_limit_err(e, pc))
+            }
             F::ArrayAbs => {
-                let items: Vec<Value> = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let items: Vec<Value> = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .map(|v| match value_as_f64(v) {
                             Some(x) => Value::from_f64(x.abs()),
@@ -13523,8 +14258,8 @@ impl Vm {
                 }
                 let m = mean(&xs);
                 let sd = variance(&xs).sqrt();
-                let items: Vec<Value> = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let items: Vec<Value> = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .map(|v| match value_as_f64(v) {
                             Some(x) if sd.is_finite() && sd != 0.0 => Value::from_f64((x - m) / sd),
@@ -13542,20 +14277,21 @@ impl Vm {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
                 if let Some(field) = args.get(2) {
                     let order = self.object_sort_order(func, h, field, descending, pc)?;
-                    if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                    if let Some(items) = self.heap.array_mut(h) {
                         // The elements are handles: this moves references.
-                        *items = order.iter().map(|&i| items[i].clone()).collect();
+                        let sorted: Vec<Value> = order.iter().map(|&i| items[i].clone()).collect();
+                        items.clone_from_slice(&sorted);
                     }
-                } else if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                } else if let Some(items) = self.heap.array_mut(h) {
                     sort_values(items, descending);
                 }
                 Ok(Value::Na)
             }
             F::ArraySortIndices => {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
-                let indices = match (args.get(2), self.heap.get(h)) {
+                let indices = match (args.get(2), self.heap.array(h)) {
                     (Some(field), _) => self.object_sort_order(func, h, field, descending, pc)?,
-                    (None, Some(HeapObj::Array { items, .. })) => sort_indices(items, descending),
+                    (None, Some((_, items))) => sort_indices(items, descending),
                     _ => Vec::new(),
                 };
                 let items: Vec<Value> = indices.into_iter().map(|i| Value::Int(i as i64)).collect();
@@ -13652,8 +14388,8 @@ impl Vm {
     /// The non-`na` numeric elements of array `h` as `f64`s (int elements
     /// widen). Used by the aggregate functions, which skip `na`.
     fn numeric_elements(&self, h: HandleId) -> Vec<f64> {
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => items.iter().filter_map(value_as_f64).collect(),
+        match self.heap.array(h) {
+            Some((_, items)) => items.iter().filter_map(value_as_f64).collect(),
             _ => Vec::new(),
         }
     }
@@ -13662,8 +14398,8 @@ impl Vm {
     /// for `na`/non-numeric). Used by `array.covariance`, which pairs the two
     /// arrays by index.
     fn optional_elements(&self, h: HandleId) -> Vec<Option<f64>> {
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => items.iter().map(value_as_f64).collect(),
+        match self.heap.array(h) {
+            Some((_, items)) => items.iter().map(value_as_f64).collect(),
             _ => Vec::new(),
         }
     }
@@ -13792,11 +14528,8 @@ impl Vm {
         }
     }
 
-    /// Fold a `ticker.*` call's arguments into a deterministic canonical
-    /// ticker-id string. The form is `<prefix>:<arg0>[:<arg1>...]` for the
-    /// derived-chart functions and a joined form for `new`/`modify`/`inherit`.
-    /// Any `na` argument yields `na`.
-    fn eval_ticker(func: TickerFunc, args: &[Value]) -> Value {
+    /// Use the same numeric formatting for current and cached ticker calls.
+    fn eval_ticker(func: TickerFunc, args: &[Value], structured: bool) -> Value {
         // Stringify one argument for the canonical id; `na` short-circuits the
         // whole result to na.
         fn token(v: &Value) -> Option<String> {
@@ -13808,18 +14541,19 @@ impl Vm {
                 // the id is stable and human-readable.
                 Value::Float(f) => Some(format!("{f}")),
                 Value::Bool(b) => Some(b.to_string()),
-                Value::Color { .. } | Value::Ref(_) => None,
+                Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => None,
             }
         }
-        let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
-        parts.push(func.canonical_prefix().to_string());
-        for a in args {
-            match token(a) {
-                Some(t) => parts.push(t),
-                None => return Value::Na,
-            }
+        let Some(mut parts) = args.iter().map(token).collect::<Option<Vec<_>>>() else {
+            return Value::Na;
+        };
+        if structured {
+            ticker::compose(func, &parts).map_or(Value::Na, Value::String)
+        } else {
+            // Older programs can display or compare the opaque spelling.
+            parts.insert(0, func.canonical_prefix().to_string());
+            Value::String(parts.join(":"))
         }
-        Value::String(parts.join(":"))
     }
 
     /// Conservative byte bound for rendering one scalar into a string.
@@ -13834,7 +14568,7 @@ impl Vm {
             | Value::Float(_)
             | Value::Bool(_)
             | Value::Color { .. } => 128,
-            Value::Ref(_) => 0,
+            Value::Ref(_) | Value::HistoricalRef(_) => 0,
         }
     }
 
@@ -13861,7 +14595,7 @@ impl Vm {
             }
             PureFunc::StrTostring => Some(match args.first() {
                 Some(Value::String(s)) => s.len(),
-                Some(Value::Ref(handle)) => {
+                Some(Value::Ref(handle) | Value::HistoricalRef(handle)) => {
                     return self.collection_string_bytes(*handle, args.get(1));
                 }
                 Some(value) => Self::rendered_value_bytes(value).saturating_add(string_len(1)),
@@ -13874,7 +14608,7 @@ impl Vm {
                 // A numeric pattern is applied separately to each referenced
                 // array element. Charge that work and the actual output in
                 // format_message, then reserve the resulting string once.
-                if args[1..].iter().any(|v| matches!(v, Value::Ref(_))) {
+                if args[1..].iter().any(|v| v.as_ref().is_some()) {
                     return None;
                 }
                 // Each opening brace can introduce at most one substitution.
@@ -13891,7 +14625,9 @@ impl Vm {
                         .saturating_add(placeholders.saturating_mul(max_sub)),
                 )
             }
-            PureFunc::SyminfoPrefix
+            PureFunc::TickerPrefix
+            | PureFunc::TickerSymbol
+            | PureFunc::SyminfoPrefix
             | PureFunc::SyminfoTicker
             | PureFunc::StrUpper
             | PureFunc::StrLower
@@ -13982,6 +14718,18 @@ impl Vm {
                 _ => 64,
             }),
             PureFunc::TimeframeFromSeconds => Some(64),
+            PureFunc::StructuredTicker(_) => Some(
+                // Each escaped byte needs at most three bytes. A finite
+                // decimal, even subnormal, fits in 327 bytes. Reserve the
+                // marker, chart kind and field delimiters separately.
+                args.iter()
+                    .map(|v| match v {
+                        Value::String(text) => text.len().saturating_mul(3),
+                        Value::Float(_) => 327,
+                        _ => 20,
+                    })
+                    .fold(64usize, usize::saturating_add),
+            ),
             PureFunc::Ticker(_) => Some(
                 args.iter()
                     .map(Self::rendered_value_bytes)
@@ -14007,12 +14755,18 @@ impl Vm {
                 // `str.tostring` reads an array or matrix element by element
                 // and formats each element with the whole `format` pattern,
                 // whose parsing and fraction digits cost its length.
-                Value::Ref(handle) if func == PureFunc::StrTostring => {
+                Value::Ref(handle) | Value::HistoricalRef(handle)
+                    if func == PureFunc::StrTostring =>
+                {
                     let per_element = match args.get(1) {
                         Some(Value::String(format)) => format.len().saturating_add(1),
                         _ => 1,
                     };
                     match self.heap.get(*handle) {
+                        Some(HeapObj::ArrayView { .. }) => self
+                            .heap
+                            .array(*handle)
+                            .map_or(0, |(_, items)| items.len().saturating_mul(per_element)),
                         Some(HeapObj::Array { items, .. } | HeapObj::Matrix { items, .. }) => {
                             items.len().saturating_mul(per_element)
                         }
@@ -14297,10 +15051,14 @@ impl Vm {
             // A formatted collection's length is known only once it is
             // written: charge the bytes written, whether or not they fit.
             PureFunc::StrTostring => match (&args[0], args.get(1)) {
-                (Value::Ref(handle), Some(Value::String(format))) => {
+                (
+                    Value::Ref(handle) | Value::HistoricalRef(handle),
+                    Some(Value::String(format)),
+                ) => {
                     let (text, written) = self.collection_string(*handle, Some(format), pc)?;
                     self.charge_extra_work(budget, written as u64, pc)?;
-                    text.map_or(Value::Na, Value::String)
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))?
                 }
                 _ => self.str_tostring(&args[0], args.get(1), pc)?,
             },
@@ -14310,9 +15068,12 @@ impl Vm {
             },
             PureFunc::StrLength => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
-                // Unicode code points, not bytes.
-                Some(s) => Value::Int(s.chars().count() as i64),
+                Some(s) => Value::Int(text_functions::length(s)),
             },
+            PureFunc::TickerPrefix | PureFunc::TickerSymbol => self
+                .pure_str(func, &args[0], pc)?
+                .and_then(|symbol| ticker::part(symbol, func == PureFunc::TickerPrefix))
+                .map_or(Value::Na, Value::String),
             // Split a ticker id on its first `:`. An id with no prefix has no
             // exchange to report (`na`) and is entirely its own symbol name.
             PureFunc::SyminfoPrefix | PureFunc::SyminfoTicker => {
@@ -14332,30 +15093,18 @@ impl Vm {
                     },
                 }
             }
-            PureFunc::StrUpper | PureFunc::StrLower => {
-                match self.pure_str(func, &args[0], pc)? {
-                    None => Value::Na,
-                    Some(s) => {
-                        // ASCII-only case change (non-ASCII letters are
-                        // left unchanged).
-                        let mapped: String = if func == PureFunc::StrUpper {
-                            s.chars().map(|c| c.to_ascii_uppercase()).collect()
-                        } else {
-                            s.chars().map(|c| c.to_ascii_lowercase()).collect()
-                        };
-                        Value::String(mapped)
-                    }
-                }
-            }
+            PureFunc::StrUpper | PureFunc::StrLower => match self.pure_str(func, &args[0], pc)? {
+                None => Value::Na,
+                Some(s) => Value::String(if func == PureFunc::StrUpper {
+                    text_functions::upper(s)
+                } else {
+                    text_functions::lower(s)
+                }),
+            },
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Pine removes ASCII space and controls at either edge.
-                // Unicode whitespace and interior characters are preserved.
-                Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
-                        .to_owned(),
-                ),
+                Some(s) => Value::String(text_functions::trim(s).to_string()),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
                 match (
@@ -14376,10 +15125,9 @@ impl Vm {
             ) {
                 // Code-point index of the first occurrence, or `na` if absent.
                 // Returns na, not -1, so `na(str.pos(...))` works as a guard.
-                (Some(hay), Some(needle)) => match hay.find(needle) {
-                    Some(byte_idx) => Value::Int(hay[..byte_idx].chars().count() as i64),
-                    None => Value::Na,
-                },
+                (Some(hay), Some(needle)) => {
+                    text_functions::position(hay, needle).map_or(Value::Na, Value::Int)
+                }
                 _ => Value::Na,
             },
             PureFunc::StrMatch => match (
@@ -14387,58 +15135,12 @@ impl Vm {
                 self.pure_str(func, &args[1], pc)?,
             ) {
                 // Regex match: the first matched substring, or "" if absent.
-                // `fancy-regex` supports lookaround in patterns while keeping
-                // invalid/evaluation failures structured.
                 (Some(hay), Some(pat)) => {
-                    if pat.len() > MAX_REGEX_PATTERN_BYTES {
-                        return Err(self.fail(
-                            RuntimeErrorKind::StringLimitExceeded,
-                            format!(
-                                "`str.match` pattern is {} bytes; maximum is {MAX_REGEX_PATTERN_BYTES}",
-                                pat.len()
-                            ),
-                            pc,
-                        ));
-                    }
-                    let compiled = if let Some(cached) = self.regex_memo.get(pat) {
-                        cached.clone()
-                    } else {
-                        // RegexBuilder owns one pattern string and build()
-                        // clones it into the compiled representation. Charge
-                        // both before either allocation.
-                        let translated = self.regex_pattern(pat, pc)?;
-                        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
-                        let mut builder = RegexBuilder::new(&translated);
-                        builder
-                            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-                            .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                            .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT);
-                        let compiled = builder.build().map(Arc::new).map_err(|err| err.to_string());
-                        let memo_bytes = pat
-                            .len()
-                            .saturating_add(compiled.as_ref().err().map_or(0, String::len));
-                        if self.regex_memo.len() < MAX_REGEX_MEMO_ENTRIES
-                            && self.regex_memo_bytes.saturating_add(memo_bytes)
-                                <= MAX_REGEX_MEMO_BYTES
-                        {
-                            self.reserve_string_bytes(memo_bytes, pc)?;
-                            self.regex_memo_bytes =
-                                self.regex_memo_bytes.saturating_add(memo_bytes);
-                            self.regex_memo.insert(pat.to_string(), compiled.clone());
-                        }
-                        compiled
-                    };
-                    let regex = compiled.map_err(|err| {
-                        self.fail(
-                            RuntimeErrorKind::Unsupported,
-                            format!("`str.match` invalid regex pattern: {err}"),
-                            pc,
-                        )
-                    })?;
+                    let regex = self.regex(pat, hay, pc)?;
                     let matched = regex.find(hay).map_err(|err| {
                         self.fail(
                             RuntimeErrorKind::Unsupported,
-                            format!("`str.match` regex evaluation failed: {err}"),
+                            regex_pattern::search_error_message(&err),
                             pc,
                         )
                     })?;
@@ -14491,7 +15193,13 @@ impl Vm {
                     self.pure_str(func, &args[1], pc)?,
                     self.pure_str(func, &args[2], pc)?,
                 ) {
-                    (Some(src), Some(target), Some(rep)) => str_replace_all(src, target, rep),
+                    (Some(src), Some(target), Some(rep)) => {
+                        let replaced = str_replace_all(src, target, rep);
+                        if matches!(replaced, Value::Na) {
+                            return Err(self.string_length_error(pc));
+                        }
+                        replaced
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14517,7 +15225,17 @@ impl Vm {
                     Some(v) => self.pure_str(func, v, pc)?.map(str::to_string),
                 };
                 match (source, count, separator) {
-                    (Some(s), Some(n), Some(sep)) => str_repeat(s, n, &sep),
+                    (Some(s), Some(n), Some(sep)) => {
+                        let count = n as usize;
+                        if s.len()
+                            .saturating_mul(count)
+                            .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)))
+                            > crate::format::MAX_STRING_CHARS * 4
+                        {
+                            return Err(self.string_length_error(pc));
+                        }
+                        str_repeat(s, n, &sep)
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14707,7 +15425,8 @@ impl Vm {
             // ticker.*(...): fold the arguments into a deterministic canonical
             // ticker-id string. Any na argument yields na. Real symbology resolution is a host
             // concern.
-            PureFunc::Ticker(tf) => Self::eval_ticker(tf, args),
+            PureFunc::Ticker(tf) => Self::eval_ticker(tf, args, false),
+            PureFunc::StructuredTicker(tf) => Self::eval_ticker(tf, args, true),
 
             // weekofyear(time[, timezone]): ISO 8601 week-of-year of the
             // decomposed date. na time/tz -> na; default tz `syminfo.timezone`.
@@ -15016,10 +15735,13 @@ impl Vm {
                 ))
             }
         };
-        if let Value::Ref(handle) = value {
+        if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
             return self
                 .collection_string(*handle, fmt, pc)
-                .map(|(text, _)| text.map_or(Value::Na, Value::String));
+                .and_then(|(text, _)| {
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))
+                });
         }
         Ok(Value::String(tostring_value(value, fmt, self.data.mintick)))
     }
@@ -15027,8 +15749,8 @@ impl Vm {
     /// `str.tostring` of an array (`[1, 22, -3]`) or a matrix (one
     /// bracketed row per line). Each element is written as `str.tostring`
     /// writes that scalar, with the same format; `na` elements read "NaN".
-    /// Like the other string-growing operations, a result longer than
-    /// [`MAX_STRING_LEN`] is `na` (`None`). Without a format the length is
+    /// A result past the defensive byte cap returns `None`, which the
+    /// caller turns into a length error. Without a format the length is
     /// known exactly beforehand, so an over-long result is not written at
     /// all; with one, the length is checked after each element, so the text
     /// never grows past the cap by more than one element. Also returns the
@@ -15062,9 +15784,13 @@ impl Vm {
         };
         let mut out = String::new();
         let complete = match self.heap.get(handle) {
+            Some(HeapObj::ArrayView { .. }) => self
+                .heap
+                .array(handle)
+                .is_some_and(|(_, items)| write_line(&mut out, items)),
             Some(HeapObj::Array { items, .. }) => write_line(&mut out, items),
             // As in `collection_string_len`: every row writes at least three
-            // bytes, so a taller matrix is `na` without writing.
+            // bytes, so reject taller matrices without writing.
             Some(HeapObj::Matrix { rows, .. })
                 if rows.saturating_mul(3) > MAX_STRING_LEN.saturating_add(1) =>
             {
@@ -15103,7 +15829,7 @@ impl Vm {
                 Value::Int(i) => i.to_string().len(),
                 Value::Float(f) => default_num_string(*f).len(),
                 Value::Na | Value::DisplacedTable(_) => 3,
-                Value::Color { .. } | Value::Ref(_) => return None,
+                Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => return None,
             })
         };
         let line = |items: &[Value]| -> Option<usize> {
@@ -15117,6 +15843,7 @@ impl Vm {
             Some(bytes)
         };
         match self.heap.get(handle)? {
+            HeapObj::ArrayView { .. } => line(self.heap.array(handle)?.1),
             HeapObj::Array { items, .. } => line(items),
             HeapObj::Matrix {
                 rows, cols, items, ..
@@ -15142,7 +15869,7 @@ impl Vm {
 
     /// The bytes `collection_string` writes, projected before allocation: the
     /// exact length, 0 when that exceeds [`MAX_STRING_LEN`] (the result is
-    /// then `na` and nothing is written, as for `str.repeat`), or `None` with
+    /// rejected before allocation), or `None` with
     /// a `format`, whose output grows with the value (digit grouping on a
     /// large float). A formatted result is charged at the bytes written.
     fn collection_string_bytes(&self, handle: HandleId, format: Option<&Value>) -> Option<usize> {
@@ -15183,8 +15910,8 @@ impl Vm {
     }
 
     /// The same placeholders are used by `str.format` and formatted logs.
-    /// Limit a single expanded result even if the cumulative run limit is
-    /// larger. An array is read only when its placeholder is used. Each use
+    /// The character limit of a string applies here because a log message is
+    /// never pushed on the stack. An array is read only when its placeholder is used. Each use
     /// pays for the entire array and each element's copy of the number pattern.
     fn format_message(
         &mut self,
@@ -15193,28 +15920,15 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<String, RuntimeError> {
-        if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
-            return format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::StringLimitExceeded,
-                    format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
-                    pc,
-                )
-            });
+        if !subs.iter().any(|v| v.as_ref().is_some()) {
+            return format::message(fmt, subs, self.data.mintick)
+                .ok_or_else(|| self.string_length_error(pc));
         }
-        const MAX_CHARS: usize = 40_960;
-        let too_long = |vm: &Self| {
-            vm.fail(
-                RuntimeErrorKind::StringLimitExceeded,
-                format!("formatted array exceeds the limit of {MAX_CHARS} characters"),
-                pc,
-            )
-        };
         let text = format::format_placeholders(fmt, subs, |out, value, pattern| {
             // Bound the temporary output even when one array or scalar is
             // repeated many times. Count Unicode scalars once on completion.
-            const MAX_BYTES: usize = MAX_CHARS * 4;
-            let written = if let Value::Ref(handle) = value {
+            const MAX_BYTES: usize = format::MAX_STRING_CHARS * 4;
+            let written = if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 // Date and time fields take one timestamp, never an array.
                 let style = match pattern {
                     None => "",
@@ -15228,7 +15942,10 @@ impl Vm {
                 for (index, item) in self.format_array(*handle, pc)?.iter().enumerate() {
                     if matches!(
                         item,
-                        Value::Ref(_) | Value::DisplacedTable(_) | Value::Color { .. }
+                        Value::Ref(_)
+                            | Value::HistoricalRef(_)
+                            | Value::DisplacedTable(_)
+                            | Value::Color { .. }
                     ) {
                         return Err(self.fail(
                             RuntimeErrorKind::TypeMismatch,
@@ -15251,23 +15968,22 @@ impl Vm {
             };
             if out.len() > MAX_BYTES {
                 self.charge_extra_work(budget, out.len() as u64, pc)?;
-                return Err(too_long(self));
+                return Err(self.string_length_error(pc));
             }
             Ok(written)
         })?;
         self.charge_extra_work(budget, text.len() as u64, pc)?;
-        if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
-            return Err(too_long(self));
+        if format::exceeds_string_limit(&text) {
+            return Err(self.string_length_error(pc));
         }
         Ok(text)
     }
 
     fn format_array(&self, handle: HandleId, pc: usize) -> Result<&[Value], RuntimeError> {
-        match self.heap.get(handle) {
-            Some(HeapObj::Array {
-                elem_ty: ElemType::Float | ElemType::Int | ElemType::Bool | ElemType::String,
-                items,
-            }) => Ok(items),
+        match self.heap.array(handle) {
+            Some((ElemType::Float | ElemType::Int | ElemType::Bool | ElemType::String, items)) => {
+                Ok(items)
+            }
             _ => Err(self.fail(
                 RuntimeErrorKind::TypeMismatch,
                 "format substitution expects an array of numbers, bools or strings".into(),
@@ -15295,19 +16011,23 @@ impl Vm {
         }
         // An order call goes through the whole order book, and an exit
         // creates an order for each open trade. Repeated calls reserve no
-        // memory, so only this bounds their work. Each call reads a part more
-        // than once (to count it, to size its texts and to place or cancel the
-        // order), which takes about as long as two plain instructions. So each
-        // part costs a whole unit.
+        // memory, so only this bounds their work. To make an exit order takes
+        // much longer than to compare a part of the book.
         if let Some(broker) = self.broker.as_ref() {
-            let mut extra = broker.order_scan_len();
-            if kind == OrderKind::Exit {
-                let from_entry = match &self.stack[self.stack.len() - count + 1] {
-                    Value::String(entry) => Some(entry.as_str()),
-                    _ => None,
-                };
-                extra += broker.exit_trade_count(from_entry).saturating_sub(1);
-            }
+            let operand = |index: usize| match &self.stack[self.stack.len() - count + index] {
+                Value::String(text) => Some(text.as_str()),
+                _ => None,
+            };
+            let extra = if kind == OrderKind::Exit {
+                let from_entry = operand(1);
+                let trades = broker.exit_trade_count(from_entry);
+                broker.order_scan_cost(broker::OrderGrowth::Exit {
+                    id: operand(0).unwrap_or_default(),
+                    from_entry,
+                }) + INSTRUCTIONS_PER_EXIT_ORDER * trades.saturating_sub(1)
+            } else {
+                broker.order_scan_cost(broker::OrderGrowth::None)
+            };
             let extra = extra as u64;
             self.charge_instructions(budget, extra, pc)?;
             self.profile_extra(pc, extra);
@@ -15427,11 +16147,9 @@ impl Vm {
         self.reserve_order_memory(kind, ops, broker_string_bytes, pc)?;
         self.reserve_string_bytes(broker_string_bytes, pc)?;
         let execution_bar = self.bar;
-        let execution_price = self.fill_recalculation_price.unwrap_or_else(|| {
+        let execution_price = self.order_price.unwrap_or_else(|| {
             self.data
-                .close
-                .get(execution_bar)
-                .copied()
+                .final_broker_close(execution_bar.saturating_add(1))
                 .unwrap_or(f64::NAN)
         });
 
@@ -16041,8 +16759,8 @@ impl Vm {
     }
 
     /// Push the slot's cell `length` bars back as it is, for the subtraction
-    /// or comparison of a `ta.change` whose source is an int or a bool. A bar
-    /// before the first one is `na`.
+    /// or comparison of a `ta.change` whose source is an int or a bool, or for
+    /// a `ta.roc` that some bars can skip. A bar before the first one is `na`.
     fn exec_past_cell(
         &mut self,
         slot: u32,
@@ -16273,11 +16991,12 @@ impl Vm {
                     }
                 } else {
                     let value = self.read_builtin(*source, *offset);
-                    self.push(value, pc)?;
+                    self.push_unlimited_text(value, pc)?;
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {
-                // Only `ta.change` reads its source's hidden slot back.
+                // Only `ta.change`, and a `ta.mom` or `ta.roc` that some bars
+                // can skip, read their source's hidden slot back.
                 if *offset != 0 {
                     if let Some(binding) = self.invalid_ta_calls.change(*slot).copied() {
                         return Err(self.invalid_ta_length(program, &binding, pc));
@@ -16291,6 +17010,7 @@ impl Vm {
                     *slot as usize,
                 )
                 .unwrap_or(Value::Na);
+                let value = self.collection_history(value, *offset != 0);
                 match &value {
                     Value::Ref(_) => {
                         if let Some(flow) = self.exec_slot_pair(program, &value, pc, budget) {
@@ -16311,7 +17031,7 @@ impl Vm {
                     }
                     _ => {}
                 }
-                self.push(value, pc)?;
+                self.push_unlimited_text(value, pc)?;
             }
             CsilInstr::ReadBuiltinDynamic { source } => {
                 self.exec_read_builtin_dynamic(*source, pc)?;
@@ -16328,9 +17048,11 @@ impl Vm {
                     *slot as usize,
                 ) {
                     Ok(cell) => cell.unwrap_or(Value::Na),
-                    Err(offset) => return Err(self.dynamic_history_too_deep(offset, limit, pc)),
+                    Err(offset) => return Err(self.history_buffer_overrun(offset, pc)),
                 };
-                self.push(value, pc)?;
+                let historical = matches!(value, Value::Ref(_))
+                    && Self::runtime_history_offset(offset).is_some_and(|n| n != 0);
+                self.push_unlimited_text(self.collection_history(value, historical), pc)?;
             }
             CsilInstr::ReadInput { input } => {
                 let value = self.resolve_input(*input, pc)?;
@@ -16338,6 +17060,9 @@ impl Vm {
             }
             CsilInstr::ReadDynamicSecurity { spec } => {
                 self.exec_dynamic_security(*spec, pc, budget)?;
+            }
+            CsilInstr::ReadDynamicRequest { func, currency } => {
+                self.exec_dynamic_request(*func, *currency, pc, budget)?;
             }
             CsilInstr::ReadSecurity {
                 selector,
@@ -16410,8 +17135,8 @@ impl Vm {
                     budget,
                 )?;
             }
-            CsilInstr::ReadRequest { func: _, selector } => {
-                self.exec_read_request(selector, pc)?;
+            CsilInstr::ReadRequest { func, selector } => {
+                self.exec_read_request(*func, selector, pc, budget)?;
             }
             CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
                 let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
@@ -16423,8 +17148,15 @@ impl Vm {
                 self.push(value, pc)?;
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
+                self.count_intrabars(selector, pc, budget)?;
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)?;
+            }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)?;
+            }
+            CsilInstr::LimitRequest { expression } => {
+                self.exec_limit_request(*expression, pc)?;
             }
             CsilInstr::ReadPivotLevels {
                 system,
@@ -16661,11 +17393,11 @@ impl Vm {
             }
 
             CsilInstr::GetField { field_idx } => {
-                self.exec_get_field(*field_idx, pc)?;
+                self.exec_get_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::SetField { field_idx } => {
-                self.exec_set_field(*field_idx, pc)?;
+                self.exec_set_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::RegisterDrawing { kind } => {
@@ -17237,10 +17969,10 @@ impl Vm {
     /// or malformed handle contributes no vertex (defense in depth; a validated
     /// program never produces one).
     fn serialize_polyline_points(&self, points: &Value) -> Vec<PolyPointDto> {
-        let Value::Ref(handle) = points else {
+        let (Value::Ref(handle) | Value::HistoricalRef(handle)) = points else {
             return Vec::new();
         };
-        let Some(HeapObj::Array { items, .. }) = self.heap.get(*handle) else {
+        let Some((_, items)) = self.heap.array(*handle) else {
             return Vec::new();
         };
         items
@@ -17321,7 +18053,7 @@ impl Vm {
                 // Polylines carry their vertices out of line the same way: the
                 // `points` field itself is an array handle (serialized `null`),
                 // so inline the dereferenced chart.points for hosts.
-                let points = if kind == DrawKind::Polyline {
+                let mut points = if kind == DrawKind::Polyline {
                     schema
                         .iter()
                         .position(|field| field.name == "points")
@@ -17349,6 +18081,7 @@ impl Vm {
                 } else {
                     None
                 };
+                self.window.drawing(kind, &mut map, &mut points);
                 group.push(DrawingObject {
                     kind: kind.namespace().to_string(),
                     id,
@@ -17371,7 +18104,7 @@ impl Vm {
         out
     }
 
-    fn snapshot(&self, bar: usize) -> StateSnapshot {
+    fn snapshot(&mut self, bar: usize) -> StateSnapshot {
         // varip cells are NOT captured: they survive rollback. The kernel
         // stores a placeholder `Na` so indices line up; restore skips them.
         let base = vm_rollback::snapshot_state(
@@ -17393,6 +18126,7 @@ impl Vm {
             &self.alert_fired_sites,
         );
         StateSnapshot {
+            field_roots: self.snapshot_fields(),
             base,
             dynamic_ema: self.dynamic_ema.clone(),
             sma: self.sma.clone(),
@@ -17408,17 +18142,11 @@ impl Vm {
         self.distance_cache = distance_scan::Cache::default();
         // Prepare the merged heap and every root rewrite before changing any
         // VM field. A dangling edge or budget failure therefore leaves the
-        // pre-restore state intact. `varip` references survive rollback, and
-        // the objects reachable through them keep their state:
-        // only that graph is merged into the bar-start heap
-        // ([`pinewasm_mir::heap::restore_varip_heap`]).
-        let (restored_heap, remapped_roots) = pinewasm_mir::heap::restore_varip_heap(
-            &snap.base.heap,
-            &self.heap,
-            &vm_rollback::varip_mask(&self.program.series_slots),
-            &self.user_slots,
-        )
-        .map_err(|error| self.heap_restore_error(bar, error))?;
+        // pre-restore state intact. A `varip` slot preserves the reference,
+        // while UDT fields follow their individual declarations.
+        let (restored_heap, remapped_roots) = self
+            .restore_field_heap(snap)
+            .map_err(|error| self.heap_restore_error(bar, error))?;
         // Once a live event fires, restoring the script on the next tick
         // or after a fill must keep both the stream and its once-per-bar
         // markers. Close-only alerts are the exception: the calculation that
@@ -17530,15 +18258,11 @@ impl Vm {
     /// fills during `run_bar()` and `calc_on_order_fills` is enabled. Broker
     /// state intentionally survives rollback; script/plot/drawing state is
     /// restored to the bar snapshot before each fill-triggered recalculation.
-    #[allow(clippy::too_many_arguments)]
     fn recalculate_after_immediate_fills(
         &mut self,
         bar: usize,
         snap: Option<&StateSnapshot>,
-        _open: f64,
-        _high: f64,
-        _low: f64,
-        close: f64,
+        fill_price: f64,
     ) -> Result<(), RuntimeError> {
         loop {
             let recalculate = self.broker.as_mut().is_some_and(|broker| {
@@ -17555,7 +18279,7 @@ impl Vm {
             if let Some(broker) = self.broker.as_mut() {
                 // An immediate order did not exist earlier in this bar. Mark
                 // the resulting position at its actual fill tick only.
-                broker.record_snapshot(bar, close, close, close, close);
+                broker.record_snapshot(bar, fill_price, fill_price, fill_price, fill_price);
             }
             self.run_bar()?;
         }
@@ -17588,7 +18312,10 @@ impl Vm {
     /// persist.
     /// This realizes `calc_on_order_fills` and the
     /// `calc_on_every_history_tick` flag without exposing future high/low data
-    /// to an earlier tick.
+    /// to an earlier tick. A tick runs the script once, with its fills applied,
+    /// even when it also has a regular calculation. A fill between two ticks,
+    /// and a fill that the regular calculation creates, add a run. An order
+    /// from a run whose price is already reached fills on the next tick.
     fn run_strategy_history_bar(&mut self, bar: usize) -> Result<(), RuntimeError> {
         let (open, high, low, close, volume) = (
             self.data.open[bar],
@@ -17597,7 +18324,14 @@ impl Vm {
             self.data.close[bar],
             self.data.volume[bar],
         );
+        // The script sees the chart bar; the broker walks its own prices. They
+        // differ only when the run keeps the bars' actual prices.
         let path = self.history_path(bar)?;
+        let chart_steps = self
+            .data
+            .standard_ohlc
+            .is_some()
+            .then(|| bar_magnifier::ohlc_path(open, high, low, close));
         // Close-only historical scripts never execute
         // before the closing vertex, so there is no script state to roll back.
         // Keep the full path for order-fill or every-history-tick recalculation.
@@ -17618,7 +18352,13 @@ impl Vm {
         });
 
         for point in path {
-            let PathPoint { price, last, .. } = point;
+            let PathPoint {
+                price: fill_price,
+                last,
+                ..
+            } = point;
+            let price = chart_steps.map_or(fill_price, |steps| steps[point.step]);
+            self.order_price = Some(fill_price);
             if std::mem::take(&mut ran) {
                 if let Some(snapshot) = bar_snapshot.as_ref() {
                     self.restore(bar, snapshot)?;
@@ -17645,14 +18385,14 @@ impl Vm {
             self.bar_is_new = point.first;
             self.bar_is_confirmed = last;
 
-            let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
-                broker.process_tick_segment(bar, point.previous, price)
+            let (fills, crossed) = self.broker.as_mut().map_or((0, None), |broker| {
+                broker.process_tick_segment(bar, point.previous, fill_price)
             });
             if let Some(broker) = self.broker.as_mut() {
                 // Each historical call represents one price of the path.
                 // Existing lots accumulate the path vertex by vertex, while a
                 // lot opened on this segment cannot inherit earlier extrema.
-                broker.observe_market(bar, price, price, price, price);
+                broker.observe_market(bar, fill_price, fill_price, fill_price, fill_price);
             }
             let (every_history_tick, on_fill) =
                 self.broker.as_ref().map_or((false, false), |broker| {
@@ -17669,9 +18409,10 @@ impl Vm {
                 }
             }
 
-            // A fill-triggered calculation and the normal close-tick
-            // calculation are distinct events when both apply.
-            if fills > 0 && on_fill {
+            // A fill at this tick is already in the book when the regular
+            // calculation runs, so it needs no run of its own. A fill between
+            // two ticks comes first and keeps one.
+            if fills > 0 && on_fill && (crossed.is_some() || !regular_execution) {
                 // A historical bar is recalculated after a fill with
                 // the whole bar's prices, not the path up to the fill: an
                 // exit placed from `ta.atr(14)` after a fill at the open uses
@@ -17681,26 +18422,16 @@ impl Vm {
                 self.data.low[bar] = low;
                 self.data.close[bar] = close;
                 self.data.volume[bar] = volume;
-                // An immediate order placed there still fills at the tick.
-                self.fill_recalculation_price = Some(price);
-                let recalculated = self.run_bar().and_then(|()| {
-                    if crossed {
-                        if let Some(broker) = self.broker.as_mut() {
-                            broker.fill_markets_after_crossing(bar, price);
-                        }
-                    }
-                    self.recalculate_after_immediate_fills(
-                        bar,
-                        bar_snapshot.as_ref(),
-                        open,
-                        running_high,
-                        running_low,
-                        price,
-                    )
-                });
-                self.fill_recalculation_price = None;
-                recalculated?;
+                self.run_bar()?;
+                if let (Some(from), Some(broker)) = (crossed, self.broker.as_mut()) {
+                    broker.fill_after_crossing(bar, from, fill_price);
+                }
                 if regular_execution {
+                    // The calculation below is on the tick of these fills and
+                    // sees them.
+                    if let Some(broker) = self.broker.as_mut() {
+                        broker.take_immediate_fill_count();
+                    }
                     if let Some(snapshot) = bar_snapshot.as_ref() {
                         self.restore(bar, snapshot)?;
                     }
@@ -17709,28 +18440,15 @@ impl Vm {
                     self.data.close[bar] = price;
                     self.data.volume[bar] = point.volume;
                     if let Some(broker) = self.broker.as_mut() {
-                        broker.record_snapshot(bar, price, price, price, price);
+                        broker.record_snapshot(bar, fill_price, fill_price, fill_price, fill_price);
                     }
-                    self.run_bar()?;
-                    self.recalculate_after_immediate_fills(
-                        bar,
-                        bar_snapshot.as_ref(),
-                        open,
-                        running_high,
-                        running_low,
-                        price,
-                    )?;
+                } else {
+                    self.recalculate_after_immediate_fills(bar, bar_snapshot.as_ref(), fill_price)?;
                 }
-            } else if regular_execution {
+            }
+            if regular_execution {
                 self.run_bar()?;
-                self.recalculate_after_immediate_fills(
-                    bar,
-                    bar_snapshot.as_ref(),
-                    open,
-                    running_high,
-                    running_low,
-                    price,
-                )?;
+                self.recalculate_after_immediate_fills(bar, bar_snapshot.as_ref(), fill_price)?;
             }
 
             if last {
@@ -17740,23 +18458,24 @@ impl Vm {
                     });
                 if process_close {
                     let close_fills = self.broker.as_mut().map_or(0, |broker| {
-                        broker.process_fills(bar, close, close, close, close, true)
+                        broker.process_fills(
+                            bar, fill_price, fill_price, fill_price, fill_price, true,
+                        )
                     });
                     if close_fills > 0 && on_fill {
                         if let Some(snapshot) = bar_snapshot.as_ref() {
                             self.restore(bar, snapshot)?;
                         }
                         if let Some(broker) = self.broker.as_mut() {
-                            broker.record_snapshot(bar, close, close, close, close);
+                            broker.record_snapshot(
+                                bar, fill_price, fill_price, fill_price, fill_price,
+                            );
                         }
                         self.run_bar()?;
                         self.recalculate_after_immediate_fills(
                             bar,
                             bar_snapshot.as_ref(),
-                            open,
-                            high,
-                            low,
-                            close,
+                            fill_price,
                         )?;
                     }
                 }
@@ -17768,8 +18487,9 @@ impl Vm {
         self.data.close[bar] = close;
         self.data.volume[bar] = volume;
         self.replayed_history_bar = None;
+        self.order_price = None;
         if let Some(broker) = self.broker.as_mut() {
-            broker.record_equity(bar, close);
+            broker.record_equity(bar, self.data.broker_bar(bar).close);
         }
         Ok(())
     }
@@ -17787,24 +18507,43 @@ impl Vm {
         // Move the driver out so its snapshot can be borrowed while `self`
         // mutates. It is restored even when a tick returns a structured error.
         let mut driver = std::mem::take(&mut self.realtime_driver);
+        let standard_fills = uses_standard_prices(&self.program, &self.options);
+        let mut chart_bar = None;
         let result = (|| {
             for tick in &sim.ticks {
                 let ordinal = driver.next_tick_ordinal;
-                let bar = tick.bar_index;
+                chart_bar = Some(u32::try_from(tick.bar_index).unwrap_or(u32::MAX));
+                let Some(bar) = tick.bar_index.checked_sub(self.window.start) else {
+                    return Err(RuntimeError {
+                        kind: RuntimeErrorKind::InvalidProgram,
+                        message: format!(
+                            "realtime tick {ordinal} targets bar {} before the declaration window",
+                            tick.bar_index
+                        ),
+                        bar_index: chart_bar,
+                        instruction_offset: None,
+                        span: None,
+                    });
+                };
+                // Before the tick changes anything.
+                if standard_fills {
+                    self.check_standard_tick(tick, ordinal)?;
+                }
                 // Is this the first tick landing on `bar`? Once a bar is open,
                 // subsequent ticks on it are re-runs (roll back to its start).
                 // The first tick on a bar either re-runs the last committed
                 // bar or appends the next; validated against the pre-open
                 // `self.bars` so a mid-bar recompute cannot flip the decision.
                 let Some(start) = vm_tick::begin_tick(&mut driver, self.bars, bar) else {
-                    let last_committed = self.bars.saturating_sub(1);
-                    let message = match driver.open_bar {
+                    let bar = tick.bar_index;
+                    let last_committed = self.window.chart(self.bars.saturating_sub(1));
+                    let message = match driver.open_bar.map(|i| self.window.chart(i)) {
                         Some(open) => format!(
                             "realtime tick {ordinal} targets bar {bar} but bar {open} is still open; only bar {open} is valid until a closing tick commits it"
                         ),
                         None => format!(
                             "realtime tick {ordinal} targets bar {bar} but only bar {last_committed} (re-run) or {} (append) are valid",
-                            self.bars
+                            self.window.chart(self.bars)
                         ),
                     };
                     return Err(RuntimeError {
@@ -17816,10 +18555,14 @@ impl Vm {
                     });
                 };
                 let first_tick_on_bar = start != vm_tick::TickStart::Rollback;
+                // Requests count the bars of the chart.
+                let chart_bars = self.window.chart(self.bars);
                 self.live_bars
-                    .get_or_insert_with(|| request_program::LiveBars::new(bar, self.bars))
-                    .tick(bar, first_tick_on_bar);
-                self.record_tick_clock(bar, tick.time_now)?;
+                    .get_or_insert_with(|| {
+                        request_program::LiveBars::new(tick.bar_index, chart_bars)
+                    })
+                    .tick(tick.bar_index, first_tick_on_bar);
+                self.record_tick_clock(tick.bar_index, tick.time_now)?;
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
@@ -17953,6 +18696,18 @@ impl Vm {
                 self.data.low[bar] = tick.low;
                 self.data.close[bar] = tick.close;
                 self.data.volume[bar] = tick.volume;
+                if let (Some(standard), Some(prices)) =
+                    (self.data.standard_ohlc.as_mut(), tick.standard_ohlc)
+                {
+                    standard.set(bar, prices);
+                }
+                // What the broker sees of this tick.
+                let StandardPrices {
+                    open: fill_open,
+                    close: fill_price,
+                    ..
+                } = self.data.broker_bar(bar);
+                self.order_price = Some(fill_price);
 
                 // The feed just changed (an appended bar, or this bar's OHLCV
                 // overwritten by the tick), so the `request.security` back-mapped
@@ -17960,6 +18715,7 @@ impl Vm {
                 // or too short. Clear them so the next read recomputes over the
                 // current data (including the appended/updated bar); otherwise an
                 // appended bar reads `na` and a re-run reads the pre-tick value.
+                self.intrabar_memo.clear();
                 self.drop_request_memos();
 
                 // Set the driver/barstate context and execute once.
@@ -17972,67 +18728,29 @@ impl Vm {
                 if first_tick_on_bar {
                     let key = strategy_risk_session_key(&self.data, bar);
                     if let Some(broker) = self.broker.as_mut() {
-                        broker.begin_session(key, bar, tick.open);
+                        broker.begin_session(key, bar, fill_open);
                     }
                 }
 
                 let fills = self.broker.as_mut().map_or(0, |broker| {
-                    broker.process_fills(bar, tick.close, tick.close, tick.close, tick.close, false)
+                    broker.process_fills(bar, fill_price, fill_price, fill_price, fill_price, false)
                 });
                 if let Some(broker) = self.broker.as_mut() {
                     // Realtime OHLC fields are cumulative snapshots. A newly filled
                     // lot starts at this available tick, not at an earlier high/low.
-                    broker.record_snapshot(bar, tick.close, tick.close, tick.close, tick.close);
+                    broker.record_snapshot(bar, fill_price, fill_price, fill_price, fill_price);
                 }
                 let is_strategy = self.broker.is_some();
                 let (every_tick, on_fill) = self.broker.as_ref().map_or((true, false), |broker| {
                     (broker.calc_on_every_tick(), broker.calc_on_order_fills())
                 });
                 let regular_execution = !is_strategy || every_tick || tick.is_bar_close;
-                if fills > 0 && on_fill {
+                // The fills are at this tick's price and already in the book,
+                // so one run serves them and the regular calculation.
+                if regular_execution || (fills > 0 && on_fill) {
                     self.run_bar()?;
                     if let Some(snap) = &driver.bar_snapshot {
-                        self.recalculate_after_immediate_fills(
-                            bar,
-                            Some(snap),
-                            tick.open,
-                            tick.high,
-                            tick.low,
-                            tick.close,
-                        )?;
-                    }
-                    if regular_execution {
-                        if let Some(snap) = &driver.bar_snapshot {
-                            self.restore(bar, snap)?;
-                        }
-                        if let Some(broker) = self.broker.as_mut() {
-                            broker.record_snapshot(
-                                bar, tick.close, tick.close, tick.close, tick.close,
-                            );
-                        }
-                        self.run_bar()?;
-                        if let Some(snap) = &driver.bar_snapshot {
-                            self.recalculate_after_immediate_fills(
-                                bar,
-                                Some(snap),
-                                tick.open,
-                                tick.high,
-                                tick.low,
-                                tick.close,
-                            )?;
-                        }
-                    }
-                } else if regular_execution {
-                    self.run_bar()?;
-                    if let Some(snap) = &driver.bar_snapshot {
-                        self.recalculate_after_immediate_fills(
-                            bar,
-                            Some(snap),
-                            tick.open,
-                            tick.high,
-                            tick.low,
-                            tick.close,
-                        )?;
+                        self.recalculate_after_immediate_fills(bar, Some(snap), fill_price)?;
                     }
                 }
 
@@ -18044,7 +18762,7 @@ impl Vm {
                     if process_close {
                         let close_fills = self.broker.as_mut().map_or(0, |broker| {
                             broker.process_fills(
-                                bar, tick.close, tick.close, tick.close, tick.close, true,
+                                bar, fill_price, fill_price, fill_price, fill_price, true,
                             )
                         });
                         if close_fills > 0 && on_fill {
@@ -18053,7 +18771,7 @@ impl Vm {
                             }
                             if let Some(broker) = self.broker.as_mut() {
                                 broker.record_snapshot(
-                                    bar, tick.close, tick.close, tick.close, tick.close,
+                                    bar, fill_price, fill_price, fill_price, fill_price,
                                 );
                             }
                             self.run_bar()?;
@@ -18061,25 +18779,23 @@ impl Vm {
                                 self.recalculate_after_immediate_fills(
                                     bar,
                                     Some(snap),
-                                    tick.open,
-                                    tick.high,
-                                    tick.low,
-                                    tick.close,
+                                    fill_price,
                                 )?;
                             }
                         }
                     }
                     if let Some(broker) = self.broker.as_mut() {
-                        broker.record_equity(bar, tick.close);
+                        broker.record_equity(bar, fill_price);
                     }
                 }
 
+                self.order_price = None;
                 // The script may hold more by now than when it read its requests.
                 self.fit_kept_elements();
                 if let Some(trace) = trace.as_mut() {
                     trace.push(PlotTickSample {
                         tick_ordinal: ordinal,
-                        bar_index: bar as u32,
+                        bar_index: u32::try_from(tick.bar_index).unwrap_or(u32::MAX),
                         is_bar_close: tick.is_bar_close,
                         values: self.plots.iter().map(|p| p[bar].clone()).collect(),
                     });
@@ -18116,7 +18832,39 @@ impl Vm {
             Ok(trace)
         })();
         self.realtime_driver = driver;
-        result
+        result.map_err(|mut error| {
+            if self.window.start > 0 && error.bar_index.is_some() {
+                error.bar_index = chart_bar;
+            }
+            error
+        })
+    }
+
+    /// Refuse a tick whose actual prices do not go with the history's, or that
+    /// has one a bar cannot have, in a run whose orders fill at them.
+    fn check_standard_tick(&self, tick: &Tick, ordinal: u32) -> Result<(), RuntimeError> {
+        let message = match (&self.data.standard_ohlc, tick.standard_ohlc) {
+            (None, None) => return Ok(()),
+            (Some(_), Some(prices)) => match prices.malformed(tick.close) {
+                None => return Ok(()),
+                Some(name) => format!(
+                    "realtime tick {ordinal}: standardOhlc.{name} must be a finite price: it can be missing only where the chart close is missing"
+                ),
+            },
+            (Some(_), None) => format!(
+                "realtime tick {ordinal} has no standardOhlc: orders fill at the standard prices of the history, so every tick needs them"
+            ),
+            (None, Some(_)) => format!(
+                "realtime tick {ordinal} has standardOhlc but the history has none: supply it for every bar"
+            ),
+        };
+        Err(RuntimeError {
+            kind: RuntimeErrorKind::MalformedMarketData,
+            message,
+            bar_index: Some(tick.bar_index as u32),
+            instruction_offset: None,
+            span: None,
+        })
     }
 
     /// Append one bar to the working market data for a realtime tick that opens
@@ -18128,6 +18876,7 @@ impl Vm {
             || !self.data.request_time_close.is_empty()
             || !self.data.request_bars.is_empty()
             || !self.data.request_feeds.is_empty()
+            || self.window.has_requested_feed()
         {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::MalformedMarketData,
@@ -18167,7 +18916,7 @@ impl Vm {
                 kind: RuntimeErrorKind::MalformedMarketData,
                 message: format!(
                     "timeframe close time exceeds the i64 timestamp range at realtime bar {}: open {time}, timeframe `{}`",
-                    self.bars, self.data.timeframe
+                    self.window.chart(self.bars), self.data.timeframe
                 ),
                 bar_index: Some(self.bars as u32),
                 instruction_offset: None,
@@ -18214,6 +18963,9 @@ impl Vm {
         self.data.low.push(0.0);
         self.data.close.push(0.0);
         self.data.volume.push(0.0);
+        if let Some(standard) = self.data.standard_ohlc.as_mut() {
+            standard.grow();
+        }
         // Materialize a previously synthetic history on first append so the
         // host-supplied tick time becomes the new bar's observable open time.
         if let Some(times) = materialized_time {
@@ -18546,6 +19298,8 @@ pub(crate) struct AotVmState {
     security_expr_memo: SecurityExprMemo,
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    intrabar_memo: request_program::IntrabarMemo,
+    request_limits: request_limit::RequestLimits,
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
     order_memory_reserved: usize,
@@ -18555,8 +19309,7 @@ pub(crate) struct AotVmState {
     pivot_states: HashMap<usize, PivotPointState>,
     time_func_memo: HashMap<String, resample::BucketOpens>,
     session_scan: resample::SessionScan,
-    regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
-    regex_memo_bytes: usize,
+    regex_memo: regex_pattern::RegexMemo,
     string_bytes_allocated: usize,
     bytes_reserved: usize,
     /// Empty vectors recycled across calls so per-call Vm assembly never
@@ -18670,9 +19423,8 @@ fn closing_tick_shows_supplied_bar(data: &MarketData, bar: usize) -> bool {
     ) else {
         return false;
     };
-    let path = bar_magnifier::ohlc_path(open, high, low, close);
     let (mut running_high, mut running_low) = (open, open);
-    for price in path {
+    for price in bar_magnifier::ohlc_path(open, high, low, close) {
         running_high = running_high.max(price);
         running_low = running_low.min(price);
     }
@@ -18691,7 +19443,7 @@ impl AotVmState {
     /// host never executes.
     pub(crate) fn new(
         program: &CsilProgram,
-        data: MarketData,
+        mut data: MarketData,
         options: &RunOptions,
         bars: usize,
     ) -> AotVmState {
@@ -18724,6 +19476,14 @@ impl AotVmState {
         let unshown_bar = strategy_info
             .as_ref()
             .and_then(|_| first_unshown_bar(&data));
+        // As `Vm::new_owned` drops them. Refused data stay as supplied, so a
+        // host that is reset refuses them again.
+        if run_refusal.is_none()
+            && data_refusal.is_none()
+            && !uses_standard_prices(program, options)
+        {
+            data.standard_ohlc = None;
+        }
         let heap = Heap::with_limit(options.max_collection_elements);
         AotVmState {
             broker,
@@ -18772,6 +19532,8 @@ impl AotVmState {
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
             request_program_memo: HashMap::new(),
+            intrabar_memo: request_program::IntrabarMemo::default(),
+            request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
             order_memory_reserved: 0,
@@ -18781,8 +19543,7 @@ impl AotVmState {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
-            regex_memo: HashMap::new(),
-            regex_memo_bytes: 0,
+            regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: 0,
             user_slots: Vec::new(),
@@ -18892,6 +19653,7 @@ impl AotVmState {
                 vm.bar = bar;
                 vm.bars = bars;
                 vm.instructions_remaining = u64::MAX;
+                vm.history_overrun = None;
                 vm.realtime_active = false;
                 vm.has_realtime = false;
                 vm.bar_is_new = true;
@@ -18908,6 +19670,13 @@ impl AotVmState {
             None => Box::new(Vm::from_aot_state(program, options, bars, bar, self)),
         };
         self.parked.insert(vm)
+    }
+
+    /// Whether a hosted instruction stopped because a history buffer of a
+    /// request program is too small. Clears the note.
+    pub(crate) fn take_history_overrun(&mut self) -> bool {
+        let parked = self.parked.as_mut();
+        parked.is_some_and(|vm| vm.history_overrun.take().is_some())
     }
 
     /// Move a parked interpreter's containers back into this state, as
@@ -18949,6 +19718,7 @@ impl Vm {
     ) -> Vm {
         st.unpark();
         Vm {
+            window: calculation_window::Window::default(),
             program: Arc::clone(program),
             data: std::mem::take(&mut st.data),
             daily_clock: st.daily_clock.take(),
@@ -18986,6 +19756,8 @@ impl Vm {
             // host-op extra charges after each call. Keep the transient Vm's
             // duplicate counter inert so work is charged exactly once.
             instructions_remaining: u64::MAX,
+            history_overrun: None,
+            hosted: true,
             random_draws: st.random_draws,
             seeded_draws: std::mem::take(&mut st.seeded_draws),
             realtime_active: false,
@@ -18995,6 +19767,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            field_undo: None,
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: st.last_table_identity,
@@ -19007,11 +19780,13 @@ impl Vm {
             alert_fired_sites: std::mem::take(&mut st.alert_fired_sites),
             closing_alerts: Vec::new(),
             broker: st.broker.take(),
-            fill_recalculation_price: None,
+            order_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: std::mem::take(&mut st.request_program_memo),
+            intrabar_memo: std::mem::take(&mut st.intrabar_memo),
+            request_limits: std::mem::take(&mut st.request_limits),
             request_programs: std::mem::take(&mut st.request_programs),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -19028,8 +19803,8 @@ impl Vm {
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
             session_scan: st.session_scan,
+            number_reads: HashMap::new(),
             regex_memo: std::mem::take(&mut st.regex_memo),
-            regex_memo_bytes: st.regex_memo_bytes,
             string_bytes_allocated: st.string_bytes_allocated,
             bytes_reserved: st.bytes_reserved,
             transient_vm_bytes: 0,
@@ -19076,6 +19851,8 @@ impl Vm {
         st.security_memo = std::mem::take(&mut self.security_memo);
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
         st.request_program_memo = std::mem::take(&mut self.request_program_memo);
+        st.intrabar_memo = std::mem::take(&mut self.intrabar_memo);
+        st.request_limits = std::mem::take(&mut self.request_limits);
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
         st.order_memory_reserved = self.order_memory_reserved;
@@ -19086,7 +19863,6 @@ impl Vm {
         st.time_func_memo = std::mem::take(&mut self.time_func_memo);
         st.session_scan = self.session_scan;
         st.regex_memo = std::mem::take(&mut self.regex_memo);
-        st.regex_memo_bytes = self.regex_memo_bytes;
         st.string_bytes_allocated = self.string_bytes_allocated;
         st.bytes_reserved = self.bytes_reserved;
     }
@@ -19099,12 +19875,12 @@ impl Vm {
     fn aot_strategy_open_bar(&mut self, bar: usize) {
         self.sync_broker_currency_rate(bar, false);
         let session = strategy_risk_session_key(&self.data, bar);
-        let (open, high, low, close) = (
-            self.data.open[bar],
-            self.data.high[bar],
-            self.data.low[bar],
-            self.data.close[bar],
-        );
+        let StandardPrices {
+            open,
+            high,
+            low,
+            close,
+        } = self.data.broker_bar(bar);
         if let Some(broker) = self.broker.as_mut() {
             broker.begin_session(session, bar, open);
             // The interpreter's broker has no `BrokerLimits`, so the limit
@@ -19119,7 +19895,7 @@ impl Vm {
     /// `calc_on_order_fills`, ignores), the `process_orders_on_close` pass,
     /// and the bar's equity sample.
     fn aot_strategy_close_bar(&mut self, bar: usize) {
-        let close = self.data.close[bar];
+        let close = self.data.broker_bar(bar).close;
         if let Some(broker) = self.broker.as_mut() {
             broker.take_immediate_fill_count();
             let _ = broker.finish_bar(bar, close);
@@ -19174,9 +19950,7 @@ impl Vm {
             self.aot_strategy_close_bar(bars - 1);
             *open = None;
         }
-        let final_close = bars_executed
-            .checked_sub(1)
-            .and_then(|bar| self.data.close.get(bar).copied());
+        let final_close = self.data.final_broker_close(bars_executed);
         let mut broker = self.broker.take()?;
         merge_order_fill_alerts(&mut self.alerts, &mut broker);
         Some(strategy_outcome(

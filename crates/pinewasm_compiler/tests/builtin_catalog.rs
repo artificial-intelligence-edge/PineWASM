@@ -334,6 +334,15 @@ fn ta_parameter_qualifiers_are_the_ones_the_checker_accepts() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The symbol can change between bars, and the timeframe is fixed.
+#[test]
+fn lower_tf_rows_report_a_series_symbol() {
+    let catalog = builtin_catalog();
+    let rows = &entry(&catalog, "functions", "request.security_lower_tf")["tables"]["registry"];
+    let qualifiers = [0, 1].map(|row| rows[row]["maxQualifier"].as_str());
+    assert_eq!(qualifiers, [Some("series"), Some("const")]);
+}
+
 #[test]
 fn ta_length_rows_report_the_run_time_routes() {
     let catalog = builtin_catalog();
@@ -371,4 +380,52 @@ fn ta_length_rows_report_the_run_time_routes() {
     let stdev = &entry(&catalog, "functions", "ta.stdev")["tables"]["taEngine"];
     assert_eq!(stdev[2]["name"], "biased");
     assert_eq!(stdev[2]["maxQualifier"], "const");
+}
+
+#[test]
+fn merge_settings_are_listed_with_their_own_types() {
+    let catalog = builtin_catalog();
+    let settings = |function: &str| -> Vec<(String, String, String)> {
+        let table = &entry(&catalog, "functions", function)["tables"]["registry"];
+        let text = |row: &Value, key: &str| row[key].as_str().unwrap().to_owned();
+        let rows = table.as_array().unwrap().iter();
+        rows.map(|row| {
+            (
+                text(row, "name"),
+                text(row, "type"),
+                text(row, "maxQualifier"),
+            )
+        })
+        .filter(|(name, ..)| name == "gaps" || name == "lookahead")
+        .collect()
+    };
+    let expected = |qualifier: &str, count: usize| {
+        let mut rows = vec![
+            ("gaps".into(), "barmerge_gaps".into(), qualifier.into()),
+            (
+                "lookahead".into(),
+                "barmerge_lookahead".into(),
+                qualifier.into(),
+            ),
+        ];
+        rows.truncate(count);
+        rows
+    };
+    assert_eq!(settings("request.security"), expected("const", 2));
+    for (function, count) in [
+        ("dividends", 2),
+        ("splits", 2),
+        ("earnings", 2),
+        ("financial", 1),
+        ("economic", 1),
+        ("quandl", 1),
+        ("seed", 0),
+        ("currency_rate", 0),
+        ("security_lower_tf", 0),
+    ] {
+        let function = format!("request.{function}");
+        assert_eq!(settings(&function), expected("simple", count), "{function}");
+    }
+    let gaps_on = entry(&catalog, "constants", "barmerge.gaps_on");
+    assert_eq!(gaps_on["type"], "barmerge_gaps");
 }

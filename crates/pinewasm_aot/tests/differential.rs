@@ -42,6 +42,96 @@ fn compile_csil(source: &str) -> pinewasm_csil::CsilProgram {
 }
 
 #[test]
+fn historical_collection_writes_preserve_the_runtime_guard() {
+    for body in [
+        "a[d].push(7)",
+        "b = bar_index > 1 ? a[1] : a\n    b.push(7)",
+        "b = a\n    if bar_index > 1\n        b := a[1]\n    b.set(0, 7)",
+        "b = a[d].slice(0, 1)\n    b.set(0, 7)",
+        "grow(a[d])",
+        "b = a[d]\n    c = b\n    for i = 0 to 1\n        c.push(i)",
+        "b = switch\n        bar_index % 2 == 0 => a\n        => a[d]\n    b.clear()",
+    ] {
+        let source = format!("//@version=6\nindicator(\"History\")\ngrow(array<int> x) =>\n    x.push(7)\nvar a = array.from(0)\nd = input.int(1)\nif bar_index > 0\n    {body}\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let expected = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(expected.errors.len(), 1, "{body}: {:?}", expected.errors);
+        assert!(
+            expected.errors[0].message.contains("previous-bar ID"),
+            "{body}"
+        );
+        assert_eq!(
+            compile_program(&program).unwrap_err(),
+            AotError::UnsupportedOpcode("historical collection mutation".into()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_reads_allow_independent_writes() {
+    for body in [
+        "    a.push(bar_index)\n    n := a[1].size()",
+        "    b = a[1].copy()\n    b.push(9)\n    n := b.size()",
+        "    b = a[1]\n    a.push(bar_index)\n    for i = 0 to b.size() - 1\n        n += b.get(i)",
+        "    b = bar_index % 2 == 0 ? a[1] : a\n    a.push(bar_index)\n    n := b.size() + b.last()",
+        "    b = a[3]\n    a.push(bar_index)\n    n := na(b) ? -1 : b.size()",
+        "    b = a[1]\n    a.push(bar_index)\n    n := str.length(str.tostring(b))",
+        "    b = a[1]\n    a.push(bar_index)\n    if bar_index % 4 == 0\n        log.info(\"{0}\", str.tostring(b))\n    n := na(b) ? 0 : 1",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Read\")\nvar a = array.from(0)\nint n = 0\nif bar_index > 0\n{body}\nplot(n)\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).expect("a read alone does not freeze the array");
+        let data = synthetic_data(17);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK);
+        assert_outcomes_match(&expected, &actual, 17, &source);
+    }
+}
+
+#[test]
+fn drawing_history_beside_collection_writes_stays_native() {
+    for body in [
+        "l = line.new(bar_index, high, bar_index + 1, low)\nline.delete(l[1])\n",
+        "l = label.new(bar_index, high, \"a\")\nif bar_index > 0\n    label.set_y(l[1], low)\n",
+        "b = box.new(bar_index, high, bar_index + 1, low)\nold = b[2]\nbox.delete(old)\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Drawings\", overlay = true)\nvar prices = array.new_float()\nprices.push(close)\n{body}plot(prices.size())\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let data = synthetic_data(17);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{body}");
+        assert_outcomes_match(&expected, &actual, 17, &source);
+        assert_eq!(Some(expected.drawings), actual.vm_drawings, "{body}");
+    }
+}
+
+#[test]
+fn an_array_from_the_host_is_still_a_restricted_history() {
+    for value in [
+        "request.security_lower_tf(syminfo.tickerid, \"1\", close)",
+        "ta.pivot_point_levels(\"Traditional\", bar_index == 0)",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Host array\")\na = {value}\nd = input.int(1)\nif bar_index > 0\n    a[d].push(7)\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let expected = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(expected.errors.len(), 1, "{value}: {:?}", expected.errors);
+        let refused = compile_program(&program).unwrap_err();
+        assert!(
+            matches!(refused, AotError::UnsupportedOpcode(_)),
+            "{value}: {refused}"
+        );
+    }
+}
+
+#[test]
 fn native_text_format_value_lanes_preserve_dynamic_union_and_drawings() {
     for body in [
         "var d=label.new(0,10,\"Format\",text_formatting=text.format_none)\nlabel.set_text_formatting(d,f)\n",
@@ -2441,6 +2531,35 @@ fn for_in_over_a_map_the_body_resizes_stops_in_vm_and_wasm() {
     assert_eq!(error.message, outcome.errors[0].message);
 }
 
+/// `line.get_price` stops a native module as it stops the interpreter once the
+/// line has bar times. Before that, both give `x + 1` for this line.
+#[test]
+fn the_price_of_a_line_with_bar_times_stops_in_vm_and_wasm() {
+    let source = "//@version=6\nindicator(\"Price\")\n\
+                  var l = line.new(0, 1.0, 10, 11.0)\n\
+                  if bar_index == 2\n    \
+                      l.set_xloc(time, time + 1000, xloc.bar_time)\n\
+                  plot(l.get_price(bar_index))\n";
+    let program = compile_csil(source);
+    let data = synthetic_data(4);
+    let options = RunOptions::default();
+    let outcome = run(&program, &data, &options);
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert_eq!(
+        outcome.errors[0].message,
+        pinewasm_hir::LINE_PRICE_ANCHOR_ERROR
+    );
+    assert_eq!(
+        outcome.plots[0].values[..2],
+        [Value::Float(1.0), Value::Float(2.0)]
+    );
+    let aot = compile_program_to_wasm(&program).expect("module");
+    let aot_run = run_aot(&aot, &program, &data, &options);
+    assert_eq!(aot_run.err_bar, 2);
+    let error = aot_run.host_error.expect("structured host error");
+    assert_eq!(error, outcome.errors[0]);
+}
+
 #[test]
 fn for_in_over_a_matrix_fits_one_row_in_the_budget_in_vm_and_wasm() {
     // A 4 x 2 matrix (8 elements) walked by a body that keeps each row in
@@ -3088,6 +3207,21 @@ fn host_vm_full_u64_budget_matches_interpreter() {
     }
 }
 
+/// The compiler knows these texts, and the module still works them out itself.
+#[test]
+fn constant_text_functions_match_the_interpreter() {
+    let source = "//@version=6\nindicator(\"S\")\n\
+                  s = str.upper(str.repeat(\"ab\", 3, \"-\"))\n\
+                  t = str.replace(str.trim(\" \" + s + \" \"), \"B\", \"é\", 1)\n\
+                  n = str.length(t) * 100 + str.pos(t, \"é\") * 10 + math.min(3, 2)\n\
+                  plot(t == \"AB-Aé-AB\" ? n : str.tonumber(\"-1\"), title=str.lower(s))\n\
+                  plot(str.length(str.substring(t, 1, 4)), title=str.substring(t, 1, 4))\n";
+    let program = compile_csil(source);
+    assert_eq!(program.plots[0].title.as_deref(), Some("ab-ab-ab"));
+    assert_eq!(program.plots[1].title.as_deref(), Some("B-A"));
+    differential(source, &synthetic_data(4));
+}
+
 /// `str.repeat` has no native lowering: a compiled module reaches it only
 /// through `host.vm`, which runs the VM's own implementation. A
 /// repeat of nothing must therefore answer at once there too, whatever the
@@ -3150,6 +3284,54 @@ fn string_repeat_work_budget_matches_interpreter_host_path() {
         aot_run.host_error.expect("structured host error").kind,
         pinewasm_vm::RuntimeErrorKind::InstructionLimitExceeded
     );
+}
+
+#[test]
+fn request_string_limits_apply_before_the_host_lookup() {
+    let program = compile_csil("//@version=6\nindicator(\"Strings\")\ns = input.string(\"X\")\nplot(bar_index == 1 ? request.security(s + s, \"D\", close) : 0.0)\n");
+    let data = synthetic_data(3);
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, InputValue::String("x".repeat(20481)));
+    let vm = run(&program, &data, &options);
+    let error = vm.errors.first().expect("overlong symbol");
+    assert_eq!(
+        error.kind,
+        pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+    );
+    assert_eq!(error.bar_index, Some(1));
+    let module = compile_program(&program).expect("compiles");
+    let compiled = run_aot(&module, &program, &data, &options);
+    let host = compiled.host_error.expect("overlong symbol");
+    assert_eq!(host.kind, error.kind);
+    assert_eq!(host.bar_index, error.bar_index);
+    assert_eq!(host.message, error.message);
+}
+
+#[test]
+fn string_length_boundary_matches_the_interpreter_in_hosted_wasm() {
+    for expression in [
+        "str.repeat(\"🌲\", 40961)",
+        "str.repeat(\"x\", 40960) + \"y\"",
+        "array.join(array.new_string(40961, \"é\"), \"\")",
+        r#""{0}{0}", str.repeat("🌲", 20481)"#,
+    ] {
+        let source = format!("//@version=6\nindicator(\"Strings\")\nif bar_index == 1\n    log.info({expression})\nplot(close)\n");
+        let program = compile_csil(&source);
+        let data = synthetic_data(3);
+        let options = RunOptions::default();
+        let vm = run(&program, &data, &options);
+        let module = compile_program(&program).unwrap();
+        let compiled = run_aot(&module, &program, &data, &options);
+        let error = compiled.host_error.expect("overlong string");
+        assert_eq!(
+            error.kind,
+            pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+        );
+        assert_eq!(error.bar_index, Some(1));
+        assert_eq!(error.message, vm.errors[0].message);
+    }
 }
 
 #[test]
@@ -3726,6 +3908,7 @@ fn standalone_wasm_float_negation_group_preserves_every_finite_exponent_class() 
         name: "sample".to_string(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane: None,
     });
     let main = &mut program.functions[0];
@@ -5194,6 +5377,7 @@ fn is_runtime_lag(instr: &pinewasm_csil::CsilInstr) -> bool {
             func: TaFunc::Change
                 | TaFunc::Mom
                 | TaFunc::Roc
+                | TaFunc::ValueWhen
                 | TaFunc::ValueWhenInt
                 | TaFunc::ValueWhenBool,
             ..
@@ -5202,7 +5386,7 @@ fn is_runtime_lag(instr: &pinewasm_csil::CsilInstr) -> bool {
 }
 
 #[test]
-fn runtime_lags_use_the_right_clock_and_preserve_missing_endpoints() {
+fn runtime_lags_carry_over_skipped_bars_and_preserve_missing_endpoints() {
     let mut data = random_window_feed(257, 23, 61);
     data.close[6] = 0.0;
     data.close[41] = -0.0;
@@ -5213,19 +5397,85 @@ fn runtime_lags_use_the_right_clock_and_preserve_missing_endpoints() {
             "//@version=6
 indicator('Variable lag')
 n = int(open)
+k = input.int(3)
 x = bar_index % 11 == 1 ? na : close
 plot(bar_index % 5 == 3 ? na : ta.{func}(x, n))
 plot(ta.{func}(close, 1 + bar_index % 2))
 plot(ta.{func}(bar_index, n))
+plot(bar_index % 5 == 3 ? na : ta.{func}(x, 1))
+plot(bar_index % 7 < 5 ? na : ta.{func}(x, 3))
+plot(bar_index % 7 < 5 ? na : ta.{func}(x, k + 1))
+plot(bar_index % 7 > 2 and ta.{func}(close, 4) > 0 ? 1 : 0)
 "
         );
-        runtime_windows_match(&source, &data, &RunOptions::default(), func, is_runtime_lag);
+        let result =
+            runtime_windows_match(&source, &data, &RunOptions::default(), func, is_runtime_lag);
+        // Bars whose remainder is in the range skip the call.
+        let skipped = [
+            (5, 3..4, 0, None),
+            (5, 3..4, 3, Some(1)),
+            (7, 0..5, 4, Some(3)),
+            (7, 0..5, 5, Some(4)),
+        ];
+        for (modulus, range, plot, length) in skipped {
+            let skips = |bar: usize| range.contains(&(bar % modulus));
+            let values = plot_floats(&result, plot);
+            for (bar, got) in values.iter().enumerate() {
+                let length = length.unwrap_or(data.open[bar] as usize);
+                let x = |bar: usize| (bar % 11 != 1).then_some(data.close[bar]);
+                let expected = (!skips(bar))
+                    .then(|| {
+                        (0..=bar.checked_sub(length)?)
+                            .rev()
+                            .find(|&past| !skips(past))
+                    })
+                    .flatten()
+                    .and_then(|past| {
+                        let (now, past) = (x(bar)?, x(past)?);
+                        Some(if func == "roc" {
+                            100.0 * (now - past) / past
+                        } else {
+                            now - past
+                        })
+                    })
+                    .filter(|value| value.is_finite());
+                assert_eq!(*got, expected, "{func} plot {plot} bar {bar}");
+            }
+        }
     }
 }
 
 /// An int or bool source of `ta.change` keeps its lane at a changing length:
 /// exact ints above 2^53, an overflow, a kept quotient and a missing cell all
 /// give what the interpreter gives.
+/// The length of a skipped call follows the input that the host selects.
+#[test]
+fn skipped_lags_follow_a_selected_input_in_the_native_module() {
+    let data = random_window_feed(97, 23, 61);
+    for func in ["change", "mom", "roc"] {
+        let script = |length: &str| {
+            compile_csil(&format!(
+                "//@version=6\nindicator('Skipped lag')\nn = input.int(2)\n\
+                 plot(bar_index % 5 < 3 ? na : ta.{func}(close, {length}))\n"
+            ))
+        };
+        let program = script("n");
+        let module = compile_program_to_wasm(&program).expect("chart module");
+        assert!(!module.layout.imports_interpreter, "{func}");
+        for selected in [2, 6] {
+            let options = RunOptions {
+                inputs: [(0, InputValue::Int(selected))].into_iter().collect(),
+                ..RunOptions::default()
+            };
+            let expected = run(&script(&selected.to_string()), &data, &options);
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+            let actual = run_aot(&module, &program, &data, &options);
+            assert_eq!(actual.status, status::OK, "{func} {selected}");
+            assert_outcomes_match(&expected, &actual, data.bars(), func);
+        }
+    }
+}
+
 #[test]
 fn runtime_lags_keep_int_and_bool_sources_in_their_own_lane() {
     let data = random_window_feed(257, 23, 61);
@@ -5296,7 +5546,9 @@ fn runtime_lags_keep_the_oldest_legal_endpoint_across_a_wrap() {
     let data = synthetic_data(wrap + 3);
     let source = "//@version=6\nindicator('Wrapped lags')\n\
         n = bar_index % 2 == 0 ? 100000 : 1\n\
-        plot(ta.change(close, n))\nplot(ta.mom(close, n))\nplot(ta.roc(close, n))\n";
+        plot(ta.change(close, n))\nplot(ta.mom(close, n))\nplot(ta.roc(close, n))\n\
+        skip = bar_index == 31072\n\
+        plot(skip ? na : ta.mom(close, n))\nplot(skip ? na : ta.roc(close, n))\n";
     let options = RunOptions {
         max_vm_bytes_per_run: 4 << 30,
         ..RunOptions::default()
@@ -5316,6 +5568,13 @@ fn runtime_lags_keep_the_oldest_legal_endpoint_across_a_wrap() {
             assert_eq!(values[bar], Some(expected), "plot {plot} bar {bar}");
         }
     }
+    // The endpoint of this bar was skipped, so the bar before it counts.
+    let bar = wrap;
+    assert_eq!((bar % 2, bar - longest), (0, 31072));
+    let past = data.close[bar - longest - 1];
+    let delta = data.close[bar] - past;
+    assert_eq!(plot_floats(&result, 3)[bar], Some(delta));
+    assert_eq!(plot_floats(&result, 4)[bar], Some(100.0 * delta / past));
 }
 
 #[test]
@@ -5769,15 +6028,30 @@ fn integer_fixnan_matches_interpreter() {
 
 #[test]
 fn history_limit_error_matches_interpreter() {
-    // A dynamic offset beyond max_bars_back must abort both engines with
-    // the same structured error on the same bar.
+    // The bars hold every value of a built-in series, past max_bars_back too.
     let source = "indicator(\"H\")\nn = bar_index\nplot(close[n])\n";
+    differential(source, &synthetic_data(508));
+
+    // The module's buffer for a series of the script is fixed. It stops where
+    // the interpreter starts again with a larger one, and the host reruns it.
+    let source = "indicator(\"H\")\nx = close * 2\nplot(x[bar_index])\n";
     let program = compile_csil(source);
-    let mbb = program.metadata.max_bars_back as usize;
-    let data = synthetic_data(mbb + 8);
+    let mbb = program.metadata.max_bars_back;
+    let data = synthetic_data(mbb as usize + 8);
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let aot = compile_program(&program).unwrap();
+    let aot_run = run_aot(&aot, &program, &data, &RunOptions::default());
+    assert_eq!(aot_run.status, status::HISTORY_LIMIT);
+    assert_eq!(aot_run.err_bar, mbb + 1);
+
+    // An offset that no buffer holds must abort both engines with the same
+    // structured error on the same bar.
+    let source = "indicator(\"H\")\nx = close * 2\nplot(x[bar_index < 501 ? bar_index : 5001])\n";
+    let program = compile_csil(source);
 
     let outcome = run(&program, &data, &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "interpreter must abort past mbb");
+    assert_eq!(outcome.errors.len(), 1, "interpreter must abort");
     let interp_bar = outcome.errors[0].bar_index.expect("bar index");
 
     let aot = compile_program(&program).unwrap();
@@ -5802,7 +6076,7 @@ fn history_limit_error_matches_interpreter() {
 #[test]
 fn deep_history_matches_interpreter() {
     // `close` keeps 10,000 bars and `volume` 5,000.
-    let source = |body: &str| format!("indicator(\"D\", max_bars_back = 5000)\n{body}\n");
+    let source = |body: &str| format!("indicator(\"D\")\n{body}\n");
     for bars in [4_000, 10_020] {
         differential(
             &source("plot(close[5001])\nplot(close[10000])\nplot(close[bar_index < 10010 ? 1 : 10000])\nplot(volume[bar_index < 10010 ? 1 : 5000])"),
@@ -7759,6 +8033,51 @@ fn integer_heap_arrays_run_natively_behind_the_minimum_guard() {
 }
 
 #[test]
+fn native_heap_full_width_array_aggregates() {
+    let source = r#"//@version=6
+indicator("exact")
+b=9007199254740992
+hi=9223372036854775807
+a=array.from(b+3, b+1, int(na), b+2)
+plot(a.min()-b)
+plot(a.max()-b)
+plot(a.sum()-3*b)
+plot(array.sum(array.from(b, 1, -b)))
+plot(array.sum(array.from(hi, 1)))
+plot(array.sum(array.from(-hi, -2)))
+plot(array.sum(array.from(hi, hi, -hi))-hi)
+plot(array.new_int(0).sum())
+plot(array.new_int(2).max())
+plot(array.from(5, -7, int(na), 2).min())
+plot(array.from(-5, -7, int(na)).max())
+"#;
+    native_heap_differential(source, &synthetic_data(3), "exact array reductions");
+}
+
+#[test]
+fn native_heap_full_width_array_sum_stops_on_a_present_minimum() {
+    let program =
+        compile_csil("indicator(\"sum\")\nplot(array.sum(array.from(-9223372036854775807,-1)))\n");
+    let aot = guarded_native(&program, "array sum");
+    assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
+    let run = assert_present_min_stops(
+        &aot,
+        &program,
+        &synthetic_data(1),
+        &RunOptions::default(),
+        0,
+        "array sum",
+    );
+    assert!(matches!(
+        program.main().code[run.err_pc as usize],
+        pinewasm_csil::CsilInstr::CallCollection {
+            func: pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn native_heap_growth_and_aggregates() {
     // Push far past the initial capacity so the buffer doubles repeatedly,
     // with na elements exercising the aggregate skip rules.
@@ -7871,6 +8190,57 @@ fn native_heap_variance_and_stdev() {
         &synthetic_data(160),
         "variance_and_stdev",
     );
+}
+
+#[test]
+fn native_heap_mixes_float_statistics_with_integer_reductions() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Mixed statistics")
+xs = array.from(0, 3, int(na))
+plot(xs.variance())
+plot(xs.stdev(false) * xs.stdev(false))
+plot(xs.avg())
+plot(xs.sum())
+plot(xs.max())
+"#,
+    );
+    let aot = compile_program(&program).expect("native mixed statistics");
+    assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
+    let out = differential_program(&program, &synthetic_data(1), "mixed statistics");
+    for (plot, expected) in out.plots.iter().zip([2.25, 4.5, 1.5, 3.0, 3.0]) {
+        let Value::Float(actual) = plot.values[0] else {
+            panic!("{:?}", plot.values);
+        };
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+}
+
+#[test]
+fn integer_selections_use_the_checked_host_heap() {
+    let source = r#"//@version=6
+indicator("Integer selection")
+b = 9007199254740992
+a = array.from(b+1, b, b+1, int(na), b+2)
+m = matrix.new<int>(1, 3, b+1)
+m.set(0, 1, b+3)
+plot(a.mode() - b)
+plot(a.percentile_nearest_rank(50) - b)
+plot(m.min() - b)
+plot(matrix.max(m) - b)
+plot(matrix.mode(m) - b)
+plot(array.abs(array.from(-b-1, -b)).get(0)-b)
+plot(array.range(a))
+plot(matrix.trace(m) - b)
+"#;
+    let program = compile_csil(source);
+    assert!(compile_program(&program).unwrap().layout.vm_heap_residual);
+    let result = differential_program(&program, &synthetic_data(3), "integer selections");
+    let expected = [1., 1., 1., 3., 1., 1., 2., 1.];
+    assert_eq!(result.plots.len(), expected.len());
+    for (plot, expected) in result.plots.iter().zip(expected) {
+        assert_eq!(plot.values, vec![Value::Float(expected); 3]);
+    }
 }
 
 #[test]
@@ -8228,7 +8598,7 @@ fn native_heap_gate_demotes_string_arrays() {
 // An object field read has no type of its own while the heap is host-side,
 // and neither has a slot that only holds such a value or na: the consumer
 // states the type. `math.min`/`math.max` are int exactly when every argument
-// is int, `math.abs`/`math.sign` keep their operand's type, and a comparison,
+// is int, `math.abs` keeps its operand's type, `math.sign` returns float, and a comparison,
 // a rounding, a cast or `bool()` takes more than one type, so none of them
 // can state it. The checker does, right after: `INT_TO_F64`, an int operator,
 // an int slot. Guessing at the polymorphic consumer made each of those a type
@@ -8321,7 +8691,7 @@ const MATRIX_CONSUMERS: [(&str, &str, bool); 15] = [
     ("math.min(v, 3)", "math.min({}, 3)", true),
     ("math.max(v, 3)", "math.max({}, 3)", true),
     ("math.abs(v)", "math.abs({})", true),
-    ("math.sign(v)", "math.sign({})", true),
+    ("math.sign(v)", "math.sign({})", false),
     ("math.round(v)", "math.round({})", true),
     ("math.floor(v)", "math.floor({})", true),
     ("math.ceil(v)", "math.ceil({})", true),
@@ -8590,7 +8960,7 @@ fn an_int_read_polymorphically_before_its_int_use_stays_int() {
         ("int()", "r = int(k)"),
         ("float()", "r = float(k)"),
         ("math.abs", "int r = math.abs(k)"),
-        ("math.sign", "int r = math.sign(k)"),
+        ("math.sign", "float r = math.sign(k)"),
         ("math.min", "int r = math.min(k, 3)"),
         ("math.max", "int r = math.max(k, 3)"),
     ] {
@@ -8617,7 +8987,7 @@ fn untyped_int_fields_match_the_vm_on_the_host_heap() {
                   st.m := bar_index % 3 == 0 ? 2 : 9\n\
                   int lo = math.min(st.n, 3)\nint hi = math.max(st.n, 3)\n\
                   int both = math.min(st.n, st.m)\n\
-                  int a = math.abs(st.n)\nint g = math.sign(st.n)\n\
+                  int a = math.abs(st.n)\nfloat g = math.sign(st.n)\n\
                   int k = st.m\nup = k > 4 ? 1 : 0\n\
                   unused = math.max(st.n, st.m)\n\
                   plot(close / lo, \"Min\")\nplot(close / hi, \"Max\")\nplot(close / both, \"Both\")\n\
@@ -8653,7 +9023,7 @@ fn untyped_int_fields_match_the_vm_on_the_host_heap() {
             (P::MathMax, VTy::I64),
             (P::MathMin, VTy::I64),
             (P::MathAbs, VTy::I64),
-            (P::MathSign, VTy::I64),
+            (P::MathSign, VTy::F64),
             // Storage-side evidence keeps both integer field operands
             // exact even when the result is discarded.
             (P::MathMax, VTy::I64),
@@ -9775,6 +10145,33 @@ fn fixture_repeated_stop_limit_entry_stays_activated() {
     assert_eq!(event_bars(&signals, &data), vec![(2, 1)]);
     let strategy = outcome.strategy.expect("strategy outcome");
     assert_eq!(strategy.position.avg_price, 103.0);
+}
+
+#[test]
+fn fixture_one_exit_id_for_both_sides() {
+    let mut rows = vec![
+        (100.00, 100.00, 100.00, 100.00),
+        (100.00, 101.00, 99.00, 100.00),
+        (100.00, 100.50, 94.00, 94.50), // falls through the 95 stop
+        (94.50, 95.00, 90.00, 91.00),
+    ];
+    rows.extend(drift(91.0, 4));
+    let data = fixture_data(&rows);
+    let long = "strategy.exit(\"X\", \"Long\", stop=95.0)\n";
+    let short = "strategy.exit(\"X\", \"Short\", stop=105.0)\n";
+    for (label, calls) in [
+        ("shared-exit-long-short", format!("{long}{short}")),
+        ("shared-exit-short-long", format!("{short}{long}")),
+    ] {
+        let source = format!(
+            "strategy(\"SharedExit\")\nif bar_index == 0\n\tstrategy.entry(\"Long\", strategy.long)\n{calls}plot(close)\n"
+        );
+        let (signals, outcome) = assert_strategy_differential(label, &source, &data, None);
+        assert_eq!(event_bars(&signals, &data), vec![(1, 1), (2, 0)], "{label}");
+        let trades = outcome.strategy.expect("strategy outcome").trades;
+        assert_eq!(trades.len(), 1, "{label}");
+        assert_eq!((trades[0].exit_bar, trades[0].exit_price), (2, 95.0));
+    }
 }
 
 #[test]
@@ -10950,6 +11347,26 @@ fn per_bar_string_formats_execute_through_compiled_wasm() {
             .collect::<Vec<_>>(),
         ["1.25|x=1.25", "2.5|y=2.5"]
     );
+}
+
+#[test]
+fn str_match_patterns_agree_on_the_hosted_routes() {
+    let source = r#"//@version=6
+indicator("Patterns")
+pattern = bar_index % 2 == 0 ? "\\w{8}" : "(?U)\\w+"
+log.info(str.match("abcdéfghijklm", pattern))
+log.info(str.match("AAPL 150\n", "\\w+\\h\\d+$"))
+plot(str.length(str.match("Café 12", pattern)))
+"#;
+    let data = synthetic_data(4);
+    let outcome = differential_with_outcome(source, &data, "str.match patterns");
+    let messages: Vec<_> = outcome.logs.iter().map(|log| &*log.message).collect();
+    assert_eq!(
+        messages[..4],
+        ["fghijklm", "AAPL 150", "abcdéfghijklm", "AAPL 150"]
+    );
+    let lengths: Vec<_> = outcome.plots[0].values.clone();
+    assert_eq!(lengths[..2], [Value::Float(0.0), Value::Float(4.0)]);
 }
 
 #[test]
@@ -12916,14 +13333,13 @@ fn a_carried_chart_module_meters_and_reports_like_the_interpreter() {
         }
     }
 
-    // A history offset past `max_bars_back`, read through a carried value.
+    // A history offset that no series keeps, read through a carried value.
     let program = compile_csil(
-        "//@version=6\nindicator(\"history\")\nfar = bar_index * 4 / 2 + 0\nplot(close[far])\n",
+        "//@version=6\nindicator(\"history\")\nfar = bar_index * 400 / 2 + 0\nplot(close[far])\n",
     );
-    let bars = program.metadata.max_bars_back as usize + 8;
-    let data = synthetic_data(bars);
+    let data = synthetic_data(60);
     let outcome = run(&program, &data, &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "interpreter must abort past mbb");
+    assert_eq!(outcome.errors.len(), 1, "interpreter must abort");
     let aot = compile_program(&program).expect("carried offset compiles");
     let aot_run = run_aot(&aot, &program, &data, &RunOptions::default());
     assert_eq!(aot_run.status, status::HISTORY_LIMIT);
@@ -13414,7 +13830,9 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         "var held = request.footprint(\"XYZ\")\nif bar_index % 3 == 0\n    held := fp\nplot(na(footprint.val(held)) ? 1 : 0)\nplot(footprint.delta(held))\n",
         "plot(fp.delta()[1])\nplot(fp.poc().total_volume() - fp.val().buy_volume()[1])\nplot(fp.get_row_by_price(price = close).delta())\nplot(close, color = r.has_sell_imbalance() ? color.green : color.gray)\n",
         "total = 0.0\nfor row in fp.rows()\n    total += row.buy_volume() + row.up_price()\nplot(total)\nplot(fp.rows().size())\nplot(na(fp[1]) ? na : (fp[1]).vah().down_price())\n",
-        "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"heikinashi:AAA\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
+        // A footprint of an earlier bar is no collection, so the write is independent.
+        "var kept = array.new_float()\nkept.push(footprint.delta(fp))\nprevious = fp[1]\nplot(na(previous) ? 0 : footprint.delta(previous))\nplot(kept.size())\n",
+        "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"@ticker1+|AAA|||||heikinashi\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
     ] {
         let source = format!("{header}{body}");
         differential_with(&source, &data, body);
@@ -14295,7 +14713,7 @@ fn chart_fuel_groups_preserve_every_budget_cut() {
 /// then a `for` loop with `continue` and `break` and a `while` loop. `host`
 /// adds a `host.vm` site (text formatting) inside the large block;
 /// `stop_after` adds a dynamic history read after that group that passes
-/// `max_bars_back` on a later bar.
+/// the most a series keeps on a later bar.
 fn split_body_source(groups: usize, host: bool, stop_after: Option<usize>) -> String {
     let mut source = String::from("//@version=6\n");
     source.push_str(if stop_after.is_some() {
@@ -14331,7 +14749,7 @@ fn split_body_source(groups: usize, host: bool, stop_after: Option<usize>) -> St
             group.push_str("string shown = str.tostring(total)\ntotal += str.length(shown)\n");
         }
         if stop_after == Some(i) {
-            group.push_str("far = bar_index * 2\ntotal += nz(close[far], 0.0) * 0.5\n");
+            group.push_str("far = bar_index * 1000\ntotal += nz(close[far], 0.0) * 0.5\n");
         }
         for line in group.lines() {
             source.push_str(indent);
@@ -14433,7 +14851,7 @@ fn a_split_chart_body_matches_the_vm_at_every_budget() {
     assert!(cuts > 300, "{cuts} cuts");
 
     // The host and stop fixture: a `host.vm` site in a middle piece, and a
-    // history read past `max_bars_back` raised from a middle piece.
+    // history read past the most a series keeps raised from a middle piece.
     let program = compile_csil(&split_body_source(60, true, Some(30)));
     let aot = compile_program(&program).unwrap();
     assert!(aot.layout.imports_vm, "the fixture must call the host");
@@ -14443,7 +14861,7 @@ fn a_split_chart_body_matches_the_vm_at_every_budget() {
     assert_eq!(
         expected.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back"
+        "the fixture must read past every buffer"
     );
     // The default budgets: a run counter above the per-bar one, so the host
     // site runs natively instead of rerouting.
@@ -14683,14 +15101,14 @@ fn a_split_body_returns_any_nonzero_host_status_unchanged() {
 }
 
 /// An instruction that stops the run from inside a window: the history read
-/// passes `max_bars_back` with the whole window already debited. The stop,
+/// passes the most a series keeps with the whole window already debited. The stop,
 /// its bar and instruction, and every earlier bar's output are the
 /// interpreter's, at every budget.
 #[test]
 fn a_chart_window_can_stop_the_run_from_its_middle() {
     let program = compile_csil(concat!(
         "//@version=6\nindicator(\"Chart fuel stop\", max_bars_back = 20)\n",
-        "far = bar_index * 2\nplot(close * 2.0 + close[far] - open / 4.0)\n",
+        "far = bar_index * 1000\nplot(close * 2.0 + close[far] - open / 4.0)\n",
     ));
     let data = synthetic_data(16);
     let aot = compile_program(&program).unwrap();
@@ -14699,7 +15117,7 @@ fn a_chart_window_can_stop_the_run_from_its_middle() {
     assert_eq!(
         stop.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back"
+        "the fixture must read past every buffer"
     );
     assert_eq!(
         chart_budget_cut_matches(&program, &aot, &data, u64::MAX, u64::MAX),
@@ -14785,14 +15203,14 @@ fn standalone_fuel_windows_preserve_every_budget_cut() {
 }
 
 /// An instruction that stops a standalone run from inside a window: the
-/// history read passes `max_bars_back` with the whole window already
+/// history read passes the most a series keeps with the whole window already
 /// debited. The stop, its bar and instruction, and every earlier bar's output
 /// are the interpreter's, at every budget.
 #[test]
 fn a_standalone_window_can_stop_the_run_from_its_middle() {
     let program = compile_csil(concat!(
         "//@version=6\nindicator(\"Standalone fuel stop\", max_bars_back = 20)\n",
-        "far = bar_index * 2\nplot(close * 2.0 + close[far] - open / 4.0)\n",
+        "far = bar_index * 1000\nplot(close * 2.0 + close[far] - open / 4.0)\n",
     ));
     let data = synthetic_data(16);
     let aot = standalone_wasm_heap_fuel_test_module(&program);
@@ -14800,7 +15218,7 @@ fn a_standalone_window_can_stop_the_run_from_its_middle() {
     assert_eq!(
         stop.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back"
+        "the fixture must read past every buffer"
     );
     assert_eq!(
         chart_budget_cut_matches(&program, &aot, &data, u64::MAX, u64::MAX),
@@ -14905,14 +15323,14 @@ fn standalone_fuel_windows_hold_across_var_state_loops_and_history() {
     }
 }
 
-/// A history read past `max_bars_back` inside a loop body stops the run from
+/// A history read past the most a series keeps inside a loop body stops the run from
 /// the middle of a window inside `bar_step`, at every budget.
 #[test]
 fn a_standalone_window_can_stop_the_run_inside_a_loop() {
     let program = compile_csil(concat!(
         "//@version=6\nindicator(\"Standalone loop stop\", max_bars_back = 20)\n",
         "var float acc = 0.0\nfloat s = 0.0\n",
-        "for i = 0 to 2\n    s += close[bar_index * 2 + i] * 2.0 - open / 4.0\n",
+        "for i = 0 to 2\n    s += close[bar_index * 1000 + i] * 2.0 - open / 4.0\n",
         "acc += s\nplot(acc)\n",
     ));
     let data = synthetic_data(16);
@@ -14921,7 +15339,7 @@ fn a_standalone_window_can_stop_the_run_inside_a_loop() {
     assert_eq!(
         stop.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back inside the loop"
+        "the fixture must read past every buffer inside the loop"
     );
     assert!(sweep_standalone_budget_cuts(&program, &aot, &data, 20_000) > 0);
 }
@@ -15251,6 +15669,18 @@ if bar_index % 29 == 0
 plot(strategy.position_size)
 ";
 
+const CHART_CANCELLED_ENTRIES: &str = "//@version=6
+strategy(\"Cancelled entries\", initial_capital = 20000, pyramiding = 2)
+strategy.cancel(\"L\")
+strategy.entry(\"L\", strategy.long, limit = low)
+if bar_index % 3 == 0
+    strategy.cancel_all()
+    strategy.entry(\"S\", strategy.short, stop = low - 0.5)
+if bar_index % 20 == 0
+    strategy.close_all()
+plot(strategy.position_size)
+";
+
 const CHART_ON_CLOSE: &str = "//@version=6
 strategy(\"On close\", process_orders_on_close = true, initial_capital = 10000)
 if close > open and strategy.position_size <= 0
@@ -15345,6 +15775,7 @@ const CHART_STRATEGIES: &[(&str, &str)] = &[
     ("trades", CHART_TRADES),
     ("risk", CHART_RISK),
     ("orders", CHART_ORDERS),
+    ("cancelled entries", CHART_CANCELLED_ENTRIES),
     ("on close", CHART_ON_CLOSE),
     ("alerts", CHART_ALERTS),
     ("costs", CHART_COSTS),
@@ -15479,6 +15910,99 @@ if bar_index == 377
 plot(strategy.equity)
 ";
 
+/// The Heikin Ashi chart of `data`, with the bars of `data` as its actual
+/// prices.
+fn heikin_ashi_chart(data: &MarketData) -> MarketData {
+    let mut chart = data.clone();
+    let mut previous = None;
+    for bar in 0..data.bars() {
+        let (o, h, l, c) = (
+            data.open[bar],
+            data.high[bar],
+            data.low[bar],
+            data.close[bar],
+        );
+        let open = previous.unwrap_or(f64::midpoint(o, c));
+        let close = (o + h + l + c) / 4.0;
+        chart.open[bar] = open;
+        chart.high[bar] = h.max(open).max(close);
+        chart.low[bar] = l.min(open).min(close);
+        chart.close[bar] = close;
+        previous = Some(f64::midpoint(open, close));
+    }
+    chart.standard_ohlc = Some(pinewasm_vm::StandardOhlc {
+        open: data.open.clone(),
+        high: data.high.clone(),
+        low: data.low.clone(),
+        close: data.close.clone(),
+    });
+    chart
+}
+
+/// Every chart strategy, on a Heikin Ashi chart whose orders fill at the
+/// actual prices.
+#[test]
+fn chart_strategies_fill_at_standard_prices_like_the_interpreter() {
+    let choose = |fill_orders_on_standard_ohlc| RunOptions {
+        strategy: pinewasm_vm::StrategyRunOverrides {
+            fill_orders_on_standard_ohlc,
+            ..pinewasm_vm::StrategyRunOverrides::default()
+        },
+        ..RunOptions::default()
+    };
+    let data = heikin_ashi_chart(&walk_data(400, 11));
+    for (name, source) in CHART_STRATEGIES {
+        let program = compile_csil(source);
+        let standard = strategy_run_matches(&program, &data, &choose(Some(true)), name);
+        let own = strategy_run_matches(&program, &data, &choose(None), name);
+        assert_ne!(
+            format!("{:?}", standard.strategy),
+            format!("{:?}", own.strategy),
+            "{name}: the prices must matter"
+        );
+        let mut short = choose(Some(true));
+        short.max_bars = Some(137);
+        strategy_run_matches(&program, &data, &short, name);
+    }
+    strategy_run_matches(
+        &compile_csil(CHART_STOPS),
+        &data,
+        &choose(Some(true)),
+        "stopped by an error",
+    );
+}
+
+/// A reset host fills at the actual prices again, and refuses malformed ones
+/// again even when the run does not use them.
+#[test]
+fn a_reset_host_keeps_its_standard_prices() {
+    let program = compile_csil(CHART_BRACKETS);
+    let aot = compile_program(&program).expect("lowers natively");
+    let mut data = heikin_ashi_chart(&walk_data(200, 3));
+    let mut options = RunOptions::default();
+    options.strategy.fill_orders_on_standard_ohlc = Some(true);
+    let expected = run(&program, &data, &options);
+    let host = fresh_vm_host(&aot, &program, &data, &options);
+    let (first, host) = run_aot_with_host(&aot, &program, &data, &options, host);
+    assert_strategy_match(&expected, &first, "first run");
+    let mut host = host.expect("a host-broker module imports host.vm");
+    host.reset();
+    let (second, _) = run_aot_with_host(&aot, &program, &data, &options, Some(host));
+    assert_strategy_match(&expected, &second, "after reset");
+
+    data.standard_ohlc.as_mut().unwrap().low.truncate(120);
+    let mut host = fresh_vm_host(&aot, &program, &data, &RunOptions::default()).expect("host");
+    assert_eq!(
+        host.strategy_refusal(),
+        Some("the market data is malformed")
+    );
+    host.reset();
+    assert_eq!(
+        host.strategy_refusal(),
+        Some("the market data is malformed")
+    );
+}
+
 /// A run a runtime error stops keeps the interpreter's strategy results:
 /// the error bar's order phase ran, its script did not finish, and the
 /// equity and trades end where the interpreter's do.
@@ -15549,6 +16073,42 @@ fn a_chart_strategy_takes_run_overrides_of_its_properties() {
             .initial_capital,
         25_000.0
     );
+}
+
+/// A native module reads a request in a fixed currency through its host. The values
+/// are the ones that the test wrote.
+#[test]
+fn requests_in_a_currency_match_in_vm_and_wasm() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Currency\")\nplot(request.financial(syminfo.tickerid, \"F\", \"FQ\", currency = currency.EUR))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = currency.USD))\n",
+    );
+    let aot = compile_program(&program).expect("lowers natively");
+    let mut data = synthetic_data(40);
+    data.syminfo.tickerid = "X:Y".into();
+    let lane = |scale: f64| {
+        (0..40)
+            .map(|bar| f64::from(bar) * scale)
+            .collect::<Vec<_>>()
+    };
+    for (name, scale) in [
+        ("financial/X:Y/F/FQ", 1.0),
+        ("currency/EUR/financial/X:Y/F/FQ", 2.0),
+        ("currency/USD/financial/X:Y/F/FQ", 3.0),
+    ] {
+        data.request_data.insert(name.into(), lane(scale));
+    }
+    for (currency, scales) in [("USD", [2.0, 1.0]), ("EUR", [1.0, 3.0])] {
+        data.syminfo.currency = currency.into();
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        for (plot, scale) in scales.into_iter().enumerate() {
+            let values: Vec<_> = lane(scale).into_iter().map(Value::Float).collect();
+            assert_eq!(expected.plots[plot].values, values, "{currency}");
+        }
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{currency}");
+        assert_outcomes_match(&expected, &actual, data.bars(), currency);
+    }
 }
 
 const CHART_FX: &str = "//@version=6
@@ -15951,6 +16511,10 @@ fn a_chart_indicator_host_refuses_malformed_market_data() {
     short_high.high.truncate(12);
     let mut unordered = valid.clone();
     unordered.time[7] = unordered.time[6];
+    // No script here fills at the actual prices, and a reset host has to
+    // refuse them again.
+    let mut short_actual = valid.clone();
+    short_actual.standard_ohlc = Some(pinewasm_vm::StandardOhlc::default());
     for (source, strategy) in [
         (
             "//@version=6\nindicator(\"Text\")\nif bar_index % 5 == 0\n    log.info(str.tostring(high))\nplot(high)\n",
@@ -15962,7 +16526,7 @@ fn a_chart_indicator_host_refuses_malformed_market_data() {
         let aot = compile_program(&program).expect("lowers natively");
         assert_eq!(aot.layout.host_broker, strategy);
         assert!(!aot.layout.host_sites.is_empty());
-        for data in [&unknown_zone, &short_high, &unordered] {
+        for data in [&unknown_zone, &short_high, &unordered, &short_actual] {
             let expected = run(&program, data, &options);
             let message = expected.errors[0].message.as_str();
             assert_eq!(
@@ -16870,6 +17434,60 @@ plot(request.security(syminfo.session == session.extended ? "" : "OTHER", "", cl
     }
 }
 
+/// A named setting and a constant choice of one compile to the request that the constant
+/// in the call gives.
+#[test]
+fn constant_merge_settings_match_the_written_ones_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    let source = |before: &str, gaps: &str, lookahead: &str| {
+        format!(
+            "//@version=6\nindicator(\"Settings\")\n{before}\
+             plot(request.security(syminfo.tickerid, \"240\", close, {gaps}, {lookahead}))\n"
+        )
+    };
+    // The close of an hour is 100 + hour % 7. `gaps_on` with `lookahead_on` shows the close
+    // of four hours on the first of them, and `gaps_on` alone on the last.
+    let expected = |shown: usize| -> Vec<f64> {
+        (0..data.bars())
+            .map(|hour| {
+                if hour % 4 == shown {
+                    100.0 + ((hour / 4 * 4 + 3) % 7) as f64
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    };
+    for (lookahead, shown) in [("on", 0), ("off", 3)] {
+        let expected: Vec<u64> = expected(shown).into_iter().map(f64::to_bits).collect();
+        let constant = format!("barmerge.lookahead_{lookahead}");
+        let named = format!("G = barmerge.gaps_on\nL = {constant}\n");
+        for (name, source) in [
+            ("written", source("", "barmerge.gaps_on", &constant)),
+            ("named", source(&named, "G", "L")),
+            (
+                "chosen",
+                source(
+                    &named,
+                    "true ? barmerge.gaps_on : barmerge.gaps_off",
+                    "1 > 2 ? barmerge.lookahead_off : L",
+                ),
+            ),
+        ] {
+            let outcome = differential_program(&compile_csil(&source), &data, name);
+            let found: Vec<u64> = outcome.plots[0]
+                .values
+                .iter()
+                .map(|value| match value {
+                    Value::Float(value) => value.to_bits(),
+                    _ => f64::NAN.to_bits(),
+                })
+                .collect();
+            assert_eq!(found, expected, "{name} {lookahead}");
+        }
+    }
+}
+
 /// Hourly UTC bars from Monday 2024-01-01 00:00 over twenty days.
 fn hourly_timeframe_feed() -> MarketData {
     let mut data = MarketData::default();
@@ -16884,6 +17502,158 @@ fn hourly_timeframe_feed() -> MarketData {
     }
     data.timeframe = "60".into();
     data
+}
+
+/// The variable `ta.vwap` in the interpreter and in the native, linked and
+/// standalone modules, with a bar without volume and one whose volume is missing.
+#[test]
+fn ta_vwap_variable_restarts_each_day_in_vm_and_wasm() {
+    let mut data = hourly_timeframe_feed();
+    for (bar, close) in data.close.iter_mut().enumerate() {
+        *close += (bar % 5) as f64 * 0.125;
+    }
+    data.volume[2] = 3000.0;
+    data.volume[24] = 0.0;
+    data.volume[30] = f64::NAN;
+    let hlc3 = |bar: usize| (data.high[bar] + data.low[bar] + data.close[bar]) / 3.0;
+    let (mut sum, mut weight) = (0.0, 0.0);
+    let expected: Vec<Option<f64>> = (0..data.bars())
+        .map(|bar| {
+            if bar % 24 == 0 {
+                (sum, weight) = (0.0, 0.0);
+            }
+            if data.volume[bar].is_nan() {
+                return None;
+            }
+            sum += hlc3(bar) * data.volume[bar];
+            weight += data.volume[bar];
+            (weight != 0.0).then(|| sum / weight)
+        })
+        .collect();
+    assert_eq!(expected[24], None);
+
+    let body = "f() => ta.vwap\nplot(ta.vwap)\nplot(ta.vwap[1])\nplot(f())\n";
+    let trades = "if ta.crossover(close, ta.vwap)\n    strategy.entry(\"L\", strategy.long)\n\
+                  if ta.crossunder(close, ta.vwap)\n    strategy.close(\"L\")\n";
+    for (source, module_type) in [
+        (
+            format!("//@version=6\nindicator(\"VW\")\n{body}"),
+            StandaloneWasmModuleType::Indicator,
+        ),
+        (
+            format!("//@version=6\nstrategy(\"VW\")\n{body}{trades}"),
+            StandaloneWasmModuleType::Strategy,
+        ),
+    ] {
+        let program = compile_csil(&source);
+        let out = differential_program(&program, &data, "the variable ta.vwap");
+        let number = |value: &Value| match value {
+            Value::Float(value) => Some(*value),
+            Value::Na => None,
+            other => panic!("expected a numeric VWAP lane, got {other:?}"),
+        };
+        for bar in 0..data.bars() {
+            let now = number(&out.plots[0].values[bar]);
+            assert_eq!(now.is_some(), expected[bar].is_some(), "bar {bar}");
+            if let (Some(now), Some(expected)) = (now, expected[bar]) {
+                assert!((now - expected).abs() < 1e-9, "bar {bar}");
+            }
+            assert_eq!(out.plots[2].values[bar], out.plots[0].values[bar]);
+            if bar > 0 {
+                assert_eq!(out.plots[1].values[bar], out.plots[0].values[bar - 1]);
+            }
+        }
+        let wasm = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            },
+        )
+        .expect("the variable ta.vwap can run standalone");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        let wire = standalone_wasm_wire(&data, None).replace(",\"volume\":NaN", "");
+        let clock = "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",";
+        for field in ["timeframe", "timezone", "session_hours"] {
+            let partial = clock.replace(&format!("\"{field}\":"), "\"unused\":");
+            let refused = host
+                .evaluate(&wire.replace("\"bars\":", &format!("{partial}\"bars\":")))
+                .expect_err("a request without the field");
+            assert!(refused.contains(field), "{refused}");
+        }
+        host.evaluate(&wire.replace("\"bars\":", &format!("{clock}\"bars\":")))
+            .expect("the exchange clock is enough");
+        for (slot, plot) in out.plots.iter().enumerate() {
+            for (value, expected) in host.plot_lane(slot).iter().zip(&plot.values) {
+                let expected = number(expected);
+                assert_eq!(value.is_nan(), expected.is_none());
+                if let Some(expected) = expected {
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+}
+
+/// A program compiled when the variable `ta.vwap` was a running sum keeps it.
+#[test]
+fn an_earlier_ta_vwap_variable_keeps_its_running_sum_in_vm_and_wasm() {
+    let mut program = compile_csil("//@version=6\nindicator(\"VW\")\nplot(ta.obv)\n");
+    program.ta_states[0].func = pinewasm_hir::TaFunc::Vwap;
+    let data = hourly_timeframe_feed();
+    let out = differential_program(&program, &data, "an earlier ta.vwap");
+    let sum: f64 = data.close[..48].iter().sum();
+    let Value::Float(value) = out.plots[0].values[47] else {
+        panic!("a value on the second day");
+    };
+    assert!((value - sum / 48.0).abs() < 1e-9, "{value}");
+}
+
+#[test]
+fn ta_vwap_implicit_daily_anchor_matches_the_written_call_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    let program = compile_csil(
+        "//@version=6\nindicator(\"VW\")\n\
+         f() => ta.vwap(stdev_mult=bar_index % 3, source=close)\n\
+         [v, u, l] = f()\n\
+         [a, b, c] = ta.vwap(close, timeframe.change(\"1D\"), bar_index % 3)\n\
+         plot(ta.vwap(close))\nplot(v)\nplot(u)\nplot(l)\nplot(a)\nplot(b)\nplot(c)\n",
+    );
+    let out = differential_program(&program, &data, "daily VWAP");
+    assert_eq!(out.plots[0].values[0], Value::Na);
+    assert_eq!(out.plots[0].values[24], Value::Float(data.close[24]));
+    assert_eq!(out.plots[0].values, out.plots[1].values);
+    for i in 1..=3 {
+        assert_eq!(out.plots[i].values, out.plots[i + 3].values);
+    }
+
+    // A standalone module can serve the same literal daily bucket. Its
+    // caller supplies the chart clock and exchange session metadata.
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Indicator,
+        },
+    )
+    .expect("daily VWAP can run standalone");
+    let mut host = StandaloneWasmHost::new(&wasm);
+    let wire = standalone_wasm_wire(&data, None).replace(
+        "\"bars\":",
+        "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",\"bars\":",
+    );
+    host.evaluate(&wire).expect("VWAP with a chart clock");
+    for (slot, plot) in out.plots.iter().enumerate() {
+        let values = host.plot_lane(slot);
+        assert_eq!(values.len(), data.bars());
+        for (bar, expected) in plot.values.iter().enumerate() {
+            match expected {
+                Value::Na => assert!(values[bar].is_nan()),
+                Value::Float(v) => assert_eq!(v.to_bits(), values[bar].to_bits()),
+                other => panic!("expected a numeric VWAP lane, got {other:?}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -17787,6 +18557,42 @@ plot(ta.correlation(x, y, 3))
 }
 
 #[test]
+fn sparse_deviations_and_ranges_match_in_both_module_paths() {
+    let source = r#"//@version=6
+indicator("Sparse deviations")
+x = bar_index % 37 < 23 ? na : close
+h = bar_index % 11 == 0 ? na : high
+l = bar_index % 7 == 0 ? na : low
+plot(ta.stdev(x, 5))
+plot(ta.variance(x, 5, false))
+plot(ta.cmo(x, 5))
+plot(ta.percentile_nearest_rank(x, 5, 60))
+plot(ta.stoch(close, h, l, 5))
+plot(ta.wpr(5))
+"#;
+    let mut data = synthetic_data(256);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse deviations");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse deviations");
+    // `ta.wpr` reads the market data itself, so its gaps are in the bars.
+    // The JSON bars of a standalone module cannot have such gaps.
+    for bar in (9..256).step_by(13) {
+        data.high[bar] = f64::NAN;
+        data.low[bar - 2] = f64::NAN;
+        data.close[bar - 4] = f64::NAN;
+    }
+    differential(source, &data);
+}
+
+#[test]
 fn session_flags_follow_shortened_closes_and_keep_history_across_host_calls() {
     let program = compile_csil(
         r#"//@version=6
@@ -17901,4 +18707,51 @@ fn a_run_clock_reaches_a_module_through_its_host() {
         assert_eq!(aot_run.plots[3][1..], [value as f64; 8], "{context}");
         assert_outcomes_match(&outcome, &aot_run, data.bars(), &context);
     }
+}
+
+#[test]
+fn hosted_drawing_index_errors_match_the_interpreter() {
+    for op in [
+        "line.new(bar_index, close, bar_index + 501, high)",
+        "box.new(bar_index - 10001, high, bar_index, low)",
+        "v = label.new(time, high, xloc=xloc.bar_time)\n    alias = v\n    alias.xloc := xloc.bar_index",
+        "label.set_xloc(label.new(time, low, xloc=xloc.bar_time), time, xloc.bar_index)",
+        "polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 501, high)))",
+    ] {
+        let program = compile_csil(&format!("indicator(\"Range\")\nif bar_index == 2\n    {op}\nplot(close)\n"));
+        let module = compile_program_to_wasm(&program).unwrap();
+        let options = RunOptions::default();
+        let data = synthetic_data(5);
+        let reference = run(&program, &data, &options);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(actual.err_bar, 2, "{op}");
+        assert_eq!(actual.host_error.as_ref(), reference.errors.first(), "{op}");
+    }
+}
+
+#[test]
+fn native_unique_request_limit_stops_at_the_same_call() {
+    let calls = (0..64)
+        .map(|i| format!("request.dividends('X:T{i}')"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let source = format!("//@version=6\nindicator('Limit')\nplot({calls}+(bar_index>0?request.security('X:LAST','D',close):0.))\n");
+    let program = compile_csil(&source);
+    let module = compile_program(&program).expect("native chart");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    let data = synthetic_data(3);
+    let opts = RunOptions::default();
+    let expected = run(&program, &data, &opts);
+    assert_eq!(expected.errors.len(), 1);
+    let error = &expected.errors[0];
+    assert_eq!(error.bar_index, Some(1));
+    assert!(error.message.contains("64 unique"));
+    let actual = run_aot(&module, &program, &data, &opts);
+    assert_eq!(actual.status, pinewasm_vm::aot_host::vm_status::HOST_ERROR);
+    let host = actual.host_error.expect("request failure");
+    assert_eq!(host.kind, error.kind);
+    assert_eq!(host.bar_index, error.bar_index);
+    assert_eq!(host.instruction_offset, error.instruction_offset);
+    assert_eq!(host.message, error.message);
 }

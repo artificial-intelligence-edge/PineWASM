@@ -18,15 +18,16 @@
 //! arguments and declared types. Where a name could be legal the walk is
 //! silent, so it refuses no body that a call could accept. It is silent too
 //! where a call refuses a name that is legal in Pine. That is a method that calls
-//! the built-in one of its own name with the same parameters, a method of
-//! `line.all`, and `m(x)`, which a call reads as the function or the output `m`
-//! where a method `m` can be meant.
+//! the built-in one of its own name with the same parameters, and `m(x)`, which
+//! a call reads as the function or the output `m` where a method `m` can be
+//! meant.
 //!
 //! The walk only reads the analysis and adds errors to it, so it changes nothing
 //! in a script that compiles. No list of the script or of a library is searched
 //! again for a name that was looked up before, so the work follows the size of
 //! the bodies.
 
+use crate::drawings::drawing_list;
 use crate::exprs::{declared_above, head_segment};
 use crate::stmts::Unassignable;
 use crate::*;
@@ -120,6 +121,12 @@ enum Finding<'a> {
         member: &'a str,
         span: Span,
     },
+    /// A method of a list of drawings, such as `line.all`.
+    UnknownListMethod {
+        kind: DrawKind,
+        method: &'a str,
+        span: Span,
+    },
     MissingExport {
         alias: &'a str,
         fname: &'a str,
@@ -179,7 +186,8 @@ impl<'r> Analyzer<'r> {
                         .cloned()
                         .collect()
                 }
-                Some(unit) => self.libs.units[unit].unresolved_imports.clone(),
+                // Such an import inside a library stops the compile earlier.
+                Some(_) => HashSet::new(),
             };
             // A library's names mean what they mean in the library.
             if let Some(unit) = unit {
@@ -307,6 +315,10 @@ impl<'r> Analyzer<'r> {
                 member,
                 span,
             } => self.report_unknown_type_member(&type_name, member, span),
+            Finding::UnknownListMethod { kind, method, span } => {
+                let list = Type::Array(Box::new(Type::Object(kind.type_name().to_string())));
+                self.report_unknown_method(&list.describe(), "array", method, span);
+            }
             Finding::MissingExport {
                 alias,
                 fname,
@@ -629,11 +641,12 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 span,
             } => {
                 // An element type makes the call a constructor of a collection.
                 if type_args.is_empty() {
-                    self.callee(callee, args, *span);
+                    self.callee(callee, args, *generic, *span);
                 }
                 // The arguments of a misplaced declaration are not read.
                 let called = self.findings.last();
@@ -678,9 +691,8 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if self.enum_member(name, ident.span) || self.is_variable(head_segment(name)) {
             return;
         }
-        let all_drawings = name.strip_suffix(".all").and_then(DrawKind::from_tag);
         let registry = self.analyzer.registry;
-        if all_drawings.is_some_and(DrawKind::is_registered)
+        if drawing_list(name).is_some()
             || registry.lookup_series(name).is_some()
             || registry.lookup_constant(name).is_some()
             || registry.lookup_function(name).is_some()
@@ -718,18 +730,44 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
     /// The name of a called function. The order is that of
     /// [`Analyzer::analyze_call_expr`].
-    fn callee(&mut self, callee: &'a ast::Ident, args: &'a [ast::CallArg], span: Span) {
+    fn callee(
+        &mut self,
+        callee: &'a ast::Ident,
+        args: &'a [ast::CallArg],
+        generic: bool,
+        span: Span,
+    ) {
         let analyzer = self.analyzer;
         let name = callee.name.as_str();
+        if let Some((_, alias, function)) = analyzer.library_call(name, generic) {
+            // A variable and a type of that name come before the library.
+            if self.is_variable(alias) {
+                self.own_method_edge(alias, function, span, false);
+            } else if let Some(type_name) = analyzer.declared_type(alias) {
+                self.findings.push(Finding::UnknownTypeMember {
+                    type_name,
+                    member: function,
+                    span: callee.span,
+                });
+            }
+            return;
+        }
         if DrawKind::from_array_constructor_name(name).is_some() {
             return;
         }
+        if let Some((prefix, "new" | "copy")) = name.rsplit_once('.') {
+            // A record can have the name of a drawing namespace.
+            let record = |ty: String| ty != prefix;
+            if ObjectTypeDecl::is_builtin_name(prefix)
+                && analyzer.object_type_name(prefix).is_some_and(record)
+            {
+                return;
+            }
+        }
         if let Some((kind, _)) = analyzer.split_drawing_callee(name) {
-            // A variable or an import can have the name of the namespace.
-            let namespace = head_segment(name);
-            let shadowed = self.is_variable(namespace)
-                || analyzer.resolve_alias(namespace).is_some()
-                || self.is_unresolved(name);
+            // A variable can have the name of the namespace, and so can an import
+            // that is missing. What a known import exports is settled above.
+            let shadowed = self.is_variable(head_segment(name)) || self.is_unresolved(name);
             if !shadowed && pinewasm_hir::drawing::drawing_function_spec(name).is_none() {
                 self.findings
                     .push(Finding::UnknownDrawingMember { kind, callee });
@@ -773,10 +811,19 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((receiver, method)) = name.rsplit_once('.') {
             // A method of a variable, of a field of one, or of an enum member.
             if self.is_variable(head_segment(receiver)) {
-                self.own_method_edge(receiver, method, span);
+                self.own_method_edge(receiver, method, span, false);
                 return;
             }
             if self.enum_member(receiver, callee.span) || self.built_in_receiver(receiver, method) {
+                return;
+            }
+            // An import does not hide the list. Every other method is unknown.
+            if let Some(kind) = drawing_list(receiver) {
+                self.findings.push(Finding::UnknownListMethod {
+                    kind,
+                    method,
+                    span: callee.span,
+                });
                 return;
             }
         }
@@ -810,7 +857,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 ..
             }) = args.first()
             {
-                self.own_method_edge(&receiver.name, name, span);
+                self.own_method_edge(&receiver.name, name, span, true);
             }
             return;
         }
@@ -839,9 +886,8 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
     /// Whether `receiver` is a built-in variable or constant and `method` can be
     /// one of its methods. Whether the types fit is left to a call.
     fn built_in_receiver(&self, receiver: &str, method: &str) -> bool {
-        let drawings = receiver.strip_suffix(".all").and_then(DrawKind::from_tag);
         let registry = self.analyzer.registry;
-        if drawings.is_some_and(DrawKind::is_registered) {
+        if drawing_list(receiver).is_some() {
             if registry
                 .lookup_function(&format!("array.{method}"))
                 .is_some()
@@ -861,8 +907,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
     /// Note a call of a method on a parameter whose type is written in the
     /// definition. A built-in or imported method of that name is left out: a
-    /// method can replace it, and then this may be a call of the replaced one.
-    fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span) {
+    /// method can replace it, and then this may be a call of the replaced one. The
+    /// call is `receiver.method(...)`, or `method(receiver, ...)` in the `function_form`.
+    fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span, function_form: bool) {
         let Some(Binding::Parameter(place)) = self.local(receiver) else {
             return;
         };
@@ -878,13 +925,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         };
         let methods = analyzer.current_methods();
         let of_type = |receiver: &str| methods?.get(&(receiver.to_string(), method.to_string()));
-        // An `int` receiver reaches a `float` method too. With both, the one that
-        // a call means depends on the other arguments. A library whose alias is
-        // the name of the receiver comes before the `float` one.
-        let widened = of_type("float").filter(|_| receiver_type == "int");
-        if widened.is_some() && analyzer.resolve_alias(receiver).is_some() {
-            return;
-        }
+        // In the function form an `int` receiver reaches a `float` method too. With
+        // both, the one that a call means depends on the other arguments.
+        let widened = of_type("float").filter(|_| function_form && receiver_type == "int");
         let ((Some(defs), None) | (None, Some(defs))) = (of_type(&receiver_type), widened) else {
             return;
         };

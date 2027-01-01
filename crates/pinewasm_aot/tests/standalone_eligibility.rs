@@ -52,8 +52,8 @@ const EMISSION_REFUSALS: &[(&str, &str, &str, &str)] = &[];
 /// here every program is built both ways.
 const PINNED_COUNTS: &[(&str, &str, usize, usize)] = &[
     // (corpus, build, programs, accepted)
-    ("matrix", "strategy", 8201, 7889),
-    ("matrix", "indicator", 8201, 7889),
+    ("matrix", "strategy", 8241, 7929),
+    ("matrix", "indicator", 8241, 7929),
     ("fixtures", "strategy", 52, 12),
     ("fixtures", "indicator", 52, 36),
     ("fixtures", "strategy+slice", 52, 12),

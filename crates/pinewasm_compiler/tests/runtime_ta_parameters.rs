@@ -650,6 +650,7 @@ fn a_tick_reads_its_own_factor_and_is_rolled_back() {
             trading_day: None,
             time_now: None,
             is_bar_close: last,
+            standard_ohlc: None,
         })
         .collect();
     let options = RunOptions {

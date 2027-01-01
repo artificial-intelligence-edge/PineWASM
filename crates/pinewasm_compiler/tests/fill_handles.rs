@@ -467,3 +467,85 @@ fill(top, close, color = color.red)
         "a series endpoint is a type error: {errors:?}"
     );
 }
+
+#[test]
+fn inferred_plot_and_hline_ids_reject_missing_writes_at_the_literal() {
+    for (kind, call) in [("plot", "plot(close)"), ("hline", "hline(1)")] {
+        for change in [
+            "p := ((na))",
+            "if close > open\n    p := na",
+            "id = p\nid := na",
+            "var id = p\nid := na",
+            "varip id = p\nid := na",
+            "ids = array.from(p)\nids.push(na)",
+            "q = p\np := na\nfill(p, q, color.red)",
+        ] {
+            let source = format!("indicator('missing')\np = {call}\n{change}\n");
+            let result = compile(&source, CompileOptions::default());
+            assert!(!result.success && result.program.is_none(), "{source}");
+            let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+            let error = errors[0];
+            assert_eq!(error.code.as_deref(), Some("E0220"), "{source}: {error:?}");
+            assert!(error.message.contains(kind), "{source}: {error:?}");
+            let span = error.labels[0].span;
+            assert_eq!(&source[span.start as usize..span.end as usize], "na");
+        }
+    }
+}
+
+#[test]
+fn conditional_id_values_need_an_id_on_each_path() {
+    for call in ["plot(close)", "hline(1)"] {
+        for body in [
+            "id = close > open ? p : na",
+            "id = close > open ? na : p",
+            "p := if close > open\n    p\nelse\n    na",
+            "id = if close > open\n    p",
+            "id = switch\n    close > open => p\n    => na",
+            "id = switch\n    close > open => p",
+            "[id, n] = if close > open\n    [p,1]\nelse\n    [na,2]",
+            "[id, n] = if close > open\n    [p,1]",
+            "[id, n] = switch\n    close > open => [na,1]\n    => [p,2]",
+            "[id, n] = switch\n    close > open => [p,1]",
+        ] {
+            let source = format!("indicator('branches')\np = {call}\n{body}\n");
+            let errors = error_messages(&source);
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+            assert_eq!(errors[0].0, "E0220", "{source}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn handle_types_stay_distinct_and_have_no_annotation_keywords() {
+    for (kind, call, other) in [
+        ("plot", "plot(close)", "hline(1)"),
+        ("hline", "hline(1)", "plot(close)"),
+    ] {
+        for initializer in ["na", call] {
+            let errors = error_messages(&format!("indicator('type')\n{kind} id = {initializer}\n"));
+            assert_eq!(errors[0].0, "E0236", "{errors:?}");
+        }
+        for (change, code) in [
+            ("p := q", "E0218"),
+            ("a = p\nfill(a, q, color.red)", "E0205"),
+        ] {
+            let errors = error_messages(&format!(
+                "indicator('mixed')\np = {call}\nq = {other}\n{change}\n"
+            ));
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].0, code, "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_series_sample_or_fill_color_keeps_the_id() {
+    let result = run_ok("indicator('missing')\np = plot(na)\nq = plot(low)\nid = p\nfill(id, q, color = na)\nh = hline(1)\nh2 = hline(2)\nlevel = h\nfill(level, h2, color = na)\n");
+    assert_eq!(endpoints(&result), vec![(0, 1), (2, 3)]);
+    assert!(result.plots[0]
+        .values
+        .iter()
+        .all(|v| matches!(v, Value::Na)));
+}

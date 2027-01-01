@@ -676,6 +676,15 @@ fn context_history_keeps_literal_ceilings_and_dynamic_buffer_errors() {
         .inputs
         .insert(program.inputs[0].id, InputValue::Int(2));
     let result = run_program(&program, &market(), &options);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "a built-in value needs no buffer: {:?}",
+        result.runtime_errors
+    );
+    options
+        .inputs
+        .insert(program.inputs[0].id, InputValue::Int(5001));
+    let result = run_program(&program, &market(), &options);
     assert_eq!(result.bars_executed, 0);
     assert_eq!(result.runtime_errors.len(), 1);
     assert_eq!(

@@ -26,6 +26,7 @@ fn tick(bar_index: usize, time_now: Option<i64>, is_bar_close: bool) -> Tick {
         trading_day: None,
         time_now,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 
@@ -259,8 +260,9 @@ fn a_rerun_of_the_last_history_bar_uses_the_tick_clock() {
 
 #[test]
 fn clock_survives_rollback_and_order_fills() {
-    // Every execution on a live tick adds its clock. An entry fills on each tick.
-    let source = "//@version=6\nstrategy(\"T\", calc_on_every_tick = true, calc_on_order_fills = true, pyramiding = 100)\nvarip runs = 0\nvarip sum = 0\nif barstate.isrealtime\n    runs += 1\n    sum += timenow\nif strategy.opentrades == 0\n    strategy.entry(\"L\", strategy.long)\nelse\n    strategy.close_all()\nplot(runs)\nplot(sum)\n";
+    // Every execution on a live tick adds its clock. An entry fills on each tick,
+    // and its immediate close runs the script again.
+    let source = "//@version=6\nstrategy(\"T\", calc_on_every_tick = true, calc_on_order_fills = true, pyramiding = 100)\nvarip runs = 0\nvarip sum = 0\nif barstate.isrealtime\n    runs += 1\n    sum += timenow\nif strategy.opentrades == 0\n    strategy.entry(\"L\", strategy.long)\nelse\n    strategy.close_all(immediately = true)\nplot(runs)\nplot(sum)\n";
     let (a, b) = (H + 1_000, H + 2_000);
     let ticks = [tick(3, Some(a), false), tick(3, Some(b), false)];
     let (trace, _) = live(source, 3, None, &ticks);

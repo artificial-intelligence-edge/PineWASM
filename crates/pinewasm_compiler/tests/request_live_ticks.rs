@@ -75,6 +75,7 @@ fn ticks(data: &MarketData, bars: std::ops::Range<usize>) -> Vec<Tick> {
             trading_day: None,
             time_now: None,
             is_bar_close,
+            standard_ohlc: None,
         };
         let close = data.close[bar];
         [
@@ -105,6 +106,7 @@ fn requested_chart(
         trading_day: None,
         time_now: None,
         is_bar_close: false,
+        standard_ohlc: None,
     };
     let mut requested = chart(0);
     requested.timeframe = (5 * width).to_string();
@@ -326,6 +328,7 @@ fn a_tick_does_not_close_the_period_that_the_tick_before_it_began() {
         trading_day: None,
         is_bar_close: false,
         time_now: None,
+        standard_ohlc: None,
     };
     let live = session(
         &program,
@@ -694,6 +697,7 @@ fn daily_tick(bar_index: usize, time_now: Option<i64>, is_bar_close: bool) -> Ti
         trading_day: None,
         time_now,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 

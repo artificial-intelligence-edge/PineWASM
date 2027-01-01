@@ -1321,7 +1321,18 @@ mod session_shape_tests {
     use pinewasm_tz::SessionShape as S;
 
     #[test]
-    fn the_shared_parser_accepts_exactly_what_time_session_reads() {
+    fn a_week_anchor_is_exchange_metadata_only() {
+        for spec in [
+            "1;1000-1500",
+            "1;1000-1500:12345#20260105/2;1000-1500:23456",
+        ] {
+            assert!(matches!(session_shape(spec), Some(S::SinglePeriod(_))));
+            assert!(TimeSession::parse(spec).is_none());
+        }
+    }
+
+    #[test]
+    fn unprefixed_sessions_follow_the_pine_session_grammar() {
         let mut texts: Vec<String> = [
             "24x7",
             "24X7",

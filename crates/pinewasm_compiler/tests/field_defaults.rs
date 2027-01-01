@@ -173,6 +173,34 @@ fn every_ta_variable_may_be_a_field_default() {
     }
 }
 
+/// The variable `ta.vwap` starts again each day, which takes statements of its own.
+#[test]
+fn a_field_default_of_vwap_starts_again_each_day() {
+    let mut data = market();
+    data.timeframe = "360".into();
+    data.time = (0..BARS).map(|bar| START + bar as i64 * DAY / 4).collect();
+    let library = "//@version=6\nlibrary(\"Lib\")\nexport type L\n    float v = ta.vwap\n";
+    let libraries = [("user/Lib/1".to_owned(), library.to_owned())];
+    let run = compile_and_run_with_libraries(
+        "//@version=6\nindicator(\"D\")\nimport user/Lib/1 as lib\ntype T\n    float v = ta.vwap\n\
+         plot(T.new().v)\nplot(lib.L.new().v)\nplot(ta.vwap)\nplot(hlc3)\n\
+         float odd = bar_index % 2 == 1 ? T.new().v : na\nplot(odd)",
+        &libraries,
+        &data,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+    let plots = plotted(&run);
+    assert_eq!(plots[0], plots[2]);
+    assert_eq!(plots[1], plots[2]);
+    assert_eq!(plots[4], only(&plots[2], |bar| bar % 2 == 1));
+    for (bar, (vwap, price)) in plots[2].iter().zip(&plots[3]).enumerate() {
+        let apart = (vwap.unwrap() - price.unwrap()).abs();
+        assert_eq!(apart < 1e-9, bar % 4 == 0, "{bar}");
+    }
+}
+
 #[test]
 fn every_strategy_variable_may_be_a_field_default() {
     let trades = "if bar_index % 5 == 1
@@ -406,6 +434,7 @@ fn live_ticks_give_the_values_of_the_finished_bars() {
                 trading_day: None,
                 is_bar_close: last,
                 time_now: None,
+                standard_ohlc: None,
             }]);
             let value = *plotted(&result)[0].last().expect("a bar");
             let before = whole[0][bar - 1].expect("a total");

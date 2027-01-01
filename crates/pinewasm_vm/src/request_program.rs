@@ -12,6 +12,9 @@
 //! and each requested bar that has opened since, as it would on a chart of the
 //! requested timeframe. The kept engines share the memory and the collection
 //! elements of the script ([`KeptRuns`]).
+//!
+//! The programs of `request.security_lower_tf` run on lower-timeframe bars that the host
+//! supplies instead ([`intrabars`]).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -28,6 +31,10 @@ use crate::{
     SecurityTimeframe, StateSnapshot, Vm, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
     RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
 };
+
+mod intrabars;
+
+pub(crate) use intrabars::IntrabarMemo;
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -75,6 +82,8 @@ pub(crate) struct SharedProgram {
     program: Arc<CsilProgram>,
     reads_timenow: bool,
     reads_close: bool,
+    /// The prices that it reads, if it runs on lower-timeframe bars.
+    prices: intrabars::PriceSet,
 }
 
 fn reads_series(program: &CsilProgram, series: BuiltinSeries) -> bool {
@@ -95,6 +104,8 @@ pub(crate) struct RequestProgramRead {
     pub(crate) timeframe: SecurityTimeframe,
     pub(crate) gaps_on: bool,
     pub(crate) lookahead_on: bool,
+    /// How many of the last bars of the history it sees. Zero is all of them.
+    pub(crate) limit: u32,
 }
 
 /// The values of one [`RequestProgramRead`], by output, on the chart bars from
@@ -167,9 +178,14 @@ impl LiveBars {
         self.clocks.get(at).copied().flatten()
     }
 
-    /// `timenow` when chart bar `bar` of `feed` ran for the last time. `run_clock` is
-    /// the run's own clock.
-    pub(crate) fn timenow(&self, feed: &MarketData, run_clock: Option<i64>, bar: usize) -> i64 {
+    /// `timenow` when chart bar `bar` ran for the last time. `close` gives the close
+    /// of a chart bar, and `run_clock` is the run's own clock.
+    pub(crate) fn timenow(
+        &self,
+        close: impl Fn(usize) -> i64,
+        run_clock: Option<i64>,
+        bar: usize,
+    ) -> i64 {
         let ended = if bar < self.first {
             self.history.saturating_sub(1)
         } else {
@@ -177,7 +193,7 @@ impl LiveBars {
         };
         self.clock(bar)
             .or(run_clock)
-            .unwrap_or_else(|| feed.time_close_at(ended))
+            .unwrap_or_else(|| close(ended))
     }
 }
 
@@ -336,8 +352,12 @@ impl KeptRuns {
             if run.tidy {
                 continue;
             }
-            // Between two bars nothing but the roots refers to an object.
-            let roots = run.vm.gc_roots();
+            // Between two bars nothing but the roots refers to an object, and what
+            // the next tick on the last bar goes back to.
+            let mut roots = run.vm.gc_roots();
+            if let Some(start) = run.last.as_ref().and_then(|last| last.start.as_ref()) {
+                run.vm.push_rollback_roots(start, &mut roots);
+            }
             let before = run.vm.heap.stored_elements();
             run.vm.heap.free_ahead(&roots);
             self.elements -= before - run.vm.heap.stored_elements();
@@ -345,11 +365,22 @@ impl KeptRuns {
         }
     }
 
-    /// A tick runs chart bar `bar`, perhaps again. A first read there is undone.
-    pub(crate) fn forget_first_reads(&mut self, bar: usize) {
-        self.first_reads.retain(|_, (first, _)| *first != bar);
+    /// A tick runs chart bar `bar`, perhaps again. A first read there is undone, unless its
+    /// program is `kept`.
+    pub(crate) fn forget_first_reads(
+        &mut self,
+        bar: usize,
+        kept: impl Fn(&RequestProgramRead) -> bool,
+    ) {
+        let first_reads = &mut self.first_reads;
+        first_reads.retain(|read, (first, _)| *first != bar || kept(read));
     }
 }
+
+/// Builds the engine of a request program that may hold so many collection elements. What
+/// that takes is charged to the budget.
+type MakeRun<'a> =
+    &'a dyn Fn(&mut Vm, &mut u64, usize) -> Result<Box<RequestProgramRun>, RuntimeError>;
 
 /// What a request program's run takes from the chart that requests it.
 pub(crate) struct RequestingChart {
@@ -365,6 +396,9 @@ pub(crate) struct RequestingChart {
     pub(crate) undated: Option<i64>,
     /// The script's own `max_collection_elements`.
     pub(crate) max_elements: usize,
+    /// On lower-timeframe bars: `hl2`, `hlc3`, `ohlc4` and `hlcc4` as the host supplies
+    /// them. One that the program does not read has none.
+    pub(crate) averages: Option<Box<[Option<Vec<f64>>; 4]>>,
 }
 
 /// A request program's engine between two reads.
@@ -375,6 +409,8 @@ pub(crate) struct RequestProgramRun {
     tidy: bool,
     /// The requested bar that ran last.
     last: Option<LastBar>,
+    /// Which lower-timeframe bars ran, for a program that runs on those.
+    rows: Option<intrabars::RanRows>,
 }
 
 /// The requested bar that ran last: what it ran on, and what it started from.
@@ -412,9 +448,13 @@ fn price_bits(bar: &HtfBar) -> [u64; 5] {
     [bar.open, bar.high, bar.low, bar.close, bar.volume].map(f64::to_bits)
 }
 
-/// The requested bars of one read, and how each of them runs.
+/// The requested bars of one read, and how each of them runs. Bar 0 is the first bar of
+/// the read's window, and everything but `buckets` counts from there.
 struct Requested {
+    /// All requested bars, which place the values on the chart's bars.
     buckets: Resampled,
+    /// How many of them come before the window.
+    start: usize,
     /// Each bar's closing time, if its clock is known.
     closes: Vec<i64>,
     /// The trading day of each bar, if the host supplies them for the chart's bars
@@ -440,7 +480,7 @@ struct Requested {
 /// continuous UTC grid. An overnight trading day, a shortened bar or a
 /// multi-day chart can cross a boundary that the open alone cannot identify.
 /// Never use prices or the absence of a later trade to infer an early close.
-fn continuous_closes(
+pub(super) fn continuous_closes(
     feed: &MarketData,
     seconds: i64,
     calendar: CalendarAlignment,
@@ -485,7 +525,8 @@ fn continuous_closes(
                     pinewasm_tz::midnight_grid_end(&TimeZone::Fixed(0), bar.time, width)
                 }
                 CalendarAlignment::Weeks(_) | CalendarAlignment::Months(_) => {
-                    resample::calendar_bucket_end(feed, seconds, calendar, bar.last_chart_bar)?
+                    resample::calendar_bucket_dates(feed, seconds, calendar, bar.last_chart_bar)?
+                        .1
                         .checked_mul(DAY)?
                 }
             };
@@ -496,13 +537,17 @@ fn continuous_closes(
 
 impl Requested {
     /// Group the bars of `feed` for `timeframe`. `chart` is the chart that
-    /// reads them now.
+    /// reads them now. The window has the last `limit` bars of the history, or all bars
+    /// if that is zero. `history` is how many the history has, where `feed` ends before it.
+    #[allow(clippy::too_many_arguments)] // What the read, the program and the chart say.
     fn new(
         feed: &MarketData,
         timeframe: SecurityTimeframe,
         chart: &ChartState<'_>,
         reads_timenow: bool,
         reads_close: bool,
+        limit: u32,
+        history: Option<usize>,
     ) -> Self {
         let (seconds, calendar, chart_relative) = timeframe;
         let mut buckets = Vm::security_buckets(feed, seconds, calendar, chart_relative);
@@ -523,19 +568,29 @@ impl Requested {
             closes = continuous_closes(feed, seconds, calendar, &buckets).unwrap_or_default();
         }
         let of = &buckets.bucket_of;
-        let (trading_day, undated) = match trading_days(feed, &buckets, seconds) {
+        let live = chart.live;
+        let live_from = live.map(|live| of[live.first]);
+        let chart_history = live.map_or(feed.bars(), |live| live.history);
+        let history_end = chart_history.saturating_sub(1);
+        let known = if chart_history == 0 {
+            0
+        } else {
+            of[history_end] + 1
+        };
+        let start = match limit {
+            0 => 0,
+            _ => history.unwrap_or(known).saturating_sub(limit as usize),
+        };
+        closes.drain(..start.min(closes.len()));
+        let (trading_day, undated) = match trading_days(feed, &buckets, seconds, start) {
             Ok(days) => (days, None),
             Err(open) => (Vec::new(), Some(open)),
         };
-        let live = chart.live;
-        let live_from = live.map(|live| of[live.first]);
-        let history = live.map_or(feed.bars(), |live| live.history);
-        let history_end = history.saturating_sub(1);
         let timenow = |bucket: usize| {
             let last = buckets.bars[bucket].last_chart_bar;
             let is_live = live_from.is_some_and(|first| bucket >= first);
             match live.filter(|_| is_live) {
-                Some(live) => live.timenow(feed, chart.run_clock, last),
+                Some(live) => live.timenow(|bar| feed.time_close_at(bar), chart.run_clock, last),
                 None => (chart.run_clock).unwrap_or_else(|| feed.time_close_at(history_end)),
             }
         };
@@ -545,16 +600,27 @@ impl Requested {
             closes,
             trading_day,
             undated,
-            timenow: reads_timenow.then(|| Arc::new((0..bars).map(timenow).collect())),
-            known: if history == 0 { 0 } else { of[history_end] + 1 },
-            live_from,
+            timenow: reads_timenow.then(|| Arc::new((start..bars).map(timenow).collect())),
+            known: known.saturating_sub(start),
+            live_from: live_from.map(|first| first.saturating_sub(start)),
             last_is_new: live.is_none() || (chart.bar_is_new && opened),
             buckets,
+            start,
         }
     }
 
+    /// The bars that the program sees. There are none while a replay is before them.
+    fn window(&self) -> &[HtfBar] {
+        self.buckets.bars.get(self.start..).unwrap_or_default()
+    }
+
     fn bars(&self) -> usize {
-        self.buckets.bars.len()
+        self.window().len()
+    }
+
+    /// The place in the window of requested bar `bucket`.
+    fn in_window(&self, bucket: usize) -> Option<usize> {
+        bucket.checked_sub(self.start)
     }
 
     /// How requested bar `bar` runs: the last one as the chart's bar stands
@@ -566,10 +632,10 @@ impl Requested {
         } else {
             !is_live || self.ran_once(bar, live)
         };
-        let last = self.buckets.bars[bar].last_chart_bar;
+        let last = self.window()[bar].last_chart_bar;
         let clocked = is_live && live.is_some_and(|live| live.clock(last).is_some());
         BarRun {
-            prices: self.buckets.bars[bar].clone(),
+            prices: self.window()[bar].clone(),
             timenow: self.timenow.as_ref().map(|timenow| timenow[bar]),
             clocked: clocked && self.timenow.is_some(),
             is_live,
@@ -579,8 +645,8 @@ impl Requested {
 
     /// Whether live bar `bar`, which is over, had only one tick.
     fn ran_once(&self, bar: usize, live: Option<&LiveBars>) -> bool {
-        let last = self.buckets.bars[bar].last_chart_bar;
-        let alone = last == 0 || self.buckets.bucket_of[last - 1] != bar;
+        let last = self.window()[bar].last_chart_bar;
+        let alone = last == 0 || self.buckets.bucket_of[last - 1] != self.start + bar;
         alone
             && live.is_none_or(|live| {
                 let at = last.checked_sub(live.first);
@@ -590,8 +656,8 @@ impl Requested {
 }
 
 /// The trading day on which each requested bar of `seconds` opens, where the host
-/// supplies those of the chart's bars. `Err` with the open of the first bar whose day
-/// they do not tell.
+/// supplies those of the chart's bars, from bar `start` on. `Err` with the open of the
+/// first of them whose day they do not tell.
 ///
 /// The first chart bar that a requested bar holds tells it when it opens with the
 /// requested bar, or when that is a daily one. A bar that the host supplies can hold no
@@ -599,7 +665,12 @@ impl Requested {
 /// have the same one, and in a session of one period within one local day, where it is
 /// the date. In every other session an evening can belong to the next day, and a day
 /// can start at any hour.
-fn trading_days(feed: &MarketData, buckets: &Resampled, seconds: i64) -> Result<Vec<i64>, i64> {
+pub(super) fn trading_days(
+    feed: &MarketData,
+    buckets: &Resampled,
+    seconds: i64,
+    start: usize,
+) -> Result<Vec<i64>, i64> {
     let mut days = Vec::new();
     if feed.trading_day.is_empty() {
         return Ok(days);
@@ -608,7 +679,7 @@ fn trading_days(feed: &MarketData, buckets: &Resampled, seconds: i64) -> Result<
     let session = feed.day_session();
     // The first chart bar in the requested bar or after it.
     let mut after = 0;
-    for (bucket, bar) in buckets.bars.iter().enumerate() {
+    for (bucket, bar) in buckets.bars.iter().enumerate().skip(start) {
         while of[after] < bucket {
             after += 1;
         }
@@ -686,7 +757,7 @@ impl RequestProgramRun {
             return false;
         };
         let data = &self.vm.data;
-        let bars = &requested.buckets.bars;
+        let bars = requested.window();
         data.time_close.is_empty() == requested.closes.is_empty()
             && requested.closes.starts_with(&data.time_close)
             && data.trading_day.is_empty() == requested.trading_day.is_empty()
@@ -847,6 +918,11 @@ impl Vm {
             RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
             pc,
         )?;
+        let history = if read.limit > 0 && self.replaying_request_tick() {
+            Some(self.replayed_history(read.timeframe, pc, budget)?)
+        } else {
+            None
+        };
         let live = self.live_bars.take();
         let chart = ChartState {
             live: live.as_ref().filter(|_| self.realtime_active),
@@ -856,7 +932,15 @@ impl Vm {
         let shared = self.request_program(read.program);
         let (reads_timenow, reads_close) = (shared.reads_timenow, shared.reads_close);
         let requested = self.with_run_feed(read.timeframe, |feed| {
-            Requested::new(feed, read.timeframe, &chart, reads_timenow, reads_close)
+            Requested::new(
+                feed,
+                read.timeframe,
+                &chart,
+                reads_timenow,
+                reads_close,
+                read.limit,
+                history,
+            )
         });
         let run = self.run_request_program(read, &requested, live.as_ref(), pc, budget);
         self.live_bars = live;
@@ -873,7 +957,7 @@ impl Vm {
                 .map(|bar| {
                     let of = &buckets.bucket_of;
                     resample::chart_bar_bucket(of, &buckets.bars, bar, gaps, lookahead)
-                        .and_then(|bucket| run.value(output, bucket))
+                        .and_then(|bucket| run.value(output, requested.in_window(bucket)?))
                 })
                 .collect()
         };
@@ -921,7 +1005,7 @@ impl Vm {
     /// Run the program over the requested bars. It goes on from the run that
     /// an earlier tick kept, and starts anew where that is not possible. It
     /// gets what is left of this run's limits, and what it uses is charged
-    /// here, also where it runs out of memory and has to start again.
+    /// here, also where it runs out of memory or history and has to start again.
     fn run_request_program(
         &mut self,
         read: RequestProgramRead,
@@ -941,27 +1025,49 @@ impl Vm {
                 pc,
             ));
         }
+        let kept = self.request_runs.take(read);
+        let kept = kept.filter(|run| run.continues(requested));
+        self.run_program(
+            read,
+            kept,
+            pc,
+            budget,
+            &|vm, _, elements| vm.new_request_run(read, requested, elements, pc),
+            &|run| run.advance(requested, live),
+        )
+    }
+
+    /// Let `advance` run the program of `read`: `kept`, or an engine that `make` builds for
+    /// so many collection elements.
+    fn run_program(
+        &mut self,
+        read: RequestProgramRead,
+        kept: Option<Box<RequestProgramRun>>,
+        pc: usize,
+        budget: &mut u64,
+        make: MakeRun<'_>,
+        advance: &dyn Fn(&mut RequestProgramRun) -> Result<(), RuntimeError>,
+    ) -> Result<Box<RequestProgramRun>, RuntimeError> {
         let elements = self.request_elements(read);
-        let mut kept = self
-            .request_runs
-            .take(read)
-            .filter(|run| run.continues(requested))
-            .and_then(|mut run| run.set_elements(elements).then_some(run));
+        let mut kept = kept.and_then(|mut run| run.set_elements(elements).then_some(run));
         let mut given_up = 1;
         loop {
-            let instructions = (*budget).min(self.instructions_remaining);
             let continued = kept.is_some();
+            let bar_budget = *budget;
             let mut run = match kept.take() {
                 Some(run) => run,
-                None => self.new_request_run(read, requested, elements, pc)?,
+                None => make(self, budget, elements)?,
             };
+            let instructions = (*budget).min(self.instructions_remaining);
             self.share_limits(&mut run.vm, instructions);
-            let ran = run.advance(requested, live);
+            let string_bytes = self.string_bytes_allocated;
+            let ran = advance(&mut run);
             self.string_bytes_allocated = run.vm.string_bytes_allocated;
             let used = instructions.saturating_sub(run.vm.instructions_remaining);
+            let overrun = run.vm.history_overrun;
             match ran {
                 Ok(()) => {
-                    self.charge_extra_work(budget, used, pc)?;
+                    self.charge_program(read, budget, used, pc)?;
                     return Ok(run);
                 }
                 // The kept runs share the memory of the script. This one may fit without
@@ -970,17 +1076,57 @@ impl Vm {
                     if error.kind == RuntimeErrorKind::VmMemoryLimitExceeded
                         && (self.request_runs.give_up(given_up) || continued) =>
                 {
-                    self.charge_extra_work(budget, used, pc)?;
+                    self.charge_program(read, budget, used, pc)?;
                     given_up *= 2;
+                }
+                // A read is past a history buffer of the program. It starts again with
+                // a larger one, also on a live bar: the run is over its own bars. What
+                // it did so far counts toward the instructions of the whole run alone,
+                // as for a script that starts again. So the program has on this bar
+                // what it would have with the larger buffer from the start.
+                Err(_) if overrun.is_some() && !self.hosted => {
+                    self.instructions_remaining -= used;
+                    // The same holds for what it took to make the engine.
+                    *budget = bar_budget;
+                    self.string_bytes_allocated = string_bytes;
+                    drop(run);
+                    let shared = self.request_programs.get_mut(&read.program);
+                    if let (Some(shared), Some(offset)) = (shared, overrun) {
+                        // A run over another timeframe can have raised it already.
+                        if shared.program.metadata.max_bars_back < offset {
+                            shared.program = crate::with_grown_history(&shared.program, offset);
+                        }
+                    }
                 }
                 // The program's run limit is what this run has left, so running
                 // out of it is this run's own error, raised by the charge.
                 Err(error) if error.kind == RuntimeErrorKind::RunInstructionLimitExceeded => {
-                    self.charge_extra_work(budget, instructions.saturating_add(1), pc)?;
-                    return Err(self.request_program_error(error, read.timeframe, pc));
+                    self.charge_program(read, budget, instructions.saturating_add(1), pc)?;
+                    return Err(self.request_program_error(error, read, pc));
                 }
-                Err(error) => return Err(self.request_program_error(error, read.timeframe, pc)),
+                Err(error) => {
+                    // The host of a module hands the run back for this one: a module
+                    // counts what its host uses against the bar and the run alike.
+                    self.history_overrun = overrun;
+                    return Err(self.request_program_error(error, read, pc));
+                }
             }
+        }
+    }
+
+    /// Charge what the program of `read` used.
+    fn charge_program(
+        &mut self,
+        read: RequestProgramRead,
+        budget: &mut u64,
+        work: u64,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let request = &self.program.request_programs[read.program as usize];
+        if request.intrabars.is_some() {
+            self.charge_intrabars(budget, work, pc)
+        } else {
+            self.charge_extra_work(budget, work, pc)
         }
     }
 
@@ -993,8 +1139,25 @@ impl Vm {
         elements: usize,
         pc: usize,
     ) -> Result<Box<RequestProgramRun>, RuntimeError> {
-        let program = Arc::clone(&self.request_program(read.program).program);
         let data = self.request_program_data(requested, read.timeframe);
+        let mut run = self.new_run_on(read, &data, 0, elements, pc)?;
+        if let Some(chart) = &mut run.vm.requesting_chart {
+            chart.undated = requested.undated;
+        }
+        Ok(run)
+    }
+
+    /// An engine for the program of `read` over the bars of `data`. What the caller holds
+    /// for it now takes `held` bytes.
+    fn new_run_on(
+        &mut self,
+        read: RequestProgramRead,
+        data: &MarketData,
+        held: usize,
+        elements: usize,
+        pc: usize,
+    ) -> Result<Box<RequestProgramRun>, RuntimeError> {
+        let program = Arc::clone(&self.request_program(read.program).program);
         let mut options = RunOptions {
             max_instructions_per_bar: self.options.max_instructions_per_bar,
             max_string_bytes_per_run: self.options.max_string_bytes_per_run,
@@ -1004,8 +1167,8 @@ impl Vm {
             ..RunOptions::default()
         };
         let made = loop {
-            options.max_vm_bytes_per_run = self.memory_left();
-            match Vm::new_owned(&program, Some(&program), &data, &options) {
+            options.max_vm_bytes_per_run = self.memory_left().saturating_sub(held);
+            match Vm::new_owned(&program, Some(&program), data, &options) {
                 // It says so before it allocates anything.
                 Err(error)
                     if error.kind == RuntimeErrorKind::VmMemoryLimitExceeded
@@ -1013,7 +1176,7 @@ impl Vm {
                 made => break made,
             }
         };
-        let mut vm = made.map_err(|error| self.request_program_error(error, read.timeframe, pc))?;
+        let mut vm = made.map_err(|error| self.request_program_error(error, read, pc))?;
         vm.has_realtime = self.has_realtime;
         vm.gc_due = first_due(elements);
         vm.requesting_chart = Some(RequestingChart {
@@ -1021,13 +1184,15 @@ impl Vm {
             // Every bar of a program that reads `timenow` sets its own.
             timenow: self.timenow_at(self.bars - 1),
             recorded: None,
-            undated: requested.undated,
+            undated: None,
             max_elements: self.options.max_collection_elements,
+            averages: None,
         });
         let run = RequestProgramRun {
             vm,
             tidy: false,
             last: None,
+            rows: None,
         };
         Ok(Box::new(run))
     }
@@ -1071,8 +1236,13 @@ impl Vm {
     /// Request program `index`, shared by its runs.
     fn request_program(&mut self, index: u32) -> &SharedProgram {
         let request = &self.program.request_programs[index as usize];
+        let inputs = &self.options.inputs;
         let shared = self.request_programs.entry(index);
         shared.or_insert_with(|| {
+            let prices = match request.intrabars {
+                Some(_) => intrabars::PriceSet::read_by(request, inputs),
+                None => intrabars::PriceSet::default(),
+            };
             let mut program = request.program.clone();
             for (declared, input) in program.inputs.iter_mut().zip(&request.inputs) {
                 declared.id = *input;
@@ -1081,6 +1251,7 @@ impl Vm {
                 reads_timenow: reads_series(&program, BuiltinSeries::Timenow),
                 reads_close: reads_series(&program, BuiltinSeries::TimeClose),
                 program: Arc::new(program),
+                prices,
             }
         })
     }
@@ -1093,7 +1264,7 @@ impl Vm {
         requested: &Requested,
         timeframe: SecurityTimeframe,
     ) -> MarketData {
-        let bars = &requested.buckets.bars[..requested.known];
+        let bars = &requested.window()[..requested.known];
         let lane = |value: fn(&HtfBar) -> f64| bars.iter().map(value).collect();
         let known = |lane: &[i64]| lane[..requested.known.min(lane.len())].to_vec();
         MarketData {
@@ -1169,11 +1340,11 @@ impl Vm {
         for (own, id) in (0..).zip(ids) {
             match self.options.inputs.get(id) {
                 Some(InputValue::ExternalSource(_)) => {
-                    return Err(self.fail(
-                        RuntimeErrorKind::Unsupported,
-                        "external input.source cannot be resampled in request.security".into(),
-                        pc,
-                    ));
+                    let why = match self.program.request_programs[index as usize].intrabars {
+                        Some(_) => "external input.source has no lower-timeframe values in request.security_lower_tf",
+                        None => "external input.source cannot be resampled in request.security",
+                    };
+                    return Err(self.fail(RuntimeErrorKind::Unsupported, why.into(), pc));
                 }
                 Some(value) => {
                     chosen.insert(own, value.clone());
@@ -1189,9 +1360,14 @@ impl Vm {
     fn request_program_error(
         &self,
         error: RuntimeError,
-        timeframe: SecurityTimeframe,
+        read: RequestProgramRead,
         pc: usize,
     ) -> RuntimeError {
+        let request = self.program.request_programs.get(read.program as usize);
+        let function = match request.and_then(|request| request.intrabars.as_ref()) {
+            Some(_) => "request.security_lower_tf",
+            None => "request.security",
+        };
         let at = error
             .bar_index
             .map_or(String::new(), |bar| format!(", bar {bar}"));
@@ -1203,8 +1379,8 @@ impl Vm {
             String::new()
         };
         let message = format!(
-            "`request.security` on timeframe `{}`{at}: {}{limit}",
-            self.requested_period(timeframe),
+            "`{function}` on timeframe `{}`{at}: {}{limit}",
+            self.requested_period(read.timeframe),
             error.message
         );
         let own = self.fail(error.kind, message, pc);

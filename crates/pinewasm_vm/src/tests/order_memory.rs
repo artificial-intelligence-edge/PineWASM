@@ -76,9 +76,9 @@ fn order_calls_that_replace_or_cancel_do_not_add_up() {
     // the one order they can create, and adds an order and a stored exit. Each
     // exit order names its entry, and each order counts the longest id again.
     let entry = 2560 + 1 + 1;
-    let exits = 2 * (1536 + 1 + 16);
+    let exits = 2 * (1536 + 1 + 1 + 16);
     let later = 2560 + 1 + 1 + 1;
-    let call = later + (1536 + 1 + 16);
+    let call = later + (1536 + 1 + 1 + 16);
     assert_eq!(
         reserved(&source("", THREE_EXITS), 100),
         entry + exits + later + call
@@ -271,7 +271,7 @@ fn a_book_that_grows_past_the_limit_stops_the_run() {
 }
 
 /// An order call goes through the whole book, so with many waiting orders it
-/// costs instructions: one unit for each of them.
+/// costs instructions: one unit for every four of them.
 #[test]
 fn an_order_call_charges_the_book_it_goes_through() {
     let program = compile("strategy(\"B\")\nplot(close)\n");
@@ -282,7 +282,7 @@ fn an_order_call_charges_the_book_it_goes_through() {
         vm.stack.extend(entry(&orders.to_string()));
         vm.exec_order_operands(OrderKind::Order, 0, &mut budget)
             .unwrap();
-        assert_eq!(1_000 - budget, orders, "{orders} waiting orders");
+        assert_eq!(1_000 - budget, orders / 4, "{orders} waiting orders");
     }
     // The charge comes before the effects.
     vm.stack.extend(entry("last"));
@@ -296,13 +296,13 @@ fn an_order_call_charges_the_book_it_goes_through() {
 }
 
 /// Order calls that change nothing reserve no memory, so the instruction limit
-/// has to stop a loop of them. Each of the 5,000 calls goes through 400 orders.
+/// has to stop a loop of them. Each of the 20,000 calls goes through 400 orders.
 #[test]
 fn a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit() {
     let source = source(
         ", pyramiding = 100000",
         "if barstate.isfirst\n    for i = 0 to 399\n        strategy.order(\"O\" + str.tostring(i), strategy.long, 1, limit = 0.01)\n\
-         if bar_index == 1\n    for i = 0 to 4999\n        strategy.cancel(\"none\")\n",
+         if bar_index == 1\n    for i = 0 to 19999\n        strategy.cancel(\"none\")\n",
     );
     let options = RunOptions {
         max_instructions_per_bar: 1_000_000,
@@ -317,8 +317,32 @@ fn a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit() {
     );
 }
 
-/// A stored exit counts once, and once more for each waiting entry it names.
-/// Each open trade counts too, and an exit costs one more unit for each trade
+/// 1,000 entries with an exit each fit into a part of the instruction limit that
+/// leaves room for 5,000 under the default limit: the work of a grid grows with
+/// the square of its size.
+#[test]
+fn a_grid_of_entries_with_exits_stays_under_the_instruction_limit() {
+    let options = RunOptions {
+        max_instructions_per_bar: RunOptions::default().max_instructions_per_bar / 25,
+        ..RunOptions::default()
+    };
+    // The exits of all entries can also share one id.
+    for id in ["\"X\" + n", "\"X\""] {
+        let source = source(
+            ", pyramiding = 5000, margin_long = 0",
+            &format!(
+                "if barstate.isfirst\n    for i = 1 to 1000\n        n = str.tostring(i)\n\
+                \x20       strategy.entry(\"E\" + n, strategy.long, 1, limit = close * (1 - i * 0.00001))\n\
+                \x20       strategy.exit({id}, \"E\" + n, profit = 100 + i)\n"
+            ),
+        );
+        let outcome = run(&compile(&source), &rising(2), &options);
+        assert!(outcome.errors.is_empty(), "{id}: {:?}", outcome.errors);
+    }
+}
+
+/// A stored exit counts once, and twice more for each waiting entry it names.
+/// Each open trade counts too, and an exit costs four more units for each trade
 /// after the first that it can close.
 #[test]
 fn an_exit_charges_the_trades_it_can_close() {
@@ -352,24 +376,27 @@ fn an_exit_charges_the_trades_it_can_close() {
     assert_eq!(scan(&vm), trades);
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("none"))),
-        60
+        60 / 4
     );
-    assert_eq!(charge(&mut vm, OrderKind::Exit, exit("X", name("A1"))), 60);
+    assert_eq!(
+        charge(&mut vm, OrderKind::Exit, exit("X", name("A1"))),
+        60 / 4
+    );
     // One exit order for `A1`.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("B"))),
-        61 + 19
+        61 / 4 + 19 * 4
     );
-    // Twenty exit orders for `B`.
+    // Twenty exit orders for `B`, and the one for `A1`, which that call kept.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", Value::Na)),
-        80 + 59
+        81 / 4 + 59 * 4
     );
     // An exit order for each trade, and the stored exit.
     assert_eq!(scan(&vm), 2 * trades + 1);
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name(""))),
-        121 + 59
+        121 / 4 + 59 * 4
     );
     // Two orders with new ids wait, and a stored exit names one of them.
     vm.place_order(OrderKind::Order, &entry("C"), 0).unwrap();
@@ -378,6 +405,9 @@ fn an_exit_charges_the_trades_it_can_close() {
     vm.place_order(OrderKind::Exit, &exit("Y", name("C")), 0)
         .unwrap();
     assert_eq!(scan(&vm), 125);
+    // `C` waits for that exit and for the one without `from_entry`, so a call
+    // sizes the exits of each entry and costs one unit for each part.
+    assert_eq!(charge(&mut vm, OrderKind::Cancel, vec![name("none")]), 125);
     // The charge comes before the effects.
     vm.stack.extend(exit("Z", Value::Na));
     let error = vm
@@ -435,6 +465,7 @@ fn live_ticks_that_replace_an_order_reserve_nothing_more() {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     };
     let held = session.vm.order_memory_reserved;
     assert_eq!(held, reserved(&source, 500));

@@ -9,6 +9,10 @@ use pinewasm_compiler::{
 };
 use pinewasm_csil::CsilInstr;
 
+#[path = "support/indicators.rs"]
+mod indicators;
+use indicators::INDICATORS;
+
 const FIVE_MINUTES: i64 = 300_000;
 /// Monday, January 1, 2024, 00:00 UTC.
 const START: i64 = 1_704_067_200_000;
@@ -431,6 +435,10 @@ fn a_refusal_names_what_the_expression_uses() {
             "the `varip` variable `n`",
         ),
         (
+            "type T\n    float v\n    varip int n = 0\nf() =>\n    var t = T.new()\n    t.n += 1\n    t.n\nplot(R(f()))",
+            "an object with the `varip` field `n`",
+        ),
+        (
             "f() =>\n    if close > open\n        log.info(\"up\")\n    close\nplot(R(f()))",
             "`log.info`",
         ),
@@ -704,28 +712,30 @@ averaged() =>
     for j = 0 to 1
         s += nz(request.security(syminfo.tickerid, \"60\", ta.sma(close, 2)))
     s
-length = input.int(3)
+length = 3
 float size = request.security(syminfo.tickerid, \"60\", count(array.from(1.0, 2.0)))
-float mean = request.security(syminfo.tickerid, \"60\", nz(length > 0 ? ta.sma(close, length) : 7))
-float own = length > 0 ? ta.sma(close, length) : 8
+float mean = request.security(syminfo.tickerid, \"60\", nz(ta.sma(close, length)))
+float own = ta.sma(close, length)
 float looped = averaged()
-export sum() => size * 100 + mean * 10 + own + looped * 0
+export sum(bool enabled) => size * 100 + (enabled ? mean : 7) * 10 + (enabled ? own : 8) + looped * 0
 export twice(float x) => x * 2
 export grow(array<float> levels) =>
     levels.push(1)
     1
 ";
     let libraries = [("user/lib/1".to_owned(), library.to_owned())];
-    let values = |first: &str| -> Vec<Option<f64>> {
+    // Keep the input in the caller. The library's global requests and
+    // calculations must work for the default and the overridden value.
+    let values = |first: &str, selected: i64| -> Vec<Option<f64>> {
         let source = format!(
-            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\na = array.from(1.0, 2.0)\nint n = 0\n{}\nplot(lib.sum())\nplot(n)\n",
+            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\na = array.from(1.0, 2.0)\nint n = 0\nselected = input.int(3)\n{}\nplot(lib.sum(selected > 0))\nplot(n)\n",
             requesting(first)
         );
         let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
         assert!(result.success, "{first}\n{:?}", result.diagnostics);
         let program = result.program.expect("a compiled program");
         let mut options = RunOptions::default();
-        options.inputs.insert(0, InputValue::Int(0));
+        options.inputs.insert(0, InputValue::Int(selected));
         let run = run_program(&program, &chart(), &options);
         assert!(
             run.runtime_errors.is_empty(),
@@ -742,7 +752,9 @@ export grow(array<float> levels) =>
             .map(number)
             .collect()
     };
-    let expected = values("");
+    let expected = values("", 0);
+    let active = values("", 3);
+    assert_ne!(active.last(), expected.last());
     assert_eq!(expected.last(), Some(&Some(278.0)));
     for first in [
         "plot(R(lib.twice(close)))",
@@ -754,7 +766,36 @@ export grow(array<float> levels) =>
         // The chart works out what stands to the left of an offset first.
         "n := int((lib.grow(a) + close)[int(lib.twice(0))])",
     ] {
-        assert_eq!(values(first), expected, "{first}");
+        assert_eq!(values(first, 0), expected, "{first}");
+        assert_eq!(values(first, 3), active, "{first}");
+    }
+}
+
+#[test]
+fn an_export_cannot_read_a_library_input_through_a_requested_average() {
+    let library = r#"//@version=6
+library("lib")
+length = input.int(3)
+float mean = request.security(syminfo.tickerid, "60", nz(length > 0 ? ta.sma(close, length) : 7))
+export sum() => mean * 10
+export twice(float x) => x * 2
+"#;
+    let libraries = [("user/lib/1".to_owned(), library.to_owned())];
+    for first in ["", "plot(R(lib.twice(close)))"] {
+        let source = format!(
+            "//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\n{}\nplot(lib.sum())\n",
+            requesting(first)
+        );
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert!(!result.success && result.program.is_none(), "{first}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0243") && d.message.contains("library input")),
+            "{first}: {:?}",
+            result.diagnostics
+        );
     }
 }
 
@@ -1406,96 +1447,6 @@ fn a_request_cannot_read_which_bar_of_its_session_it_is() {
     }
 }
 
-/// An expression for each `ta.*` function and variable of the registry. Those
-/// with more than one result give one of them.
-const INDICATORS: &[(&str, &str)] = &[
-    ("ta.accdist", "ta.accdist"),
-    ("ta.alma", "ta.alma(close, 5, 0.85, 6)"),
-    ("ta.atr", "ta.atr(4)"),
-    ("ta.barssince", "ta.barssince(close > open)"),
-    ("ta.bb", "[m, u, l] = ta.bb(close, 5, 2)|u - l + m"),
-    ("ta.bbw", "ta.bbw(close, 5, 2)"),
-    ("ta.cci", "ta.cci(close, 5)"),
-    ("ta.change", "ta.change(close, 2)"),
-    ("ta.cmo", "ta.cmo(close, 5)"),
-    ("ta.cog", "ta.cog(close, 5)"),
-    ("ta.correlation", "ta.correlation(close, open, 5)"),
-    ("ta.cross", "ta.cross(close, open) ? 1 : 0"),
-    (
-        "ta.crossover",
-        "ta.crossover(close, ta.sma(close, 3)) ? 1 : 0",
-    ),
-    (
-        "ta.crossunder",
-        "ta.crossunder(close, ta.sma(close, 3)) ? 1 : 0",
-    ),
-    ("ta.cum", "ta.cum(volume)"),
-    ("ta.dev", "ta.dev(close, 5)"),
-    ("ta.dmi", "[p, m, a] = ta.dmi(5, 4)|p - m + a"),
-    ("ta.ema", "ta.ema(nz(close[1], open), 5)"),
-    ("ta.falling", "ta.falling(close, 2) ? 1 : 0"),
-    ("ta.highest", "ta.highest(high, 4)"),
-    ("ta.highestbars", "ta.highestbars(high, 4)"),
-    ("ta.hma", "ta.hma(math.max(close, open), 5)"),
-    ("ta.iii", "ta.iii"),
-    ("ta.kc", "[m, u, l] = ta.kc(close, 5, 1.5)|u - l + m"),
-    ("ta.kcw", "ta.kcw(close, 5, 1.5)"),
-    ("ta.linreg", "ta.linreg(close, 5, 1)"),
-    ("ta.lowest", "ta.lowest(low, 4)"),
-    ("ta.lowestbars", "ta.lowestbars(low, 4)"),
-    (
-        "ta.macd",
-        "[m, s, h] = ta.macd(close, 3, 6, 4)|m - s > 0 ? h : m",
-    ),
-    ("ta.max", "ta.max(close)"),
-    ("ta.median", "ta.median(close, 5)"),
-    ("ta.mfi", "ta.mfi(hlc3, 5)"),
-    ("ta.min", "ta.min(close)"),
-    ("ta.mode", "ta.mode(math.round(close), 5)"),
-    ("ta.mom", "ta.mom(close, 3)"),
-    ("ta.nvi", "ta.nvi"),
-    ("ta.obv", "ta.obv"),
-    (
-        "ta.percentile_linear_interpolation",
-        "ta.percentile_linear_interpolation(close, 5, 40)",
-    ),
-    (
-        "ta.percentile_nearest_rank",
-        "ta.percentile_nearest_rank(close, 5, 40)",
-    ),
-    ("ta.percentrank", "ta.percentrank(close, 5)"),
-    ("ta.pivothigh", "ta.pivothigh(high, 2, 1)"),
-    ("ta.pivotlow", "ta.pivotlow(low, 2, 1)"),
-    (
-        "ta.pivot_point_levels",
-        "ta.pivot_point_levels(\"Traditional\", bar_index % 5 == 0).get(1)",
-    ),
-    ("ta.pvi", "ta.pvi"),
-    ("ta.pvt", "ta.pvt"),
-    ("ta.range", "ta.range(close, 5)"),
-    ("ta.rci", "ta.rci(close, 5)"),
-    ("ta.rising", "ta.rising(close, 2) ? 1 : 0"),
-    ("ta.rma", "ta.rma(close, 5)"),
-    ("ta.roc", "ta.roc(close, 3)"),
-    ("ta.rsi", "ta.rsi(math.max(close, open), 5)"),
-    ("ta.sar", "ta.sar(0.02, 0.02, 0.2)"),
-    ("ta.sma", "ta.sma(math.max(close, open), 5)"),
-    ("ta.stdev", "ta.stdev(close, 5)"),
-    ("ta.stoch", "ta.stoch(close, high, low, 5)"),
-    ("ta.supertrend", "[s, d] = ta.supertrend(2, 4)|s * d"),
-    ("ta.swma", "ta.swma(close)"),
-    ("ta.tr", "ta.tr(true)"),
-    ("ta.tsi", "ta.tsi(close, 3, 5)"),
-    ("ta.valuewhen", "ta.valuewhen(close > open, close, 1)"),
-    ("ta.variance", "ta.variance(close, 5)"),
-    ("ta.vwap", "ta.vwap(close)"),
-    ("ta.vwma", "ta.vwma(math.max(close, open), 5)"),
-    ("ta.wad", "ta.wad"),
-    ("ta.wma", "ta.wma(math.max(close, open), 5)"),
-    ("ta.wpr", "ta.wpr(5)"),
-    ("ta.wvad", "ta.wvad"),
-];
-
 #[test]
 fn every_indicator_has_the_values_of_the_requested_chart() {
     let mut names = std::collections::BTreeSet::new();
@@ -1969,6 +1920,109 @@ fn at_the_hours(values: &[Option<f64>]) -> Vec<Option<f64>> {
         .collect()
 }
 
+/// The variable `ta.vwap` in a request averages the requested bars of each
+/// requested day.
+#[test]
+fn the_ta_vwap_variable_restarts_on_the_requested_days() {
+    matches_the_hourly_chart("", "ta.vwap");
+    matches_the_hourly_chart("f() => ta.vwap", "f()");
+
+    // Four 6-hour bars on each of three days, with one price per bar.
+    let prices: Vec<f64> = [10.0, 20.0, 30.0]
+        .iter()
+        .flat_map(|day| (0..4).map(move |bar| day + f64::from(bar)))
+        .collect();
+    let mut data = MarketData {
+        open: prices.clone(),
+        high: prices.clone(),
+        low: prices.clone(),
+        close: prices.clone(),
+        volume: vec![1.0; 12],
+        time: (0..12).map(|bar| START + bar * 6 * 3_600_000).collect(),
+        timeframe: "360".into(),
+        ..MarketData::default()
+    };
+    let request =
+        |timeframe: &str| format!("request.security(syminfo.tickerid, \"{timeframe}\", ta.vwap)");
+    let tuple = "[v, c] = request.security(syminfo.tickerid, \"720\", [ta.vwap, close])";
+    let values = plots_of(
+        &script(
+            tuple,
+            &["v".into(), request("720"), request("1D"), request("")],
+        ),
+        &data,
+    );
+    // A 12-hour bar of the prices p and p + 1 has the hlc3 p + 2/3 and twice
+    // the volume. The second one of a day has p + 8/3.
+    let half_days = |day: f64| [day + 2.0 / 3.0, day + 5.0 / 3.0];
+    let half_days: Vec<f64> = [10.0, 20.0, 30.0].into_iter().flat_map(half_days).collect();
+    for bar in 0..12 {
+        for plot in &values[..2] {
+            match usize::div_ceil(bar, 2) {
+                0 => assert_eq!(plot[bar], None),
+                closed => assert!((plot[bar].unwrap() - half_days[closed - 1]).abs() < 1e-9),
+            }
+        }
+        // A day of the prices p to p + 3 has the hlc3 p + 2.
+        let day = [None, Some(12.0), Some(22.0), Some(32.0)][(bar + 1) / 4];
+        assert_eq!(values[2][bar], day, "bar {bar}");
+        let first = bar - bar % 4;
+        let average = f64::midpoint(prices[first], prices[bar]);
+        assert_eq!(values[3][bar], Some(average), "bar {bar}");
+    }
+
+    // The host's trading day decides here too: its second day starts with the
+    // chart's third bar.
+    data.trading_day = (0..12_i64)
+        .map(|bar| START + (bar + 2) / 4 * 86_400_000)
+        .collect();
+    let values = plots_of(&script("", &[request("720")]), &data);
+    assert!((values[0][3].unwrap() - (12.0 + 2.0 / 3.0)).abs() < 1e-9);
+    // The mean of the hlc3 of the prices 12 and 13 and of 20 and 21.
+    assert!((values[0][5].unwrap() - (16.0 + 2.0 / 3.0)).abs() < 1e-9);
+
+    // Another symbol is refused. The message speaks of the expression, as the
+    // script has no function.
+    for (declaration, plot, message) in [
+        (
+            "",
+            "request.security(\"X:Y\", \"720\", ta.vwap)",
+            "`request.security` expression needs calculations the secondary context cannot evaluate",
+        ),
+        (
+            "[v, c] = request.security(\"X:Y\", \"720\", [ta.vwap, close])",
+            "v",
+            "`request.security` tuple expression needs calculations the secondary context cannot evaluate",
+        ),
+    ] {
+        let refused = compile(&script(declaration, &[plot.into()]), CompileOptions::default());
+        assert!(!refused.success);
+        assert_eq!(refused.diagnostics[0].code.as_deref(), Some("E0244"));
+        assert_eq!(refused.diagnostics[0].message, message);
+    }
+}
+
+#[test]
+fn ta_vwap_omitted_anchor_advances_on_the_requested_chart() {
+    let chart = chart();
+    let read = "\nplot(v)\nplot(upper)\nplot(lower)";
+    let explicit = "[v, upper, lower] = ta.vwap(close, timeframe.change(\"1D\"), 2)";
+    let direct = plots_of(&script(&format!("{explicit}{read}"), &[]), &hours(&chart));
+    assert!(direct[0][23].is_none());
+    assert!(direct[0][24].is_some());
+    let request = "request.security(syminfo.tickerid, \"60\", ta.vwap(close, stdev_mult=2))";
+    for init in [
+        format!("[v, upper, lower] = {request}"),
+        format!("f() => {request}\n[v, upper, lower] = f()"),
+    ] {
+        let requested = plots_of(&script(&format!("{init}{read}"), &[]), &chart);
+        assert_eq!(requested.len(), 3);
+        for (values, expected) in requested.iter().zip(&direct) {
+            assert_eq!(&at_the_hours(values), expected);
+        }
+    }
+}
+
 #[test]
 fn a_tuple_hands_back_floats_ints_and_bools_of_one_run() {
     let function = "f() =>\n    var int rises = 0\n    up = close > open\n    if up\n        rises += 1\n    [up ? high : low, rises, up]\n";
@@ -2158,6 +2212,7 @@ fn a_live_session_matches_a_fresh_run_after_every_tick() {
                 trading_day: None,
                 time_now: None,
                 is_bar_close,
+                standard_ohlc: None,
             };
             let last = data.close[bar];
             for tick in [
@@ -2465,7 +2520,7 @@ written(table z) =>
     z.cell(0, 0, \"x\")
     0
 var bag = new_bag()
-var box = Box.new(new_bag(), label.new(0, 0))
+var holder = Box.new(new_bag(), label.new(0, 0))
 var grid = table.new(position.top_left, 1, 1)
 var q = array.from(3.0, 1.0, 2.0)
 var m = map.new<int, float>()
@@ -2514,33 +2569,33 @@ fn a_request_cannot_change_an_object_of_the_script() {
     let groups = [
         (
             "array<float>",
-            [("q", "q"), ("bag.q", "bag"), ("box.bag.q", "box")],
+            [("q", "q"), ("bag.q", "bag"), ("holder.bag.q", "holder")],
             &arrays[..],
         ),
         (
             "map<int, float>",
-            [("m", "m"), ("bag.m", "bag"), ("box.bag.m", "box")],
+            [("m", "m"), ("bag.m", "bag"), ("holder.bag.m", "holder")],
             &maps[..],
         ),
         (
             "matrix<float>",
-            [("x", "x"), ("bag.x", "bag"), ("box.bag.x", "box")],
+            [("x", "x"), ("bag.x", "bag"), ("holder.bag.x", "holder")],
             &matrices[..],
         ),
         (
             "Bag",
-            [("bag", "bag"), ("ob", "ob"), ("box.bag", "box")],
+            [("bag", "bag"), ("ob", "ob"), ("holder.bag", "holder")],
             &objects[..],
         ),
         // What a copy of the object holds is the object's own.
         (
             "array<float>",
-            [("bag", "bag"), ("ob", "ob"), ("box.bag", "box")],
+            [("bag", "bag"), ("ob", "ob"), ("holder.bag", "holder")],
             &["copied(@)"][..],
         ),
         (
             "label",
-            [("tag", "tag"), ("box.tag", "box"), ("tag[1]", "tag")],
+            [("tag", "tag"), ("holder.tag", "holder"), ("tag[1]", "tag")],
             &["moved(@)", "deleted(@)"][..],
         ),
         ("table", [("grid", "grid"); 3], &["written(@)"][..]),
@@ -2680,7 +2735,7 @@ fn a_request_cannot_change_an_object_through_a_library() {
 /// requested bars'.
 #[test]
 fn a_request_leaves_the_chart_as_it_is() {
-    let state = "q.sum() + m.size() * 10 + x.avg() * 100 + bag.n * 1000 + bag.q.size() * 10000 + box.bag.q.last() * 100000 + tag.get_x()";
+    let state = "q.sum() + m.size() * 10 + x.avg() * 100 + bag.n * 1000 + bag.q.size() * 10000 + holder.bag.q.last() * 100000 + tag.get_x()";
     let code = |request: &str| {
         script(
             &format!("{OBJECTS}\nq.push(close)\nm.put(bar_index, close)\nbag.bump()\nown(float v) =>\n    var kept = array.new_float(0)\n    kept.push(v)\n    var made = new_bag()\n    made.n += 1\n    made.q.push(v)\n    clear(array.from(v)) + kept.size() + made.n + made.q.last()\nseen(Bag z) =>\n    copy = z.q.copy()\n    copy.push(1)\n    copy.sort()\n    part = Bag.new(copy, z.m.copy(), z.x.copy(), z.n)\n    part.n += 1\n    part.x.set(0, 0, 9)\n    part.m.put(1, 1)\n    part.n + part.x.avg() + copy.first()\ntaken(Bag z) =>\n    held = array.from(z)\n    held.push(z)\n    held.reverse()\n    held.last().n\nsafe(float v) =>\n    if timeframe.period == \"5\"\n        runtime.error(\"the chart ran it\")\n    v\nr = {request}\nq.unshift(1)"),

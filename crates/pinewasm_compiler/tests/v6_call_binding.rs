@@ -312,8 +312,8 @@ fn log_message_binding_preserves_runtime_levels_and_text() {
             .collect::<Vec<_>>(),
         ["info", "warning", "error"]
     );
-    // A sole argument may use either overload's name. The `message` overload
-    // takes no values.
+    // A sole argument may use either overload's name; substitution
+    // arguments are positional-only, so `message` cannot take them.
     let format_string = compile(
         "//@version=6\nindicator(\"Format string name\")\nlog.info(formatString=\"hello\")\nplot(close)\n",
         CompileOptions::default(),

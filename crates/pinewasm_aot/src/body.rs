@@ -1066,7 +1066,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         let pcu = pc as u32;
 
         match &code[pc] {
-            CsilInstr::CallCollection { .. } => {
+            CsilInstr::CallCollection { func, .. } => {
                 let (op, elem) = *plan.coll.get(&pc).ok_or_else(|| {
                     AotError::InvalidProgram(format!("no native plan for collection at pc {pc}"))
                 })?;
@@ -1357,6 +1357,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                             .instruction(&I::End)
                             .instruction(&I::LocalSet(l.ti2));
                         self.emit_extra_or_reroute(l.ti2, pcu);
+                        let exact = matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_));
                         if matches!(op, N::Stdev | N::Variance) {
                             let (var_f64, var_i64) = fns.var.ok_or_else(|| {
                                 AotError::InvalidProgram(format!(
@@ -1375,9 +1376,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                     _ => var_f64,
                                 }));
                         } else {
-                            let agg = match elem {
-                                VTy::I64 => fns.agg_i64,
-                                _ => fns.agg_f64,
+                            let agg = if exact {
+                                fns.exact.ok_or_else(|| {
+                                    AotError::InvalidProgram(format!(
+                                        "integer aggregate at pc {pc} without its helper"
+                                    ))
+                                })?
+                            } else if elem == VTy::I64 {
+                                fns.agg_i64
+                            } else {
+                                fns.agg_f64
                             };
                             let sel = match op {
                                 N::Sum => agg_op::SUM,
@@ -1389,9 +1397,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::LocalGet(recv))
                                 .instruction(&I::I32Const(sel))
                                 .instruction(&I::Call(agg));
+                            if exact {
+                                if self.int_min_guard(pc) == Some(IntMinGuard::ArraySum) {
+                                    self.emit_int_min_exit(pc);
+                                } else {
+                                    self.f.instruction(&I::Drop);
+                                }
+                            }
                         }
                         self.vstack.truncate(base);
-                        self.pushed(VTy::F64);
+                        self.pushed(if exact { VTy::I64 } else { VTy::F64 });
                     }
                 }
             }
@@ -2665,7 +2680,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                     .or_else(|| strategy_snap_field(*source).map(|(_, ty)| ty))
                     .or_else(|| self.chart_builtin_vty(pc, *source))
                     .ok_or_else(|| self.unsup(instr))?;
-                let limit = source.history_limit(self.ctx.program.metadata.max_bars_back);
+                let limit = source.history_limit();
                 self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     // index = bar - off (off in ti0, already ≤ bar)
                     this.f
@@ -3101,11 +3116,93 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 "projected chart site stack underflow at pc {pc}"
             )));
         }
+        self.emit_drawing_check(pc)?;
         self.vstack.truncate(self.vstack.len() - argc);
         for &ty in &self.ctx.analysis.result_tys[pc] {
             self.na_const(ty);
             self.pushed(ty);
         }
+        Ok(())
+    }
+
+    /// Stop where the VM refuses to register the drawing that the erased
+    /// constructor at `pc` makes: an index coordinate lies more than 10,000
+    /// bars before this bar or 500 bars after it. The operands are in their
+    /// stack locals. `RegisterDrawing`, the next instruction, makes this check
+    /// after its own dispatch unit, so the stop takes that unit first.
+    fn emit_drawing_check(&mut self, pc: usize) -> Result<(), AotError> {
+        let checks = self
+            .ctx
+            .projection
+            .map(|projection| &projection.drawing_checks);
+        let Some(check) = checks.and_then(|checks| checks.get(&pc)) else {
+            return Ok(());
+        };
+        if check.coordinates.is_empty() {
+            return Ok(());
+        }
+        let l = self.ctx.locals;
+        let operand = |depth: u32| self.vstack.len().checked_sub(depth as usize);
+        let missing = || AotError::InvalidProgram(format!("drawing operand missing at pc {pc}"));
+        self.f.instruction(&I::I32Const(0));
+        for &depth in &check.coordinates {
+            let at = operand(depth).ok_or_else(missing)?;
+            let ty = self.vstack[at].0;
+            let value = self.stack_local(at, ty);
+            let valid = self.integer_valid_local(at);
+            match ty {
+                VTy::I64 => {
+                    // One unsigned comparison covers both ends. The
+                    // subtraction wraps only from far outside the range, and
+                    // then lands far outside it.
+                    self.f
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::LocalGet(l.bar))
+                        .instruction(&I::I64ExtendI32U)
+                        .instruction(&I::I64Sub)
+                        .instruction(&I::I64Const(10_000))
+                        .instruction(&I::I64Add)
+                        .instruction(&I::I64Const(10_500))
+                        .instruction(&I::I64GtU)
+                        .instruction(&I::LocalGet(valid))
+                        .instruction(&I::I32And);
+                }
+                VTy::F64 => {
+                    // The VM drops a fraction that an int division left.
+                    // `na` is NaN here and fails both comparisons.
+                    self.f
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::F64Trunc)
+                        .instruction(&I::LocalGet(l.bar))
+                        .instruction(&I::F64ConvertI32U)
+                        .instruction(&I::F64Sub)
+                        .instruction(&I::LocalTee(l.tf0))
+                        .instruction(&I::F64Const((-10_000.0).into()))
+                        .instruction(&I::F64Lt)
+                        .instruction(&I::LocalGet(l.tf0))
+                        .instruction(&I::F64Const(500.0.into()))
+                        .instruction(&I::F64Gt)
+                        .instruction(&I::I32Or);
+                }
+                _ => return Err(missing()),
+            }
+            self.f.instruction(&I::I32Or);
+        }
+        if let Some((depth, time)) = &check.anchor {
+            let at = operand(*depth).ok_or_else(missing)?;
+            let anchor = self.stack_local(at, self.vstack[at].0);
+            for &handle in time {
+                self.f
+                    .instruction(&I::LocalGet(anchor))
+                    .instruction(&I::I32Const(handle as i32))
+                    .instruction(&I::I32Ne)
+                    .instruction(&I::I32And);
+            }
+        }
+        self.f.instruction(&I::If(BlockType::Empty));
+        self.emit_budget_charge(1, pc as u32 + 1);
+        self.err_exit(status::HEAP_REROUTE, pc as u32 + 1);
+        self.f.instruction(&I::End);
         Ok(())
     }
 
@@ -3233,7 +3330,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     /// f64: hand the run back when the offset is one the interpreter reads
     /// and the cell it fills cannot hold. The interpreter takes a float offset
     /// below 2^64 as that many bars (`vm_f64_ops::history_offset`), and every
-    /// one from 2^63 up is past `max_bars_back`, where it stops the run. The
+    /// one from 2^63 up is past what any series keeps, where it stops the run. The
     /// conversion would make it `na`, which reads as `na` and lets the run go
     /// on. The two agree on every other value. Uses `tf0`.
     ///

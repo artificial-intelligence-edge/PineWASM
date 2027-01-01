@@ -86,7 +86,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `non_var_declaration_still_resets_per_bar` (`crates/pinewasm_vm/src/tests.rs`).
 - **Compiled slot history.** Emitted modules allocate each variable's ring
   from that variable's literal history reads, window requirements, and
-  persistent carry. A dynamic offset reserves its permitted history ceiling.
+  persistent carry. A dynamic offset reserves the program's `max_bars_back`.
   An unused inlined temporary therefore does not receive a full 5,000-bar
   buffer. Native differential checks cover dynamic offsets, persistent object
   graphs, and objects read through history after a body is split into pieces.
@@ -142,29 +142,19 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `var_plot_handle_with_hoisting_helper_keeps_per_bar_arguments`,
   `var_initializer_containing_a_plot_handle_stays_unguarded`,
   `var_initializer_that_continues_runs_again_until_it_completes`).
-- **Hidden (synthetic) slots.** Every history-on-expression site
-  (`(close - open)[1]`, `close[1][2]`, ...) owns one hidden, non-persistent
-  series slot, named `%h0`, `%h1`, ... by the compiler. At runtime it is an
-  ordinary user slot: when the site executes, the program stores the
-  expression's current value into the slot's current-bar cell and reads the
-  slot back at the offset (`STORE_USER_SLOT_CURRENT` + `READ_USER_SLOT` —
-  no dedicated opcodes). Because the store only happens on bars where the
-  site executes, a site inside an `if` branch leaves `na` **gaps** in its
-  hidden slot for bars where the branch did not run, and offset reads
-  across a gap yield `na`; the compiler warns with `W0004` at such sites.
-  A site inside a `var` initializer is the limiting case: initialize-once
-  means it executes exactly once, so its hidden slot records a single bar
-  and offset reads over it are permanently `na` — `W0004` fires there too,
-  with run-once wording (**verified by test**
-  `compound_history_in_var_initializer_warns_w0004`,
-  `crates/pinewasm_semantics/src/tests.rs`).
-  The gap rule is a design choice (**assumed**) —
-  **verified by tests** `compound_history_matches_variable_history`,
-  `compound_history_is_na_on_bar_zero`,
-  `history_of_history_composes_like_a_deeper_offset` (composition:
-  `close[1][2]` equals `close[3]`), `nested_compound_history_hand_computed`,
-  and `compound_history_in_a_branch_reads_gaps_as_na`
-  (`crates/pinewasm_vm/src/tests.rs`).
+- **History of a local expression.** A computed expression such as
+  `(close - open)[1]` uses a hidden slot. Its current value is stored on
+  each execution. If a call or branch skips a bar, a later history read
+  sees the latest value committed as of the requested bar. If a parameter
+  was last set three bars ago, offsets 1, 2 and 3 can all return that value.
+  A stored `na` is a value and supersedes earlier observations. The right
+  side of `and` and `or` counts as skipped code too. Offsets
+  before the first value retain the usual warm-up result.
+  The carry policy leaves initialization and ordinary assignment unchanged.
+  A `var` initializer still executes only once. The compiler warns with
+  `W0004` when evaluation is conditional or occurs in a persistent initializer.
+  See `compound_history_in_a_branch_carries_its_last_commit` in
+  [the interpreter tests](../crates/pinewasm_vm/src/tests.rs).
 - **Input-backed TA parameters are resolved before each run.** The VM
   resolves `RunOptions.inputs`, validates each integer against the builtin's
   range, and checks the selected history and TA sizes against its memory
@@ -216,19 +206,21 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   non-persistent slot (compiled exactly like the materialized-history slots
   above). When the site executes, the program stores the call's
   source into the slot's current-bar cell and computes the
-  result from the slot's history. `ta.sma` stores a float; `ta.change` keeps
+  result from the slot's history. A `ta.mom` or `ta.roc` that a changing
+  condition can skip uses such a slot too, and `ta.roc` a second one for the
+  earlier value. The source slot of a skipped `ta.change`, `ta.mom` or
+  `ta.roc` is persistent, as described below. `ta.sma` stores a float; `ta.change` keeps
   the source type (`STORE_USER_SLOT_CURRENT` +
   `READ_USER_SLOT`s for a fixed `ta.change` or `WINDOW_TA.CHANGE_DYNAMIC`
   for a changing offset, and `STORE_USER_SLOT_CURRENT` +
   `WINDOW_MEAN` for fixed `ta.sma` lengths or `WINDOW_MEAN_DYNAMIC` for
   runtime integer lengths). Variable-length `ta.highest` and `ta.lowest`
   similarly use `WINDOW_HIGHEST_DYNAMIC` and `WINDOW_LOWEST_DYNAMIC`. The
-  dynamic opcodes check 1..=100000 when executed. Momentum and rate of
-  change record the current value even when missing and read the observation
-  `length` calls earlier. Calls skipped by control flow add no observation.
-  A second evaluation on one bar replaces its observation. The site
-  retains up to 100,001 observations plus ring padding. `ta.change` reads
-  the slot `length` bars earlier, including gaps left by skipped calls.
+  dynamic opcodes check 1..=100000 when executed. `ta.change` reads
+  the slot `length` bars earlier. Momentum and rate of change that run on
+  every bar, with a length read on each bar, keep up to 100,001 values plus
+  ring padding, missing ones included. A second evaluation on one bar
+  replaces its value.
   The extrema, run-time SMA and WMA each read the site's own observation ring.
   These rings retain the newest present values through gaps. In the
   interpreter the ring holds the longest valid window or every bar of the run,
@@ -252,13 +244,20 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `compile_program_to_wasm` emits the hosted wrapper. They accept them in a
   requested expression because the module's host
   [runs that expression](#requested-expressions-that-run-as-programs). Standalone
-  modules refuse both, unless their signal slice erases the pivot or the request.
+  modules refuse both, unless their [signal slice](aot.md) erases the pivot or the
+  request.
   Two textually identical calls keep independent state — **verified by test**
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch
-  does not execute. That leaves an `na` gap in its bar history, so a
-  `ta.change` read that lands on a gap is `na`, or `false` for a bool
-  source. A `ta.sma` records no
+  does not execute. `ta.change`, `ta.mom` and `ta.roc` then follow the rule of
+  a local history reference (see "History of a local expression" above): the earlier
+  value is the last one the call stored as of `length` bars ago. If the call
+  runs on bars 0 and 2, lengths 1 and 2 on bar 2 both compare with bar 0, and
+  length 3 gives `na`. A stored `na` counts as a value. The same holds after
+  `and` and `or`, in a `?:` arm and in a function that a branch calls
+  (**verified by tests** in
+  [`skipped_lags.rs`](../crates/pinewasm_compiler/tests/skipped_lags.rs)).
+  A `ta.sma` records no
   observation on such a bar, so its window reaches back past the gap
   (**verified by test** `native_sma_in_a_branch_reaches_back_past_skipped_bars`,
   `crates/pinewasm_aot/tests/sma_expected_values.rs`). The compiler
@@ -267,8 +266,7 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   only once — one bar of state, result permanently `na` after the first
   bar — and warns `W0004` with run-once wording (**verified by test**
   `ta_call_in_var_initializer_warns_w0004`,
-  `crates/pinewasm_semantics/src/tests.rs`). `ta.change` uses the same gap
-  rule as hidden history slots (**assumed**). The `ta.sma` warning, and its
+  `crates/pinewasm_semantics/src/tests.rs`). The `ta.sma` warning, and its
   warm-up after a skipped first bar, are **verified by test**
   `ta_sma_in_a_branch_warns_and_gap_bars_produce_na_windows`. Warm-up:
   `ta.change` is `na` for the first `length` bars, or `false` for a bool
@@ -329,9 +327,26 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   advances **only when its `CALL_TA` instruction executes**. On bars
   where control flow skips the site, the state simply does not see that
   bar: windows and recursions resume over the bars the site actually
-  executed on (this differs subtly from `ta.change` above, where skipped
-  bars leave `na` cells in the bar history that it reads — the engine has no
-  per-bar cells to leave gaps in; **assumed**). `W0004`
+  executed on (**assumed**). For the functions that look at earlier values,
+  this means:
+
+  - `ta.cross`, `ta.crossover`, `ta.crossunder` and `timeframe.change` compare
+    with the last run of the call, which is also what `[1]` reads there. The
+    change from bar to bar inside `ta.rsi`, `ta.cmo`, `ta.tsi`, `ta.mfi`,
+    `ta.obv` and the other running totals is taken the same way, and so are
+    the earlier highs and lows of `ta.dmi` and `ta.sar`.
+  - `ta.tr`, and the true range in `ta.atr`, `ta.kc`, `ta.supertrend` and
+    `ta.dmi`, read the close of the previous chart bar. The averages and bands
+    calculated from it advance on runs only.
+  - `math.sum`, the moving averages (`ta.swma` included), `ta.rising`,
+    `ta.falling`, the extrema, the pivots and the statistics use the values of
+    the last runs. `ta.highestbars`, `ta.lowestbars` and the pivots measure
+    the distance to a value in chart bars.
+  - `ta.valuewhen` counts the runs in which its condition was true.
+    `ta.barssince` counts the runs since then, not the chart bars.
+
+  `ta.mom` and `ta.roc` use engine state only where no changing condition can
+  skip them. In skipped code they read the history of a slot, as above. `W0004`
   warns at such sites exactly as for the slot-based functions, and a site
   inside a `var` initializer advances exactly once — **verified by tests**
   `ta_engine_state_freezes_when_its_branch_does_not_execute`
@@ -339,8 +354,9 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_engine_call_inside_a_branch_warns_w0004` /
   `ta_engine_call_in_var_initializer_warns_w0004`
   (`crates/pinewasm_semantics/src/tests.rs`).
-  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw`, `ta.dev`, `ta.wma`,
-  `ta.median`, `ta.mode` and `ta.range` use the last `length` present source
+  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw`, `ta.dev`, `ta.stdev`,
+  `ta.variance`, `ta.percentile_nearest_rank`, `ta.wma`, `ta.median`, `ta.mode`
+  and `ta.range` use the last `length` present source
   observations. They return `na` until that many exist. A missing source then
   retains the window and its established result. The call still pays for its
   full length. `ta.cci` uses the newest present observations for mean and
@@ -348,13 +364,20 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   produces `na`. `ta.cog` weights the most recent present observations.
   `ta.correlation` counts complete pairs from the same bar. These last two
   functions hold their result through a gap.
+  `ta.cmo` holds its result in the same way. It sums the last `length` changes
+  between neighbouring present sources, so the change across a gap counts once.
   `ta.hma` advances both its source and intermediate windows only on a
   present price, so a held inner average never counts twice.
+  `ta.stoch` and `ta.wpr` count present highs and present lows in two separate
+  windows, and return `na` until both are full. A missing current source or
+  close gives `na` on that bar only.
   The money-flow sums in `ta.mfi` skip missing products. Direction
   still compares adjacent bars. `ta.rising` and `ta.falling` compare a
   present current value with the preceding `length` present values.
-  A missing current value returns false. Other fixed windows can require
-  consecutive values. `ta.mom` and `ta.roc` need only the two endpoints.
+  A missing current value returns false. The windows of `ta.alma`, `ta.swma`,
+  `ta.linreg`, `ta.percentile_linear_interpolation`, `ta.percentrank` and
+  `ta.rci` need consecutive present values. `ta.mom` and `ta.roc` need only
+  the two endpoints.
   Recursive functions (`ta.ema`,
   `ta.rma`, and their derivatives `ta.rsi`, `ta.atr`) seed with the mean
   of the first `length` **non-na** inputs — equal to the sma on the seed
@@ -416,10 +439,11 @@ else:               value = series[target_index]
   a negative offset (future bar), an offset beyond the available history, or
   an `na` offset reads `na` (never a panic) — see
   `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC`
-  in docs/ir.md. A non-negative dynamic offset greater than the effective
-  `max_bars_back` ceiling (10,000 for `open`, `high`, `low`, `close` and `time`
-  when that ceiling is 5000) raises `HistoryBufferLimitExceeded`; a dynamic offset
-  within the ceiling but before bar 0 still reads `na`.
+  in docs/ir.md. A non-negative dynamic offset greater than the most history
+  of its series (10,000 bars for `open`, `high`, `low`, `close` and `time`, else
+  5000) raises `HistoryBufferLimitExceeded`, and so does one on a live bar that is past the
+  [history buffer](#max_bars_back-how-far-history-reaches). A dynamic offset
+  within the limit but before bar 0 still reads `na`.
   **Verified by** `dynamic_history_offset_reads_the_correct_historical_bar`,
   `dynamic_history_offset_beyond_history_is_na`,
   `dynamic_history_offset_negative_is_na`, and
@@ -485,6 +509,9 @@ selects `""`, or a
 that is the chart's own) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
+- [`standardOhlc`](#actual-prices-for-orders) — optional actual prices of a
+  Heikin Ashi chart's bars, for the orders of a strategy that sets
+  `fill_orders_on_standard_ohlc`.
 - [`requestFeeds`](#prices-selected-on-each-execution) — optional bars for
   named symbols, keyed by symbol and timeframe, for price requests whose
   symbol or timeframe can change during a run.
@@ -603,13 +630,37 @@ session specification on the exchange's clock (`"24x7"`, `"0930-1600"`,
 `1` for Sunday to `7` for Saturday. A session that opens the evening before
 trades on the day on which it ends, so `"1700-1600:23456"` runs from Sunday
 17:00 to Friday 16:00. A session without them trades all seven days,
-so an exchange that closes at the weekend needs `"0930-1600:23456"`. Where a
-higher-timeframe bucket starts depends on the
+so an exchange that closes at the weekend needs `"0930-1600:23456"`.
+
+For a single daytime period the host can set the first weekday separately.
+For example, `"1;1000-1500"` starts weeks on Sunday and still trades every
+day. In `"1;1000-1500:12345"` the last trading day is Thursday. The first
+weekday must be in the trading mask. Without a prefix, the first day after
+the longest weekly break starts the week, and Monday when every day trades.
+So `1000-1500:12345` starts its weeks on Sunday. A host whose data feed
+starts them on Monday writes `2;1000-1500:12345`. A first day at the end
+(`1000-1500:12345;1`) is refused.
+
+One dated change of weekdays is supported when the hours stay the same.
+For example, `"1;1000-1500:12345#20260105/2;1000-1500:23456"` switches from
+Sunday to Monday weeks on January 5, 2026. A midweek date takes effect on
+the next occurrence of the new first weekday. The previous week can be
+short. Both schedules require an explicit first weekday. The prefix and
+dated change apply only to host metadata. A Pine session argument to
+`time()` or `time_close()` keeps its usual grammar.
+
+Where a higher-timeframe bucket starts depends on the
 session: intraday buckets start at the session's
 open, and a session that opens the evening before belongs to the next day. Until
 the bucket start is settled for each case, `time(timeframe)`,
 `timeframe.change`, `request.security` and `ta.pivot_point_levels` group bars
-only where the session leaves no doubt:
+only where the session leaves no doubt. The same rules apply to
+`ta.vwap(source)` and `ta.vwap(source, stdev_mult=...)` through their
+implicit `timeframe.change("1D")` anchor, and to the variable `ta.vwap`, which
+starts again each day. Where the day is not settled, a script that uses one of
+these stops with a message that names `time("1D")`. A standalone module that needs
+the day advertises `timeframe`, `timezone` and `session_hours` in its
+required fields. A user-supplied anchor can use its own reset rule.
 
 | Buckets | Grouped when | Otherwise |
 | --- | --- | --- |
@@ -741,8 +792,8 @@ between two observed sessions counts as a holiday. A completed week or
 month can therefore close on Thursday when the final Friday had no bars.
 
 Outside the data the calendar and the session's weekday mask supply
-estimates. Weeks follow the existing Monday anchor, and multiweek blocks
-restart at the first Monday of each year. A projected day on a continuous
+estimates. Multiweek blocks restart with the first week on the corresponding
+shifted calendar each year. A projected day on a continuous
 feed ends at the next local midnight. Fixed multi-day widths and the offsets
 of an overnight session keep nominal stepping. On a chart of a day or more, a split session such as
 `0900-1130,1230-1500:23456` follows its weekdays like a single one. On an intraday
@@ -801,9 +852,12 @@ evening covers Saturday, also where the trading day is Monday's (**verified**:
 `a_month_holds_its_last_day_for_every_stamp`). This date is for months only: the
 `time_close` of that Friday evening's bar is on Monday.
 
-Weeks start on Monday and hold the bars that close in them. So a daily Sunday bar
-stamped at the session's open, whose 24 hours end on Monday, starts the week of that
-Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`).
+Weeks hold the bars that close in them. So with weeks from Monday, a daily Sunday
+bar stamped at the session's open, whose 24 hours end on Monday, starts the week of
+that Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`). With a
+first-day prefix, a daily bar without a supplied close is instead dated by the day
+that it covers. A host trading date takes precedence in both cases. A
+Sunday-to-Thursday session such as `1000-1500:12345` starts its week on Sunday.
 
 Around the clock on all days (`24x7`) a daily bar is dated by its close in months too. Stamped at
 00:00 UTC on an exchange east of Greenwich, or at local midnight on the day that the
@@ -898,6 +952,8 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   days; zero and negative lengths give `"1S"` and `na` gives `"0D"` (**verified**
   by `from_seconds_rounds_up_to_a_chart_timeframe`).
   `timeframe.change(tf)` returns `false` the first time a call site executes.
+  The daily start of the variable `ta.vwap` follows the same buckets, but its
+  first run counts as a start.
   The compiler records whether the call has run and the opening time
   returned by `time(tf)`. On later calls a different opening time marks a
   new bucket. Each call site has its own history, even if a condition
@@ -958,13 +1014,20 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   missing string gives `na`. A string declared as `string s = na` is empty
   text, which is not a date. An unrecognized runtime date or zone stops
   execution with `Unsupported` at the call site.
-- **`ticker.*`** — the nine interface functions (`new`/`modify`/
-  `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
-  are `CALL_PURE` builtins returning a **deterministic canonical ticker-id
-  string** built from their arguments (`<prefix>:<arg0>[:<arg1>…]`;
-  `eval_ticker`). na-propagating. **Matrix note:** real symbology resolution is
-  a host concern — the id is an opaque canonical token, not a live symbol
-  string; the signatures are PineWASM's own canonical form.
+- **`ticker.*`** — a constructed ID carries a symbol and its modifiers.
+  `ticker.new` creates one. `ticker.modify` changes only supplied options.
+  `ticker.inherit` applies the first symbol's explicit modifiers to the second
+  symbol. A new chart construction replaces the previous chart kind and
+  arguments, keeping session and adjustment settings. `ticker.standard` returns
+  the base symbol, using the chart's `syminfo.tickerid` when the argument is
+  omitted. `syminfo.prefix(id)` and `syminfo.ticker(id)` read the base symbol
+  even after several calls. An `na` operand propagates. The
+  [market data host](browser.md#constructed-ticker-ids) supplies the requested
+  prices and decides which settings are available. Cached programs with the
+  original `Ticker`, `SyminfoPrefix` and `SyminfoTicker` calls keep their
+  colon-delimited strings. Recompile to use `StructuredTicker`, `TickerPrefix`
+  and `TickerSymbol`. These are new call variants, so earlier readers reject a
+  program using them.
 - **`syminfo.*`** are host-or-default reads off `MarketData::syminfo` /
   `mintick` (see the input struct above). A host that omits a field gets the
   listed default. `syminfo.expiration_date` (epoch ms, `simple int`)
@@ -1024,7 +1087,10 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   still has postmarket trading cannot be given.
 
   Intraday bars need opening timestamps. Both schedules must use the same
-  weekdays and list their periods in order. An earlier period that starts
+  weekdays and list their periods in order. The regular hours may leave out the
+  first weekday of `1;0400-2000:12345`. When the chart's weekdays change on a
+  date, the regular hours must name the same change
+  (`extended_hours_follow_a_named_first_weekday_and_its_change`). An earlier period that starts
   after the last one ends belongs to the evening before, as in
   `2100-2300,0900-1130,1330-1500`. When the last of several periods crosses
   midnight, as in `0900-1500,2100-0230`, the list does not tell on which date
@@ -1277,8 +1343,47 @@ it is structural data, not a resumable identity-preserving VM snapshot.
 
 **Realtime rollback.** The realtime segment (see below) snapshots mutable
 per-bar state before each re-executed tick. The VM clones the bar-start heap.
-On rollback it preserves the transitive object graph reachable from all
-`varip` reference-valued slot cells, overlays mutations to preexisting objects
+The roots include `varip` references and bar-start objects with marked
+fields reachable through ordinary variables. Before tracing these roots,
+the interpreter restores ordinary user-defined fields to their bar-start
+values. A reference restored this way retains its identity. Its target's
+mutations survive only when an independent persistent edge reaches it.
+For an object created during the open bar, the first write records the
+field's construction value. A newly allocated collection without committed
+contents remains reachable through that baseline. A kept request program
+that frees its garbage between two ticks treats the marked owners of the bar's
+start and these construction values as reachable. Built-in objects,
+collections and older programs, which mark no field and no slot, keep their
+transitive behavior. An ordinary field of an object made on the open bar returns to
+the collection that it was constructed with, and that collection keeps what
+the earlier ticks put in it. The first-write log and traversal scratch space share the
+snapshot's exclusion from `max_vm_bytes_per_run`.
+
+So an object made on the open bar has no bar-start values to return to. On
+each later tick of the bar, its ordinary fields have the values it was
+constructed with, not the values that the script assigned afterwards:
+
+```pine
+type Level
+    float price
+    float seen
+    varip float touched
+
+varip Level last = na
+if barstate.isnew
+    last := Level.new(close, 0)
+    last.seen := 1
+    last.touched := 1
+```
+
+On the bar's first tick `last.seen` and `last.touched` are both 1. On its second
+tick `last.price` is still the close of the first tick, `last.seen` is 0 again
+and `last.touched` is 1. To keep a value, pass it to the constructor, as
+`price` does, or mark the field `varip`. The values that the fields have when
+the bar closes are the bar-start values of the next one
+([`an_object_made_on_the_open_bar_returns_to_its_construction_values`](../crates/pinewasm_compiler/tests/varip_fields.rs)).
+
+On rollback the VM preserves the resulting graph, overlays mutations to preexisting objects
 at their stable handles, and packs reachable post-snapshot objects into a dense
 suffix while rewriting their nested references. Other non-`varip` heap
 mutations are rolled back, and unreachable tick-local allocations are dropped.
@@ -1296,7 +1401,7 @@ type checker rejects them with `E0234` (tracked in the coverage matrix).
 **User-defined-type objects** are the fourth `HeapObj` shape,
 `Object { type_id, fields, table_identity }`, and are **reference values on the same heap** — so
 they inherit every property above for free. A `type Name` declaration records one
-`ObjectTypeDecl { name, field_count }` in the program's `object_types` table;
+`ObjectTypeDecl { name, field_count, field_lanes, varip_fields }` in the program's `object_types` table;
 `Name.new(...)` allocates a fresh `Object` whose `fields` vector holds the field
 values in declaration (slot) order and pushes a `Value::Ref`. Because objects are
 handles: assignment copies the handle (two variables alias one object — a
@@ -1436,6 +1541,29 @@ four times the pinned `libm` logarithm in an optimized build.
 unrounded sum by `1/ln(10)`, so the natural logarithm is never rounded first
 (`crates/pinewasm_num/src/ln/decimal.rs`).
 
+### Exponentials, powers and trigonometric functions
+
+The interpreter and generated modules evaluate `math.exp`, `math.pow`,
+`math.sin`, `math.cos` and `math.tan` in `pinewasm_num`. A table
+reduction retains the low part of the calculation until the final rounding
+step. Near a rounding boundary the implementation uses a fixed-point
+interval with 320 fractional bits. Large angles use a 1,408-bit
+approximation to `2/pi` to select the quadrant. Exact halfway powers
+round to the even significand.
+
+An angle of 262,144 or more, such as `math.sin(time)`, and an exact halfway
+power always take the interval. Such a call takes some microseconds in an
+optimized native build, 20 to 250 times as long as with the pinned library,
+and still counts as one instruction.
+
+For a power or trigonometric result that an interval cannot decide,
+the pinned math library supplies the fallback. The inverse trigonometric
+functions retain their original implementation. The [rounding tests](../crates/pinewasm_num/tests/rounding.rs)
+check individual inputs against high-precision references. A platform or
+charting service that rounds differently can still differ in the last bit.
+Recompile cached programs and modules together when changing compiler
+versions.
+
 ### `math.random` determinism
 
 The VM draws from a splitmix64 sequence for each distinct seed. Each
@@ -1493,6 +1621,98 @@ See `math_random_interleaved_seeds_use_independent_positions`,
   take it as a per-tick sample instead of a full-lane snapshot, which is what
   keeps the cost of one realtime tick independent of the resident history.
 
+### Historical calculation windows
+
+A positive constant `calc_bars_count=N` on an indicator or strategy makes
+the last `N` historical bars available to the script. The compiler accepts
+counts in the unsigned 32-bit range. Zero, omission and counts larger than
+the available history use all available bars. The host's `maxBars` selects
+a prefix first. The VM still validates and budgets the entire supplied feed.
+
+At the first accessible bar, `bar_index` is zero and `barstate.isfirst` is
+true. History references cannot reach earlier bars. Series, TA state and
+trade accessors use those same indices. Timestamps keep their original
+values and separately supplied requested candles keep their own clocks.
+Rerunning the last bar or appending realtime bars preserves the origin.
+
+PineWASM **assumes** that the count limits the script and not its requests,
+because each
+[`request.*()` call has a count of its own](https://www.tradingview.com/pine-script-docs/release-notes/#may-2024),
+which by default covers all available data. So `request.security`
+groups the full chart feed, evaluates its expression there, and is read
+from inside the window. A requested bar that opened before the window keeps
+its early chart bars. Completed requested bars, `ta.*` state, variables and
+`bar_index` inside the request match a run without the count. This includes
+requests on the chart's own timeframe and the
+[calculation on lower-timeframe bars](#expressions-on-lower-timeframe-bars)
+of `request.security_lower_tf`. `time(timeframe)` and
+`time_close(timeframe)` read the same full buckets, but a positive
+`bars_back` cannot reach a chart bar before the window. Functions that
+calculate on the script's bars, such as `ta.pivot_point_levels`, stay inside
+the window. A windowed run keeps the full price and time lanes for requests
+beside the script's shorter ones, and the memory limit counts both.
+
+The host uses full chart positions for ticks, traces, error locations,
+events, drawings, trades and committed bar counts. Plot, color and palette
+lanes carry missing values before the first execution. Idle strategy rows
+retain starting equity, zero margin and the host conversion rate. The
+`strategy.calcBarsCount` run option replaces a positive strategy declaration,
+including zero to select all bars. A host override without a positive
+declaration retains absolute numbering. Recompile an indicator to change
+its count. Existing compiled programs retain their original behavior.
+
+### Indicator calculation periods
+
+With `indicator("Two hours", timeframe = "120")`, the batch interpreter
+evaluates the script once per confirmed two-hour bar on a shorter chart.
+OHLCV, history, state, `bar_index` and `timeframe.period` all belong to
+that calculation feed. Omitting the period, setting it to `""` or choosing
+the chart's own period keeps chart execution, however the two are written:
+`"1440"` and `"D"` are the period of a `1D` chart. A calendar week or month
+is not the fixed width that is as long, so `"7D"` is not the period of a
+`1W` chart. A script whose declaration has a `timeframe` argument, even `""`,
+cannot draw objects or call `alert()`.
+A positive `calc_bars_count` counts calculation bars (*assumed*). `timenow`
+without a supplied clock is the close of the last confirmed calculation bar.
+
+The chart still determines the output length. A calculation bar becomes
+visible on the first supplied chart close that reaches its end. By default
+the intervening rows are missing. With `timeframe_gaps = false`, values
+and colors repeat from the last publication. Events such as logs and
+`alertcondition()` triggers appear only once. If two bars become observable
+together, both events survive and the newer plot value wins. A `maxBars`
+cutoff cannot reveal the developing bar. Runtime errors point to the
+chart row where the failed calculation would first appear.
+
+Supply chart timestamps and an unambiguous closing clock. The VM uses
+same-symbol `requestBars` when supplied. Otherwise it groups chart OHLCV
+and uses `requestTimeClose`, a continuous session, or supported daytime
+session boundaries for fixed periods up to one day. On a known grid, a
+late first trade leaves the calculation bar's opening timestamp unchanged.
+A first period that the chart covers only in part is built from the bars
+that exist: it opens at the first supplied price, and its volume, high and
+low cover those bars alone. Its `time` is still the start of the period.
+A `tradingDay` lane may start at any bar of that period.
+A `requestTimeClose` lane alone supplies no opening time. Its groups use
+the first observed chart open. Supply `requestBars` to specify both clocks.
+Chart bars must fit
+inside their calculation bars. Each supplied calculation bar through the
+last chart bucket must contain a chart bar. The resampling workspace and
+the expanded result count toward the VM memory limit.
+
+`plot(..., offset = n)` stays a display setting that the host applies. The
+result carries `n` in the plot's style and leaves every value on the chart
+row where its calculation bar became visible. A host that shifts by chart
+bars, as it does for any other script, therefore moves the plot by `n` chart
+bars, not by `n` calculation bars.
+
+Changing periods currently requires historical batch execution on a
+time-based chart. The VM rejects lower periods, realtime or incremental
+projection, external source lanes and requests that need host rows in
+the new frame, such as `request.footprint`. Fixed same-symbol price requests and request expressions
+can run over confirmed calculation bars when the host supplies no custom
+request clock or request bars.
+
 ### `indicator(...)` display parameters
 
 `indicator(...)` accepts the parameter names listed in the coverage matrix, in the positions listed there.
@@ -1500,9 +1720,15 @@ Covered display values are const-folded during analysis
 (`indicator_display_params_compile_and_max_counts_const_fold`). Full parameter
 semantics remain tracked in the coverage matrix.
 Most are display/metadata-only in this headless VM (a matrix note flags each):
-`shorttitle`/`overlay`/`format`/`precision`/`scale`/`timeframe`/`timeframe_gaps`/
-`explicit_plot_zorder`/`calc_bars_count`/`behind_chart`. `timeframe_gaps` is
-accepted only with a `timeframe` argument. `dynamic_requests = false` keeps
+`shorttitle`/`overlay`/`format`/`precision`/`scale`/
+`explicit_plot_zorder`/`behind_chart`. `timeframe_gaps` is
+accepted only with a `timeframe` argument. In `indicator(...)` and
+`strategy(...)`, `format` takes `format.inherit`, `format.price`,
+`format.volume` or `format.percent`. Any other string, `format.mintick`
+included, is `E0219`. A value that the compiler does not work out for a
+declaration is `E0205`, even if it would be one of the four. Examples are the
+result of a `switch` or `if`, a variable that is assigned again and a name from
+a tuple. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and
 timeframes, as it does for `strategy(...)` and `library(...)`. An input or
 chart property can cause `and` or `or` to skip the right operand. A request
@@ -1550,7 +1776,41 @@ authoritative shape). **Verified**:
 `table_cell_out_of_range_is_structured_error_no_panic` in
 `crates/pinewasm_vm/src/tests.rs`.
 
+### Horizontal drawing coordinates
+
+When a label, line, box or polyline uses `xloc.bar_index`, each supplied
+horizontal coordinate must lie between `bar_index - 10000` and
+`bar_index + 500`, inclusive, on the bar that creates or updates it.
+An out-of-range index stops execution with an `Unsupported` runtime error.
+A missing coordinate (`na`) is allowed. The range does not apply to
+`xloc.bar_time` timestamps or to a free-standing `chart.point`.
+
+Creating a drawing checks both endpoints of lines and boxes and every
+available polyline vertex. `line.copy()`, `box.copy()` and `label.copy()` are
+not checked: the copy keeps coordinates that were checked when they were
+written, however far back they lie by now. Replacing a polyline's points or
+switching its anchor to bar indices checks the entire array, charging one
+extra work unit per element. A setter that replaces only one endpoint checks
+only that endpoint.
+Older drawings can remain on the chart as the window moves. A setter that
+replaces both coordinates and the anchor checks against the new anchor.
+Assigning `xloc` directly rechecks all stored coordinates in index mode.
+
+Programs from earlier compilers write the coordinates of `set_xloc` before or
+after its anchor. The VM recognizes the writes of one call and checks the new
+coordinates against the new anchor, so they need no recompilation.
+
 ### Polyline vertices
+
+A polyline owns a snapshot of its array and each chart point. Setting
+`points` takes a new snapshot. Reading `points` returns a separate snapshot,
+so editing that array or its vertices does not edit the drawing. Assign
+the edited array back to update the drawing and recheck its indices.
+Each snapshot consumes heap space and four extra work units per element, so
+a loop that reads `pl.points` on every turn copies all points every time.
+Read the array once before such a loop. An expression that takes only the
+size or a number of one point, such as `pl.points.size()`,
+`pl.points.get(i).price` or `pl.points.last().index`, copies nothing.
 
 A `polyline`'s `points` field holds an `array<chart.point>` handle, and
 `Value::Ref` crosses the wire as `null` — hosts could not reconstruct the
@@ -1625,20 +1885,61 @@ The defaults in this table are PineWASM's own choices.
 | `pyramiding`              | `0`         | honored (concurrent-entry cap)                                                                                         |
 | `process_orders_on_close` | `false`     | honored (same-bar-close fills)                                                                                         |
 | `calc_on_every_tick`      | `false`     | metadata — the tick-vs-close behavior maps onto the `RunOptions.realtime` tick model (see the indicator section above) |
-| `calc_on_order_fills`     | `false`     | reruns the strategy after a tick fills one or more orders (interpreter only)                                            |
+| `calc_on_order_fills`     | `false`     | also runs the strategy on each tick that fills one or more orders (interpreter only)                                    |
 | `currency`                | `"NONE"`    | honored (converts profit and equity when the host supplies the currency rate)                                          |
 | `margin_long`             | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
 | `margin_short`            | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
 | `use_bar_magnifier`       | `false`     | honored on historical bars that have lower bars — see [bar magnifier](#bar-magnifier) (interpreter only)               |
+| `fill_orders_on_standard_ohlc` | `false` | honored when the host supplies `standardOhlc` ([actual prices for orders](#actual-prices-for-orders))                  |
 
-With `calc_on_order_fills = true`, multiple fills on one tick trigger a
-single extra calculation. The broker keeps the fills. The script rolls back
-to its bar-open state, except for `varip`. On historical bars this extra
-calculation sees the whole bar's prices. Orders it creates can fill only
-from that point in the price path onward. An immediate close can trigger
-another calculation at the same price. The regular close calculation still
-runs even if the closing tick triggered a recalculation. Standalone strategy
-modules refuse this setting.
+With `calc_on_order_fills = true`, the script runs once on each tick that
+fills orders, however many it fills
+([execution model](https://www.tradingview.com/pine-script-docs/language/execution-model/)).
+The broker keeps the fills. The script rolls back to its bar-open state,
+except for `varip`.
+
+If the tick also has a regular calculation, the two are the same run, and it
+sees the fills. A regular calculation belongs to the closing tick, to each
+historical tick with `calc_on_every_history_tick`, and to each live tick with
+`calc_on_every_tick`. So a historical bar whose four ticks all fill orders
+runs four times (`a_bar_that_fills_on_all_four_ticks_runs_four_times`,
+`a_live_tick_that_fills_an_order_runs_once`).
+
+These fills still add a run:
+
+- A historical fill between two ticks has its own run, before the run of the
+  next tick. A bar with such fills can run more than four times (**assumed**,
+  `fills_between_ticks_add_runs_on_each_part_of_the_path`). If another order
+  fills at the next tick on the same move, there is only the run at that tick
+  (`a_move_with_a_fill_at_its_end_runs_once`).
+- A market order, an immediate close, or an order whose price is already
+  reached, from a run between two ticks, fills at the next tick. If that tick
+  has no regular calculation, the script runs once more there. If it has one,
+  that calculation sees the fill, and no run is added
+  (`an_order_from_a_run_between_ticks_shares_the_closing_run`,
+  `a_reached_order_from_a_run_between_ticks_fills_at_the_end_of_the_move`).
+- These fills count as fills between two ticks: a reached limit order that
+  fills at its limit on the way to a worse tick, an exit that waited for its
+  entry, and an order from a run between two ticks that only the end of that
+  move reaches (see
+  [orders that are already reached](#orders-that-are-already-reached)). So does
+  a limit order, not reached when placed, that
+  `backtest_fill_limits_assumption` delays until the end of a move. A fill at
+  the next bar's open is a fill at that tick.
+- An immediate close from a run at a tick, or a fill of
+  `process_orders_on_close`, comes after the last calculation of that tick, so
+  the script runs once more
+  (`an_immediate_close_from_the_shared_closing_run_adds_a_run`,
+  `a_fill_of_the_close_pass_adds_a_run_after_the_shared_closing_run`).
+
+On historical bars, a run for a fill between two ticks, or for a fill at a tick
+without a regular calculation, sees the whole bar's prices. A regular
+calculation sees the prices up to its tick (**assumed** when it is not the
+closing tick). A run that only an immediate close causes sees the same prices
+as the run that made the close
+(`a_run_after_an_immediate_close_keeps_the_prices_of_its_tick`).
+Orders from any of these runs can fill only from that point in the price path
+onward. Standalone strategy modules refuse `calc_on_order_fills`.
 
 The enum-like string parameters (`default_qty_type`, `commission_type`) are
 validated against the assumed token sets above; an out-of-set token is
@@ -1688,7 +1989,9 @@ The broker walks the lower bars in order:
   bars after it do not count. Other lower bars are ignored (**assumed**).
 - The lower bars must have the open, high, low and close of the chart bar.
   Prices less than half a `mintick` apart are the same price, and the broker
-  then uses the chart's (**assumed**).
+  then uses the chart's (**assumed**). When orders fill at
+  [actual prices](#actual-prices-for-orders), the lower bars must have those
+  prices instead (`lower_bars_go_with_the_prices_that_orders_fill_at`).
 
 A bar that has no lower bars, or whose lower bars have other prices, keeps the
 default price path. `strategy.barMagnifier` in the result counts both cases, so
@@ -1715,9 +2018,11 @@ volume of the finished lower bars plus a quarter of the current one for each of
 its prices, up to the chart bar's volume (**assumed**). A `1D` chart with 24 hourly bars runs
 96 times per bar, so a long replay can reach the instruction limit. A script
 that adds orders in most of these runs can reach the
-[memory limit](#memory-of-orders) first. A
-calculation after a fill (`calc_on_order_fills`) sees the whole chart bar, as
-without the magnifier.
+[memory limit](#memory-of-orders) first. With
+`calc_on_order_fills`, each lower price counts as a tick, and only the last one
+is the closing tick
+(`a_fill_at_every_lower_price_runs_the_script_once_each`). A calculation that
+only a fill causes sees the whole chart bar, as without the magnifier.
 
 The lower bars need not cover the whole chart. PineWASM sets no limit on their
 number: the app decides how far back it sends them. They count toward the VM
@@ -1778,6 +2083,52 @@ calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
 4. Record the bar's equity: `initial_capital + realized + open PnL` marked to
    the close, or to the last known price if the close is
    [missing](#bars-and-ticks-without-a-price).
+
+The bar is the chart's own bar, unless the strategy uses
+[actual prices](#actual-prices-for-orders).
+
+#### Actual prices for orders
+
+The bars of a Heikin Ashi chart are averages, so nobody could trade at their
+prices. [`fill_orders_on_standard_ohlc=true`](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy)
+makes a strategy on such a chart fill its orders at the actual prices. The host
+supplies them as `MarketData.standardOhlc`: four arrays, `open`, `high`, `low`
+and `close`, with one entry for each chart bar. The host override
+`strategy.fillOrdersOnStandardOhlc` replaces the script's setting.
+
+- Without `standardOhlc`, orders fill at the chart's bars, and there is no
+  message. With the setting off, and for an indicator, the prices have no
+  effect.
+- The script still sees the chart's bars: `open`, `high`, `low`, `close`,
+  their history, `ta.*` and requests do not change. An order price that the
+  script takes from a Heikin Ashi bar can therefore already be past the actual
+  price, and then the order fills at once.
+- All broker work uses the actual prices, not only the fills: the check of
+  limits and stops, order sizes in cash or percent, open profit, equity,
+  drawdown, run-up, margin and the risk rules (**assumed**).
+- Both bars have the same four steps, and each has its own order of high and
+  low. A script that runs inside a bar sees step 3 of the chart's bar while the
+  broker is at step 3 of the actual bar (**assumed**). A calculation after a
+  fill still sees the whole chart bar. In a bar that the
+  [bar magnifier](#bar-magnifier) walks, each of the chart bar's four steps
+  lasts for a quarter of the lower prices (**assumed**).
+- An immediate close fills at the actual price of the current step
+  (**assumed**).
+- A price can be missing (`null` or `NaN`) only on a bar whose chart `close` is
+  missing (**assumed**). Such a bar behaves like a chart bar without prices.
+  Any other missing price, an infinite price and an array of another length are
+  `MalformedMarketData`, also when the run does not use the prices. A compiled
+  chart module declines them in the same way.
+- PineWASM does not check the chart type during the run (**assumed**). Supply
+  `standardOhlc` only for a Heikin Ashi chart.
+
+For the same rules on live ticks, see
+[Realtime tick execution](#realtime-tick-execution). The tests are in
+`crates/pinewasm_compiler/tests/standard_ohlc_fills.rs`, among them
+`a_script_that_reads_no_price_runs_as_on_the_actual_bars`. The
+`chart_strategies_fill_at_standard_prices_like_the_interpreter` test in
+`crates/pinewasm_aot/tests/differential.rs` holds compiled chart modules to the
+same results.
 
 #### Fill-rule assumptions table
 
@@ -1906,6 +2257,26 @@ The script still runs on these bars and ticks as it does on any other.
   `max(1, pyramiding)`; values `0` and `1` therefore allow one lot, while `2`
   allows two. The over-cap entry is dropped (**verified**:
   `pyramiding_zero_and_one_allow_one_entry_while_two_allows_two`).
+  A waiting entry takes a place too, until it fills or is cancelled
+  (**verified**: `prior_execution_pending_entry_reserves_pyramiding_capacity`).
+  `strategy.cancel` and `strategy.cancel_all` free the place at once. A script
+  can therefore cancel its waiting entry and place it again in the same
+  calculation, on every bar or tick (**verified**:
+  `an_entry_that_is_cancelled_and_placed_again_on_every_bar_stays_in_the_book`,
+  `only_the_cancelled_order_gives_its_place_back`,
+  `every_run_of_a_bar_can_cancel_and_place_the_entry`,
+  `live_ticks_can_cancel_and_place_the_entry`). An open trade keeps its place
+  (**verified**: `a_cancel_does_not_give_back_the_place_of_an_open_trade`).
+  Other changes free a place for an entry with `limit` or `stop` only when the
+  next calculation begins. An example is a close with `immediately = true`.
+  Another is a call that turns the waiting entry to the other direction, or
+  into a `strategy.order` with the same id. Until then, such an entry in the
+  same calculation is dropped without a message. To use the place at once,
+  cancel the waiting entry instead of changing it. A market entry uses the
+  count at the time of its call (**verified**:
+  `a_place_that_is_freed_without_a_cancel_is_free_in_the_next_run`). The tests
+  for cancelled entries are in
+  `crates/pinewasm_vm/src/tests/strategy_cancelled_entries.rs`.
   `strategy.order` ignores this cap (**verified**:
   `strategy_order_ignores_pyramiding_and_splits_reversal_quantity`).
 - **`strategy.order` with an id in use.** If an unfilled `strategy.order` or
@@ -1957,6 +2328,43 @@ The script still runs on these bars and ticks as it does on any other.
   earlier partial fill (**verified**:
   `strategy_close_closes_a_named_entry_with_partial_qty`,
   `separately_reserved_partial_exits_survive_each_others_fills`).
+- A `strategy.exit` call with `from_entry` creates, changes or removes only the
+  exits of the trades and the waiting entries it names. A call that names none
+  of them does nothing, as the
+  [Pine manual](https://www.tradingview.com/pine-script-docs/concepts/strategies/#strategyexit)
+  says. So one exit id can serve a long and a short entry, with both calls on
+  every bar. A call without `from_entry` applies to all open trades, and to the
+  entries that fill before the position closes. An entry that reverses the
+  position or fills after it has closed does not get that exit.
+  `strategy.cancel` with an exit id removes the exits of every entry. Calls
+  reserve a trade in the order in which the script makes them, also before the
+  entry fills (**verified**:
+  `one_exit_id_serves_a_long_and_a_short_entry`,
+  `exits_wait_for_the_entry_they_name`,
+  `an_unnamed_exit_still_serves_later_entries`,
+  `waiting_exits_reserve_in_the_order_of_their_calls`,
+  `cancel_removes_a_shared_exit_from_every_entry`). The manual does not
+  describe these cases, so they are **assumed**:
+  - Trades that are open together and share an exit id each keep the exit of
+    the last call that names them (`two_trades_keep_their_own_exit`).
+  - When calls with and without `from_entry` share an exit id, the last call
+    that reaches a trade decides
+    (`calls_with_and_without_from_entry_share_an_id`). A waiting entry keeps
+    the exit that names it if a later call without `from_entry` ends before the
+    entry fills (`a_named_exit_outlives_a_later_call_that_ends_first`).
+  - A named call without a usable price or size removes the exit of its own
+    entries only
+    (`a_named_call_without_an_order_removes_only_its_own_exit`).
+  - Calls for two entries are two commands in an `oca_name` group, also with
+    one exit id: a fill of one reduces the other
+    (`calls_for_two_entries_share_a_named_oca_group`).
+
+  One gap remains under the default `close_entries_rule="FIFO"`. Each exit fill
+  closes the oldest trade, also when its call names a newer one, and the closed
+  trade takes its own exits with it. If the price reaches the exits of two
+  trades on the same tick, an exit of the newer trade can therefore close the
+  older one, and the newer trade stays open. With `"ANY"`, each exit closes its
+  own trade.
 - `strategy.entry`/`strategy.order` support `strategy.oca.none`, `.cancel`, and
   `.reduce`; exit brackets use OCA-reduce behavior and accept named OCA groups
   (**verified**: `strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups`,
@@ -1990,9 +2398,10 @@ The script still runs on these bars and ticks as it does on any other.
   the direction of the position moves the stop too, before the rest of the bar
   counts (**verified**: `a_favorable_gap_moves_a_trailing_stop`,
   `an_open_beyond_the_best_price_moves_the_trail`).
-- A repeated `strategy.exit` call with the same id changes the waiting exit, so
-  a script can make the call on every bar. A trail that is active stays active
-  and keeps its best price. Each trade has its own trail (**verified**:
+- A repeated `strategy.exit` call with the same id changes the waiting exits of
+  the entries it applies to, so a script can make the call on every bar. A
+  trail that is active stays active and keeps its best price. Each trade has its
+  own trail (**verified**:
   `a_repeated_trailing_exit_keeps_its_best_price`,
   `each_trade_keeps_its_own_trail`). The
   [Pine reference](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy.exit)
@@ -2005,10 +2414,10 @@ The script still runs on these bars and ticks as it does on any other.
   - The trail ends when a calculation of the script leaves the exit without
     one, for example with an `na` offset. A later call starts a new trail
     (`a_trail_starts_again_after_a_call_without_one`).
-  - Of several calls with one id in a calculation, the last one decides. If it
-    reaches the trade and has a trail, the best price is kept, whatever the
-    earlier calls said. If it names another entry, it removes the exit from
-    this trade (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
+  - Of several calls with one id in a calculation, the last one that reaches
+    the trade decides. If it has a trail, the best price is kept, whatever the
+    earlier calls said. A call for another entry does not count
+    (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
 
   `strategy.cancel`, `strategy.cancel_all` and a fill also end the trail, and
   another exit id has its own (`a_cancelled_trail_starts_again`,
@@ -2042,10 +2451,11 @@ The script still runs on these bars and ticks as it does on any other.
   the re-run bar keep the broker's state, as on any realtime bar. A re-run
   that ends on a forming tick leaves the bar open again, as an appended bar
   is before its closing tick: `open_profit` marks the open position at that
-  tick's close, after the fills of the re-run's ticks so far, and the equity
-  and margin lanes hold no entry for the bar until its closing tick. The
-  replaced run's entries for the bar are gone, in a one-shot run as in a
-  session
+  tick's close, or its [actual close](#actual-prices-for-orders) when orders
+  fill at actual prices, after the fills of the re-run's ticks so far, and
+  the equity and margin lanes hold no entry for the bar until its closing
+  tick. The replaced run's entries for the bar are gone, in a one-shot run as
+  in a session
   (**verified**: the tests in
   `crates/pinewasm_vm/src/tests/vm_session_group/strategy_rerun.rs`, among
   them `a_rerun_that_begins_a_new_risk_session_counts_the_previous_losing_day_once`,
@@ -2086,18 +2496,21 @@ the close if that is the next price on the replay path. A
 tick. Resting stops and limits can still fill between the two prices. A
 market order created by recalculation at such a crossing can fill at the
 endpoint of that move. An opening gap starts at the new open. Immediate
-closes and close-tick processing keep their own fill rules.
+closes and close-tick processing keep their own fill rules. A limit, stop or
+trailing order whose price is already reached when it is placed also waits for
+the next tick (see [below](#orders-that-are-already-reached)).
 
 With `calc_on_every_history_tick`, a regular historical execution of
 `request.security` uses chart prices and volume through the current tick.
 It cannot see a later tick or chart bar, even if the current request was
-first evaluated earlier in the run. With `calc_on_order_fills`,
-a fill-triggered execution keeps its own price snapshot. The VM discards
+first evaluated earlier in the run. With `calc_on_order_fills`, a fill at a
+tick shares that tick's execution and its prices. A fill between two ticks
+has its own execution, which sees the whole bar's prices. The VM discards
 cached request results between executions. A long replay can reach the instruction
 limit because each execution rebuilds the requested series
 (`each_history_tick_sees_the_request_through_that_tick`,
 `a_historical_request_cannot_trade_on_a_later_tick`,
-`fill_and_regular_history_ticks_do_not_share_a_request_snapshot`).
+`a_fill_on_a_history_tick_shares_that_ticks_request_snapshot`).
 
 A complete `requestBars` feed or a `requestData` result supplied once per
 chart bar has no intrabar prices to replay. (The lower bars of the
@@ -2154,6 +2567,61 @@ bar's open date (the value `time_tradingday` reports), so the tick's exact
 session day is kept, and regroups the calendar memos once over the whole feed
 (`a_tick_that_brings_a_trading_day_materializes_the_lane`). A host that sends
 `tradingDay` on ticks should send it for the history too.
+
+#### Orders that are already reached
+
+A limit, stop or trailing order can have a price that is already reached at
+the tick whose run places or changes it. It does not fill on that tick, except
+with `process_orders_on_close`, which asks for a fill on the same closing tick
+(`the_close_pass_fills_a_reached_order_on_its_own_tick`). Like a market order,
+it fills at the
+[next available tick](https://www.tradingview.com/pine-script-docs/concepts/strategies/#orders-and-trades)
+and shares the run of that tick (`a_reached_order_fills_on_the_next_tick`,
+`only_reached_orders_run_four_times_a_bar`). With default settings that tick is
+the next bar's open.
+
+- A limit order never fills worse than its limit. If the next tick of the same
+  bar is worse, the order fills at the limit on the way there (**assumed**,
+  `a_reached_limit_never_fills_worse_than_its_limit`).
+- A reached stop order fills at the next tick of the same bar, with slippage.
+  The reached stop of a stop-limit order activates its limit order at once,
+  which then follows the rule above.
+- No path is known between two bars, two live ticks, or two lower bars of the
+  [bar magnifier](#bar-magnifier). There the order is judged again at the new
+  price. A limit, stop or stop-limit order that is not reached
+  there rests until the price comes back
+  (`a_reached_stop_rests_if_a_gap_takes_the_price_back`).
+- `strategy.exit` follows the same rules. A trailing stop is reached if its stop
+  level is, for example with `trail_offset=0`. If several legs are reached, the
+  limit comes first
+  (`an_exit_that_is_reached_when_placed_waits_for_the_next_tick`).
+- An order from a run between two ticks is judged at the price of the fill that
+  caused the run. If the end of that move is worse than a reached limit, the
+  order rests from there on (**assumed**). If the same `strategy.exit` also has
+  a reached stop or trailing stop, that one fills at the end of the move
+  (**assumed**,
+  `a_reached_stop_fills_at_the_end_of_the_move_beside_a_reached_limit`).
+- An order from a run between two ticks that is not reached at that price does
+  not fill on the rest of the move. If the end of the move reaches it, it fills
+  when the next move starts, and that fill has its own run. After the last move
+  of a bar, it is judged at the next open (**assumed**,
+  `an_order_reached_only_at_the_end_of_a_move_fills_with_the_next_move`).
+- An exit that waited for its entry was placed earlier. If the entry fills at a
+  tick and the exit is already reached at the entry's price, the exit fills at
+  that price on the same tick (**assumed**). If the entry fills between two
+  ticks, a reached exit fills when the next move starts, so at the price of the
+  next tick, or at the next open after the last move of a bar
+  (`an_exit_that_waited_for_an_entry_between_ticks_fills_with_the_next_move`).
+  An exit that the run at the entry's fill calls again counts as placed by that
+  run, also with the same values
+  (`an_exit_that_waited_for_its_entry_can_fill_with_it`).
+- `backtest_fill_limits_assumption` decides whether a limit is reached. A fill
+  still records the limit as its price.
+- If the next price of the bar is [missing](#bars-and-ticks-without-a-price),
+  the order waits for the next known one. The move there starts at the last
+  known price, where the order was placed. So a reached stop fills at the next
+  known price, and a reached limit fills there or on the way (**assumed**,
+  `a_reached_order_waits_when_the_next_price_is_missing`).
 
 ### The `strategy.*` read surface
 
@@ -2236,8 +2704,10 @@ the script through indexed accessor functions:
   `entry_bar_index`/`exit_bar_index`, `entry_time`/`exit_time` (the bar's epoch
   ms, mapped through the feed's time axis), `entry_id`/`exit_id`,
   `entry_comment`/`exit_comment`. Open-trade `profit` is marked to the current
-  close; `max_runup`/`max_drawdown` track the best/worst per-lot excursion using
-  each bar's high/low and are preserved onto closed trades. The corresponding
+  close, or to the [actual close](#actual-prices-for-orders) when orders fill at
+  actual prices; `max_runup`/`max_drawdown` track the best/worst per-lot
+  excursion using the high/low of the same bars and are preserved onto closed
+  trades. The corresponding
   `profit_percent`, `max_runup_percent`, and `max_drawdown_percent` accessors
   divide those account-currency amounts by entry notional and multiply by 100.
   Accessors are `CALL_PURE` tags (no new opcode) and, like the getters, are
@@ -2318,15 +2788,34 @@ the script through indexed accessor functions:
 
 | Option                     | Default               | Enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | -------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. A strategy's order call charges one extra unit for each part of the order book that it goes through: waiting orders, stored exits, the waiting entries that stored exits name, and open trades. So a loop of order calls over a large book can reach the limit, also when the calls change nothing. A `strategy.exit()` call charges one more for each open trade after the first that it can close. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`, `an_order_call_charges_the_book_it_goes_through`, `a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit`, `an_exit_charges_the_trades_it_can_close` |
-| `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks. Every dispatch and honest extra charge decrements both counters before effects, except that each lower bar of the [bar magnifier](#bar-magnifier) costs four instructions of this counter only; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
-| `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. A strategy's order call charges one extra unit for every four parts of the order book that it goes through: waiting orders, stored exits, open trades and, counted twice, the waiting entries that stored exits name. While exits with and without `from_entry` both wait for entries, or a call gives one kind the id of the other, each part costs a whole unit. So a loop of order calls over a large book can reach the limit, also when the calls change nothing. A `strategy.exit()` call charges four more for each open trade after the first that it can close. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`, `an_order_call_charges_the_book_it_goes_through`, `a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit`, `an_exit_charges_the_trades_it_can_close` |
+| `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks, and by every start of a run that [grows its history buffer](#max_bars_back-how-far-history-reaches). Every dispatch and honest extra charge decrements both counters before effects, except that each lower bar of the [bar magnifier](#bar-magnifier) costs four instructions of this counter only; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
+| `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. One case is different: a run or a request program that starts again to [grow its history buffer](#max_bars_back-how-far-history-reaches) does not count the strings of its earlier start (**verified** by `a_run_that_starts_again_does_not_count_its_earlier_text` and `a_request_that_starts_again_keeps_the_limits_of_its_bar`). Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB before and after their translation for the regex engine, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each; the error names the limit — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings and the SMA, WMA, extremum and pivot observation rings, each capped at the run length rounded up to a power of two (an incremental session charges their growth with the append that needs it), written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, the resolved input table with its string copies, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute (a security memo that replaces one dropped by a live tick charges only the growth; the engines of [request programs](#requested-expressions-that-run-as-programs) kept between live ticks count while they are kept), and each resolved request selector charges its bytes. Sparse table cells and log/alert growth reserve conservative cumulative bytes before effects, so clear churn cannot recycle the cap. An order call reserves, before its effects, only what the [order state](#memory-of-orders) can grow beyond its largest size so far, so replacing or cancelling orders does not add up, and a cancelled order gives nothing back. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, alert-dedup state, the bar start kept for a re-run of the last committed bar and its broker checkpoint—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `vm_preallocation_budget_counts_the_run_input_table_at_exact_limit`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `an_append_whose_buffers_do_not_fit_changes_nothing`, `a_selected_length_decides_what_its_window_reserves`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, the tests in `crates/pinewasm_vm/src/tests/order_memory.rs`, and the public-API order test `waiting_orders_are_bounded_and_replaced_orders_are_not` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`. A `request.security` expression that a live tick has read keeps its state for the next ones. Its memory stays reserved on ticks that do not read it |
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. `request.security` groups only those bars. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `random_seed` | none | the seed of the `math.random` calls that pass no `seed` argument. Without it they use a fixed built-in seed. It has no limit and no cost. See [`math.random` determinism](#mathrandom-determinism). **Verified**: `random_seed_selects_the_stream_of_unseeded_calls`, `a_run_seed_needs_no_budget` |
 | `time_now` | none | what `timenow` reads on every bar, in epoch milliseconds. Without it `timenow` is the close of the last bar. It has no limit and no cost. See [the clock that `timenow` reads](#the-clock-that-timenow-reads). **Verified**: `run_clock_sets_timenow_on_every_bar`, `a_run_without_a_tick_clock_keeps_no_clocks` |
-| `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
+| `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The arrays of `request.security_lower_tf` count like every other array. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
+
+### String length and the allocation budget
+
+A script string can contain at most 40,960 characters. The interpreter
+counts Unicode scalar values, as `str.length` does. The Pine manual does not
+name the unit, so this is **assumed**. A 40,960-character
+string is legal even when each character occupies several UTF-8 bytes.
+Creating a longer value stops execution with `StringLimitExceeded`.
+The rule includes string inputs, formatted log messages and text used to
+select a request. Reading metadata that the host supplies, such as
+`syminfo.description`, is not limited, also through a variable. Each string
+made from it is, and so is an element read from a collection that holds it. A
+combined host key may be longer than any individual argument.
+
+An overlong literal in a skipped branch causes no error until the branch
+runs. The compiler retains the literal push even for an unread assignment.
+Native modules that cannot enforce that check leave execution to the
+interpreter. Increasing the cumulative string budget cannot make a single
+oversized value legal.
 
 ### Sizing a run for a long chart
 
@@ -2378,7 +2867,8 @@ and comments that one closed trade can copy, and each waiting entry and open
 trade the longest `strategy.risk.*` alert message. An exit for all of a trade
 leaves nothing for later exits, so the ones after it add no exit order to a
 waiting entry. Every partial exit with an id of its own counts for each waiting
-entry it can apply to, also when earlier ones already use up the entry. A call that
+entry it can apply to, also when earlier ones already use up the entry. Calls
+that name two entries are two exits, also with one id. A call that
 repeats an entry still keeps room for one more order.
 
 For example:
@@ -2487,7 +2977,7 @@ Some `RuntimeErrorKind`s (the [Rust API guide](rust-api.md) lists all of them):
 
 | Kind                          | Raised when                                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `MalformedMarketData`         | OHLCV arrays have unequal lengths, or `mintick` is non-finite or not positive (checked before bar 0; `bar_index`/`span` are absent) — **verified**: `malformed_market_data_is_a_structured_error`, `invalid_mintick_is_a_structured_error`                                                                                                             |
+| `MalformedMarketData`         | OHLCV arrays have unequal lengths, `mintick` is non-finite or not positive, or `standardOhlc` breaks the rules for [actual prices](#actual-prices-for-orders) (checked before bar 0; `bar_index`/`span` are absent) — **verified**: `malformed_market_data_is_a_structured_error`, `invalid_mintick_is_a_structured_error`, `malformed_actual_prices_are_refused_for_every_script`. Also a [realtime tick](#realtime-tick-execution) whose time or actual prices do not go with the history (`bar_index` is the tick's bar) — **verified**: `overflowing_market_timestamps_are_structured_failures`, `a_run_on_actual_prices_needs_them_on_every_tick` |
 | `InstructionLimitExceeded`    | a bar exceeds `max_instructions_per_bar`                                                                                                                                                                                                                                                                                                               |
 | `RunInstructionLimitExceeded` | the complete run exceeds `max_instructions_per_run`                                                                                                                                                                                                                                                                                                    |
 | `VmMemoryLimitExceeded`       | predictable or dynamic VM-owned state exceeds `max_vm_bytes_per_run`, or its checked size arithmetic overflows                                                                                                                                                                                                                                         |
@@ -2536,8 +3026,14 @@ the last committed bar (re-run it) or the append index `bars` (open a fresh
 realtime bar); any other index is a structured `InvalidProgram` error (not a panic). While a bar is
 open, the only valid index is that bar: a tick that would re-run or append
 another bar before the open bar's `is_bar_close` tick is the same error, so an
-open bar is never abandoned uncommitted. For each tick the
-driver:
+open bar is never abandoned uncommitted.
+
+A tick can also carry `standard_ohlc`, the [actual prices](#actual-prices-for-orders)
+of its bar so far. When orders fill at actual prices, a tick without them stops
+the run. A tick that has them stops the run when the history has none. Both are
+`MalformedMarketData`, before the tick changes anything (**assumed**). Runs that
+do not use actual prices ignore the field
+(`a_run_on_actual_prices_needs_them_on_every_tick`). For each tick the driver:
 
 1. **Opens or re-runs the bar.** The first tick on a bar opens it: it appends
    a bar if `bar_index == bars`, carries persistent (`var`/`varip`) slots
@@ -2583,8 +3079,8 @@ bar-close values.
 current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
-draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. An update to an open bar also keeps the alerts that have fired
+draw counter. Rollback restores these while retaining the graph selected by
+`varip` slots and marked user-defined fields. An update to an open bar also keeps the alerts that have fired
 and the alert-dedup set; only a re-run of a committed bar restores them. When
 the script calculates again on the closing tick, the close-only alerts of the
 calculation before it are removed (**Fired alerts**, below). The start a re-run restores is the same snapshot, kept after
@@ -2729,74 +3225,105 @@ non-`varip` slot. Ring reuse and realtime rollback are verified by
 `slot_history_is_a_ring_not_one_cell_per_bar` and the realtime tests in
 `crates/pinewasm_vm/src/tests.rs`.
 
-## `max_bars_back`: the error contract
+## `max_bars_back`: how far history reaches
 
-`max_bars_back` sets how far history can be read; a history reference beyond
-that limit is a runtime error. `indicator(max_bars_back=N)` sets the limit for
-the references the compiler cannot size by itself, and a
-`max_bars_back(var, N)` call raises it. A plain int literal such as `close[600]` is
-not one of those: it states its own depth, and the limit covers it without a
-declaration. A named constant, as in `close[N]`, a float literal such as
-`close[600.0]` and a calculation such as `close[300 + 300]` count as computed
-offsets.
+A built-in series such as `close` or `volume` takes its values from the bars of
+the run. It needs no buffer and no declaration. A series of the script (a
+variable, a parameter or a calculation such as `(close - open)[n]`) keeps its
+past values in a **history buffer**. The buffer grows when a historical bar reads past it, up
+to the most history that a series can have. This follows the
+[`max_bars_back` reference](https://www.tradingview.com/pine-script-reference/v6/#fun_max_bars_back).
 
-This VM applies a buffer-limit contract for history reads and uses that limit when sizing
-its bounded per-slot history rings. One program-wide **effective ceiling**
-stands for the buffer. The semantic analyzer settles it as the largest of:
+**The most history.** `open`, `high`, `low`, `close` and `time` answer up to
+10,000 bars back, the five that the
+[Pine manual](https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back)
+names (**verified** by `crates/pinewasm_compiler/tests/extended_history.rs`).
+Everything else answers up to 5000. The longer history belongs to the built-in
+itself: a variable or a parameter that holds `close`, and a calculation such as
+`(close * 2)[5001]`, keep 5000. The manual's list is open-ended ("like open, high,
+low, close, and time"), so it is **assumed** that any other built-in, such as
+`volume`, `hl2` or `time_close`, keeps 5000. No declaration changes these limits.
+
+**The buffer at the start.** One size holds for all series that the script reads
+at an offset known only at run time. The semantic analyzer settles it as the
+largest of:
 
 - the `max_bars_back=N` argument of `indicator()` or `strategy()`, or `500`
   without one;
 - every `max_bars_back(var, N)` call, at the top level, in a block, and in every
   function, method or library function that the script calls;
 - every literal history offset in the script; one deeper than `5000`, which only
-  the five series below allow, counts as `5000`.
+  the five series above allow, counts as `5000`;
+- every other constant offset of a series of the script that is at most `5000`, such as
+  `x[LEN]` with `LEN = 600`, or `x[2 * 300]` (**verified** by
+  `a_constant_offset_counts_like_a_literal`).
 
 `N` in a declaration must be in `0..=5000` (`E0219` otherwise). It is the least
 history to keep, so `0` declares nothing and leaves the default. In a call, `N`
 must be in `1..=5000`, and it is the least that `var` needs, so it can
-raise the ceiling but never lower it: in a script that declares no limit,
+raise the size but never lower it: in a script that declares no limit,
 `max_bars_back(x, 10)` leaves every series at `500` (**verified** by
 `a_small_max_bars_back_call_limits_no_series`).
 
-Literal offsets are collected with their spans and counted in a **deferred
+Constant offsets are collected with their spans and counted in a **deferred
 end-of-program pass**, as the declarations are (a `max_bars_back` call may
-legally appear _after_ the offsets it covers). A literal offset therefore never needs a declaration: `close[501]`
-in a script that declares nothing compiles, and raises the ceiling to `501`,
-exactly as `max_bars_back=501` would. Only a literal offset past the hard
-limit of its series, which no buffer holds, is rejected, with **`E0233`**.
+legally appear _after_ the offsets it covers). A constant offset therefore never needs a declaration: `x[501]`
+in a script that declares nothing compiles, and raises the size to `501`,
+exactly as `max_bars_back=501` would.
 
-**Hard limits.** Most series keep at most 5000 bars. `open`, `high`, `low`,
-`close` and `time` keep 10,000, the five that the
-[Pine manual](https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back)
-names (**verified** by `crates/pinewasm_compiler/tests/extended_history.rs`).
-The longer history belongs to the built-in itself: a variable or a parameter
-that holds `close`, and a calculation such as `(close * 2)[5001]`, keep 5000.
-These reads take the bars of the run, not a buffer of their own, so they add no
-memory. Two points are **assumed**, because the manual does not settle them:
+**On a historical bar the buffer grows.** When a read is past the buffer, the
+run starts again from the first bar with a larger one: 1023, 2047, 4095 and then
+5000 bars, the first of them that holds the read. The result is that of a run that had the
+larger buffer from the start. Logs, alerts, drawings, orders, `var` and `varip`
+values of the earlier start are gone
+(**verified** by `a_series_of_the_script_grows_its_buffer`,
+`a_buffer_grows_up_to_the_most_history_of_a_series` and
+`a_run_that_starts_again_leaves_nothing_behind` in
+`crates/pinewasm_compiler/tests/history_growth.rs`). The steps are **assumed**. A run
+that never reads past its buffer does no extra work and needs no extra memory. Two things follow:
 
-- Its list of series is open-ended ("like open, high, low, close, and time"). Any
-  other built-in, such as `volume`, `hl2` or `time_close`, keeps 5000.
-- No declaration can ask for more than 5000 bars. A ceiling of 5000 therefore
-  asks for all the history there is, and an offset computed at run time may then
-  reach 10,000 bars back on the five series. Below 5000, the ceiling bounds them
-  like any other series. A literal such as `close[10000]` also sets the ceiling
-  to 5000.
+- All starts share `max_instructions_per_run`, so the limit bounds the whole
+  work. A script close to that limit can stop with
+  `RunInstructionLimitExceeded` although it would finish with a declared
+  `max_bars_back`. This is **assumed**
+  (`a_run_that_starts_again_shares_its_instruction_limit`). The other limits
+  begin anew with each start.
+- `x[bar_index]` over more than 4096 bars starts four times again and runs about 7700
+  bars more. `max_bars_back=5000` in the declaration avoids that.
 
-In a requested expression, a variable that only copies one of the five is read
-as that built-in when its offset comes from an input.
+**On a live bar the buffer stays.** A live bar cannot start the run again. A
+read past the buffer that the historical bars settled stops the run, or the
+session, with `HistoryBufferLimitExceeded`. The message asks for a larger
+`max_bars_back` (**verified** by `a_live_bar_keeps_the_buffer_that_history_settled`). A
+script whose offsets grow with the bars needs that declaration for live use.
+Built-in series are read on a live bar as on a historical one; that is
+**assumed** (`live_bars_read_built_in_series_without_a_buffer`).
 
-Computed offsets are checked at run time against the same
-ceiling, or 10,000 as above: negative, `na`, or before-bar-0 offsets read `na`
-(`false` for a bool), but a non-negative
-offset greater than that limit raises `HistoryBufferLimitExceeded`.
-This is where a declaration matters. The compiler cannot see how far a
-computed offset will reach, so a script that needs more than the default, or
-more than its deepest literal offset, says so with `max_bars_back`.
+**Past the most history** there is nothing to grow. A _literal_ offset fails to
+compile with **`E0233`**. Any other offset, also a constant name such as
+`const int N = 5001`, stops the run with `HistoryBufferLimitExceeded` when the read executes, and
+the message names the limit of the series. Negative and `na` offsets, and
+offsets that reach before bar 0, read `na` (`false` for a bool).
+
+**In a requested expression** the limits are the same, with one exception: a
+constant offset other than a literal, such as `close[LEN]`, has no limit in an
+expression that the [tree](#compound-sub-expressions) holds (**verified** by
+`a_constant_name_in_a_requested_expression_has_no_limit`). A request that
+[runs as a program](#requested-expressions-that-run-as-programs) has buffers of
+its own. They begin with the size of the script and grow on historical and on
+live bars, because the program runs over its own bars. An offset from an input
+in an expression that the tree holds needs no buffer. A variable that only
+copies one of the five series is read there as that built-in.
+
+**Compiled modules** have buffers of a fixed size. A chart module hands a run
+that needs a larger one back to the interpreter
+([aot.md](aot.md#14-linked-chart-modules)). A standalone module stops with
+"Indicator failure: history buffer limit exceeded (max_bars_back)"; a declaration avoids it.
 
 The `max_bars_back(var, N)` call is **effect-only at the call site**: for a
 variable it emits no opcode and has no per-bar execution cost. It raises the
-program's effective ceiling, which controls runtime dynamic-offset checks and
-the user-slot ring capacity. It is a statement that can stand anywhere in the
+size at the start, and with it the
+user-slot ring capacity. It is a statement that can stand anywhere in the
 script, and is `E0212` in expression position. In a function body it counts once
 for every call of the function, so `N` can be a parameter that receives a
 constant. A function that is never called asks for nothing. A call counts even
@@ -2819,11 +3346,6 @@ a function body, which is not computed whatever it is:
 `max_bars_back(array.pop(prices), 9)` removes nothing there. When `var` calls a
 function of the script, the statements in its body always run, and these rules
 apply to its result expression.
-
-Consequently a _literal_ offset past the hard limit fails to compile (`E0233`),
-while a too-deep _dynamic_ offset fails at runtime with
-`HistoryBufferLimitExceeded`. Offsets within the ceiling that merely ask for a
-bar before the feed starts still read `na`.
 
 ## `request.security` and secondary contexts
 
@@ -2874,9 +3396,9 @@ selector.
   buckets open on the hour and `240` buckets at 00:00, 04:00, ... whatever
   bar the feed starts on. On a day session they walk from the session's open
   instead (see [Exchange time zones and sessions](#exchange-time-zones-and-sessions)). A width of a day or more, such as `7D`, walks from
-  local midnight of the first bar's day. `W` requests use Monday
-  calendar weeks; multiweek blocks restart at the first Monday of the year
-  containing that week's Monday. Host `tradingDay` date identities are used
+  local midnight of the first bar's day. `W` requests use the declared
+  trading week's start, with Monday as the default. Multiweek blocks use
+  the annual restart of the corresponding shifted Monday calendar. Host `tradingDay` date identities are used
   without a second timezone conversion; without them each bar has the day
   described in [Exchange time zones and sessions](#exchange-time-zones-and-sessions).
   Only the bars that the run executes are grouped, so `max_bars` leaves the
@@ -2891,6 +3413,10 @@ selector.
   `false` for a bool
   (`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`,
   `security_close_weekly_gaps_on_yields_na_between_closes`).
+  The setting can also be a constant that the compiler works out: a name for it, a `?:` with
+  a condition that it works out too, or the result or a parameter of a function that holds
+  these (`constant_settings_equal_the_ones_written_in_the_call`). The same is true of
+  `lookahead`. **Validation** below names the limits.
 - **`lookahead`.** `barmerge.lookahead_off` (default) exposes only COMPLETED HTF
   buckets — no future leak; `barmerge.lookahead_on` exposes the still-forming
   bucket's final value on its earlier chart bars and therefore **REPAINTS**, as
@@ -2907,8 +3433,17 @@ selector.
   selector (`security_external_symbol_reads_host_request_data`); a missing host
   table reads `na` (`security_external_symbol_defaults_to_na_without_host_data`).
   A requested timeframe lower than the chart's is a same-feed runtime error
-  (`security_lower_timeframe_is_a_clean_runtime_error`). The `barmerge.*`
-  constants are registered (`fa1_barmerge_constants_are_const_string`). `gaps`
+  (`security_lower_timeframe_is_a_clean_runtime_error`). `gaps` and `lookahead` each take
+  [values of a type of their own](language-support.md#merge-settings-of-requests)
+  (`merge_modes_have_types_of_their_own`): text, another type and the other setting are
+  `E0205`, and a value that changes from bar to bar, or in a loop around the call, is
+  `E0206`. Pine also takes a choice by an input or by a property of the chart here.
+  PineWASM does not: a setting that is not known when the script is compiled is `E0242`.
+  That includes a variable that `:=` assigns to, the value of an `if` or a `switch`, a
+  component of a tuple, and a `var` passed to a function, also where they hold only
+  constants. A condition is not worked out either when it calls most built-in functions,
+  such as `str.length()`, `math.round()` or `na()`, also with constant arguments
+  (`a_choice_that_the_compiler_does_not_know_is_refused_in_security_only`). `gaps`
   and `lookahead` are honored only for same-feed requests. A host-backed
   external price uses the default merge modes. Requesting either as `_on`
   for a plain price of an external literal symbol is
@@ -2933,15 +3468,16 @@ selector.
   keeps the default or is `E0244`, because this request cannot run as a program.
   Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
-- **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
-  boolean and has no other effect. In the Pine reference, `false`, the default,
+- **Trailing parameters.** `ignore_invalid_symbol` must be an `input bool` or
+  weaker (`E0206`) and has no other effect. In the Pine reference, `false`, the default,
   stops the run with an error if the symbol is not found. PineWASM cannot tell
   an unknown symbol from one that the host sent no data for. So `false` does not
-  stop the run, and a missing host series evaluates to `na`. Because this
-  network-free runtime has neither an FX conversion stage nor partial-feed
-  evaluation, `currency` accepts only `currency.NONE` and `calc_bars_count`
-  accepts only `0`. Other values are rejected with `E0242` instead of being
-  silently ignored.
+  stop the run, and a missing host series evaluates to `na`. This network-free
+  runtime has no FX conversion stage, so `currency` accepts only
+  `currency.NONE`. Any other value is rejected with `E0242` instead of being
+  silently ignored. `calc_bars_count` [limits the
+  history](#limiting-the-history-of-a-request) that a request of the chart's own
+  symbol reads.
 
 **Assumed simplifications** (this VM's own choices):
 
@@ -2977,6 +3513,39 @@ selector.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
 
+### Counting distinct requests
+
+The [documented request limit](https://www.tradingview.com/pine-script-docs/writing/limitations/#request-calls)
+depends on the user's plan. PineWASM has no account information and uses
+the largest allowance, **64**. Repeating the same call on another bar
+does not spend another request. Changing its symbol or timeframe can.
+
+- The compiler reports `E0242` if unconditional plots require more than
+  64 distinct calls. For example, summing 65 prices for different explicit
+  exchange-qualified symbols exceeds the limit. The same request in an
+  imported source counts separately. Tuple fields belong to one call, and a
+  currency is a part of it.
+- The VM also checks executed reads, including changing prices, changing
+  names of data, and selectors supplied by inputs. It stops at the call that first establishes
+  an excess (`Unsupported`). The counter starts afresh on each run of a
+  prepared program. An untaken branch spends nothing. A missing host series
+  can still count as a request.
+- The count is a lower bound. A short ticker may name a fully qualified
+  symbol. Equivalent period spellings such as `D` and `1D` share a count.
+  Fixed reads of several fields in compiled code can represent one tuple,
+  and distinct calculations in the same context can share a count. So do
+  lower-timeframe requests of one timeframe that run as programs.
+  Calls with ambiguous aliases, dependencies through loops and outputs
+  other than plots can therefore go uncounted. The compiler does not
+  enforce account-specific limits or the separate footprint allowance.
+- A standalone WebAssembly module does not count. Its compiler refuses a
+  script with requests for more than 64 different pairs of a timeframe and
+  merge modes.
+
+Discovering feeds and authorizing a live read still use exact host keys.
+Even a discarded result can cause the VM to discover a feed. Neither an
+alias nor a discarded result grants permission to open a new live pair.
+
 ### Prices selected on each execution
 
 With dynamic requests enabled (the default), a `series string` can select the
@@ -3001,7 +3570,9 @@ Selectors that can be worked out before the run keep the
 [rules below](#symbols-and-timeframes-that-are-worked-out-in-the-run) and take any
 expression. A string that stays the same but is not built from those forms, such as
 the value of an `if` or `str.upper(timeframe.period)`, is read at each call like a
-changing one.
+changing one. So is one from a text function on constants, such as
+`str.upper("nasdaq:aapl")`
+(`a_request_reads_a_text_from_a_call_each_time_it_runs`).
 
 **Choosing the data.** An empty period or `timeframe.period` selects the chart
 period. A missing (`na`) string operand or an invalid timeframe stops the run
@@ -3270,8 +3841,8 @@ site. History offsets can be literals or compile-time-known non-negative
 integer expressions and index HTF buckets, not chart bars. Direct integer-input
 offsets, including unchanged aliases and forwarded helper parameters, use
 `HtfExpr::HistoryInput` and bind to the selected value before evaluating each
-run's secondary context. They preserve the dynamic-history buffer ceiling;
-negative selections read `na`, following the current VM chart-history contract.
+run's secondary context. An offset past the most history of its source raises
+`HistoryBufferLimitExceeded`; negative selections read `na`, following the current VM chart-history contract.
 Input arithmetic and numeric casts bind per run and preserve fractional
 division until index consumption, which rounds down. Of the offsets that vary with the bars, the tree
 holds only a choice between two constants by `barstate.isrealtime`, as in
@@ -3393,7 +3964,8 @@ The same holds for a symbol that the run works out, because it can be another on
 ### Requested expressions that run as programs
 
 On the chart's own symbol, an expression that the tree above cannot hold is
-compiled into a program of its own (`READ_REQUEST_PROGRAM`). That covers
+compiled into a program of its own (`READ_REQUEST_PROGRAM`), and so is every request with
+a [`calc_bars_count`](#limiting-the-history-of-a-request). The first group covers
 conditional expressions, `and`/`or`, `math.*`, `nz` and the other pure functions,
 every `ta.*` function, and functions with statements: `if`, `switch`, loops,
 reassigned and `var` variables, collections and objects.
@@ -3568,7 +4140,12 @@ values that the same code plots on a chart of that timeframe
 - **The limits.** The program gets what is left of the script's own limits. Its
   instructions count on the chart bar that reads the request first, and after
   a live tick on that tick's bar. One request that does heavy work on many bars
-  can therefore exceed `max_instructions_per_bar`. A live tick costs the requested
+  can therefore exceed `max_instructions_per_bar`. A program that starts again
+  for a larger [history buffer](#max_bars_back-how-far-history-reaches) counts what
+  it did until then toward `max_instructions_per_run` alone, and the strings it made
+  until then do not count
+  (`a_request_that_starts_again_keeps_the_limits_of_its_bar`). On a live tick such a
+  new start runs all requested bars, and they count on that tick's bar. Any other live tick costs the requested
   bars that it runs, and one unit for each chart bar. A request that the tree holds
   costs only the chart bars since its last read. Its first read on a live tick costs
   every chart bar.
@@ -3629,7 +4206,7 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, another request, a drawing, `log.*`,
+  `for`, a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`,
   `alert`, `math.random`, `strategy.*`, a value that the host supplies for the chart's
   bars alone (`bid`, `ask`, `dividends.future_*`, `earnings.future_*`,
   `chart.*_visible_bar_time`), or a result of another type.
@@ -3638,7 +4215,91 @@ A linked chart module asks its host for these values and gives the same ones. A 
 that writes a requested `int / int` into text has no such module, as with a quotient of
 the chart's own. A standalone module refuses the script. Its [signal slice](aot.md)
 leaves out a request that only display code reads, unless the expression can raise a
-`runtime.error`.
+`runtime.error` or its `calc_bars_count` matters beyond that code
+([The count and the slice](#limiting-the-history-of-a-request)).
+
+### Limiting the history of a request
+
+`calc_bars_count` is the greatest number of recent historical bars that a request reads.
+The expression runs from that many requested bars before the end of the history, as if the
+earlier bars did not exist:
+
+```pine
+// The last 100 weeks, on every chart.
+average = request.security(syminfo.tickerid, "1W", ta.sma(close, 20), calc_bars_count = 100)
+```
+
+- **What it counts.** Requested bars, and not chart bars: weeks for `"1W"`, the host's
+  bars where it supplies `requestBars`, and single lower-timeframe bars for
+  `request.security_lower_tf`. The last requested bar of the history is one of them, also
+  while it is still in progress (*assumed*)
+  (`a_count_limits_the_requested_bars_not_the_chart_bars`, `a_count_works_with_host_bars`,
+  `an_intrabar_count_cuts_inside_a_row`).
+- **Inside the request.** The first bar of the window is bar 0. History before it is `na`,
+  indicators and `var` variables start there, and `barstate.isfirst`, `bar_index` and
+  `last_bar_index` count from it (`the_first_bar_of_the_window_is_bar_zero`). A run-time
+  error names the bar by this number. The values are those of a request without a count on a
+  chart that starts with the window
+  (`a_counted_request_equals_the_request_on_a_shortened_chart`).
+- **On the chart.** Chart bars before the window read `na`, or an empty array for
+  `request.security_lower_tf`. `gaps` and `lookahead` place the values as always. So with
+  `lookahead_off` the first value appears when the first bar of the window closes, or on
+  the last chart bar of the history if that requested bar is still in progress there
+  (`every_gap_and_lookahead_mode_keeps_its_mapping`).
+- **The count.** A `simple int`: a constant, an input with the choice of the host, or
+  another value that is fixed for the run
+  (`a_count_follows_inputs_and_simple_values`). A `series` value, a negative constant and
+  `na` are `E0219`, and another type is `E0205` (`a_bad_count_is_refused`). A count that
+  turns out to be negative or `na` in the run stops the script on the bar that reads the
+  request (`a_negative_count_from_an_input_stops_the_run`). *Assumed:* where an
+  `int / int` leaves a fraction, the whole part counts. 0 asks for all bars, as does a count
+  above the number of bars (`zero_and_a_large_count_mean_all_bars`). The reference does not
+  say what 0 means here. For `indicator()` and `strategy()` it means all bars.
+- **The first call decides** (*assumed*). Calls that request the same expression on the same
+  timeframe all use the count of the first one that runs. `gaps` and `lookahead` do not matter, nor
+  do the names of variables, and `""` is the same timeframe as the chart's own written out
+  (`the_first_call_decides_the_count`, `the_charts_timeframe_is_one_context`). A request
+  in an argument of another one runs before it
+  (`a_request_in_an_argument_decides_the_count`). A variable or a parameter that only
+  passes on a price, an input or the whole expression makes no difference, so after
+  `x = close` a request of `x` and one of `close` share the count
+  (`a_value_in_a_variable_is_the_same_expression`). *Assumed:* two expressions are the
+  same when they then compile to the same code with the same inputs. Another way to write
+  a calculation is another expression, and so it can be when a variable keeps a part of
+  it: after `y = close * 2`, `1 + y` and `1 + close * 2` are two. A tuple is one
+  expression, so `[close, high]` and `close` are two. A call without a count, or with 0,
+  has all bars and has no effect on the others
+  (`other_expressions_and_timeframes_keep_their_own_count`). A request that runs first on
+  a live bar is the first one only if the bar's last tick still reads it
+  (`a_rolled_back_tick_decides_no_count`).
+- **When the window starts.** The history at the start of the run fixes it. Live bars make
+  the window longer and do not move its start
+  (`live_windows_equal_a_session_on_a_shortened_chart`). So when the same bars are
+  loaded again as history, the window starts later, and the values can differ. `maxBars`
+  cuts the history first (`max_bars_cuts_before_the_count`). A strategy that runs a history
+  bar once for each of its ticks has the same window on every bar
+  (`replayed_history_ticks_do_not_move_the_window`).
+- **It runs as a program.** A request with a count, or with an input or a calculation for it,
+  [runs as a program](#requested-expressions-that-run-as-programs), also for a plain
+  price. So it is refused where a program is: in the end of a `for`, and with an expression
+  that a loop around the call changes. There the message names `calc_bars_count`
+  (`a_counted_request_in_a_loop_follows_the_rule_for_programs`). On live bars it treats
+  earlier live bars as a program does
+  ([The state of its bar](#requested-expressions-that-run-as-programs)). A constant 0
+  compiles as if the argument were not there.
+- **The count and the slice.** A standalone module cannot run a request with a count. Its
+  [signal slice](aot.md) leaves the request out if only display code reads it, the count is
+  a constant, and every request of the same expression has the same count. Otherwise the
+  request stays and the module is refused, because the count can be a bad one or decide
+  what another request reads.
+- **Clocks.** A requested bar before the window needs no trading day
+  (`a_bar_before_the_window_needs_no_trading_day`). `time_close` still needs a clock that is
+  known for the whole chart.
+- **Other symbols.** The host has already placed their series on the chart's bars, so a
+  count cannot apply to them. It is refused (`E0242`) for another symbol, for one that the
+  run works out, and for a symbol or timeframe that is read each time the call runs
+  (`a_count_for_another_symbol_is_refused`). `request.seed` accepts the argument and
+  ignores it.
 
 ### Requests in loops
 
@@ -3731,10 +4392,43 @@ for i = 1 to 3
   the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
-- **The Pine manual.** It does not allow a requested expression that depends on the
-  variables of a loop. It does not say what happens with a variable from outside the loop
-  that the loop changes, or with a symbol or a timeframe that the loop changes below the
-  call. The rules above for these cases are **assumed**.
+
+  The compiler warns (`W0016`) where a later pass could start with another value: the loop
+  assigns to a variable that the string comes from, directly or through variables of the
+  loop, operators, a choice or the parameter of a function that it calls
+  (`a_loop_that_changes_a_fixed_string_after_the_request_is_warned_about`). It does not warn
+  where constants and the order of the statements show that no pass starts with another
+  value: the write cannot run, a `break` follows it, the bounds are constants that allow one
+  pass, or the variable gets its first value back
+  (`a_loop_that_leaves_a_fixed_string_alone_is_not_warned_about`). Other conditions are not
+  worked out, so it can also warn about a write that never runs, or about a number that
+  changes without changing the choice.
+
+  ```pine
+  string tf = "1W"
+  float total = 0
+  for i = 1 to 2
+      total += nz(request.security(syminfo.tickerid, tf, close)) // W0016: weekly twice
+      tf := "1D"
+  ```
+
+  To keep the first value, copy it to a variable before the loop and request the copy. To
+  request several, write a request for each, or read a price in a loop over an array of
+  them, such as `for tf in array.from("1W", "1D")`, which [reads the string each time the
+  call runs](#prices-selected-on-each-execution)
+  (`the_advice_about_a_changed_fixed_string_works`).
+- **The merge settings of a fixed or a
+  changing request.** `gaps` and `lookahead` are read before the run. One that
+  the loop changes is refused (`E0206`), in the body, in the condition of a
+  `while` and in the end of a `for`
+  (`a_setting_that_changes_in_the_run_is_refused`,
+  `a_loop_changes_a_setting_through_a_branch`,
+  `the_end_of_a_for_does_not_keep_the_first_setting`).
+- **The Pine manual.** It does not allow a requested expression that depends
+  on the variables of a loop. It does not say what happens with a variable from
+  outside the loop that the loop changes, or with a symbol or a timeframe that
+  the loop changes below the call. The rules above for these cases are
+  **assumed**.
 
 ## `request.*` external-data interfaces
 
@@ -3744,22 +4438,31 @@ The scalar `request.*` functions that source data external to the chart feed —
 This network-free VM cannot fetch corporate actions, fundamentals, macro series,
 or fx rates, so rather than omit them each accepts the canonical parameter
 list, is typed as a `series float`, and lowers to the `READ_REQUEST` opcode.
-The const-selector and host-table boundaries below are deliberate subsets, not
+The host-table boundary below is a deliberate subset, not
 a claim that PineWASM implements each function's complete feed semantics.
 
 **Selector folding.** The analyzer folds identifying arguments into a stable
 key `member/arg0/arg1/…` (e.g. `financial/<TICKER>/<ITEM>/<PERIOD>`). The first
 ticker/symbol argument of dividends, splits, earnings, and financial requests
 may be `syminfo.ticker` or `syminfo.tickerid`, including unchanged aliases; the
-VM resolves it against the chart's actual symbol for each run. Other
-identifying arguments must be constant string literals; an unsupported dynamic
-identifier is `E0242`. Positional and named arguments bind against each
+VM resolves it against the chart's actual symbol for each run. Any other string that
+the compiler does not know is [read each time the call
+runs](#identifiers-read-on-each-execution). Positional and named arguments bind against each
 function's parameter list in the coverage matrix, including maximum arity and scalar
-types. Optional merge/invalid-symbol/currency/history-cap arguments are
+types. The `currency` of dividends, earnings and financials [is a part of the
+name](#currency-of-dividends-earnings-and-financials). Optional
+merge/invalid-symbol/history-cap arguments are
 type-checked but otherwise remain host concerns: this interface returns the
 host value or `na` without fetching, merging, or converting data. So
 `ignore_invalid_symbol = false` and `ignore_invalid_currency = false` do not
 stop the run when the data is missing.
+
+**Merge settings.** `gaps` and `lookahead` take [values of their own
+types](language-support.md#merge-settings-of-requests) that are the same on every bar,
+such as a constant or a choice by an input. They are checked but not applied. The host's
+series is returned as supplied, so `barmerge.gaps_on` puts no `na` into it, and the name of
+the series does not hold the setting (`data_requests_return_the_series_as_supplied`). A host
+that wants gaps supplies them.
 
 **Host-table backed.** At runtime the VM reads the per-bar value from the
 optional table `MarketData::request_data: HashMap<String, Vec<f64>>`, keyed by
@@ -3771,32 +4474,380 @@ table is a host input, a caller (or test) that _does_ have the data can supply i
 and get real values back — the implemented interface is deterministic and
 testable while data sourcing stays a host concern (matrix status: partial).
 
+### Identifiers read on each execution
+
+With dynamic requests enabled (the default), every `request.*()` parameter that
+names the data takes a `series string`
+([dynamic requests](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#dynamic-requests)).
+For the scalar functions these are the leading arguments: `symbol`, `financial_id` and
+`period` of `request.financial`, `ticker` and `field` of `request.dividends`,
+`request.earnings` and `request.splits`, `country_code` and `field` of
+`request.economic`, `from` and `to` of `request.currency_rate`, and `source` and
+`symbol` of `request.seed`.
+
+```pine
+//@version=6
+indicator("Alternating companies")
+x = bar_index % 2 == 0 ? "AAA" : "BBB"
+plot(request.financial(x, "TOTAL_REVENUE", "FQ"))
+```
+
+**The name.** The call puts its strings together when it runs, and reads the current
+bar of the series that the same constants name: `financial/AAA/TOTAL_REVENUE/FQ` and
+`financial/BBB/TOTAL_REVENUE/FQ` here
+(`each_function_looks_up_the_name_that_its_constants_give`). A call in a loop, a
+function or a branch names the series of that pass or call, and one that does not
+run names none. The arguments that name the data run once, in the order of the
+parameters. A call whose identifiers the compiler knows keeps its fixed name and
+the runtime version of its program. That includes the name of a constant, unless a
+loop around the call assigns to it.
+
+A loop that assigns to an alias of the chart's symbol, such as `s = syminfo.tickerid`
+before it and `s := "AAA"` after the call in it, makes the next pass read the new symbol.
+Earlier compilers read the chart's symbol on every pass. The compiler looks for
+the assignment, not for what it assigns: a loop that gives the alias the same
+symbol again has the same values as before, but its program also needs runtime ABI 10 or
+later and runs in the interpreter alone. Pass `syminfo.tickerid` itself, or an alias that the loop
+does not assign to, to keep the compiled routes.
+
+**Slashes.** The strings go into the name as they are, with `/` between them, so
+different identifiers can give the same name. `request.economic("A/B", "C")` and
+`request.economic("A", "B/C")` both read `economic/A/B/C`. Constant identifiers have
+always had this. An identifier that changes can hold any text, so a host should not
+accept a name from [discovery](browser.md#supplying-named-series-on-demand) whose
+identifiers have a slash: it has more parts than its function has identifiers.
+
+**Empty and missing identifiers.** An empty string is a part of the name like any
+other, and a string declared as `string s = na` is empty. `na` written as the identifier is `E0242`. One that is `na` in the run
+names no data: the run stops at that bar with `Unsupported`, or the call gives `na` when
+its `ignore_invalid_symbol` (`ignore_invalid_currency`) is true. A series that the
+host did not supply is `na` in both cases, as for a constant name. The merge
+settings are checked and [not applied](#request-external-data-interfaces). Two equal currencies give 1
+and need no series.
+
+**Discovery.** `RunResult::requested_data` lists the names that these calls put
+together, in historical first-use order and each one once, with `supplied = false`
+for a series that `request_data` does not have. Supply it under that name and [run
+the program again](browser.md#supplying-named-series-on-demand). A call with a fixed
+name is not listed, unless the name has a
+[currency](#currency-of-dividends-earnings-and-financials). A run lists at most 4,096
+names, and a name that a call puts together takes at most 64 KiB. More of either stops
+the run with `Unsupported`. The memory limit of the run counts each name, and is the only
+limit on the length of a fixed one.
+
+**Realtime.** A live bar can read any name that a scalar request read on a historical
+bar, whether a call put it together or has fixed identifiers
+(`a_live_bar_reads_what_a_fixed_call_read_in_history`). A fixed call in a branch that
+did not run in history does not count. Any other name stops the run with `Unsupported`,
+and the message has the name. A script must
+[request all of its data on historical
+bars](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#dynamic-requests).
+
+**Without dynamic requests.** `dynamic_requests = false` makes a `series string`
+`E0242`. A string that is fixed for the run, such as an `input.symbol()`, is accepted.
+
+These programs need runtime ABI 10 or later and the interpreter. The compiled routes refuse
+them with the name of the function. Three points are assumptions, because the manual
+does not settle them: that a missing identifier counts as an invalid symbol, that the
+strings are compared as they are (`"usd"` and `"USD"` are two currencies), and that a
+live bar may use a name that only another call has read. A read of
+`request.security` does not count as one.
+
+### Currency of dividends, earnings and financials
+
+`request.dividends`, `request.earnings` and `request.financial` take a `currency`, a
+`series string` that says in which currency the script wants the values
+([currency](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#currency)).
+PineWASM does not convert anything. It asks the host for a series of its own:
+
+```pine
+//@version=6
+indicator("Revenue in euros")
+plot(request.financial("NASDAQ:AAPL", "TOTAL_REVENUE", "FQ", currency = currency.EUR))
+```
+
+reads `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`
+(`a_currency_reads_its_own_series`). When the host did not supply that series, the call
+gives `na`. It never gives the series without a currency instead, and it uses no
+`currency_rate/...` series, so a value in another currency cannot pass for the one that
+the script asked for (`a_missing_currency_is_na_and_never_another_series`). Earlier
+compilers ignored the argument.
+
+**Which name.** The plain name is the one that the call has without the argument, such
+as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+
+| Currency | Symbol | Name |
+| --- | --- | --- |
+| none, or `currency.NONE` | any | the plain name |
+| the chart's `syminfo.currency`, as itself or as its text | the chart's own | the plain name |
+| any other case | any | `currency/<CODE>/<plain name>` |
+
+The chart's own symbol is `syminfo.tickerid`, `syminfo.ticker`, their texts,
+`syminfo.prefix + ":" + syminfo.ticker` and `""`. The same symbol in another spelling, or
+with modifiers, counts as another symbol. Each run decides it again, so one program
+serves charts in different currencies.
+
+**What the host answers.** The amounts in a plain series must be in the currency of the
+symbol's prices. For the chart's symbol that is `syminfo.currency`, not the currency in
+which the company reports. A request for the chart's own currency reads this plain
+series, and PineWASM cannot see a wrong unit in it. PineWASM also does not know which
+metrics are amounts of money. A currency on a number of employees or on a ratio asks for a
+`currency/...` name as well, and the host decides what it answers.
+
+**Valid currencies.** A currency is one of the codes of `currency.*`, as the constant or
+as its text, or any other text of three capital letters, such as `"DOP"`
+(`a_code_outside_the_constants_reads_its_own_series`). The text counts exactly as written:
+`"usd"` and `""` are none. A constant that is not a code is `E0219`. `na` written as the
+currency is `E0242`. A currency that is known only in the run and is `na` or no code stops
+the run at that call with `Unsupported`, also when `ignore_invalid_symbol` is true, which is about the symbol
+(`a_computed_currency_that_is_no_code_stops_the_run`). A string declared as
+`string c = na` is empty, and so it is no code. The chart's own `syminfo.currency`
+is valid even if it is not written like a code, such as `"GBp"`. For another symbol it must
+not be empty or have a slash. Written as a constant, such a text is still `E0219`,
+because the compiler does not know the chart. Pass `syminfo.currency` instead
+(`an_unlisted_currency_of_the_chart_is_accepted`).
+
+**The host must supply `syminfo.currency`.** It is `""` by default. Then
+`currency = currency.USD` on the chart's symbol cannot be seen as the chart's own currency
+and reads `currency/USD/...`, and `currency = syminfo.currency` on another symbol stops
+the run.
+
+**The omitted argument.** The reference gives `syminfo.currency` as the default. A
+call without the argument reads the plain name for every symbol, and the host answers in
+that symbol's own currency. A call with `currency = syminfo.currency` on another symbol
+asks for the chart's currency. PineWASM keeps the two apart because it does not know the
+currency of another symbol, and a script that names no currency must not lose its data.
+
+**Discovery.** `RunResult::requested_data` lists every name with a currency that a
+historical bar reads, also when all arguments are constants
+(`names_are_listed_once_and_in_order`). A plain name is listed when the call puts it
+together in the run: when an [identifier](#identifiers-read-on-each-execution) or the
+currency is known only then, or when a call with a constant currency or
+`syminfo.currency` has a written symbol and a slash in one of its identifiers.
+
+**Realtime.** A call whose identifiers are fixed can run for the first time on a live
+bar. It reads a series that the host supplied. A `currency/...` series that the host did
+not supply stops the run with `Unsupported`, because a live bar cannot list it
+(`a_live_bar_reads_supplied_data_and_stops_without_it`). A missing plain series is `na`, as
+without the argument (`a_live_bar_reads_a_missing_plain_series_as_na`). So is a missing
+`currency/...` series that a historical bar asked for, because it is in the list. A call
+with an identifier that is known only in the run keeps the [rule for
+those](#identifiers-read-on-each-execution).
+
+**Without dynamic requests.** A currency that can change from bar to bar is `E0242`. One
+that is fixed for the run, such as an `input.string()`, is accepted.
+
+A constant currency and `syminfo.currency` work on the compiled chart routes when the
+identifiers are fixed too. Those routes report no `requested_data`. A currency from an
+input or a calculation needs the interpreter, and so does a currency on a written symbol
+when the symbol or another identifier has a slash. Every program that names a currency
+needs runtime ABI 10, except where the argument changes nothing: `currency.NONE`, and
+`syminfo.currency` on `syminfo.tickerid` or `syminfo.ticker`.
+
+These points are *assumed*: that any three capital letters are a currency and that an
+unknown one reads `na`, that codes are compared as they are, that a wrong currency
+stops the run whatever `ignore_invalid_symbol` says, the meaning of the omitted argument
+for another symbol, the spellings that count as the chart's symbol, and that
+`dynamic_requests = false` applies to the currency.
+
+### `request.seed` and `request.security_lower_tf`
+
 **`request.seed` (MISC).** `request.seed(source, symbol, expression,
 ignore_invalid_symbol?, calc_bars_count?)` is a scalar
 host-or-default interface reusing the `READ_REQUEST` path: the `source`/`symbol`
-constant strings fold into a `seed/…` selector read from `request_data`
+strings form a `seed/…` selector read from `request_data`
 (host-or-default `na`); the required numeric `expression` and optional trailing
 parameters are type-checked, but the value comes from the host table (no
 second-`CsilFunction` execution — data sourcing is a host concern).
 
 **`request.security_lower_tf` (MISC).** `request.security_lower_tf(symbol,
 timeframe, expression, ignore_invalid_symbol?, currency?,
-ignore_invalid_timeframe?, calc_bars_count?)` returns an `array<float>` of the intrabar values within
-each chart bar via the `READ_SECURITY_LOWER_TF` opcode. The `symbol` must be the
-chart's own feed and the `timeframe` a constant string (else `E0246`);
-`expression` must be a plain OHLCV/derived builtin series read (mirroring
-`request.security`'s plain-expression form). All three fold into a
-`security_lower_tf/<symbol>/<timeframe>/<expression>` selector, so two calls on
-the same symbol/timeframe with different expressions (e.g. `close` vs `volume`)
-address distinct host-table entries instead of colliding on one selector. At
-the call boundary, all seven parameters bind positionally or by name and
-the four optional host controls are type-checked. They do not alter this
-network-free host-table interface. At
-runtime the VM builds a fresh float array from the optional table
-`MarketData::security_lower_tf_data: HashMap<String, Vec<Vec<f64>>>` — a **missing**
-key or uncovered bar (the default) yields an **empty** array, a **present** entry
-its per-bar intrabar values (non-finite → `na`). This VM only aggregates _up_, so
-lower-timeframe intrabar decomposition stays a host concern (matrix note).
+ignore_invalid_timeframe?, calc_bars_count?)` accepts all seven arguments by
+position or name. The symbol must be [the chart's
+own](#the-symbol-of-a-lower-timeframe-request) and the timeframe must
+have a fixed host key (`E0246`). The expression is a price, or a
+[calculation on the lower-timeframe bars](#expressions-on-lower-timeframe-bars).
+The host supplies the values of each price in its own entry,
+`security_lower_tf/syminfo.tickerid/<timeframe>/<Price>`. The remaining host controls
+(`ignore_invalid_symbol` and `currency`) are type-checked and leave the supplied rows
+unchanged. `calc_bars_count` [limits](#limiting-the-history-of-a-request) how many of the
+last lower-timeframe bars the call sees. A price then runs as a program too
+(`READ_LOWER_TF_PROGRAM`), with the rules below. A tuple of prices has one window for all
+of them, so with a count their rows must have the same length, and one missing entry
+leaves every array empty.
+
+The compiler checks literal timeframe syntax (`E0219`) and emits a guard
+before the read. A blank interval means the chart interval.
+The guard compares durations using `timeframe.in_seconds` and evaluates
+`ignore_invalid_timeframe` once per executed call, including tuple requests.
+A higher interval stops execution unless the flag is true on that bar.
+In that case each result is an `na` array handle and the host table is
+never read. Test `na(xs)` before using array methods on a suppressed result.
+Recompile older programs to get this guard.
+
+The selector uses a fixed string or a string input's default value. A
+changed input that selects a higher interval follows the same rule above.
+A changed input that selects an eligible interval stops with an explicit
+error because the instruction cannot select a different host key at run time.
+A constant timeframe that a loop around the call changes is refused (`E0246`,
+`a_loop_cannot_change_the_timeframe`).
+
+For an equal or lower interval, the VM reads the optional table
+`MarketData::security_lower_tf_data: HashMap<String, Vec<Vec<f64>>>`. An entry has one
+row for each chart bar, with the values of one price on the lower-timeframe bars in it,
+earliest first. For a price on its own (`READ_SECURITY_LOWER_TF`), the VM builds a new
+`array<float>` of the row of the current bar. A **missing** key or an uncovered bar (the
+default) yields an **empty** array, and a non-finite value `na`. This VM only aggregates
+_up_, so lower-timeframe intrabar decomposition stays a host concern (matrix note).
+
+### The symbol of a lower-timeframe request
+
+`request.security_lower_tf` reads the lower-timeframe bars of the chart's own symbol. The
+symbol can be any string: a literal, an input that the app can set, a variable, a
+parameter of a function, or a value that changes between bars or passes of a loop.
+
+```pine
+symbol = input.symbol("")
+closes = request.security_lower_tf(symbol, "5", close)
+```
+
+- **The chart's names.** They are `""`, `syminfo.tickerid`, `syminfo.ticker` and
+  `syminfo.prefix + ":" + syminfo.ticker`, compared exactly, as for
+  [`request.security`](#symbols-and-timeframes-that-are-worked-out-in-the-run)
+  (`every_name_of_the_chart_reads_its_rows`). All of them read the same entries, those of
+  `syminfo.tickerid` (`the_compiled_entry_is_always_that_of_tickerid`). Older versions read
+  other entries for `syminfo.ticker`.
+- **Another symbol that the compiler knows** is refused (`E0246`). That includes a name
+  that the script writes out, also when it is the chart's own: write `syminfo.tickerid` or
+  `""` instead. A direct call of `ticker.heikinashi`, `ticker.renko`, `ticker.linebreak`,
+  `ticker.kagi` or `ticker.pointfigure` is another symbol too
+  (`another_constant_symbol_is_refused_when_the_script_is_compiled`).
+- **Another symbol that only the run knows** stops the script at the call, with a message
+  that names it, by its first 100 characters if it is longer
+  (`the_message_shows_the_start_of_a_long_symbol`). The result is never the chart's data
+  and never an empty array
+  (`the_app_can_set_the_symbol_of_an_input`, `a_symbol_can_change_between_bars`,
+  `a_loop_that_changes_the_symbol_is_checked_on_each_pass`). A call that does not run does
+  not check its symbol (`a_skipped_call_does_not_check_its_symbol`). A
+  constructed ID without other settings is the plain name of its symbol, so
+  `ticker.new(syminfo.prefix, syminfo.ticker)` and `ticker.standard(syminfo.tickerid)` are
+  the chart. One with a session or another setting is not, so such a call stops
+  (`only_a_built_ticker_that_is_the_charts_name_gives_its_rows`).
+- **Kept variables.** A `var` or `varip` that a statement writes can hold another symbol on
+  a later bar, so the run checks it on each bar
+  (`a_symbol_that_a_variable_keeps_is_checked_on_each_bar`,
+  `a_variable_can_start_as_another_symbol`). One that nothing writes keeps its first value.
+- **A missing symbol.** *Assumed:* a symbol that is `na` in the run stops the script at the
+  call. A string declared as `string s = na` is empty, and so it is the chart
+  (`a_missing_symbol_stops_the_run`). `request.security` takes a fixed `na` as the
+  chart's symbol.
+- **The other arguments.** The symbol is worked out once for each call that runs, before
+  the arguments after it (`the_symbol_is_worked_out_once_and_in_order`). *Assumed:* it is
+  checked before the timeframe, and neither `ignore_invalid_symbol` nor
+  `ignore_invalid_timeframe` turns the check off
+  (`the_ignore_flags_do_not_hide_another_symbol`).
+- **Fixed symbols.** With `dynamic_requests = false` the symbol must be known to stay the
+  same (`a_script_without_dynamic_requests_needs_a_fixed_symbol`). One that can change is
+  refused (`E0242`, or `E0252` for a `var` in a function), and so is a `series string` that
+  is not set to just an input, `syminfo.tickerid` or `syminfo.ticker`. A `var` that nothing
+  writes stays the same (`a_variable_that_nothing_writes_is_fixed`).
+
+### Expressions on lower-timeframe bars
+
+Any other expression of `request.security_lower_tf` becomes a program of its own
+(`READ_LOWER_TF_PROGRAM`), like the
+[requested expressions that run as programs](#requested-expressions-that-run-as-programs):
+
+```pine
+moves = request.security_lower_tf(syminfo.tickerid, "5", ta.change(close) / (high - low))
+[averages, up] = request.security_lower_tf(syminfo.tickerid, "5", [ta.sma(close, 3), close > open])
+```
+
+It takes what a program of `request.security` takes: calculations, conditions, history,
+inputs, `ta.*` functions, functions with statements, and tuples. The rules there on the
+code before the call, on what the code may change, on lengths, on loops and on the size
+of the code hold here too. The differences are these.
+
+- **The bars.** The rows of all chart bars, one after the other, are the bars of one
+  calculation. With a `calc_bars_count` they are the [last ones
+  only](#limiting-the-history-of-a-request), and the first of those is bar 0. So `close[1]`
+  on the first bar in a chart bar is the last bar before it, also across chart bars without
+  rows. `ta.*` functions and `var` variables keep their state from one chart bar to the
+  next, and without a count `bar_index` is 0 at the first supplied value. The values are the
+  ones that the same code plots on a chart of these bars
+  (`every_expression_has_the_values_of_the_lower_chart`,
+  `every_indicator_has_the_values_of_the_lower_chart`, `hand_calculated_rows`). A call in a
+  branch that skips chart bars still sees every one of these rows
+  (`a_call_that_skips_bars_sees_every_row`).
+- **The result.** An array with one element for each lower-timeframe bar in the chart
+  bar, or one array for each value of a tuple. The elements are floats, ints or bools.
+  An `array<int>` holds the whole part of an uneven `int / int`, like every int array,
+  where `request.security` keeps the fraction. So a ratio of two ints can come back as
+  zeros. The compiler warns (`W0012`) where a requested int can have a fraction: request
+  `float(x)`, or divide by a float, to keep it, or `int(x)` if you want the whole part
+  (`a_dropped_fraction_is_a_warning`). An int of 2^53 or more
+  stops the script on the chart bar that reads it (`results_keep_their_type`). Each read
+  gives a new array
+  (`each_call_keeps_its_own_state_and_gives_a_new_array`).
+- **The entries it reads.** A price reads its own entry. `hl2` reads `.../Hl2` and is
+  not worked out from `high` and `low` (`a_price_reads_its_own_entry`). An
+  `input.source` reads the entry of the chosen price. An indicator that takes the bar
+  itself needs the entries of what it takes: `High`, `Low` and `Close` for the true range
+  (`ta.atr`, `ta.tr`, `ta.supertrend`, `ta.dmi`), for example. The
+  [table for hosts](browser.md#lower-timeframe-values) lists them. *Assumed:* an
+  expression that reads no price, such as `bar_index`, has as many bars as the `Close`
+  entry (`an_indicator_needs_only_the_entries_that_it_reads`).
+- **Missing and uneven rows.** Without one of the entries every array is empty, and the
+  program does not run (`a_missing_entry_gives_empty_arrays`). The rows of all entries
+  that one expression reads must have the same length on each chart bar of the run. If
+  they do not, the script stops with `MalformedMarketData`, and the message names two
+  entries, their lengths and the chart bar (`unequal_rows_name_both_entries`). An entry
+  that ends early has 0 values on the later bars. A tuple is one expression: if one of
+  its values is not a plain price, or if the call has a `calc_bars_count`, all of them come
+  from one program, and their arrays have the same size. Any other tuple of plain prices,
+  also one that a function returns, reads each entry as it is. All rows are checked, also
+  those before the window of a `calc_bars_count`.
+- **What it knows about its bar.** The prices, the volume, `bar_index`,
+  `last_bar_index`, `timeframe.*` and `barstate.isfirst`, `islast`, `isnew`,
+  `ishistory` and `isrealtime`. `timeframe.*` describes the requested timeframe, and
+  `timeframe.main_period` stays the chart's
+  (`the_expression_describes_the_lower_timeframe`). The host supplies no times for these
+  bars. So the script is refused (`E0246`) if the expression needs one: `time`,
+  `time_close`, `time_tradingday`, `timenow`, `last_bar_time`, the calendar fields such
+  as `hour`, `session.*`, `time(...)`, `time_close(...)`, `timeframe.change(...)`,
+  `ta.vwap` without an anchor (the variable too), `barstate.isconfirmed` and `barstate.islastconfirmedhistory`
+  (`a_refusal_names_what_needs_the_time_of_a_bar`). `hour(t)`, `timestamp(...)` and
+  `str.format_time(t, ...)` with a time of the script are accepted. Everything else that a
+  program of `request.security` cannot hold is `E0246` here
+  (`a_refusal_names_what_the_expression_uses`).
+- **Loops.** Published versions of `request.security` take some calculations that a loop
+  changes, and some in the end of a `for`, and keep them. No published version took these
+  expressions, so here a calculation that uses what the loop changes is always refused,
+  and the end of a `for` holds only a plain price without a `calc_bars_count` (`E0246`,
+  `a_loop_cannot_request_what_it_changes`).
+- **Code around a plain price.** A function that returns a plain price runs on the chart,
+  with every change that it makes. With a calculation in its place, the function runs in
+  the program, which cannot change an object of the script.
+- **Live bars.** A session reads the rows of a live chart bar from the table that it
+  started with. Rows of a live chart bar are realtime bars. Each one is the last bar when
+  it runs, and it is new. When a tick runs a chart bar again with the same row, the values
+  are used again. If its row is another one, or if the bar has become live, all rows run
+  again, which gives the values of a calculation that goes on from the state before that
+  chart bar (`a_live_session_matches_a_fresh_run`,
+  `new_rows_start_from_the_state_before_the_chart_bar`). A strategy that runs a history bar
+  once for each of its ticks sees the whole row each time, and the program runs once
+  (`a_replay_of_the_history_runs_the_rows_once`).
+- **The limits.** The program runs over all rows when the call is first read, and that
+  counts on this chart bar. Each row costs what the program runs on it. Finding the
+  rows costs one unit for each chart bar and entry, copying them one for each value, and
+  each read one for each element. The bars, the engine and the values take their memory
+  from `max_vm_bytes_per_run` before they are built
+  (`rows_spend_the_limits_of_the_script`). A long history of short bars, or a loop in the
+  expression, can need a higher `max_instructions_per_bar`. The message then names
+  `request.security_lower_tf`.
+
+A linked chart module asks its host for these arrays and gives the same ones. A
+standalone module refuses the script by the name `request.security_lower_tf`.
 
 The names and signatures are listed in the coverage matrix; host-dependent
 behavior and edge cases remain matrix-noted assumptions.

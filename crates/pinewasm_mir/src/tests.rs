@@ -425,7 +425,8 @@ fn a_setter_of_several_fields_writes_after_its_last_value() {
         ),
         (
             "line.set_xloc(l, line.get_x2(l), line.get_x1(l), xloc.bar_index)",
-            &[4, 2, 0],
+            // The time anchor, both coordinates, and the anchor of the call.
+            &[4, 0, 2, 4],
         ),
         (
             "line.set_first_point(l, chart.point.from_index(line.get_x1(l), close))",

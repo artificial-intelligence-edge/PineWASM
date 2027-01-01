@@ -1,6 +1,7 @@
-//! An `int` receiver of a `float` method. The receiver is the method's first
-//! argument, so it widens as an `int` argument of a plain function does, unless
-//! a method on `int` can take the call. Expected values are written by hand.
+//! An `int` receiver of a `float` method. In the function form `half(n)` the
+//! receiver is the first argument, so it widens as an `int` argument of a plain
+//! function does, unless a method on `int` can take the call. The dot form
+//! `n.half()` needs a method on `int`. Expected values are written by hand.
 
 use pinewasm_compiler::{
     compile_and_run_with_libraries, compile_with_libraries, CompileOptions, MarketData, RunOptions,
@@ -19,7 +20,7 @@ export method scale(int x) => x * 100
 export method both(float x) => x + 0.5
 method both(int x) => x * 100
 method hidden(float x) => x / 2
-export inside(int n) => n.half() + n.both()
+export inside(int n) => half(n) + n.both()
 export method area(int x, int y) => x * y
 export method rate(int x, int y) => x * y
 export method rate(float x) => x / 2
@@ -80,7 +81,7 @@ fn assert_refused(body: &str, expected: &[(&str, &str)]) {
 }
 
 #[test]
-fn an_int_receiver_reaches_a_float_method_in_every_form() {
+fn an_int_receiver_reaches_a_float_method_in_the_function_form() {
     assert_plots(
         r"type P
     int k
@@ -90,23 +91,19 @@ i = input.int(7)
 p = P.new(9)
 xs = array.from(3, 4)
 plot(half(3))
-plot(n.half())
 plot(half(n))
-plot((n + 2).half())
-plot(bar_index.half())
+plot(half(n + 2))
 plot(half(bar_index))
-plot(i.half())
-plot(p.k.half())
-plot(xs.first().half())
-plot(xs.size().half().half())
-plot(dayofweek.tuesday.half())
+plot(half(i))
+plot(half(p.k))
+plot(half(xs.first()))
+plot(half(xs.size()).half())
+plot(half(dayofweek.tuesday))
 ",
         &[
             [1.5; 3],
             [2.5; 3],
-            [2.5; 3],
             [3.5; 3],
-            [0.0, 0.5, 1.0],
             [0.0, 0.5, 1.0],
             [3.5; 3],
             [4.5; 3],
@@ -136,11 +133,11 @@ method boxed(float x) =>
     values.push(0.25)
     values.sum()
 n = 3
-plot(n.lift())
+plot(lift(n))
 plot(lift(bar_index))
-plot(n.inner())
+plot(inner(n))
 plot(inner(bar_index))
-plot(n.boxed())
+plot(boxed(n))
 ",
         &[[3.5; 3], [0.5, 1.5, 2.5], [22.0; 3], [22.0; 3], [3.25; 3]],
     );
@@ -148,7 +145,8 @@ plot(n.boxed())
 
 #[test]
 fn an_int_method_wins_over_a_float_method() {
-    // Also when the `int` method is imported and the `float` one is local.
+    // Also when the `int` method is imported and the `float` one is local. Both forms
+    // reach an `int` method.
     assert_plots(
         r"import me/L/1 as L
 method f(float x) => x / 2
@@ -178,7 +176,7 @@ plot(close.scale())
 #[test]
 fn a_float_method_takes_the_call_that_no_int_method_can_take() {
     // By argument count, name or type, and also when the `int` method is
-    // imported. `n.kind(f())` learns the type of `f()` by evaluating it once.
+    // imported. `kind(n, f())` learns the type of `f()` by evaluating it once.
     assert_plots(
         r"import me/L/1 as L
 method sc(int x, int y) => x * y
@@ -198,15 +196,15 @@ f() =>
     seen.push(1)
     2.0
 n = 5
-[a, b] = n.two()
-plot(n.sc())
+[a, b] = two(n)
+plot(sc(5))
 plot(sc(n))
-plot(bar_index.sc())
-plot(n.per(2.0))
-plot(n.named(b = 2))
-plot(n.area())
+plot(sc(bar_index))
+plot(per(n, 2.0))
+plot(named(n, b = 2))
+plot(area(n))
 plot(L.rate(n))
-plot(n.kind(f()))
+plot(kind(n, f()))
 plot(seen.size())
 plot(a * 100 + b)
 ",
@@ -245,12 +243,12 @@ method boxed(float x, b) => 2.0
 n = 5
 box1 = L.Box.new(1)
 xs = array.from(1, 2)
-plot(n.sc(2))
-plot(n.sc(ta.sma(close, 1)))
-plot(n.at(box1))
-plot(n.on(Side.up))
-plot(n.of(xs))
-plot(n.boxed(box1))
+plot(sc(n, 2))
+plot(sc(n, ta.sma(close, 1)))
+plot(at(n, box1))
+plot(on(n, Side.up))
+plot(of(n, xs))
+plot(boxed(n, box1))
 ",
         &[[1.0; 3], [1.0; 3], [1.0; 3], [1.0; 3], [1.0; 3], [6.0; 3]],
     );
@@ -264,19 +262,15 @@ fn an_int_receiver_reaches_a_library_method() {
         r"import me/L/1 as L
 n = 5
 plot(L.half(n))
-plot(n.half())
-plot(bar_index.half())
-plot(n.lift())
+plot(L.half(bar_index))
+plot(L.lift(n))
 plot(L.lift(5))
 plot(L.both(n))
-plot(n.both())
 plot(L.inside(n))
 ",
         &[
             [2.5; 3],
-            [2.5; 3],
             [0.0, 0.5, 1.0],
-            [5.5; 3],
             [5.5; 3],
             [5.5; 3],
             [5.5; 3],
@@ -291,24 +285,16 @@ fn a_widened_receiver_returns_a_tuple() {
         r"import me/L/1 as L
 method split(float x, float k = 2) => [x / k, x * k]
 n = 5
-[a, b] = n.split()
+[a, b] = split(n)
 [c, d] = split(n, k = 4)
-[e, f] = bar_index.split()
-[g, h] = n.pair(2)
-[i, j] = L.pair(n, 2)
+[e, f] = split(bar_index)
+[g, h] = L.pair(n, 2)
 plot(a * 100 + b)
 plot(c * 100 + d)
 plot(e * 100 + f)
 plot(g * 100 + h)
-plot(i * 100 + j)
 ",
-        &[
-            [260.0; 3],
-            [145.0; 3],
-            [0.0, 52.0, 104.0],
-            [260.0; 3],
-            [260.0; 3],
-        ],
+        &[[260.0; 3], [145.0; 3], [0.0, 52.0, 104.0], [260.0; 3]],
     );
 }
 
@@ -327,11 +313,11 @@ method total(float x) =>
     sum += x / 2
     sum
 n = 1
-plot(values.pop().join(values.pop()))
-plot(false ? n.take() : values.size())
-plot(values.size() * 10 + n.take())
-plot(n.total())
-plot(bar_index.total())
+plot(join(values.pop(), values.pop()))
+plot(false ? take(n) : values.size())
+plot(values.size() * 10 + take(n))
+plot(total(n))
+plot(total(bar_index))
 ",
         &[
             [25.0; 3],
@@ -359,9 +345,9 @@ zs = array.from(1, 2, 3)
 f(array<int> v) => v.pop()
 word(array<int> v) => str.repeat("a", v.pop())
 n = 5
-plot(n.p(f(xs), xs.pop()))
-plot(bar_index.p(b = ys.pop(), a = f(ys)))
-plot(n.q(b = zs.pop(), s = word(zs)))
+plot(p(n, f(xs), xs.pop()))
+plot(p(bar_index, b = ys.pop(), a = f(ys)))
+plot(q(n, b = zs.pop(), s = word(zs)))
 "#,
         &[[32.0; 3], [32.0; 3], [32.0; 3]],
     );
@@ -369,18 +355,17 @@ plot(n.q(b = zs.pop(), s = word(zs)))
 
 #[test]
 fn a_missing_int_receiver_stays_missing() {
-    let values =
-        plots("method half(float x) => x / 2\nint n = na\nplot(n.half())\nplot(half(n))\n");
-    assert_eq!(values, vec![vec![Value::Na; 3]; 2]);
+    let values = plots("method half(float x) => x / 2\nint n = na\nplot(half(n))\n");
+    assert_eq!(values, vec![vec![Value::Na; 3]]);
 }
 
 #[test]
-fn an_import_alias_keeps_its_functions_over_a_widened_receiver() {
-    // `L` is an import and an `int` variable. `L.zero()` calls the library as
-    // it did before an `int` receiver could reach the script's `zero`.
+fn an_import_alias_keeps_its_functions_over_an_int_receiver() {
+    // `L` is an import and an `int` variable. `L.zero()` calls the library, and
+    // `zero(L)` the method with the variable.
     assert_plots(
-        "import me/L/1 as L\nmethod zero(float x) => x / 2\nL = 5\nplot(L.zero())\n",
-        &[[42.0; 3]],
+        "import me/L/1 as L\nmethod zero(float x) => x / 2\nL = 5\nplot(L.zero())\nplot(zero(L))\n",
+        &[[42.0; 3], [2.5; 3]],
     );
     // A library method takes its receiver as the first argument: 3 / 2.
     assert_plots(
@@ -390,22 +375,45 @@ fn an_import_alias_keeps_its_functions_over_a_widened_receiver() {
 }
 
 #[test]
-fn an_import_alias_without_the_function_leaves_the_receiver_widened() {
-    // The library has no `quarter`, keeps `hidden` private, and `L.half()`
-    // passes its method no receiver. So `L` is the `int` parameter here.
-    assert_plots(
-        r"import me/L/1 as L
-method quarter(float x) => x / 4
-method hidden(float x) => x + 0.5
-f(int L) => L.quarter()
-g(int L) => L.hidden()
-h(int L) => L.half()
-plot(f(5))
-plot(g(5))
-plot(h(5))
-",
-        &[[1.25; 3], [5.5; 3], [2.5; 3]],
-    );
+fn the_dot_form_needs_a_method_on_int() {
+    let methods = "method half(float x) => x / 2\nmethod sc(int x, int y) => x * y\nmethod sc(float x) => x / 2\nn = 5\n";
+    for (body, code, message) in [
+        ("plot(n.half())", "E0202", "unknown function `n.half`"),
+        (
+            "plot(bar_index.half())",
+            "E0202",
+            "unknown function `bar_index.half`",
+        ),
+        (
+            "plot((n + 2).half())",
+            "E0237",
+            "type `int` has no method `half`",
+        ),
+        (
+            "plot(array.from(3, 4).first().half())",
+            "E0237",
+            "type `int` has no method `half`",
+        ),
+        (
+            "[a, b] = n.half()\nplot(a + b)",
+            "E0202",
+            "unknown function `n.half`",
+        ),
+        // An imported method is not reached either.
+        (
+            "import me/L/1 as L\nplot(n.lift())",
+            "E0202",
+            "unknown function `n.lift`",
+        ),
+        // The `int` method is the only one that the call can mean.
+        (
+            "plot(n.sc())",
+            "E0224",
+            "`sc` expects 2 argument(s), found 1",
+        ),
+    ] {
+        assert_refused(&format!("{methods}{body}\n"), &[(code, message)]);
+    }
 }
 
 #[test]
@@ -460,19 +468,19 @@ fn only_an_int_widens_and_only_to_float() {
 #[test]
 fn errors_name_the_method_that_the_receiver_reached() {
     assert_refused(
-        "method f(float x) => x\nmethod f(float x, int y) => y\nn = 5\nplot(n.f(1, 2))\n",
+        "method f(float x) => x\nmethod f(float x, int y) => y\nn = 5\nplot(f(n, 1, 2))\n",
         &[(
             "E0224",
             "no overload of `float.f` takes these 2 argument(s)",
         )],
     );
     assert_refused(
-        "method f(float x) =>\n    n = 3\n    n.f()\nplot(f(1))\n",
+        "method f(float x) =>\n    n = 3\n    f(n)\nplot(f(1))\n",
         &[("E0224", "function `float.f` is recursive")],
     );
     // When neither method can take the call, the `int` one is named.
     assert_refused(
-        "method f(int x, string s) => 1.0\nmethod f(float x, float y) => x / y\nn = 5\nplot(n.f(true))\n",
+        "method f(int x, string s) => 1.0\nmethod f(float x, float y) => x / y\nn = 5\nplot(f(n, true))\n",
         &[("E0205", "`int.f` argument `s` must be string, found bool")],
     );
 }

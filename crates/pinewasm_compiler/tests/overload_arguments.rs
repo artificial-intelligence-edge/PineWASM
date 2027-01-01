@@ -276,28 +276,19 @@ fn an_input_in_an_overloaded_call_keeps_its_title_and_its_number() {
     }
 
     // The first argument has a known type, and a function or a method asks for the input.
-    let lib =
-        library("export g() => input.int(1, \"A\")\nexport method m(int x) => input.int(x, \"A\")");
-    let own = "g() => input.int(1, \"A\")\nmethod m(int x) => input.int(x, \"A\")\n";
-    let import = "import me/Lib/1 as lib\n";
-    for (setup, first) in [
-        (own, "int(g())"),
-        (own, "close > 0 ? int(g()) : 5"),
-        (own, "int((1).m())"),
-        (import, "int(lib.g())"),
-        (import, "int((1).m())"),
-    ] {
+    let own = "g() => input.int(1, \"A\")\nmethod m(const int x) => input.int(x, \"A\")\n";
+    for first in ["int(g())", "close > 0 ? int(g()) : 5", "int((1).m())"] {
         let one = format!(
-            "{setup}f(int x, simple float y) => x * 10 + y\nplot(f({first}, input.float(2.0, \"B\")))"
+            "{own}f(int x, simple float y) => x * 10 + y\nplot(f({first}, input.float(2.0, \"B\")))"
         );
         let by_type = format!("{one}\nf(int x, string y) => 0");
         let by_qualifier = format!("{one}\nf(int x, series float y) => 0");
         for body in [one, by_type, by_qualifier] {
             let titles = ["A", "B"].map(|title| Some(title.to_string()));
-            assert_eq!(inputs(&body, &lib), titles, "{body}");
+            assert_eq!(inputs(&body, &[]), titles, "{body}");
             let mut options = RunOptions::default();
             options.inputs.insert(1, InputValue::Float(7.0));
-            assert_eq!(run_with(&body, &lib, &options)[0][2], Some(17.0), "{body}");
+            assert_eq!(run_with(&body, &[], &options)[0][2], Some(17.0), "{body}");
         }
     }
 }
@@ -493,6 +484,11 @@ fn a_typed_parameter_without_a_qualifier_is_simple_where_series_does_not_fit() {
     let two = "f(simple int a, simple int b) => 1\nf(simple int a, series int b) => 2\n\
         h(int n, int m) => f(n, m)\nplot(h(1, bar_index))\nplot(h(1, 1))";
     assert_eq!(last(two), [2.0, 2.0]);
+    // The result of a function stays series outside of it.
+    assert_error(
+        &format!("{fixed}pass(int n) => n\nplot(f(pass(3)))"),
+        "E0206",
+    );
 }
 
 /// Also a `:=` in code that never runs counts, on both sides of it.
@@ -665,10 +661,11 @@ fn a_method_receiver_passes_on_its_written_qualifier() {
     let plain =
         format!("{three}method g(int t) => f(t)\nq = 1\nv = bar_index\nplot(q.g())\nplot(v.g())");
     assert_eq!(last(&plain), [3.0, 3.0]);
-    // A single method takes the receivers that it took before.
-    let single = "method e(series int n) => ta.ema(close, n)\nmethod g(simple int t) => t + 1\n\
-        v = bar_index\nplot((1).e())\nplot(v.g())";
-    assert_eq!(last(single), [14.0, 3.0]);
+    // A single method checks its receiver against the keyword.
+    let single = "method e(series int n) => ta.sma(close, n)\nmethod g(simple int t) => t + 1\n\
+        v = bar_index\nw = bar_index + 1\nplot((1).e())\nplot(w.e())\nplot((1).g())";
+    assert_eq!(last(single), [14.0, 12.0, 2.0]);
+    assert_error(&format!("{single}\nplot(v.g())"), "E0206");
 }
 
 /// The advice in the message leads to a call that compiles.
@@ -741,25 +738,26 @@ fn a_calculated_argument_chooses_between_an_int_and_a_float_method() {
         method r(float x, float y) => 3\n\
         g() => 2.5\nh() => 2\nword() => \"a\"\nn = 5\n";
     for (call, chosen) in [
-        ("n.k(ta.sma(close, 1))", 2.0),
+        ("k(n, ta.sma(close, 1))", 2.0),
+        ("k(n, math.round(close))", 1.0),
         ("n.k(math.round(close))", 1.0),
-        ("n.k(y = g())", 2.0),
-        ("bar_index.k(g())", 2.0),
-        ("bar_index.k(h())", 1.0),
-        ("k(n, g())", 2.0),
+        ("k(n, y = g())", 2.0),
+        ("k(bar_index, g())", 2.0),
+        ("k(bar_index, h())", 1.0),
+        ("k(n + 1, g())", 2.0),
         ("k(3, h())", 1.0),
-        ("n.q(g())", 2.0),
-        ("n.q(word())", 1.0),
-        ("n.r(g())", 3.0),
-        ("n.r(math.round(close))", 2.0),
-        ("n.r(2)", 1.0),
+        ("q(n, g())", 2.0),
+        ("q(n, word())", 1.0),
+        ("r(n, g())", 3.0),
+        ("r(n, math.round(close))", 2.0),
+        ("r(n, 2)", 1.0),
     ] {
         assert_eq!(last(&format!("{methods}plot({call})")), [chosen], "{call}");
     }
     // Also between two namespaces, and each argument still runs once.
     let libs = library("export method k(int x, int y) => 1");
     let body = "import me/Lib/1 as lib\nmethod k(float x, float y) => x * 10 + y\n\
-        xs = array.from(1.0, 2.0)\nn = 5\nplot(n.k(xs.pop()))\nplot(xs.size())\nplot(n.k(xs.size()))";
+        xs = array.from(1.0, 2.0)\nn = 5\nplot(k(n, xs.pop()))\nplot(xs.size())\nplot(k(n, xs.size()))";
     assert_eq!(last_with(body, &libs), [52.0, 1.0, 1.0]);
 }
 
@@ -788,7 +786,7 @@ fn a_built_in_receiver_chooses_by_its_qualifier() {
         ("m(1.5)", 1.0),
         ("close.m(2)", 3.0),
         // An `int` receiver of the `float` methods has its own qualifier.
-        ("bar_index.m()", 2.0),
+        ("m(bar_index)", 2.0),
         ("m(4)", 1.0),
     ] {
         assert_eq!(last(&format!("{methods}plot({call})")), [chosen], "{call}");

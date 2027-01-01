@@ -504,7 +504,7 @@ fn typed_matrix_matches_the_pinned_grid_and_the_interpreter() {
 
 /// The twelve programs that exercise an `int` field of
 /// a user-defined type through `math.min`, `math.max`, `math.abs` and
-/// `math.sign`, bound to an `int` and widened, for a per-bar object, a `var`
+/// `int(math.sign(...))`, bound to an `int` and widened, for a per-bar object, a `var`
 /// object and a field fed by a bounded input. The standalone backend must
 /// accept each one, so they must be in the matrix and pinned accepted.
 #[test]
@@ -514,11 +514,18 @@ fn the_twelve_int_field_cells_are_generated_and_pinned_accepted() {
     let pinned: BTreeMap<String, String> = parse_grid(grid::PINNED).into_iter().collect();
     let mut checked = 0;
     for source in ["int.field", "int.field.var", "int.field.bounded"] {
+        let implicit = format!("{source}|math.sign(v)|widen");
+        assert!(generated.contains(&implicit));
+        assert_eq!(
+            pinned.get(&implicit).map(String::as_str),
+            Some("frontend:E0226"),
+            "an implicit float-to-int conversion must be rejected"
+        );
         for consumer in [
             "math.min(v,3)",
             "math.max(v,3)",
             "math.abs(v)",
-            "math.sign(v)",
+            "int(math.sign(v))",
         ] {
             let id = format!("{source}|{consumer}|widen");
             assert!(generated.contains(&id), "{id} is not generated");

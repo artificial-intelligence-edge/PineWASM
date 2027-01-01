@@ -1542,6 +1542,7 @@ pub(super) fn tick(bar_index: usize, time: i64, close: f64, is_bar_close: bool) 
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 
