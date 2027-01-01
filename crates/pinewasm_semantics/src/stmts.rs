@@ -2738,9 +2738,12 @@ impl<'r> Analyzer<'r> {
         }
         // A user function (or an imported `alias.fn(...)`): expand it.
         // Expansion permits a tuple body-tail, so the result is a `Tuple`
-        // when the body ends in one.
+        // when the body ends in one. Exported names have no dot, so
+        // `line.all.pair()` or `lib.Side.up.pair()` is a method call, which
+        // the expression path dispatches.
         let expanded = if let Some((alias, fname)) = callee.name.split_once('.') {
             self.resolve_alias(alias)
+                .filter(|_| !fname.contains('.'))
                 .map(|unit| self.expand_lib_call(unit, alias, fname, callee, args, span))
         } else if self.current_functions().contains_key(&callee.name) {
             Some(self.expand_function_call(callee, args, span))

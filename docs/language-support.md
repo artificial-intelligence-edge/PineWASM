@@ -218,7 +218,9 @@ Notes on the grammar:
   semantic analysis: the namespace form wins whenever the dotted name is
   itself a registered builtin; otherwise, if the prefix resolves to a
   collection variable, it is a method call. An unknown method on a collection
-  receiver is `E0235` (with a did-you-mean over that type's methods); a
+  variable is `E0235` (with a did-you-mean over that type's methods). On any
+  other collection receiver, such as `line.all`, a call result or a value in
+  parentheses, it is `E0237` with the same did-you-mean. A
   method-style call on a non-collection value falls through to the normal
   unknown-function handling.
 - **`for … in`.** `for element in arr` / `for [index, element] in arr`
@@ -2047,8 +2049,9 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   called directly on `line.all`, `label.all`, `box.all`, `linefill.all`,
   `polyline.all` and `table.all`. Examples are `line.all.size()`,
   `box.all.last()` and `label.all.first().delete()`. The list is read once,
-  before the arguments run. If your variable `line` holds an object of your own
-  type, `line.all` is a field of that object.
+  before the arguments run. If your variable `line` holds an object, of your own
+  type or a drawing, `line.all` is read as a field of that object. A drawing has
+  no such field, so `line.all` is then `E0237`.
 - **Chaining.** A method can operate on a call result, for example
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the

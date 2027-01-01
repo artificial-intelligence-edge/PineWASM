@@ -472,10 +472,13 @@ impl<'p> Model<'p> {
             if self.udts.contains_key(head) && matches!(method, "new" | "copy") {
                 return false;
             }
-            if self
-                .imports
-                .contains(head.split('.').next().unwrap_or(head))
-            {
+            let built_in = self.built_in_receiver(head).is_some();
+            let root = head.split('.').next().unwrap_or(head);
+            if self.imports.contains(root) && !built_in {
+                return true;
+            }
+            // `ta.obv.twice()` also reads a running total.
+            if built_in && builtins::effect(head) != Effect::Pure {
                 return true;
             }
             // `receiver.method(...)` written with a dotted callee.
@@ -523,7 +526,7 @@ impl<'p> Model<'p> {
             .filter(|d| d.name == head)
             .flat_map(|d| d.tys.iter());
         let Some(first) = candidates.next() else {
-            return builtins::variable(name).map_or(Ty::Unknown, |(ty, _)| ty);
+            return self.built_in_receiver(name).unwrap_or(Ty::Unknown);
         };
         if candidates.any(|ty| ty != first) {
             return Ty::Unknown;
@@ -534,6 +537,20 @@ impl<'p> Model<'p> {
             ty = self.field_ty(&ty, seg);
         }
         ty
+    }
+
+    /// The type of the built-in value `name` when a method is called directly
+    /// on it, as in `line.all.size()` or `math.pi.twice()`. An enum or an
+    /// import with the name of the namespace hides the value. Only a list of
+    /// drawings stays visible behind an import.
+    fn built_in_receiver(&self, name: &str) -> Option<Ty> {
+        let ty = builtins::variable(name)
+            .map(|(ty, _)| ty)
+            .or_else(|| builtins::constant(name))?;
+        let root = name.split('.').next().unwrap_or(name);
+        let hidden = self.enums.contains(root)
+            || (self.imports.contains(root) && !matches!(ty, Ty::Array(_)));
+        (!hidden).then_some(ty)
     }
 
     fn field_ty(&self, ty: &Ty, field: &str) -> Ty {
@@ -615,13 +632,15 @@ impl<'p> Model<'p> {
                     facts.requests |= f.requests;
                 } else if builtins::is_known_function(name) {
                     facts.must_evaluate |= builtins::effect(name) != Effect::Pure;
-                } else if let Some((_, method)) = name.rsplit_once('.') {
+                } else if let Some((receiver, method)) = name.rsplit_once('.') {
+                    let built_in = self.built_in_receiver(receiver).is_some();
+                    facts.must_evaluate |= built_in && builtins::effect(receiver) != Effect::Pure;
                     if let Some(f) = self.fn_facts.get(&method_id(method)) {
                         facts.must_evaluate |= f.must_evaluate;
                         facts.requests |= f.requests;
                     } else {
                         let head = name.split('.').next().unwrap_or(name);
-                        if self.imports.contains(head) {
+                        if self.imports.contains(head) && !built_in {
                             facts.must_evaluate = true;
                         } else if !self.udts.contains_key(head) {
                             // A method of a built-in type: judge by its name
@@ -1486,13 +1505,14 @@ impl<'p> Model<'p> {
                 return (Ty::Named(head.to_string()), Qual::Series);
             }
             let root = head.split('.').next().unwrap_or(head);
-            if self.imports.contains(root) {
+            let built_in = self.built_in_receiver(head);
+            if self.imports.contains(root) && built_in.is_none() {
                 self.args(args);
                 return (Ty::Unknown, Qual::Series);
             }
             // `receiver.method(...)` where the receiver is a variable, a
             // field chain or a built-in value such as `line.all`.
-            if self.lookup(root).is_some() || builtins::variable(head).is_some() {
+            if self.lookup(root).is_some() || built_in.is_some() {
                 let (rty, _) = self.ident(&ast::Ident {
                     name: head.to_string(),
                     span: callee.span,

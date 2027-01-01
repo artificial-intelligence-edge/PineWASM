@@ -652,12 +652,17 @@ impl<'r> Analyzer<'r> {
             }
             other => {
                 let desc = other.describe();
-                self.error(
+                let mut diag = Diagnostic::error(
                     codes::E0237,
                     format!("type `{desc}` has no method `{}`", method.name),
-                    method.span,
-                    "unknown method on this value",
-                );
+                )
+                .with_label(method.span, "unknown method on this value");
+                if !namespace.is_empty() {
+                    if let Some(suggestion) = self.suggest_method(namespace, &method.name) {
+                        diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+                    }
+                }
+                self.diagnostics.push(diag);
                 for arg in args {
                     let _ = self.analyze_expr(&arg.value);
                 }

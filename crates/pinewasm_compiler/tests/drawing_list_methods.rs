@@ -171,6 +171,8 @@ fn a_variable_or_an_import_with_the_name_of_the_namespace() {
     let library = "//@version=6\nlibrary(\"L\", overlay = true)\n\
                    export enum all\n    up\n    down\n\
                    export method count(array<line> self) => self.size() + 20\n\
+                   export method pair(array<line> self) => [self.size(), 7]\n\
+                   export method named(all self) => [1, 2]\n\
                    export lines() => line.all.count() + line.all.size()\n";
     let libs = [("me/L/1".to_owned(), library.to_owned())];
     let import = "import me/L/1 as line\nline.new(0, 1, 1, 2)\nplot(line.all.size())\n\
@@ -178,6 +180,33 @@ fn a_variable_or_an_import_with_the_name_of_the_namespace() {
     assert_eq!(
         plots(import, &libs),
         [[1., 2., 3., 4.], [21., 22., 23., 24.], [0.; 4]]
+    );
+    // The same holds on the right of a tuple declaration, and for a field of
+    // an object with the name of the import.
+    let tuples = "import me/L/1 as line\nmethod two(array<line> self) => [self.size(), 5]\n\
+                  method two(array<float> self) => [self.first(), 6]\n\
+                  type Rows\n    array<float> all\n\
+                  f(Rows line) =>\n    [a, b] = line.all.two()\n    a * 10 + b\n\
+                  line.new(0, 1, 1, 2)\n\
+                  [a, b] = line.all.two()\nplot(a * 10 + b)\n\
+                  [c, d] = line.all.pair()\nplot(c * 10 + d)\n\
+                  [e, g] = line.all.up.named()\nplot(e * 10 + g)\n\
+                  plot(f(Rows.new(array.from(4.))))\n";
+    assert_eq!(
+        plots(tuples, &libs),
+        [
+            [15., 25., 35., 45.],
+            [17., 27., 37., 47.],
+            [12.; 4],
+            [46.; 4]
+        ]
+    );
+    assert_eq!(
+        errors(
+            "import me/L/1 as line\n[a, b] = line.up.pair()\nplot(a + b)\n",
+            &libs
+        ),
+        ["E0243"]
     );
     let lib = "import me/L/1 as lib\nline.new(0, 1, 1, 2)\nplot(lib.lines())\n";
     assert_eq!(plots(lib, &libs), [[22., 24., 26., 28.]]);
@@ -199,5 +228,15 @@ fn unknown_methods_and_wrong_arguments_are_errors() {
         ),
     ] {
         assert_eq!(errors(body, &[]), [code], "{body}");
+    }
+    // The form in parentheses gives the same help.
+    for receiver in ["line.all", "(line.all)"] {
+        let source = format!("{HEADER}plot({receiver}.sise())");
+        let compiled = compile_with_libraries(&source, &[], CompileOptions::default());
+        assert_eq!(
+            compiled.diagnostics[0].notes,
+            ["did you mean `array.size`?"],
+            "{receiver}"
+        );
     }
 }

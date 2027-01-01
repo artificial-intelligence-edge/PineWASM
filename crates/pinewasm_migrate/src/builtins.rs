@@ -524,6 +524,39 @@ pub(crate) fn effect(name: &str) -> Effect {
     Effect::Pure
 }
 
+/// Whether `value.member` is a function about one trade, such as
+/// `strategy.closedtrades.profit`. The two trade counts are the only built-in
+/// values whose name is also a namespace of functions.
+fn is_trade_function(value: &str, member: &str) -> bool {
+    let of_every_trade = matches!(
+        member,
+        "commission"
+            | "entry_bar_index"
+            | "entry_comment"
+            | "entry_id"
+            | "entry_price"
+            | "entry_time"
+            | "max_drawdown"
+            | "max_drawdown_percent"
+            | "max_runup"
+            | "max_runup_percent"
+            | "profit"
+            | "profit_percent"
+            | "size"
+    );
+    match value {
+        "strategy.opentrades" => of_every_trade,
+        "strategy.closedtrades" => {
+            of_every_trade
+                || matches!(
+                    member,
+                    "exit_bar_index" | "exit_comment" | "exit_id" | "exit_price" | "exit_time"
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Whether `name` is a built-in function the migrator recognizes at all.
 pub(crate) fn is_known_function(name: &str) -> bool {
     const NAMESPACES: &[&str] = &[
@@ -550,11 +583,12 @@ pub(crate) fn is_known_function(name: &str) -> bool {
         "runtime.",
         "syminfo.",
     ];
-    // `line.all.size()` calls a method of an array, not a function of `line`.
-    if name
-        .split_once(".all.")
-        .is_some_and(|(kind, _)| variable(&format!("{kind}.all")).is_some())
-    {
+    // `line.all.size()` and `syminfo.mintick.twice()` call a method of a
+    // built-in value, not a function of its namespace.
+    if name.rsplit_once('.').is_some_and(|(value, member)| {
+        (variable(value).is_some() || constant(value).is_some())
+            && !is_trade_function(value, member)
+    }) {
         return false;
     }
     NAMESPACES.iter().any(|ns| name.starts_with(ns))
