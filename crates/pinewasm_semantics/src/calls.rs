@@ -4,6 +4,7 @@
 
 use crate::*;
 use pinewasm_hir::TickerFunc;
+use pinewasm_tz::DateStringError;
 
 /// Resolve the fast path for a user-function call with exactly one collected
 /// candidate. Its parameter and argument checks still run during expansion.
@@ -3732,13 +3733,15 @@ impl<'r> Analyzer<'r> {
                     && Self::literal_date_choices(&first)
                 {
                     let mut choice = first;
-                    if Self::fold_timestamp_choices(&mut choice).is_none() {
-                        self.error(
-                            codes::E0204,
-                            "invalid calendar date in timestamp choice",
-                            values[0].span(),
-                            "use valid date literals",
-                        );
+                    if let Err(error) = Self::fold_timestamp_choices(&mut choice) {
+                        let (message, label) = match error {
+                            DateStringError::Year => Self::DATE_STRING_YEAR,
+                            DateStringError::Unrecognized => (
+                                "invalid calendar date in timestamp choice",
+                                "use valid date literals",
+                            ),
+                        };
+                        self.error(codes::E0204, message, values[0].span(), label);
                         return self.error_expr(span);
                     }
                     choice.qualifier = Qualifier::Series;
@@ -3759,19 +3762,21 @@ impl<'r> Analyzer<'r> {
             };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
             return match pinewasm_tz::parse_date_string(&text) {
-                Some(value) => HirExpr {
+                Ok(value) => HirExpr {
                     kind: HirExprKind::ConstInt(value),
                     ty: Type::Int,
                     qualifier: Qualifier::Const,
                     span,
                 },
-                None => {
-                    self.error(
-                        codes::E0204,
-                        "`timestamp` date string is not a recognized calendar date",
-                        values[0].span(),
-                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
-                    );
+                Err(error) => {
+                    let (message, label) = match error {
+                        DateStringError::Year => Self::DATE_STRING_YEAR,
+                        DateStringError::Unrecognized => (
+                            "`timestamp` date string is not a recognized calendar date",
+                            "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                        ),
+                    };
+                    self.error(codes::E0204, message, values[0].span(), label);
                     self.error_expr(span)
                 }
             };
@@ -3874,6 +3879,12 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Message and label for a date whose year does not have four digits.
+    const DATE_STRING_YEAR: (&'static str, &'static str) = (
+        "`timestamp` date string needs a year with four digits",
+        "write the year in full, as in \"1 Jan 2025\"",
+    );
+
     /// Parse the text on the executing bar.
     fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
         HirExpr {
@@ -3901,7 +3912,7 @@ impl<'r> Analyzer<'r> {
 
     /// Keep each selector and its evaluation order. Only literal leaves
     /// can be replaced without changing when effects or errors occur.
-    fn fold_timestamp_choices(choice: &mut HirExpr) -> Option<()> {
+    fn fold_timestamp_choices(choice: &mut HirExpr) -> Result<(), DateStringError> {
         match &mut choice.kind {
             HirExprKind::ConstString(text) => {
                 choice.kind = HirExprKind::ConstInt(pinewasm_tz::parse_date_string(text.as_str())?);
@@ -3910,10 +3921,10 @@ impl<'r> Analyzer<'r> {
                 Self::fold_timestamp_choices(then_e)?;
                 Self::fold_timestamp_choices(else_e)?;
             }
-            _ => return None,
+            _ => return Err(DateStringError::Unrecognized),
         }
         choice.ty = Type::Int;
-        Some(())
+        Ok(())
     }
 }
 

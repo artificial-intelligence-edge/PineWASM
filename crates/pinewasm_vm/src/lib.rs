@@ -14452,13 +14452,16 @@ impl Vm {
             }
             PureFunc::TimestampString => match &args[0] {
                 Value::String(text) => {
-                    Value::Int(pinewasm_tz::parse_date_string(text).ok_or_else(|| {
-                        self.fail(
-                            RuntimeErrorKind::Unsupported,
-                            "timestamp date string is not a recognized calendar date or timezone"
-                                .into(),
-                            pc,
-                        )
+                    Value::Int(pinewasm_tz::parse_date_string(text).map_err(|error| {
+                        let message = match error {
+                            pinewasm_tz::DateStringError::Year => {
+                                "timestamp date string needs a year with four digits"
+                            }
+                            pinewasm_tz::DateStringError::Unrecognized => {
+                                "timestamp date string is not a recognized calendar date or timezone"
+                            }
+                        };
+                        self.fail(RuntimeErrorKind::Unsupported, message.into(), pc)
                     })?)
                 }
                 _ => Value::Na,

@@ -352,3 +352,96 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
         );
     }
 }
+
+/// Dates that are valid except for the year, in each accepted format.
+const SHORT_YEARS: [&str; 19] = [
+    "1 Jan 24",
+    "01 Jan 24 00:00 +0000",
+    "1 January 24 09:30 America/New_York",
+    "Jan 1 24",
+    "Jan 1, 24",
+    "24 Jan 01",
+    "1 Jan 99",
+    "1 Jan 4",
+    "1 Jan 024",
+    "1 Jan 02024",
+    "1 Jan 12024",
+    "1 Jan +024",
+    "1 Jan -100",
+    "Mon, 1 Jan 24 00:00 +0000",
+    "24-01-01",
+    "24-01-01 09:30",
+    "24-01-01T09:30:00Z",
+    "24 01 01",
+    "+024 01 01",
+];
+
+#[test]
+fn a_constant_date_needs_a_year_with_four_digits() {
+    for date in SHORT_YEARS {
+        for body in [
+            format!("plot(timestamp(\"{date}\"))"),
+            format!("start = input.time(timestamp(dateString = \"{date}\"))\nplot(start)"),
+            format!("const string d = \"{date}\"\nplot(timestamp(d))"),
+            format!("plot(timestamp(close > open ? \"{date}\" : \"2024-01-01\"))"),
+            format!("plot(timestamp(close > open ? \"2024-01-01\" : \"{date}\"))"),
+        ] {
+            let source = format!("//@version=6\nindicator(\"t\")\n{body}\n");
+            let result = compile(&source, CompileOptions::default());
+            assert!(!result.success, "{body}");
+            // `input.time` also reports that it has no default value.
+            let first = &result.diagnostics[0];
+            assert_eq!(
+                (first.code.as_deref(), first.message.as_str()),
+                (
+                    Some("E0204"),
+                    "`timestamp` date string needs a year with four digits"
+                ),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn four_digit_years_keep_their_value() {
+    for (date, expected) in [
+        // Days from 1970-01-01 in the proleptic Gregorian calendar.
+        ("1 Jan 2024", 19_723 * DAY_MS),
+        ("1 Jan 1924", -16_802 * DAY_MS),
+        ("1 Jan 0024", -710_762 * DAY_MS),
+        ("Jan 1, 0024", -710_762 * DAY_MS),
+        ("0024-01-01", -710_762 * DAY_MS),
+        ("0024 01 01", -710_762 * DAY_MS),
+        ("31 Dec 9999", 2_932_896 * DAY_MS),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn other_mistakes_do_not_blame_the_year() {
+    for date in [
+        "29 Feb 2023",
+        "1 Jan",
+        "1 Jan 09:30",
+        "01-02-2024",
+        "01 02 2024",
+        "2024 Jan 1",
+        "1-Jan-24",
+        "24/01/01",
+        "1 Foo 24",
+        "24",
+        "bad",
+        "",
+    ] {
+        let source = format!("//@version=6\nindicator(\"t\")\nplot(timestamp(\"{date}\"))\n");
+        let result = compile(&source, CompileOptions::default());
+        assert!(!result.success, "{date}");
+        assert_eq!(
+            result.diagnostics[0].message,
+            "`timestamp` date string is not a recognized calendar date",
+            "{date}"
+        );
+    }
+}

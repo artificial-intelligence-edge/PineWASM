@@ -1,14 +1,65 @@
 //! Allocation-free parsing for both constant and runtime timestamp strings.
 use crate::{days_from_civil, days_in_month, parse_fixed, resolve, TimeZone};
 
+/// Why a date string has no timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateStringError {
+    /// The date has a year that is not written with four digits.
+    Year,
+    /// The text is not a valid date in a supported form.
+    Unrecognized,
+}
+
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 /// Parse a supported Pine date string to UTC milliseconds. A missing clock
 /// means midnight and a missing zone means UTC, even on a non-UTC chart.
-pub fn parse_date_string(text: &str) -> Option<i64> {
+/// The year needs four digits: `24` could mean 24, 1924 or 2024.
+pub fn parse_date_string(text: &str) -> Result<i64, DateStringError> {
+    parse(text).ok_or_else(|| {
+        if year_field(text).is_some_and(|year| digits(year, 4).is_none()) {
+            DateStringError::Year
+        } else {
+            DateStringError::Unrecognized
+        }
+    })
+}
+
+/// The number in the year position of text that is laid out like a date. Only
+/// the message for a refused date depends on it.
+fn year_field(text: &str) -> Option<&str> {
+    let day = |s: &str| digits(s, 1).or_else(|| digits(s, 2)).is_some();
+    let number = |s: &str| {
+        let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut parts = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .skip_while(|s| WEEKDAYS.iter().any(|name| s.eq_ignore_ascii_case(name)));
+    let first = parts.next()?;
+    let mut iso = first.split('T').next()?.split('-');
+    if let (Some(year), Some(month), Some(date), None) =
+        (iso.next(), iso.next(), iso.next(), iso.next())
+    {
+        return (number(year) && day(month) && day(date)).then_some(year);
+    }
+    let (second, third) = (parts.next()?, parts.next()?);
+    let named = (day(first) && month_number(second).is_some())
+        || (month_number(first).is_some() && day(second));
+    if named {
+        Some(third).filter(|year| number(year))
+    } else {
+        (number(first) && day(second) && day(third)).then_some(first)
+    }
+}
+
+fn parse(text: &str) -> Option<i64> {
     if let Some(ms) = iso(text).or_else(|| numeric(text)) {
         return Some(ms);
     }
     if let Some((prefix, rest)) = text.split_once(',') {
-        if let Some(weekday) = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        if let Some(weekday) = WEEKDAYS
             .iter()
             .position(|name| prefix.eq_ignore_ascii_case(name))
         {
@@ -56,7 +107,7 @@ fn english(text: &str) -> Option<i64> {
     let mut parts = text
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty());
-    let (a, b, year) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+    let (a, b, year) = (parts.next()?, parts.next()?, digits(parts.next()?, 4)?);
     let (month, day) = if let Some(month) = month_number(b) {
         (month, a.parse().ok()?)
     } else {
@@ -110,11 +161,11 @@ fn numeric(text: &str) -> Option<i64> {
     let year = parts.next()?;
     let month = parts.next()?;
     let day = parts.next()?;
-    if year.len() != 4 || parts.next().is_some() {
+    if parts.next().is_some() {
         return None;
     }
     instant(
-        [year.parse().ok()?, month.parse().ok()?, day.parse().ok()?],
+        [digits(year, 4)?, month.parse().ok()?, day.parse().ok()?],
         [0; 3],
         TimeZone::Fixed(0),
     )

@@ -4703,6 +4703,7 @@ plot(timestamp("1970-01-0" + str.tostring(bar_index + 1)))
         ("Wed, 31 Dec 1969 23:59:59 +0000", Agreement::Finished),
         ("2024-01-01T12:34:56-05:00", Agreement::Finished),
         ("2023-02-29", Agreement::Stopped),
+        ("1 Jan 24", Agreement::Stopped),
     ] {
         let mut options = RunOptions::default();
         options.inputs.insert(0, InputValue::String(text.into()));

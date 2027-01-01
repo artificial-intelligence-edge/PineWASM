@@ -23,7 +23,7 @@
 #[cfg(feature = "bundled")]
 mod date_string;
 #[cfg(feature = "bundled")]
-pub use date_string::parse_date_string;
+pub use date_string::{parse_date_string, DateStringError};
 
 /// The IANA Time Zone Database release that [`resolve`] reads. A new release
 /// is a change of the `jiff-tzdb` pin in this crate's manifest, and a test
