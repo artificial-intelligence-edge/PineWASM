@@ -1916,7 +1916,7 @@ pub struct StrategyRunOverrides {
     pub slippage: Option<u32>,
     /// Maximum entries allowed in the same direction.
     pub pyramiding: Option<u32>,
-    /// Required price penetration, in ticks, for historical limit fills.
+    /// Required price penetration, in ticks, before a limit order fills.
     pub backtest_fill_limits_assumption: Option<u32>,
     /// Whether orders may fill on the bar on which they are created.
     pub process_orders_on_close: Option<bool>,

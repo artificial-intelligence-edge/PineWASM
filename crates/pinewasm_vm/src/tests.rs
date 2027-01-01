@@ -19613,6 +19613,117 @@ fn margin_defaults_to_100_and_zero_turns_it_off() {
 }
 
 #[test]
+fn margin_calls_close_at_the_price_that_was_checked() {
+    let flat = (100.0, 100.0, 100.0, 100.0);
+    let exits = |settings: &str, order: &str, bars: &[(f64, f64, f64, f64)]| {
+        let outcome = run_strategy(
+            &format!(
+                "//@version=6\nstrategy(\"S\", initial_capital=100{settings})\nif bar_index == 0\n    strategy.entry(\"E\", {order})\nplot(close)\n"
+            ),
+            bars,
+        );
+        assert_eq!(outcome.margin_calls as usize, outcome.trades.len());
+        outcome
+            .trades
+            .iter()
+            .map(|trade| (trade.exit_bar, trade.exit_price, trade.qty))
+            .collect::<Vec<_>>()
+    };
+    // A gap to 150 is a shortfall at the open, before the high of 170.
+    let gap = [flat, flat, (150.0, 170.0, 145.0, 160.0)];
+    let short = "strategy.short, qty=1";
+    assert_eq!(exits("", short, &gap), [(2, 150.0, 1.0)]);
+    // Without a gap the open is covered and the high is not.
+    let no_gap = [flat, flat, (100.0, 170.0, 100.0, 160.0)];
+    assert_eq!(exits("", short, &no_gap), [(2, 170.0, 1.0)]);
+    // Equity of 40 misses a margin of 70 at the open. The shortfall rounds down
+    // to zero units, so one unit closes. The low closes the other one.
+    assert_eq!(
+        exits(
+            ", margin_long=50",
+            "strategy.long, qty=2",
+            &[flat, flat, (70.0, 71.0, 40.0, 65.0)]
+        ),
+        [(2, 70.0, 1.0), (2, 40.0, 1.0)]
+    );
+    // The entry fills at the close of bar 0 and its fee leaves equity at 90.
+    // The next open closes the trade, not the low of 50.
+    assert_eq!(
+        exits(
+            ", process_orders_on_close=true, commission_type=strategy.commission.cash_per_order, commission_value=10",
+            "strategy.long, qty=1",
+            &[flat, (95.0, 95.0, 50.0, 95.0)]
+        ),
+        [(1, 95.0, 1.0)]
+    );
+}
+
+/// Equity of 100 covers one unit, so five units short are never covered.
+#[test]
+fn an_uncovered_reversal_closes_the_old_position_except_for_a_market_entry() {
+    for (order, size) in [
+        ("strategy.order(\"R\", strategy.short, qty=5)", 0.0),
+        (
+            "strategy.entry(\"R\", strategy.short, qty=5, limit=90)",
+            0.0,
+        ),
+        ("strategy.entry(\"R\", strategy.short, qty=5)", 1.0),
+    ] {
+        let outcome = run_strategy(
+            &format!(
+                "//@version=6\nstrategy(\"S\", initial_capital=100)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=1)\nif bar_index == 1\n    {order}\nplot(close)\n"
+            ),
+            &[(100.0, 100.0, 100.0, 100.0); 4],
+        );
+        assert_eq!(outcome.position.size, size, "{order}");
+    }
+}
+
+#[test]
+fn strategy_settings_for_exits_limits_and_runs_are_honored() {
+    let last = |settings: &str, body: &str, value: &str, bars: &[(f64, f64, f64, f64)]| {
+        let outcome = run_strategy_full(
+            &format!("//@version=6\nstrategy(\"S\"{settings})\n{body}\nplot({value})\n"),
+            bars,
+        );
+        floats(&outcome.plots[0].values).last().copied().flatten()
+    };
+    let bars = [10.0, 11.0, 12.0, 13.0].map(|price| (price, price, price, price));
+
+    let close_b = "if bar_index == 0\n    strategy.entry(\"A\", strategy.long)\nif bar_index == 1\n    strategy.entry(\"B\", strategy.long)\nif bar_index == 2\n    strategy.close(\"B\")";
+    for (rule, entry) in [
+        ("", 11.0),
+        (", close_entries_rule=\"FIFO\"", 11.0),
+        (", close_entries_rule=\"ANY\"", 12.0),
+    ] {
+        let settings = format!(", pyramiding=2{rule}");
+        let price = last(
+            &settings,
+            close_b,
+            "strategy.closedtrades.entry_price(0)",
+            &bars,
+        );
+        assert_eq!(price, Some(entry), "{rule}");
+    }
+
+    let limit = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long, limit=9)";
+    let touch = [(10.0, 10.0, 10.0, 10.0), (10.0, 10.0, 9.0, 10.0)];
+    for (setting, size) in [("", 1.0), (", backtest_fill_limits_assumption=3", 0.0)] {
+        let position = last(setting, limit, "strategy.position_size", &touch);
+        assert_eq!(position, Some(size), "{setting}");
+    }
+
+    let count = "varip int runs = 0\nruns += 1";
+    for (setting, runs) in [
+        ("", 4.0),
+        (", calc_on_every_history_tick=true", 16.0),
+        (", calc_bars_count=2", 2.0),
+    ] {
+        assert_eq!(last(setting, count, "runs", &bars), Some(runs), "{setting}");
+    }
+}
+
+#[test]
 fn opening_margin_affordability_uses_pointvalue_and_account_fx() {
     let program = compile(
         "//@version=6\nstrategy(\"FX\", initial_capital=1000, currency=\"EUR\", margin_long=100)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=11)\nplot(strategy.position_size)\n",

@@ -1823,7 +1823,8 @@ pub struct StrategyInfo {
     /// value of `0` also permits one entry, and N >= 2 permits N entries.
     #[serde(default = "default_strategy_pyramiding")]
     pub pyramiding: u32,
-    /// Extra ticks by which price must exceed a historical limit before fill.
+    /// Extra ticks by which price must pass a limit before it fills.
+    /// **Honored** on historical bars and live ticks. Defaults to `0`.
     #[serde(default)]
     pub backtest_fill_limits_assumption: u32,
     /// `process_orders_on_close` — when true, orders are eligible to fill on
@@ -1831,7 +1832,7 @@ pub struct StrategyInfo {
     /// **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub process_orders_on_close: bool,
-    /// Exit allocation rule: `FIFO` (default) or `ANY`.
+    /// Exit allocation rule: `FIFO` (default) or `ANY`. **Honored**.
     #[serde(default = "default_strategy_close_entries_rule")]
     pub close_entries_rule: String,
     /// `calc_on_every_tick` — recalculate on each supplied realtime update,
@@ -1870,6 +1871,7 @@ pub struct StrategyInfo {
     #[serde(default = "default_strategy_drawing_count")]
     pub max_polylines_count: Option<u32>,
     /// Initial calculation window; zero means all available history.
+    /// **Honored** by the interpreter.
     #[serde(default)]
     pub calc_bars_count: u32,
     /// Annual risk-free rate used by strategy performance ratios.
@@ -1887,9 +1889,9 @@ pub struct StrategyInfo {
     /// Draw strategy visuals behind the chart's candles.
     #[serde(default = "default_true")]
     pub behind_chart: bool,
-    /// Execute on every available historical tick. This is a host run setting,
-    /// not a `strategy()` declaration parameter; PineWASM's host run override
-    /// sets it.
+    /// `calc_on_every_history_tick` — execute on every available historical
+    /// tick. **Honored** by the interpreter. A host run override wins over the
+    /// declaration. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_history_tick: bool,
     /// The default strategy alert message from the last standalone
