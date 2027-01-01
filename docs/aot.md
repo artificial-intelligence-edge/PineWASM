@@ -1278,7 +1278,7 @@ to four billion regardless of bar count. The standalone budget is lower below
 the two routes can give the interpreter the same budget as the module. The
 interpreter also charges an order call for the
 [order book it goes through](runtime.md#resource-limits-and-runtime-errors),
-once the book has 16 parts, and an exit for each open trade after the first
+one unit for each part, and an exit for each open trade after the first
 that it can close. A standalone module does not: it limits waiting orders,
 stored exits and open trades to 10,000 each instead.
 

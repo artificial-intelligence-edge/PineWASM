@@ -1704,7 +1704,8 @@ impl<'r> Analyzer<'r> {
     /// well, whose declared qualifiers are the closest to those of `args`. An
     /// overload cannot take an argument with a stronger qualifier than it
     /// declares. Of those that can, the winner declares the weakest qualifier
-    /// for every argument.
+    /// for every argument. A typed parameter without a written qualifier is
+    /// series where an overload takes that, and otherwise simple.
     fn closest_by_qualifier(
         &self,
         defs: &[Rc<ast::FuncDef>],
@@ -1739,7 +1740,7 @@ impl<'r> Analyzer<'r> {
         }
         let found: Vec<_> = deciding
             .iter()
-            .map(|&j| self.arg_qualifier(&args[j].value))
+            .map(|&j| self.arg_qualifier(&args[j].value, Qualifier::Series))
             .collect();
         let unknown = deciding.iter().zip(&found).filter(|(_, q)| q.is_none());
         let unknown: Vec<usize> = unknown.map(|(&j, _)| j).collect();
@@ -1759,9 +1760,22 @@ impl<'r> Analyzer<'r> {
             });
             (i, qualifiers.collect::<Vec<_>>())
         });
-        let able: Vec<_> = declared
-            .filter(|(_, declared)| declared.iter().zip(&found).all(|(d, q)| d >= q))
-            .collect();
+        let declared: Vec<_> = declared.collect();
+        let mut able = Vec::new();
+        for unwritten in [Qualifier::Series, Qualifier::Simple] {
+            let found = deciding
+                .iter()
+                .map(|&j| self.arg_qualifier(&args[j].value, unwritten));
+            let found: Vec<_> = found.collect();
+            let takes = |declared: &[Option<Qualifier>]| {
+                let mut pairs = declared.iter().zip(&found);
+                pairs.all(|(declared, found)| declared >= found)
+            };
+            able = declared.iter().filter(|(_, d)| takes(d)).collect();
+            if !able.is_empty() {
+                break;
+            }
+        }
         if able.is_empty() {
             return Err(OverloadMiss::NoneFits);
         }
@@ -1771,7 +1785,7 @@ impl<'r> Analyzer<'r> {
             .collect();
         let mut winners = able.iter().filter(|(_, declared)| *declared == closest);
         match (winners.next(), winners.next()) {
-            (Some(&(winner, _)), None) => Ok(winner),
+            (Some((winner, _)), None) => Ok(*winner),
             (Some(_), Some(_)) => Err(OverloadMiss::SameParameters),
             (None, _) => Err(OverloadMiss::CrossedQualifiers),
         }
@@ -1780,8 +1794,9 @@ impl<'r> Analyzer<'r> {
     /// The qualifier of a call argument when it follows from the source alone:
     /// that of a literal or a variable. A wrong one would silently pick the
     /// wrong overload, so a variable that may change is series, wherever in its
-    /// scope that happens.
-    fn arg_qualifier(&self, expr: &ast::Expr) -> Option<Qualifier> {
+    /// scope that happens. A typed parameter without a written qualifier counts
+    /// as `unwritten`.
+    fn arg_qualifier(&self, expr: &ast::Expr, unwritten: Qualifier) -> Option<Qualifier> {
         match Self::ungroup_expr(expr) {
             ast::Expr::Int { .. }
             | ast::Expr::Float { .. }
@@ -1795,7 +1810,7 @@ impl<'r> Analyzer<'r> {
                     Qualifier::Series
                 } else {
                     let known = self.symbols[id.0 as usize].qualifier;
-                    known.max(self.names.overload_qualifier(id))
+                    known.max(self.names.overload_qualifier(id, unwritten))
                 })
             }
             _ => None,
@@ -2774,8 +2789,8 @@ impl<'r> Analyzer<'r> {
             let temp = self.allocate_synthetic_slot(value.ty.clone(), param.span);
             let temp_id = SymbolId(temp.0);
             self.note_sources(temp_id, names);
-            if let Some(qualifier) = written_qualifier {
-                self.names.settle_qualifier(temp_id, qualifier);
+            if value_parameter {
+                self.names.settle_qualifier(temp_id, written_qualifier);
             }
             self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths

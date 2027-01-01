@@ -2036,7 +2036,7 @@ mod tests {
 
     /// An order through a linked module spends the module's instruction budget
     /// for the order book it goes through, as in the interpreter: one more
-    /// unit for every 16 waiting orders.
+    /// unit for each waiting order.
     #[test]
     fn a_linked_host_charges_an_order_call_for_the_book_it_goes_through() {
         let (mut host, _, _) = order_host(1);
@@ -2044,7 +2044,7 @@ mod tests {
             host.core.strings.push(format!("N{orders}"));
             let id = host.core.strings.len() as i64 - 1;
             let left = order_call(&mut host, 0, 0, id, 1_000);
-            assert_eq!(1_000 - left, orders / 16, "{orders} waiting orders");
+            assert_eq!(1_000 - left, orders, "{orders} waiting orders");
         }
     }
 

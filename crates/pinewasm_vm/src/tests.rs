@@ -29969,8 +29969,9 @@ fn order_operands_reuse_stack_storage_and_preserve_prefix_on_failure() {
         assert_eq!(vm.stack, vec![Value::Int(42)]);
         assert_eq!(vm.stack.as_ptr(), pointer);
         assert_eq!(vm.stack.capacity(), capacity);
-        // Zero-argument commands must keep the entire prefix as well.
-        vm.exec_order_operands(crate::OrderKind::CancelAll, 0, &mut 0)
+        // Zero-argument commands must keep the entire prefix as well. This one
+        // goes through the order that the call above placed.
+        vm.exec_order_operands(crate::OrderKind::CancelAll, 0, &mut 1)
             .unwrap();
         assert_eq!(vm.stack, vec![Value::Int(42)]);
     }

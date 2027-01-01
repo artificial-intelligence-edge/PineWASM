@@ -1915,6 +1915,14 @@ Other rules:
   - Inside a function or method, a scalar, color or enum parameter with a written
     qualifier has that qualifier for the choice. This includes a method's
     receiver.
+  - Such a parameter with a type and no written qualifier is `series` for the
+    choice, also when the call passes a literal. So are a value that is worked
+    out from it and the result of a function that uses it. With `h(int n) => f(n)`,
+    the call `h(1)` picks `f(series int x)`. Only where no overload takes
+    `series` is the parameter `simple`, and it is never `const` or `input`. The
+    choice does not look at what the rest of the function needs: `h` picks
+    `f(series int x)` also when it passes `n` to `ta.ema` (*assumed*). A parameter
+    without a type has the qualifier of its argument.
   - A bare `na` counts as `const`. `cond ? na : na` has no known qualifier, so
     the call is `E0224`.
   - A qualifier makes no other overload on an optional parameter, on an array,

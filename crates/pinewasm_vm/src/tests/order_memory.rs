@@ -271,7 +271,7 @@ fn a_book_that_grows_past_the_limit_stops_the_run() {
 }
 
 /// An order call goes through the whole book, so with many waiting orders it
-/// costs instructions: one unit for every 16 of them.
+/// costs instructions: one unit for each of them.
 #[test]
 fn an_order_call_charges_the_book_it_goes_through() {
     let program = compile("strategy(\"B\")\nplot(close)\n");
@@ -282,7 +282,7 @@ fn an_order_call_charges_the_book_it_goes_through() {
         vm.stack.extend(entry(&orders.to_string()));
         vm.exec_order_operands(OrderKind::Order, 0, &mut budget)
             .unwrap();
-        assert_eq!(1_000 - budget, orders / 16, "{orders} waiting orders");
+        assert_eq!(1_000 - budget, orders, "{orders} waiting orders");
     }
     // The charge comes before the effects.
     vm.stack.extend(entry("last"));
@@ -293,6 +293,28 @@ fn an_order_call_charges_the_book_it_goes_through() {
     assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
     assert_eq!(vm.bytes_reserved, held);
     assert_eq!(vm.broker.as_ref().unwrap().order_scan_len(), 100);
+}
+
+/// Order calls that change nothing reserve no memory, so the instruction limit
+/// has to stop a loop of them. Each of the 5,000 calls goes through 400 orders.
+#[test]
+fn a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit() {
+    let source = source(
+        ", pyramiding = 100000",
+        "if barstate.isfirst\n    for i = 0 to 399\n        strategy.order(\"O\" + str.tostring(i), strategy.long, 1, limit = 0.01)\n\
+         if bar_index == 1\n    for i = 0 to 4999\n        strategy.cancel(\"none\")\n",
+    );
+    let options = RunOptions {
+        max_instructions_per_bar: 1_000_000,
+        ..RunOptions::default()
+    };
+    let outcome = run(&compile(&source), &rising(3), &options);
+    // Placing the orders on bar 0 stays under the limit.
+    assert_eq!(outcome.bars_executed, 1, "{:?}", outcome.errors);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
 }
 
 /// A stored exit counts once, and once more for each waiting entry it names.
@@ -330,27 +352,24 @@ fn an_exit_charges_the_trades_it_can_close() {
     assert_eq!(scan(&vm), trades);
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("none"))),
-        60 / 16
+        60
     );
-    assert_eq!(
-        charge(&mut vm, OrderKind::Exit, exit("X", name("A1"))),
-        60 / 16
-    );
+    assert_eq!(charge(&mut vm, OrderKind::Exit, exit("X", name("A1"))), 60);
     // One exit order for `A1`.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("B"))),
-        61 / 16 + 19
+        61 + 19
     );
     // Twenty exit orders for `B`.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", Value::Na)),
-        80 / 16 + 59
+        80 + 59
     );
     // An exit order for each trade, and the stored exit.
     assert_eq!(scan(&vm), 2 * trades + 1);
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name(""))),
-        121 / 16 + 59
+        121 + 59
     );
     // Two orders with new ids wait, and a stored exit names one of them.
     vm.place_order(OrderKind::Order, &entry("C"), 0).unwrap();
@@ -362,7 +381,7 @@ fn an_exit_charges_the_trades_it_can_close() {
     // The charge comes before the effects.
     vm.stack.extend(exit("Z", Value::Na));
     let error = vm
-        .exec_order_operands(OrderKind::Exit, 0, &mut 50)
+        .exec_order_operands(OrderKind::Exit, 0, &mut 124)
         .unwrap_err();
     assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
     assert_eq!(scan(&vm), 125);

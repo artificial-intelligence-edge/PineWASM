@@ -403,7 +403,8 @@ fn a_reassigned_variable_counts_as_series() {
         ),
         ("g() =>\n    n = 1\n    n := 2\n    n\nplot(f(g()))", 2.0),
         ("g(int x) => f(x)\nn = 1\nplot(g(n))\nn := bar_index", 2.0),
-        ("g(int x) => f(x)\nplot(g(1))", 1.0),
+        ("g(int x) => f(x)\nplot(g(1))", 2.0),
+        ("g(x) => f(x)\nplot(g(1))", 1.0),
         ("g(simple int x) => f(x)\nplot(g(1))", 1.0),
         ("g(series int x) => f(x)\nplot(g(1))", 2.0),
         (
@@ -423,6 +424,75 @@ fn a_reassigned_variable_counts_as_series() {
         let body = body.replace("[c, d] = [n, 3]", "t(x) => [x, 3]\n[c, d] = t(n)");
         assert_eq!(last(&format!("{PAIR}{body}")), [chosen], "{body}");
     }
+}
+
+/// A typed parameter without a qualifier is series where an overload takes that,
+/// whatever the call passes. So is a value that comes from one.
+#[test]
+fn a_typed_parameter_without_a_qualifier_chooses_series() {
+    for body in [
+        "h(int n) => f(n)\nplot(h(1))",
+        "h(int n) => f(n)\nplot(h(input.int(3)))",
+        "h(int n = 3) => f(n)\nplot(h())",
+        "h(int n) => f(n + 1)\nplot(h(1))",
+        "h(int n) =>\n    m = n\n    f(m)\nplot(h(1))",
+        "h(int n) => f(x = n)\nplot(h(n = 1))",
+        "k(n) => f(n)\nh(int n) => k(n)\nplot(h(1))",
+        "pass(int n) => n\nplot(f(pass(3)))",
+        "pass(int n) => n\nm = pass(3)\nplot(f(m))",
+        "pass(int n) => [n, 1]\n[m, _] = pass(3)\nplot(f(m))",
+        "type P\n    int a = 0\nmethod h(P p, int n) => f(n)\nplot(P.new().h(1))",
+        "type P\n    int a = 0\nmethod pass(P p, int n) => n\nplot(f(P.new().pass(3)))",
+        "method h(int n) => f(n)\nq = 1\nplot(q.h())",
+        "method pass(int n) => n\nq = 1\nplot(f(q.pass()))",
+    ] {
+        assert_eq!(last(&format!("{PAIR}{body}")), [2.0], "{body}");
+    }
+    // The choice between two methods follows the same rule.
+    let methods = "type P\n    int a = 0\nmethod m(P p, simple int x) => 1\n\
+        method m(P p, series int x) => 2\nh(P p, int n) => p.m(n)\nplot(h(P.new(), 1))\n\
+        method r(simple int t) => 1\nmethod r(series int t) => 2\nk(int n) => n.r()\nplot(k(1))";
+    assert_eq!(last(methods), [2.0, 2.0]);
+    let colors = "f(const color c) => 1\nf(series color c) => 2\nh(color c) => f(c)\n\
+        plot(f(color.red))\nplot(h(color.red))";
+    assert_eq!(last(colors), [1.0, 2.0]);
+    let lib = library(
+        "export f(simple int x) => 1\nexport f(series int x) => 2\n\
+         export h(int n) => f(n)\nexport pass(int n) => n\n\
+         export method hm(int n) => f(n)\nexport method passed(int n) => n",
+    );
+    let importer = "import me/Lib/1 as lib\nq = 1\nown(int n) => lib.f(n)\n\
+        plot(lib.h(1))\nplot(lib.f(lib.pass(3)))\nplot(own(1))\n\
+        plot(q.hm())\nplot(lib.hm(q))\nplot(lib.f(q.passed()))\nplot(lib.f(q))";
+    assert_eq!(
+        last_with(importer, &lib),
+        [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.0]
+    );
+}
+
+/// Where no overload takes series, the parameter is simple. It is never const
+/// or input, also for a literal.
+#[test]
+fn a_typed_parameter_without_a_qualifier_is_simple_where_series_does_not_fit() {
+    let fixed = "f(const int x) => 1\nf(simple int x) => 2\n";
+    let body = "h(int n) => f(n)\nplot(h(1))\nplot(h(input.int(3)))\nplot(f(1))";
+    assert_eq!(last(&format!("{fixed}{body}")), [2.0, 2.0, 1.0]);
+    assert_error(
+        &format!("{fixed}h(int n) => f(n)\nplot(h(bar_index))"),
+        "no overload of `f`",
+    );
+    // A variable that changes stays series in such a call.
+    assert_error(
+        &format!("{fixed}h(int n) => f(n)\nk = 1\nplot(h(k))\nk := 2"),
+        "no overload of `f`",
+    );
+    // Each argument counts, and a second one can rule out series for the first.
+    let both = "f(const int a, int b) => 1\nf(int a, const int b) => 2\n\
+        h(int n, int m) => f(n, m)\nplot(h(1, 1))";
+    assert_error(both, "no overload of `f`");
+    let two = "f(simple int a, simple int b) => 1\nf(simple int a, series int b) => 2\n\
+        h(int n, int m) => f(n, m)\nplot(h(1, bar_index))\nplot(h(1, 1))";
+    assert_eq!(last(two), [2.0, 2.0]);
 }
 
 /// Also a `:=` in code that never runs counts, on both sides of it.
@@ -556,7 +626,7 @@ fn methods_and_library_functions_choose_by_qualifier() {
         plot(lib.f(n))\nplot(lib.g(n))\nplot(lib.g(1))\nn := bar_index";
     assert_eq!(
         last_with(importer, &lib),
-        [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0]
+        [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 2.0, 2.0, 2.0]
     );
 }
 
@@ -591,10 +661,10 @@ fn a_method_receiver_passes_on_its_written_qualifier() {
     }
     let result = format!("{three}method g(series int t) => t\nq = 1\nplot(f(q.g()))");
     assert_eq!(last(&result), [3.0]);
-    // Without a keyword, the receiver has the qualifier of its value.
+    // Without a keyword, the receiver counts as series, like any parameter.
     let plain =
         format!("{three}method g(int t) => f(t)\nq = 1\nv = bar_index\nplot(q.g())\nplot(v.g())");
-    assert_eq!(last(&plain), [1.0, 3.0]);
+    assert_eq!(last(&plain), [3.0, 3.0]);
     // A single method takes the receivers that it took before.
     let single = "method e(series int n) => ta.ema(close, n)\nmethod g(simple int t) => t + 1\n\
         v = bar_index\nplot((1).e())\nplot(v.g())";

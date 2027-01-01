@@ -52,6 +52,10 @@ pub(crate) struct NamesFound {
     /// one that a `:=` anywhere in its scope assigns to, the written one for a
     /// parameter, and for others the strongest among those of their sources.
     overload_qualifiers: HashMap<SymbolId, Qualifier>,
+    /// The typed parameters without a written qualifier, and the variables that
+    /// get their value from one. They choose an overload as series first, and
+    /// as simple only where no overload takes series.
+    unwritten: HashSet<SymbolId>,
     /// The names of the parameters, whose variables are hidden.
     parameters: HashMap<SymbolId, String>,
 }
@@ -66,15 +70,27 @@ impl NamesFound {
         self.parameters.insert(variable, name.to_owned());
     }
 
-    /// The least qualifier with which `variable` chooses an overload.
-    pub(crate) fn overload_qualifier(&self, variable: SymbolId) -> Qualifier {
+    /// The least qualifier with which `variable` chooses an overload, where a
+    /// typed parameter without a written qualifier counts as `unwritten`.
+    pub(crate) fn overload_qualifier(&self, variable: SymbolId, unwritten: Qualifier) -> Qualifier {
         let known = self.overload_qualifiers.get(&variable);
-        known.copied().unwrap_or(Qualifier::Const)
+        let known = known.copied().unwrap_or(Qualifier::Const);
+        if self.unwritten.contains(&variable) {
+            known.max(unwritten)
+        } else {
+            known
+        }
     }
 
-    /// The qualifier of `variable` is written, whatever its value comes from.
-    pub(crate) fn settle_qualifier(&mut self, variable: SymbolId, written: Qualifier) {
-        self.overload_qualifiers.insert(variable, written);
+    /// The qualifier of the typed parameter `variable` is the `written` one,
+    /// whatever its value comes from. Without one it is open.
+    pub(crate) fn settle_qualifier(&mut self, variable: SymbolId, written: Option<Qualifier>) {
+        if let Some(written) = written {
+            self.overload_qualifiers.insert(variable, written);
+            self.unwritten.remove(&variable);
+        } else {
+            self.unwritten.insert(variable);
+        }
     }
 
     /// The name of `variable`, if it is a parameter.
@@ -180,6 +196,10 @@ impl Analyzer<'_> {
                 let known = self.names.overload_qualifiers.entry(variable);
                 let known = known.or_insert(least);
                 *known = least.max(*known);
+            }
+            let unwritten = &mut self.names.unwritten;
+            if names.iter().any(|name| unwritten.contains(name)) {
+                unwritten.insert(variable);
             }
         }
         let sources = self.names.sources.entry(variable).or_default();

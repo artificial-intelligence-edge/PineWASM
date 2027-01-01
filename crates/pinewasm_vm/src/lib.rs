@@ -1735,10 +1735,6 @@ pub struct PlotTickSample {
     pub values: Vec<Value>,
 }
 
-/// How many parts of the order book an order call goes through for one
-/// instruction unit: waiting orders, stored exits, the waiting entries that
-/// stored exits name, and open lots.
-const ORDER_SCAN_PER_UNIT: usize = 16;
 /// Per historical bar reservation for broker equity/drawdown/session/report
 /// samples that grow independently of explicit order instructions.
 const STRATEGY_BAR_RESERVATION_BYTES: usize = 1024;
@@ -15299,9 +15295,12 @@ impl Vm {
         }
         // An order call goes through the whole order book, and an exit
         // creates an order for each open trade. Repeated calls reserve no
-        // memory, so only this bounds their work.
+        // memory, so only this bounds their work. Each call reads a part more
+        // than once (to count it, to size its texts and to place or cancel the
+        // order), which takes about as long as two plain instructions. So each
+        // part costs a whole unit.
         if let Some(broker) = self.broker.as_ref() {
-            let mut extra = broker.order_scan_len() / ORDER_SCAN_PER_UNIT;
+            let mut extra = broker.order_scan_len();
             if kind == OrderKind::Exit {
                 let from_entry = match &self.stack[self.stack.len() - count + 1] {
                     Value::String(entry) => Some(entry.as_str()),
