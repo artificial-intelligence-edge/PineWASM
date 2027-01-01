@@ -3051,9 +3051,9 @@ each bar counts as a day.
 In code that does not run on every bar, each mention averages only the bars on
 which it runs, and `W0004` warns in a conditional branch. A `while` condition
 counts each bar once, before the loop. When the condition may skip the variable,
-as in `while i < 2 and close > ta.vwap`, it is `E0222` if something else that
-decides this can change in the loop (see *Stateful calls in a
-loop body* under [Statements and scoping](#statements-and-scoping)).
+as in `while i < 2 and close > ta.vwap`, it is `E0222` if anything else that the
+same `and`, `or` or `?:` expression reads can change in the loop (see *Stateful
+calls in a loop body* under [Statements and scoping](#statements-and-scoping)).
 
 A program compiled before the variable had a daily start keeps its sum over all
 bars, and one compiled before `ta.vwap(source)` had a daily anchor does too.
