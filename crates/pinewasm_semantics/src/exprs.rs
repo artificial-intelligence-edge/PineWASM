@@ -206,8 +206,8 @@ impl<'r> Analyzer<'r> {
 
     /// Analyze a tuple expression `[e0, e1, ...]`. Legal only when
     /// `allow_tuple` (the last statement of a function or value block, a
-    /// statement in a local block or a request expression); anywhere else is `E0225`. Elements are analyzed as ordinary scalar expressions,
-    /// and none may be a tuple itself: a method or library call that returns
+    /// statement in a local block or a request expression); anywhere else is
+    /// `E0225`. Elements are analyzed as ordinary scalar expressions, and none may be a tuple itself: a method or library call that returns
     /// one is `E0225` here. An element may be a call that returns nothing
     /// (`[array.push(a, x), x]`); it runs in its place, and reading the target
     /// it is destructured into is an error. The node's `ty` is

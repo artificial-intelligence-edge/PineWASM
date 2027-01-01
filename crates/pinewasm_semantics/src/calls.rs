@@ -2803,8 +2803,8 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// The last expression, assignment or tuple declaration of `stmts`, or of each branch of the
-    /// `if` or `switch` that `stmts` ends in.
+    /// The last expression, assignment or tuple declaration of `stmts`, or of
+    /// each branch of the `if` or `switch` that `stmts` ends in.
     fn branch_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
         match stmts.last() {
             Some(ast::Stmt::Expr { expr, .. }) => tails.push(expr.span()),

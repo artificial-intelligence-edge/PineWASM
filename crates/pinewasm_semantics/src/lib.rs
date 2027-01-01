@@ -280,7 +280,8 @@ struct Analyzer<'r> {
     /// A direct function call used only for effects by an expression statement.
     discarded_call: Option<Span>,
     /// What each call written as a statement returned last, by the span of the
-    /// call, and what each last tuple declaration of a branch declared. A call that returned a single value or nothing has no entry. See
+    /// call, and what the last tuple declaration of a branch declared. A call
+    /// that returned a single value or nothing has no entry. See
     /// [`Self::check_discarded_branches`].
     discarded_tuples: HashMap<Span, DiscardedTuple>,
     /// The same for the helper whose body was just analyzed as statements: such

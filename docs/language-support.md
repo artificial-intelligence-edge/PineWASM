@@ -2182,8 +2182,8 @@ Rules:
   The number and the types of the items are checked as for a plain tuple. An item
   called `_` gives its value too (**assumed**,
   [`an_unnamed_item_keeps_its_value`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
-  An `if`, `switch` or loop that gives a tuple, declared or plain, cannot be
-  assigned to one variable (`E0212`).
+  An `if`, `switch` or loop that gives a tuple, declared or plain, cannot
+  initialize a single variable (`E0212`).
 - **A tuple that nothing reads.** A tuple `[a, b]` can end a local block whose
   value is not used, such as an `if` before the real result of a function. It can
   also stand before the last statement of a block (**assumed**). Its items run
