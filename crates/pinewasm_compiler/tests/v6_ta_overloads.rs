@@ -680,7 +680,6 @@ fn runtime_wma_length_bounds_are_checked_at_run_time() {
     for length in [
         "bar_index - 1",
         "bar_index == 1 ? 0 : 1",
-        "bar_index == 1 ? int(na) : 1",
         "bar_index == 1 ? 100001 : 1",
     ] {
         let source =
@@ -705,6 +704,14 @@ fn runtime_wma_length_bounds_are_checked_at_run_time() {
             result.runtime_errors
         );
     }
+    // `na` is no length for that bar, and the run goes on.
+    let plots = wma_plots(
+        "plot(ta.wma(close, bar_index == 1 ? int(na) : 1))",
+        &WMA_CLOSE,
+    );
+    let mut without_bar_1: Vec<_> = WMA_CLOSE.iter().map(|c| Some(*c)).collect();
+    without_bar_1[1] = None;
+    assert_eq!(floats(&plots[0]), without_bar_1);
     // Length 1 returns the source.
     let plots = wma_plots("plot(ta.wma(close, bar_index >= 0 ? 1 : 2))", &WMA_CLOSE);
     assert_eq!(

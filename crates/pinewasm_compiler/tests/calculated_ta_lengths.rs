@@ -2142,7 +2142,14 @@ fn a_calculated_length_whose_default_overflows_is_not_folded() {
     ] {
         let sma = run(&script("", &format!("plot({expression})")), &[]);
         assert!(sma.compile.as_ref().unwrap().success);
-        assert!(!sma.runtime_errors.is_empty(), "{expression}");
+        // The product is `na` where the call runs, so there is no length.
+        assert!(sma.runtime_errors.is_empty(), "{expression}");
+        let values = plots(&sma).remove(0);
+        assert!(!values.is_empty(), "{expression}");
+        assert!(
+            values.iter().all(|value| *value == Value::Na),
+            "{expression}: {values:?}"
+        );
     }
 }
 

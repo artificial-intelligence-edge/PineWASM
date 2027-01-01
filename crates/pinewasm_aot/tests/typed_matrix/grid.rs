@@ -5,8 +5,8 @@
 pub const PINNED: &str = r"# Cell lines: <source>|<consumer>|<context><TAB><outcome>. Total lines: @total<TAB><outcome><TAB><count>.
 @total	UnsupportedOpcode	312
 @total	frontend:E0219	26
-@total	ok	7873
-@total	ok:runtime-error	16
+@total	ok	7877
+@total	ok:runtime-error	12
 int.literal|identity|widen	ok
 int.literal|identity|float	ok
 int.literal|identity|direct	ok
@@ -1310,8 +1310,8 @@ int.var.later|ta.change(v)|float	ok
 int.var.later|ta.change(v)|direct	ok
 int.var.later|ta.highest(v,3)|float	ok
 int.var.later|ta.highest(v,3)|direct	ok
-int.var.later|ta.sma(close,v)|float	ok:runtime-error
-int.var.later|ta.sma(close,v)|direct	ok:runtime-error
+int.var.later|ta.sma(close,v)|float	ok
+int.var.later|ta.sma(close,v)|direct	ok
 int.var.later|ta.ema(close,v)|float	frontend:E0219
 int.var.later|ta.ema(close,v)|direct	frontend:E0219
 int.var.later|close[v]|float	ok
@@ -3455,8 +3455,8 @@ int.na|ta.change(v)|float	ok
 int.na|ta.change(v)|direct	ok
 int.na|ta.highest(v,3)|float	ok
 int.na|ta.highest(v,3)|direct	ok
-int.na|ta.sma(close,v)|float	ok:runtime-error
-int.na|ta.sma(close,v)|direct	ok:runtime-error
+int.na|ta.sma(close,v)|float	ok
+int.na|ta.sma(close,v)|direct	ok
 int.na|ta.ema(close,v)|float	ok:runtime-error
 int.na|ta.ema(close,v)|direct	ok:runtime-error
 int.na|close[v]|float	ok
