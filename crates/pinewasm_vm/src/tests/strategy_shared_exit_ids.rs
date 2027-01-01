@@ -251,6 +251,95 @@ fn calls_with_and_without_from_entry_share_an_id() {
     }
 }
 
+/// A call without `from_entry` ends when the position closes. An entry that
+/// fills later than that keeps the exit that names it.
+#[test]
+fn a_named_exit_outlives_a_later_call_that_ends_first() {
+    let named = exit("X", "Short", "stop=105");
+    let bars = [
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 107.0, 99.0, 106.0),
+        (106.0, 106.0, 106.0, 106.0),
+    ];
+    // The short entry closes the long trade that the last call reaches. The
+    // last call would close the short trade at 103, or never.
+    for legs in ["stop=103", "stop=float(na)"] {
+        for calls in both_orders(&named, &format!("strategy.exit(\"X\", {legs})\n")) {
+            let body = format!(
+                "if bar_index == 0\n    strategy.entry(\"Long\", strategy.long)\n{}",
+                when(
+                    "bar_index == 2",
+                    &format!("strategy.entry(\"Short\", strategy.short)\n{calls}")
+                )
+            );
+            let outcome = run_body("", &body, &bars);
+            let both = [("Long", 3, 100.0), ("Short", 4, 105.0)];
+            assert_eq!(closed(&outcome), both, "{calls}");
+        }
+    }
+    // Both entries wait while flat. The last call reaches the long trade and
+    // ends with it.
+    let bars = [
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 100.0, 97.0, 98.0),
+        (98.0, 98.0, 94.0, 94.5),
+        (94.5, 103.0, 94.0, 102.5),
+        (102.5, 106.0, 102.0, 105.5),
+        (105.0, 105.0, 105.0, 105.0),
+    ];
+    let long = exit("X", "Long", "stop=95");
+    let calls = format!(
+        "strategy.entry(\"Long\", strategy.long, limit=98)\n\
+        strategy.entry(\"Short\", strategy.short, limit=102)\n\
+        {long}{named}strategy.exit(\"X\", loss=350)\n"
+    );
+    let outcome = run_body("", &when("bar_index == 0", &calls), &bars);
+    let both = [("Long", 3, 94.5), ("Short", 5, 105.0)];
+    assert_eq!(closed(&outcome), both);
+}
+
+/// Each call reserves its part of a trade, and a later call gets what is left.
+/// That holds for calls before the entry fills too, with and without
+/// `from_entry`.
+#[test]
+fn waiting_exits_reserve_in_the_order_of_their_calls() {
+    let bars = [
+        (100.0, 100.0, 100.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 106.0, 99.5, 104.0),
+        (104.0, 104.0, 94.0, 95.0),
+        (95.0, 95.0, 95.0, 95.0),
+    ];
+    let entry = when(
+        "bar_index == 0",
+        "strategy.entry(\"Long\", strategy.long, qty=4)",
+    );
+    let other = exit("SL", "Short", "stop=105");
+    let split = [(2, 105.0, 2.0), (3, 95.0, 2.0)];
+    let check = |bar: &str, calls: &str, fills: &[(u32, f64, f64)]| {
+        let body = format!("{entry}{}", when(bar, calls));
+        let outcome = run_body("", &body, &bars);
+        let trades = outcome.trades.iter();
+        let closed: Vec<_> = trades.map(|t| (t.exit_bar, t.exit_price, t.qty)).collect();
+        assert_eq!(closed, fills, "{body}");
+    };
+    for (target, stop) in [("", ""), ("", "\"Long\", "), ("\"Long\", ", "")] {
+        let target = format!("strategy.exit(\"TP\", {target}qty_percent=50, limit=105)\n");
+        let stop = format!("strategy.exit(\"SL\", {stop}stop=95)\n");
+        for bar in ["bar_index == 1", "bar_index == 0", "true"] {
+            check(bar, &format!("{target}{stop}{other}"), &split);
+            check(bar, &format!("{stop}{other}{target}"), &[(3, 95.0, 4.0)]);
+        }
+        // While the entry waits, the last call with an id takes the place.
+        let replaced = format!("strategy.exit(\"SL\", stop=80)\n{target}{stop}");
+        check("bar_index == 0", &replaced, &split);
+    }
+}
+
 /// A named call without a price or a size takes the exit from its own entry,
 /// also from one that still waits, and from no other.
 #[test]
