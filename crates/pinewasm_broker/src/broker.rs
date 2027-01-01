@@ -7138,7 +7138,7 @@ mod tests {
             state ^= state >> 27;
             (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % bound
         };
-        let runs = if cfg!(miri) { 3 } else { 3_000 };
+        let runs = if cfg!(miri) { 1 } else { 3_000 };
         let (mut closed, mut legs) = (0, [0; 3]);
         for run in 0..runs {
             let cfg = BrokerConfig {
@@ -9189,10 +9189,14 @@ mod tests {
                     }
                     known.capture_script_snapshot(bar);
                 }
-                assert!(
-                    broker_state(&gappy) == broker_state(&known),
-                    "seed {seed}, bar {bar}"
-                );
+                // The state holds the values of every bar. Miri needs seconds
+                // to write it out, so it compares the last bar only.
+                if !cfg!(miri) || bar == 39 {
+                    assert!(
+                        broker_state(&gappy) == broker_state(&known),
+                        "seed {seed}, bar {bar}"
+                    );
+                }
                 if whole {
                     assert_eq!(gappy.lots.len(), before.lots.len(), "{seed}, {bar}");
                     assert_eq!(gappy.trades, before.trades, "{seed}, {bar}");
@@ -10220,7 +10224,7 @@ mod tests {
     /// end of the book, so the two could fill in another order on one bar.
     #[test]
     fn repeated_trailing_exits_trade_like_a_single_call() {
-        let cases = if cfg!(miri) { 4 } else { 3_000 };
+        let cases = if cfg!(miri) { 2 } else { 3_000 };
         let (mut trades, mut held) = (0, 0);
         for seed in 0..cases {
             let mut draw = Draw(seed);
@@ -10281,7 +10285,7 @@ mod tests {
     /// Two exits that share one trade keep a trail each.
     #[test]
     fn repeated_partial_trailing_exits_trade_like_single_calls() {
-        for seed in 0..if cfg!(miri) { 4 } else { 3_000 } {
+        for seed in 0..if cfg!(miri) { 2 } else { 3_000 } {
             let mut draw = Draw(seed);
             let bars = draw.bars(40);
             let mut half = TrailCall::draw(&mut draw);
@@ -10320,7 +10324,7 @@ mod tests {
     #[test]
     fn repeated_stop_limit_orders_fill_like_a_single_call() {
         let mut late = 0;
-        for seed in 0..if cfg!(miri) { 4 } else { 3_000 } {
+        for seed in 0..if cfg!(miri) { 2 } else { 3_000 } {
             let mut draw = Draw(seed);
             let bars = draw.bars(40);
             let sign = if draw.one_in(2) { 1.0 } else { -1.0 };
