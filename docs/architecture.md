@@ -340,16 +340,17 @@ pinewasm_num                           (no internal deps)
 pinewasm_broker                        (no internal deps)
 pinewasm_search                        (no internal deps)
 pinewasm_span                          (no internal deps)
+pinewasm_tz                            (no internal deps)
 pinewasm_ta        → num
 pinewasm_syntax    → span
 pinewasm_parse     → span, syntax
 pinewasm_hir       → broker, span, ta
-pinewasm_semantics → span, syntax, hir
+pinewasm_semantics → span, syntax, hir, num, tz
 pinewasm_mir       → span, hir
 pinewasm_csil      → span, hir, mir
-pinewasm_vm        → broker, span, hir, mir, csil, num, ta
-pinewasm_aot       → hir, csil, num, ta
-pinewasm_compiler  → broker, span, syntax, parse, hir, semantics, mir, csil, vm
+pinewasm_vm        → broker, span, hir, mir, csil, num, ta, tz
+pinewasm_aot       → hir, csil, num, ta, tz
+pinewasm_compiler  → broker, span, syntax, parse, hir, semantics, mir, csil, vm, tz
 pinewasm_migrate   → span, syntax, parse
 pinewasm_lsp       → span, syntax, parse, hir, semantics, compiler, migrate
 pinewasm_bindings → compiler, vm, aot, num, lsp, search (migrate: optional)

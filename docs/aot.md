@@ -1466,8 +1466,8 @@ These keep `host.vm` and fail closed: an expression that runs as a
 another symbol's feed; a calendar week
 or month literal in a spelling the module does not read; a timeframe computed
 by an input expression;
-a boolean-valued expression, `barstate.*` in the secondary context, a history
-offset computed from inputs, and `ta.atr`, `ta.hma` or `ta.vwma` there;
+a boolean-valued expression, `barstate.*` in the secondary context and a history
+offset computed from inputs;
 expressions needing more than 16 ta slots, 16 history slots or 32 stack cells;
 and a literal `NaN` constant.
 

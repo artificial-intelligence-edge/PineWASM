@@ -406,9 +406,9 @@ else:               value = series[target_index]
   exact `bar_index % 2 == 0` arithmetic).
 - Offsets may be a non-negative integer **literal** (fixed at compile
   time) **or** a series/simple `int`-typed **expression** evaluated at run
-  time (`close[n]`, `n` an int variable/series). A non-`int` offset
-  (string, float, `series float`) is still `E0210`. A dynamic offset is
-  resolved against the slot's history each bar: a negative offset (future
+  time (`close[n]`, `n` an int variable/series). A float offset is also accepted
+  and truncates toward zero. A nonnumeric offset, such as a string, is `E0210`.
+  A dynamic offset is resolved against the slot's history each bar: a negative offset (future
   bar), an offset beyond the available history, or an `na` offset reads
   `na` (never a panic) — see `READ_BUILTIN_DYNAMIC`/`READ_USER_SLOT_DYNAMIC`
   in docs/ir.md. A non-negative dynamic offset greater than the effective
@@ -871,10 +871,11 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   data the headless VM reads from optional `SymInfo` fields — **`na` by default**
   (there is no live fundamentals feed), host value when supplied. Names are listed in the
   coverage matrix. Integer counts / epoch-ms
-  dates are `series int` (`employees`, `shareholders`, the `recommendations_*`
-  counts + `recommendations_date`, `target_price_estimates`, `target_price_date`);
-  share counts and analyst price targets are `series float`
-  (`shares_outstanding_float`/`_total`, `target_price_average`/`_high`/`_low`/`_median`).
+  dates are `series int` (`employees`, `shareholders`, `shares_outstanding_total`,
+  the `recommendations_*` counts + `recommendations_date`, `target_price_date`);
+  the floating share count, the number of estimates and the analyst price
+  targets are `series float` (`shares_outstanding_float`, `target_price_estimates`,
+  `target_price_average`/`_high`/`_low`/`_median`).
   — **verified**: `syminfo_fundamentals_default_na_and_host_supplied`.
 - **`bid` / `ask`** (MISC) are `series float` reading the optional per-bar host
   series `MarketData::bid` / `ask`; `na` by default (this VM has no tick feed). A short host series reads
@@ -1261,14 +1262,18 @@ for `and`, `true` for `or`) wins regardless of the other side.
 
 ### Pure builtins and na
 
-Every `CALL_PURE` function propagates `na` — any `na` argument produces
-an `na` result — with two deliberate exceptions whose purpose _is_ `na`:
+Most `CALL_PURE` functions propagate `na`: an `na` argument produces
+an `na` result. A few do not. For example, `str.tostring` of an `na` number is
+`"NaN"`, `str.trim` of an `na` string is empty text, `timeframe.from_seconds` of
+`na` is `"0D"`, and `bool` of `na` is `false`.
+Two functions have the purpose of handling `na`:
 
-- `na(x)` pushes a plain bool (`true` iff `x` is `na`), never `na`
-  itself — **verified by test** `na_function_on_history_and_literals`.
+- `na(x)` pushes a plain bool, never `na`
+  itself — **verified by test** `na_function_on_history_and_literals`. It is
+  `true` for `na`, for empty text and for a deleted or evicted drawing.
 - `nz(x, replacement)` pushes `x` unless it is `na`, else the
-  replacement; the compiler materializes the typed default (`0`, `0.0`,
-  `false`) when the replacement is omitted — **verified by test**
+  replacement; the compiler materializes the typed default (`0`, `0.0`, or
+  `#00000000` for a color) when the replacement is omitted — **verified by test**
   `nz_replaces_na_per_type`.
 
 Domain errors are not runtime errors: `math.sqrt(-1)`, `math.log(0)`,
@@ -1392,7 +1397,8 @@ Indicators re-execute when the host supplies realtime updates
 (`varip_counts_ticks_var_counts_bars` covers the VM tick path).
 The four **drawing count caps** are _honored_:
 `max_lines_count`/`max_labels_count`/
-`max_boxes_count`/`max_polylines_count` (const int `1..=500`, `E0219` otherwise)
+`max_boxes_count` (const int `0..=500`; `0` keeps no drawing of that kind) and
+`max_polylines_count` (const int `1..=100`), with `E0219` outside the range,
 thread HIR → MIR → CSIL (`ProgramMetadata.drawing_caps`) to the VM's
 `DrawingRegistry`, where each **overrides** the default oldest-first live-object
 GC cap (default ~50) for its kind. `linefill` has no count parameter and keeps
@@ -1459,11 +1465,13 @@ return `false`. Linked chart modules consult the same live list as `na(id)`.
 
 A member that refers to another object (`line1`, `line2`, `points`) is `null`
 in `fields`. A linefill names its two lines under `lineRefs` by their drawing
-ids; an entry is `null` when that line is `na`, deleted, or evicted.
+ids; an entry is `null` when that line was already `na`, deleted or evicted when
+the fill was created. Deleting or evicting a line later also removes its
+linefills.
 **Verified**: `drawing_ids_count_drawings_and_ignore_other_heap_objects`,
 `drawing_ids_are_one_sequence_across_kinds`,
 `drawing_ids_stay_with_their_drawings_through_delete_and_eviction`,
-`linefill_reference_to_a_deleted_line_is_none`, and
+`linefill_is_deleted_with_its_referenced_line`, and
 `realtime_ticks_reissue_the_rolled_back_drawing_id` in
 `crates/pinewasm_vm/src/tests.rs`. See
 local regression tests.
@@ -1499,9 +1507,9 @@ The defaults in this table are PineWASM's own choices.
 | `process_orders_on_close` | `false`     | honored (same-bar-close fills)                                                                                         |
 | `calc_on_every_tick`      | `false`     | metadata — the tick-vs-close behavior maps onto the `RunOptions.realtime` tick model (see the indicator section above) |
 | `calc_on_order_fills`     | `false`     | reruns the strategy after a tick fills one or more orders (interpreter only)                                            |
-| `currency`                | `"NONE"`    | metadata only                                                                                                          |
-| `margin_long`             | `0.0`       | metadata only                                                                                                          |
-| `margin_short`            | `0.0`       | metadata only                                                                                                          |
+| `currency`                | `"NONE"`    | honored (converts profit and equity when the host supplies the currency rate)                                          |
+| `margin_long`             | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
+| `margin_short`            | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
 
 With `calc_on_order_fills = true`, multiple fills on one tick trigger a
 single extra calculation. The broker keeps the fills. The script rolls back
@@ -1533,7 +1541,8 @@ strategy: {
     open_profit,              # unrealized pnl of the open position
     # plus summary metrics: gross_profit, gross_loss, win_trades,
     # loss_trades, even_trades, closed_trades, max_drawdown, max_runup,
-    # avg_trade, avg_winning_trade, avg_losing_trade, max_contracts_held_all.
+    # avg_trade, max_contracts_held, max_contracts_held_long,
+    # max_contracts_held_short.
     # crates/pinewasm_vm/src/lib.rs defines the authoritative StrategyOutcome DTO.
 }
 ```
@@ -2000,7 +2009,7 @@ The reference's span authenticity depends on trusting the compiler-produced
 source map: validation can check the rewrite and surviving spans, but cannot
 recover erased source text from a serialized artifact alone.
 
-All `RuntimeErrorKind`s:
+Some `RuntimeErrorKind`s (the [Rust API guide](rust-api.md) lists all of them):
 
 | Kind                          | Raised when                                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -2247,8 +2256,11 @@ non-`varip` slot. Ring reuse and realtime rollback are verified by
 `max_bars_back` sets how far history can be read; a history reference beyond
 that limit is a runtime error. `indicator(max_bars_back=N)` sets the limit for
 the references the compiler cannot size by itself, and a top-level
-`max_bars_back(source, N)` call raises it. A constant offset is not one of those: it
-states its own depth, and the limit covers it without a declaration.
+`max_bars_back(source, N)` call raises it. A plain int literal such as `close[600]` is
+not one of those: it states its own depth, and the limit covers it without a
+declaration. A named constant, as in `close[N]`, a float literal such as
+`close[600.0]` and a calculation such as `close[300 + 300]` count as computed
+offsets.
 
 This VM applies a buffer-limit contract for history reads and uses that limit when sizing
 its bounded per-slot history rings. One program-wide **effective ceiling**
@@ -2295,7 +2307,8 @@ In a requested expression, a variable that only copies one of the five is read
 as that built-in when its offset comes from an input.
 
 Dynamic series/simple-`int` offsets are checked at runtime against the same
-ceiling, or 10,000 as above: negative, `na`, or before-bar-0 offsets read `na`, but a non-negative
+ceiling, or 10,000 as above: negative, `na`, or before-bar-0 offsets read `na`
+(`false` for a bool), but a non-negative
 offset greater than that limit raises `HistoryBufferLimitExceeded`.
 This is where a declaration matters. The compiler cannot see how far a
 computed offset will reach, so a script that needs more than the default, or
@@ -2844,7 +2857,7 @@ input lengths (`E0244`). For either symbol, a length that divides, rounds or cas
 an input is rewritten like a constant and keeps the value that the input's default
 gives, with `W0010`.
 
-**Assumptions.** Boundary alignment, `1M`=30d, and `lookahead_on` repaint
+**Assumptions.** Boundary alignment, calendar weeks and months, and `lookahead_on` repaint
 carry over unchanged from the plain-series path above. Each moving average warms up
 on higher-timeframe buckets according to its own TA engine rule; HMA needs its
 outer weighted window after the source window fills. VWMA weights by resampled
