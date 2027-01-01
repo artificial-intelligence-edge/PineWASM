@@ -13,7 +13,8 @@ impl BodyEmitter<'_, '_> {
         self.begin_observation(slot);
         self.record_observation(slot, true);
 
-        // ti0 is the validated length, t32b the number of observations.
+        // ti0 is the length, above every bar count when it is missing, and
+        // t32b is the number of observations.
         self.f
             .instruction(&I::LocalGet(l.bar))
             .instruction(&I::I32Const(1))

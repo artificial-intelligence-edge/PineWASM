@@ -278,7 +278,9 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   site has recorded `length` present observations. An `na` source records
   none and leaves the mean unchanged, as pinned by
   `ta_sma_warm_up_and_values_hand_computed` and
-  `ta_sma_ignores_na_source_values`.
+  `ta_sma_ignores_na_source_values`. A run-time length that is `na` on a bar
+  gives `na` on that bar and still records the source (**assumed**;
+  [which functions](language-support.md#a-length-that-is-missing-on-a-bar)).
 - **The ta engine: VM-owned state, one entry per call site.** Every
   **engine-backed** stateful call site (`fixnan`, `math.sum`, and the
   `ta.*` batch from `ta.ema` through the oscillators, cumulative volume

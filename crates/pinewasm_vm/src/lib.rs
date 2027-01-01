@@ -5084,6 +5084,16 @@ fn numeric_cell(cell: &Value) -> Result<Option<f64>, NotNumeric> {
     }
 }
 
+/// Whether a run-time window length or pivot width is `na`.
+#[inline]
+fn is_missing_length(value: &Value) -> bool {
+    match value {
+        Value::Na | Value::DisplacedTable(_) => true,
+        Value::Float(value) => value.is_nan(),
+        _ => false,
+    }
+}
+
 /// A zero of either sign as `+0.0`; anything else unchanged. Window
 /// extrema never return `-0.0`: this is the series-length counterpart of
 /// `pinewasm_ta`'s `canon_zero`, so `ta.highest`/`ta.lowest`/`ta.range`
@@ -15493,6 +15503,25 @@ impl Vm {
         )
     }
 
+    /// A window whose run-time length is `na` on this bar: the result is
+    /// `na`, and the dispatch unit is its whole cost. The call ran, so the
+    /// source still enters the window that the next bar with a length reads.
+    /// `ta.change` reads the slot's bar history, which holds it already.
+    #[inline(never)]
+    fn exec_missing_length(
+        &mut self,
+        slot: u32,
+        func: TaFunc,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        if !pinewasm_csil::reads_bar_history(func) {
+            let source = self.current_numeric_cell(slot, "a window", pc)?;
+            let counts_missing = matches!(func, TaFunc::Mom | TaFunc::Roc);
+            self.sma.record(slot, self.bar, source, counts_missing);
+        }
+        self.push(Value::Na, pc)
+    }
+
     #[inline(never)]
     fn exec_window_mean(
         &mut self,
@@ -16084,6 +16113,10 @@ impl Vm {
             }
             CsilInstr::WindowMeanDynamic { slot } => {
                 let value = self.pop(pc)?;
+                if is_missing_length(&value) {
+                    self.exec_missing_length(*slot, TaFunc::Sma, pc)?;
+                    return Ok(vm_dispatch::Flow::Next);
+                }
                 let length = Self::runtime_history_offset(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
@@ -16102,6 +16135,10 @@ impl Vm {
             }
             CsilInstr::WindowExtremumDynamic { slot, highest } => {
                 let value = self.pop(pc)?;
+                if is_missing_length(&value) {
+                    self.exec_missing_length(*slot, TaFunc::Highest, pc)?;
+                    return Ok(vm_dispatch::Flow::Next);
+                }
                 let length = Self::runtime_history_offset(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
@@ -16125,6 +16162,10 @@ impl Vm {
             }
             CsilInstr::WindowStatisticDynamic { slot, func } => {
                 let value = self.pop(pc)?;
+                if is_missing_length(&value) {
+                    self.exec_missing_length(*slot, *func, pc)?;
+                    return Ok(vm_dispatch::Flow::Next);
+                }
                 let length = match value {
                     Value::Int(value) if (1..=i64::from(MAX_WINDOW_LENGTH)).contains(&value) => {
                         value as usize
@@ -16156,6 +16197,7 @@ impl Vm {
                 let right = self.pop(pc)?;
                 let left = self.pop(pc)?;
                 let name = if *high { "ta.pivothigh" } else { "ta.pivotlow" };
+                let missing = is_missing_length(&left) || is_missing_length(&right);
                 let mut lengths = [0u32; 2];
                 for ((length, value), parameter) in lengths
                     .iter_mut()
@@ -16168,6 +16210,8 @@ impl Vm {
                         {
                             value as u32
                         }
+                        // The other width is still checked.
+                        value if is_missing_length(&value) => 0,
                         Value::Int(value) => {
                             return Err(self.fail(
                                 RuntimeErrorKind::InvalidTaLength,
@@ -16188,7 +16232,17 @@ impl Vm {
                         }
                     };
                 }
-                self.exec_window_pivot_dynamic(*slot, (lengths[0], lengths[1]), *high, pc, budget)?;
+                if missing {
+                    self.exec_missing_length(*slot, TaFunc::PivotHigh, pc)?;
+                } else {
+                    self.exec_window_pivot_dynamic(
+                        *slot,
+                        (lengths[0], lengths[1]),
+                        *high,
+                        pc,
+                        budget,
+                    )?;
+                }
             }
             CsilInstr::EmaSimpleDynamic { slot } => {
                 let length_value = self.pop(pc)?;

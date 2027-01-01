@@ -2542,9 +2542,11 @@ Shared rules:
   Literal and input-backed lengths are selected for each run; host overrides
   resize the next run without recompilation, and aliases/helper parameters
   preserve that dependency. `ta.sma` also accepts runtime integer expressions
-  through `WINDOW_MEAN_DYNAMIC`; invalid runtime values produce
-  `InvalidTaLength`. Dynamic SMA history retains up to the maximum legal
-  window length, while a fixed window retains its selected capacity.
+  through `WINDOW_MEAN_DYNAMIC`; a runtime value out of range produces
+  `InvalidTaLength`, and `na` gives
+  [`na` on that bar](#a-length-that-is-missing-on-a-bar). Dynamic SMA history
+  retains up to the maximum legal window length, while a fixed window retains
+  its selected capacity.
   Chart and standalone WebAssembly run both natively. Each run-time average
   reserves about 1 MiB of a module's 256 MiB memory (a run-time `ta.vwma` is
   two averages, about 2 MiB). Bars, plots and trades share that memory, so a
@@ -2591,12 +2593,35 @@ Shared rules:
 - **Changing offsets.** `ta.change`, `ta.mom` and `ta.roc` accept a
   `series int` length. Omitting it on `ta.change` selects one bar.
   The interpreter and both native WebAssembly routes read the current
-  offset when the call executes. A missing offset or a value outside
-  1 through 100,000 raises `InvalidTaLength`. An invalid literal still
-  fails at compile time. The two endpoints alone determine the result.
+  offset when the call executes. A value outside 1 through 100,000 raises
+  `InvalidTaLength`. An offset of `na` gives
+  [`na` on that bar](#a-length-that-is-missing-on-a-bar). An invalid literal
+  still fails at compile time. The two endpoints alone determine the result.
   `ta.change` counts chart bars. A skipped call leaves a gap in that history.
   Momentum and rate of change count observations at the call site, including
   missing values. See the [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
+- <a id="a-length-that-is-missing-on-a-bar"></a>**A length that is missing on a
+  bar.** `ta.sma`, `ta.wma`, `ta.vwma`, `ta.highest`, `ta.lowest`, `ta.median`,
+  `ta.mode`, `ta.range`, `ta.change`, `ta.mom`, `ta.roc` and both widths of
+  `ta.pivothigh` and `ta.pivotlow` can read their length on each bar. If the
+  length, or one of the two widths, is `na` on a bar, the result of that bar is
+  `na`, or `false` for a `ta.change` of a bool. The run goes on, and the source
+  of that bar still enters the window. A width worked out from an average is
+  therefore `na` until the average has its first value:
+
+  ```pine
+  w = math.round(ta.atr(14) / ta.sma(ta.tr, 50) * 5)
+  width = math.max(3, math.min(10, w))
+  plot(ta.pivothigh(width, width))
+  ```
+
+  The reference does not say what a missing length does, so this rule is
+  *assumed*. An int calculation that overflows on a bar is `na` too. A number
+  out of range still stops the run, and so does one beside a missing width. A
+  literal `na` as the argument is `E0220`. `ta.ema` needs one length for the
+  whole run: a `simple` length that is `na` stops it with `InvalidTaLength`.
+  See the [missing length
+  tests](../crates/pinewasm_compiler/tests/missing_ta_lengths.rs).
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
   call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
   each length of `ta.macd`) is checked when execution reaches the call, not
@@ -2717,7 +2742,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `math.sum(source, length)` | float | Sum of the last `length` non-`na` observations. The sum is `na` until the window fills. A later missing source leaves the sum unchanged. |
 | `ta.ema(source, length)` | float | Exponential MA, `alpha = 2 / (length + 1)`; seeds with the sma of the first `length` non-na values (*assumed* seeding). |
 | `ta.rma(source, length)` | float | Wilder's smoothing, `alpha = 1 / length`; same seeding. `length` may be a [calculated fixed](#calculated-fixed-arguments) int. |
-| `ta.wma(source, length)` | float | Linearly weighted MA: weights 1 (oldest) .. `length` (newest), denominator `length·(length+1)/2`. Integer lengths may vary by bar, including through library exports and helper parameters. A length with a compile-time value (a literal, a known binding, a [calculated fixed](#calculated-fixed-arguments) int, a value folded from input defaults, or a selected `input.int`) keeps the fixed form; any other `int` length is read on each execution and must be in 1..=100000 (else `InvalidTaLength` at that bar). Both forms use the most recent `length` present observations. A missing source leaves the window unchanged. The result is `na` until the window fills or if the result is non-finite. Each run-time call site reserves about 2.1 MB of VM memory before bar 0, because its window is sized for the largest allowed length; under the default `max_vm_bytes_per_run` (256 MiB) a script can hold about 127 such call sites at most, and a script with more fails with `VmMemoryLimitExceeded`. Chart and standalone WebAssembly run it natively and reserve about 1 MiB for each call site. |
+| `ta.wma(source, length)` | float | Linearly weighted MA: weights 1 (oldest) .. `length` (newest), denominator `length·(length+1)/2`. Integer lengths may vary by bar, including through library exports and helper parameters. A length with a compile-time value (a literal, a known binding, a [calculated fixed](#calculated-fixed-arguments) int, a value folded from input defaults, or a selected `input.int`) keeps the fixed form; any other `int` length is read on each execution and must be in 1..=100000 (else `InvalidTaLength` at that bar) or `na`, which gives [`na` on that bar](#a-length-that-is-missing-on-a-bar). Both forms use the most recent `length` present observations. A missing source leaves the window unchanged. The result is `na` until the window fills or if the result is non-finite. Each run-time call site reserves about 2.1 MB of VM memory before bar 0, because its window is sized for the largest allowed length; under the default `max_vm_bytes_per_run` (256 MiB) a script can hold about 127 such call sites at most, and a script with more fails with `VmMemoryLimitExceeded`. Chart and standalone WebAssembly run it natively and reserve about 1 MiB for each call site. |
 | `ta.vwma(source, length)` | float | `sma(source · volume, length) / sma(volume, length)`, with independent non-`na` observation histories for numerator and denominator. A missing source skips its weighted observation but does not mask an otherwise present volume from the denominator; zero denominator → `na`. Integer lengths may vary by bar or come through user-defined fields; the dynamic form is two run-time averages, which chart and standalone WebAssembly run natively with about 2 MiB reserved for each call. The [independent-history tests](../crates/pinewasm_ta/tests/vwma_independent.rs) cover this rule. |
 | `ta.hma(source, length)` | float | Hull MA: `wma(2·wma(source, length/2) − wma(source, length), floor(sqrt(length)))`. The fraction of `length/2` is dropped as well, so a length of 15 averages over 15, 7 and then 3 bars. `length` ≥ 2, and may be a [calculated fixed](#calculated-fixed-arguments) int. Only a present source advances the inner and outer windows. |
 | `ta.swma(source)` | float | Symmetric 4-bar weighted MA: `x[3]/6 + 2·x[2]/6 + 2·x[1]/6 + x[0]/6`. |
@@ -2757,7 +2782,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.rci(source, length)` | float | Rank correlation index in [−100, 100]: Spearman's rank correlation between the source and the bar index over the window; tied prices share average ranks (*assumed*). A flat window (zero rank variance) is `na`. |
 | `ta.bbw(source, length, mult)` | float | Bollinger Bands width in percent units: `((basis + dev) − (basis − dev)) / basis · 100` with `basis = sma(source, length)`, `dev = mult · stdev(source, length)` (population). The window counts the last `length` non-`na` observations as `ta.bb` does. A zero basis is `na`. The finite [BBW unit test](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs) keeps the factor 100; KCW uses ratio units instead. |
 | `ta.kcw(source, length, mult, useTrueRange = true)` | float | Keltner Channels width as a ratio: `2·mult·r / basis`, with `basis = ema(source, length)` and `r = ema(span, length)`, where `span` is the true range (the `handle_na = false` form — `na` on bar 0) or `high − low` when `useTrueRange` is `false`. A zero basis is `na`; the result is not multiplied by 100. Existing smoothing and warm-up policies are unchanged. |
-| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Calculated fixed arguments](#calculated-fixed-arguments)). A float width drops its fraction, so 2.7 is 2. A width that is `na` or outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar; a constant outside that range is refused (`E0219`). |
+| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Calculated fixed arguments](#calculated-fixed-arguments)). A float width drops its fraction, so 2.7 is 2. A width outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar, and a width that is `na` gives [`na` on that bar](#a-length-that-is-missing-on-a-bar). A constant outside that range is refused (`E0219`). |
 
 #### Calculated fixed arguments
 
@@ -2898,7 +2923,7 @@ variable, a parameter or a cast that gives `na` is read where the call runs, so 
 width can be optional: with
 `f(int len = na) => na(len) ? ta.pivothigh(close, 5, 5) : ta.pivothigh(close, len, len)`,
 the call `f()` finds the pivots of 5 bars on each side. A call that runs with `na`
-stops the run on that bar (`InvalidTaLength`).
+gives [`na` on that bar](#a-length-that-is-missing-on-a-bar).
 
 Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta_calculated_fixed_arguments.rs),
 [`calculated_fixed_arguments`](../crates/pinewasm_semantics/src/tests.rs),
@@ -2937,8 +2962,8 @@ apply to its result. A `simple` parameter whose variable can change between bars
 is `E0219` or `E0252`.
 
 A value that is out of range where the call runs stops the run on that bar
-(`InvalidTaLength`), as a run-time length does. A call that does not run reads
-nothing. A direct input that is out of range still rejects the run before its
+(`InvalidTaLength`), as a run-time length out of range does. A call that does
+not run reads nothing. A direct input that is out of range still rejects the run before its
 first bar, except for the offset of a `ta.linreg` call that the run can skip.
 
 The reference does not say what a missing value does. These points are

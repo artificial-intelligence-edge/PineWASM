@@ -4493,8 +4493,7 @@ fn constant_runtime_average_lengths_give_the_literal_length_bits() {
 }
 
 /// A calculated length can keep an int division's fraction. Every window
-/// reads the whole part, and an `na` operand is an invalid length only where
-/// the call runs.
+/// reads the whole part.
 #[test]
 fn runtime_averages_read_the_whole_part_of_a_calculated_length() {
     let data = synthetic_data(40);
@@ -4645,7 +4644,7 @@ fn runtime_windows_only_reject_invalid_lengths_when_the_call_executes() {
     let data = synthetic_data(7);
     let options = RunOptions::default();
     for func in ["sma", "wma", "vwma", "change", "mom", "roc"] {
-        for invalid in ["0", "-1", "100001", "int(na)"] {
+        for invalid in ["0", "-1", "100001"] {
             let context = format!("{func}: {invalid}");
             let source = format!(
                 "//@version=6\nindicator('Reached window')\n\
@@ -4679,6 +4678,152 @@ fn runtime_windows_only_reject_invalid_lengths_when_the_call_executes() {
             assert_eq!(error, "Indicator failure: TA input length out of range");
             assert_eq!(host.evaluate(&before_bad_call).expect("recovered"), first);
         }
+    }
+}
+
+/// A length that is `na` on some bars. `WHOLE` is an int, and `HALVES` can
+/// keep the fraction of a division, which a module carries as a float.
+const WHOLE: &str = "int n = bar_index < 3 or bar_index % 7 == 5 or \
+                     (bar_index >= 30 and bar_index < 40) ? na : bar_index % 4 + 1\n";
+const HALVES: &str = "int n = bar_index < 3 or bar_index % 7 == 5 ? na : (bar_index % 7 + 3) / 2\n";
+
+/// A bar without a length gives `na` in the modules too, records its source
+/// and charges only the dispatch.
+#[test]
+fn runtime_windows_without_a_length_match_the_vm() {
+    let data = synthetic_data(70);
+    for call in [
+        "ta.sma(x, n)",
+        "ta.wma(x, n)",
+        "ta.vwma(x, n)",
+        "ta.highest(x, n)",
+        "ta.lowest(x, n)",
+        "ta.highest(n)",
+        "ta.lowest(bar_index, n)",
+        "ta.change(x, n)",
+        "ta.change(bar_index * bar_index, n)",
+        "(ta.change(bar_index % 3 == 0, n) ? 1 : 0)",
+        "ta.mom(x, n)",
+        "ta.roc(x, n)",
+    ] {
+        for length in [WHOLE, HALVES] {
+            let source = format!(
+                "//@version=6\nindicator('Missing lengths')\n\
+                 x = bar_index % 9 == 4 ? na : close\n{length}\
+                 plot({call})\nplot(bar_index % 5 != 2 ? {call} : na)\n"
+            );
+            let context = format!("{call}: {length}");
+            let is_window = |instr: &pinewasm_csil::CsilInstr| {
+                use pinewasm_csil::CsilInstr as C;
+                matches!(
+                    instr,
+                    C::WindowMeanDynamic { .. }
+                        | C::WindowExtremumDynamic { .. }
+                        | C::WindowStatisticDynamic { .. }
+                )
+            };
+            let result =
+                runtime_windows_match(&source, &data, &RunOptions::default(), &context, is_window);
+            let values = plot_floats(&result, 0);
+            let present = values.iter().flatten().count();
+            assert!(present > 20, "{context}: {present}");
+            if !call.contains("? 1") {
+                assert_eq!(values[..3], [None; 3], "{context}");
+                assert_eq!(values[40], None, "{context}");
+            }
+        }
+    }
+
+    // Every budget cut stops both on the same call.
+    for call in ["sma", "wma", "highest", "mom"] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Budget')\nint n = bar_index == 1 ? na : 4\nplot(ta.{call}(low, n))\n"
+        ));
+        let aot = compile_program(&program).expect("native chart lowering");
+        let data = synthetic_data(3);
+        let enough = (0..200).find(|&cut| {
+            chart_budget_cut_matches(&program, &aot, &data, u64::MAX, cut) == Some(true)
+        });
+        assert!(enough.is_some_and(|cut| cut > 5), "{call}: {enough:?}");
+    }
+}
+
+/// A float length below every integer is out of range, not missing.
+#[test]
+fn a_float_length_far_below_the_range_still_stops_the_modules() {
+    use pinewasm_csil::CsilInstr as C;
+    let source = "//@version=6\nindicator('Float length')\n\
+                  int n = bar_index == 3 ? na : (bar_index % 4 + 5) / 2\nplot(ta.sma(close, n))\n";
+    for (bad, missing) in [
+        (-1e300, false),
+        (1e300, false),
+        (0.5, false),
+        (f64::NAN, true),
+    ] {
+        let mut program = compile_csil(source);
+        let code = &mut program.functions[0].code;
+        let at = code
+            .iter()
+            .position(|instr| matches!(instr, C::WindowMeanDynamic { .. }))
+            .expect("a run-time average");
+        // Replace the length that the script worked out.
+        let pushed = if missing {
+            C::PushNa
+        } else {
+            C::PushF64(pinewasm_csil::F64Bits::new(bad))
+        };
+        code.splice(at..at, [C::Pop, pushed]);
+        let spans = &mut program.functions[0].source_map;
+        let span = spans[at];
+        spans.splice(at..at, [span, span]);
+        program.functions[0].budget_reference = None;
+        let data = synthetic_data(6);
+        let expected = run(&program, &data, &RunOptions::default());
+        let aot = compile_program(&program).expect("native chart lowering");
+        let actual = run_aot(&aot, &program, &data, &RunOptions::default());
+        if missing {
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+            assert_eq!(actual.status, status::OK);
+            assert_eq!(plot_floats(&expected, 0), [None; 6]);
+            assert_outcomes_match(&expected, &actual, 6, "no length");
+        } else {
+            let error = &expected.errors[0];
+            assert_eq!(error.kind, pinewasm_vm::RuntimeErrorKind::InvalidTaLength);
+            assert_eq!(actual.status, status::ABI_MISMATCH, "{bad}");
+            assert_eq!(Some(actual.err_bar), error.bar_index, "{bad}");
+            assert_eq!(Some(actual.err_pc), error.instruction_offset, "{bad}");
+        }
+    }
+}
+
+/// Medians, modes, ranges and pivots run in the interpreter that the module
+/// imports.
+#[test]
+fn hosted_windows_without_a_length_match_the_vm() {
+    let data = synthetic_data(70);
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(bar_index % 3, n)",
+        "ta.range(close, n)",
+        "ta.pivothigh(n, n)",
+        "ta.pivotlow(close, 1, n)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Hosted')\n{WHOLE}plot({call})\n"
+        ));
+        let artifact = compile_program_to_wasm(&program).expect("a module");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::InterpreterHosted
+        );
+        let expected = run(&program, &data, &RunOptions::default());
+        let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        assert!(
+            plot_floats(&expected, 0).iter().flatten().count() > 5,
+            "{call}"
+        );
+        assert_eq!(actual.plots, expected.plots, "{call}");
     }
 }
 
@@ -4890,7 +5035,7 @@ fn dynamic_extrema_charge_the_selected_length_even_during_warmup() {
 fn dynamic_extrema_only_reject_invalid_lengths_when_the_call_executes() {
     let data = synthetic_data(7);
     let options = RunOptions::default();
-    for invalid in ["0", "-1", "100001", "int(na)"] {
+    for invalid in ["0", "-1", "100001"] {
         let source = format!(
             "//@version=6\nindicator('Reached extremum')\n\
              n = bar_index >= 2 ? {invalid} : 1\n\
@@ -16537,6 +16682,16 @@ fn calculated_ta_lengths_match_native_wasm() {
                 let context = format!("{site} {formula} {selection:?}");
                 let options = options(selection);
                 let actual = run_aot(&aot, &program, &data, &options);
+                // An int sum that overflows is `na` in the script, and a
+                // run-time length can be `na`.
+                if read_at_run_time && selection.contains(&(0, i64::MAX)) {
+                    let vm = run(&program, &data, &options);
+                    assert!(vm.errors.is_empty(), "{context}: {:?}", vm.errors);
+                    assert_eq!(actual.status, status::OK, "{context}");
+                    assert!(plot_floats(&vm, 0).iter().all(Option::is_none));
+                    assert_outcomes_match(&vm, &actual, data.bars(), &context);
+                    continue;
+                }
                 assert_eq!(actual.status, rejected, "{context}");
                 assert!(
                     actual

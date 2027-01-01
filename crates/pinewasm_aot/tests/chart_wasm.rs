@@ -2692,6 +2692,52 @@ fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
     assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 20));
 }
 
+/// A window without a length on some bars gives the interpreter's values in
+/// the module's own code, in a request and with a carried fraction.
+#[test]
+fn windows_without_a_length_match_in_linked_charts() {
+    const SAME: &str = "request.security(syminfo.tickerid, timeframe.period, CALL)";
+    const WIDER: &str = "request.security(syminfo.tickerid, \"1W\", CALL)";
+    for (calls, shape) in [
+        (
+            &[
+                "ta.sma(close, n)",
+                "ta.wma(close, n)",
+                "ta.vwma(close, n)",
+                "ta.highest(n)",
+                "ta.lowest(close, n)",
+                "ta.change(close, n)",
+                "ta.change(bar_index, n)",
+                "ta.mom(close, n)",
+                "ta.roc(close, n)",
+            ][..],
+            &["CALL", SAME, WIDER][..],
+        ),
+        // These run only in a request, which the module's host works out.
+        (
+            &[
+                "ta.median(close, n)",
+                "ta.pivothigh(n, n)",
+                "ta.pivotlow(close, 1, n)",
+            ][..],
+            &[SAME, WIDER][..],
+        ),
+    ] {
+        for call in calls {
+            for shape in shape {
+                for length in ["bar_index % 4 + 1", "(bar_index % 7 + 3) / 2"] {
+                    let source = format!(
+                        "//@version=6\nindicator(\"L\")\n\
+                         int n = bar_index < 3 or bar_index % 7 == 5 ? na : {length}\nplot({})\n",
+                        shape.replace("CALL", call)
+                    );
+                    assert_source_matches(&source, &RunOptions::default(), &[4, 300]);
+                }
+            }
+        }
+    }
+}
+
 /// A history offset computed at run time that passes `max_bars_back` stops
 /// the run in the module's own code. The linked host builds the
 /// interpreter's error for it, which names the offset and the limit.

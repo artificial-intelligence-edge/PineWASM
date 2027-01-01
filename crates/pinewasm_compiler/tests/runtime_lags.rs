@@ -119,7 +119,7 @@ plot(run ? ta.{f}(x, n) : na)
 #[test]
 fn lags_validate_the_length_on_the_executing_bar() {
     for f in FUNCTIONS {
-        for invalid in ["0", "-1", "100001", "int(na)"] {
+        for invalid in ["0", "-1", "100001"] {
             let source = format!("//@version=6\nindicator('Lag bound')\nn = bar_index == 2 ? {invalid} : 100000\nplot(ta.{f}(close, n))\n");
             let result = compile_and_run(
                 &source,
@@ -256,7 +256,7 @@ run = bar_index % 5 != 2
 #[test]
 fn a_typed_change_checks_its_changing_offset_and_its_result_type() {
     for source in ["bar_index", "bar_index % 2 == 0"] {
-        for invalid in ["0", "100001", "int(na)"] {
+        for invalid in ["0", "100001"] {
             let script = format!("//@version=6\nindicator('Lag bound')\nn = bar_index == 2 ? {invalid} : 1\nx = ta.change({source}, n)\nplot(na(x ? 1 : 0) ? 1 : 0)\n");
             let script = if source == "bar_index" {
                 script.replace("na(x ? 1 : 0) ? 1 : 0", "x")
