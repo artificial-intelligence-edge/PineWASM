@@ -10712,7 +10712,10 @@ fn cftc_code_matches_compiled_wasm() {
     let program = compile_csil(
         "indicator(\"CFTC\")\ns = syminfo.cftc_code\n\
          own = request.security(bar_index == 1 ? \"CBOT:ZW1!\" : \"CBOT:ZC1!\", \"\", syminfo.cftc_code)\n\
-         log.info(na(s) ? \"none\" : s)\nlog.info(na(own) ? \"none\" : own)\nplot(na(own) ? 1 : 0)\n",
+         log.info(na(s) ? \"none\" : s)\nlog.info(na(own) ? \"none\" : own)\nplot(na(own) ? 1 : 0)\n\
+         symbol = syminfo.tickerid\nint passes = 0\nfor i = 0 to 1\n    \
+         passes := passes * 10 + (na(request.security(symbol, \"\", syminfo.cftc_code)) ? 1 : 2)\n    \
+         symbol := \"CBOT:ZW1!\"\nplot(passes)\n",
     );
     let artifact = compile_program_to_wasm(&program).expect("the code compiles");
     for (code, messages) in [

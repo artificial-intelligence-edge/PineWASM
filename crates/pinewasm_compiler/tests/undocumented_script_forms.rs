@@ -238,6 +238,9 @@ fn linktoseries_is_a_named_constant_bool_of_two_declarations() {
         )),
         ["W0014", "E0204"]
     );
+    let unknown = compile_src(&format!("indicator({listed}, true, a=true)\nplot(close)"));
+    assert_eq!(unknown.diagnostics[0].code.as_deref(), Some("E0228"));
+    assert!(unknown.diagnostics[0].notes.is_empty(), "{unknown:?}");
 }
 
 #[test]

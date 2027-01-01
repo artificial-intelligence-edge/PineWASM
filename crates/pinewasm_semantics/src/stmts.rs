@@ -879,11 +879,13 @@ impl<'r> Analyzer<'r> {
         args: &'a [ast::CallArg],
     ) -> Option<(Vec<Option<&'a ast::Expr>>, Vec<&'a ast::Expr>)> {
         const LINK_TO_SERIES: &str = "linktoseries";
+        // No name in a script is close enough to this for a suggestion.
+        const TOO_MANY: &str = "(one positional argument too many)";
         // The parameter has no position, so it stands behind every positional
         // argument, also behind those that are too many.
         let positional = args.iter().filter(|arg| arg.name.is_none()).count();
         let mut names = params.to_vec();
-        names.resize(params.len().max(positional), "");
+        names.resize(params.len().max(positional), TOO_MANY);
         names.push(LINK_TO_SERIES);
         let (mut bound, _) = self.bind_call_args(func, &names, args)?;
         let link = bound.pop().flatten();

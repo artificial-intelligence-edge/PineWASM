@@ -465,6 +465,12 @@ code = syminfo.cftc_code
 other = request.security(bar_index == 1 ? "CBOT:ZW1!" : "CBOT:ZC1!", "", syminfo.cftc_code)
 plot(na(code) ? 0 : 1)
 plot(na(other) ? 0 : 1)
+symbol = syminfo.tickerid
+int passes = 0
+for i = 0 to 1
+    passes := passes * 10 + (na(request.security(symbol, "", syminfo.cftc_code)) ? 1 : 2)
+    symbol := "CBOT:ZW1!"
+plot(passes)
 log.info(na(other) ? "none" : other)
 "#,
     );
@@ -472,8 +478,11 @@ log.info(na(other) ? "none" : other)
     let loaded = Loaded::new(&module);
     let options = RunOptions::default();
     for (code, plots) in [
-        ("", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
-        ("002602", [[1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
+        ("", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [11.0, 11.0, 11.0]]),
+        (
+            "002602",
+            [[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [21.0, 21.0, 21.0]],
+        ),
     ] {
         let mut data = synthetic_data(3);
         data.syminfo.prefix = "CBOT".to_string();
