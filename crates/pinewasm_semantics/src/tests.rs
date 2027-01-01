@@ -4016,6 +4016,93 @@ fn builtin_function_names_cannot_be_redefined() {
     );
 }
 
+/// Exactly the built-in variables that are not also functions give their name to a
+/// user function.
+#[test]
+fn a_user_function_may_have_the_name_of_a_built_in_that_is_only_a_variable() {
+    let registry = crate::registry::BuiltinRegistry::standard();
+    let mut names: Vec<_> = registry
+        .series()
+        .map(|(name, _)| name)
+        .filter(|n| !n.contains('.'))
+        .collect();
+    names.sort_unstable();
+    let mut accepted = Vec::new();
+    for name in names {
+        let (_dump, diagnostics) = check(&format!(
+            "indicator(\"F\")\n{name}() => 1\nplot({name}())\nplot(close)\n"
+        ));
+        let errors = error_codes(&diagnostics);
+        if registry.lookup_function(name).is_some() {
+            assert!(errors.contains(&"E0211"), "{name}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+            accepted.push(name);
+        }
+    }
+    assert_eq!(
+        accepted,
+        [
+            "ask",
+            "bar_index",
+            "bid",
+            "close",
+            "high",
+            "hl2",
+            "hlc3",
+            "hlcc4",
+            "last_bar_index",
+            "last_bar_time",
+            "low",
+            "ohlc4",
+            "open",
+            "time_tradingday",
+            "timenow",
+            "volume",
+        ]
+    );
+}
+
+/// A field of a built-in object wins over a built-in value, so in a variable with the
+/// name of its namespace no field may hide one.
+#[test]
+fn no_field_of_a_built_in_object_has_the_name_of_a_value_of_its_namespace() {
+    use pinewasm_hir::footprint::{FOOTPRINT_FIELDS, VOLUME_ROW_FIELDS};
+    let registry = crate::registry::BuiltinRegistry::standard();
+    let mut names: Vec<String> = Vec::new();
+    for kind in pinewasm_hir::DrawKind::all() {
+        let fields = kind.fields().iter();
+        names.extend(fields.map(|field| format!("{}.{}", kind.type_name(), field.name)));
+    }
+    names.extend(
+        FOOTPRINT_FIELDS
+            .iter()
+            .map(|f| format!("footprint.{}", f.name)),
+    );
+    names.extend(
+        VOLUME_ROW_FIELDS
+            .iter()
+            .map(|f| format!("volume_row.{}", f.name)),
+    );
+    for name in names {
+        assert_ne!(name.split('.').next_back(), Some("all"), "{name}");
+        assert!(registry.lookup_series(&name).is_none(), "{name}");
+        assert!(registry.lookup_constant(&name).is_none(), "{name}");
+        assert!(registry.lookup_function(&name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_guard_function_named_like_a_built_in_gives_the_same_qualifiers() {
+    for name in ["guard", "volume"] {
+        let (_dump, diagnostics) = check(&format!(
+            "indicator(\"F\")\n{name}() => true\nvar int shift = 1\n\
+             plot(close, offset = shift)\nif {name}()\n    shift := 2\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), ["E0206"], "{diagnostics:?}");
+    }
+}
+
 #[test]
 fn calling_a_stateful_function_at_top_level_does_not_warn() {
     let (_dump, diagnostics) = check("indicator(\"x\")\nsm(s) => ta.sma(s, 2)\nplot(sm(close))\n");

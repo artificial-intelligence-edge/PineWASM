@@ -1319,3 +1319,15 @@ fn coverage_table_is_accurate() {
         "coverage rows for unknown rules: {stale:?}"
     );
 }
+
+/// `high()` is the script's own function and `high` the built-in, in v5 and v6.
+#[test]
+fn a_function_named_like_a_built_in_variable_is_untouched() {
+    let input = "//@version=5\nindicator(\"T\")\nhigh() => math.max(high, open)\n\
+                 plot(high())\nplot(high)\n";
+    golden(
+        input,
+        &input.replacen("//@version=5", "//@version=6", 1),
+        Compile::Yes,
+    );
+}

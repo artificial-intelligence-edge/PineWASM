@@ -1129,7 +1129,6 @@ impl<'r, 'p> Scan<'r, 'p> {
             || callee.name.contains('.')
             || is_cast_name(&callee.name)
             || self.registry.lookup_function(&callee.name).is_some()
-            || self.registry.lookup_series(&callee.name).is_some()
             || self.registry.lookup_constant(&callee.name).is_some()
             || self.lookup(&callee.name).is_some()
         {
