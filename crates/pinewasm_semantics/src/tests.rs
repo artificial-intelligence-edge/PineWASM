@@ -5556,6 +5556,25 @@ fn indicator_values_with_an_error_of_their_own_are_reported_once() {
             assert_eq!(codes, [code], "{name}={value}: {errors:?}");
         }
     }
+    for call in [
+        "indicator(\"I\", overlay=F)\nplot(close)\n",
+        "library(\"L\", dynamic_requests=F)\nexport g() => 1\n",
+    ] {
+        let errors = error_codes_and_messages(&format!("bool F = na\n{call}"));
+        assert!(
+            matches!(errors.as_slice(), [(code, _)] if code == "E0220"),
+            "{call}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_indicator_shorttitle_is_no_short_title() {
+    for value in ["true ? na : \"a\"", "1 > 2 ? \"a\" : na"] {
+        let source = format!("indicator(\"I\", shorttitle={value})\nplot(close)\n");
+        let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+        assert_eq!(info.shorttitle, None, "{value}");
+    }
 }
 
 #[test]

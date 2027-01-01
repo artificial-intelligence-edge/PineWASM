@@ -1094,6 +1094,13 @@ impl<'r> Analyzer<'r> {
         fits.then(|| expression.clone())
     }
 
+    /// Whether `expr` is known to be `na`, as a value of its own or by a name or a
+    /// choice, and not only a calculation that `na` takes part in.
+    pub(crate) fn is_known_missing(&self, expr: &HirExpr) -> bool {
+        self.host_description(expr)
+            .is_some_and(|described| matches!(described.expression, InputActiveExpr::Na))
+    }
+
     pub(crate) fn describe_for_host(&self, expr: &HirExpr) -> HostDescription {
         if let HirExprKind::ReadVar { symbol, offset: 0 } = &expr.kind {
             return self

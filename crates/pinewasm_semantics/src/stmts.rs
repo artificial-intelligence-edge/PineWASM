@@ -157,11 +157,10 @@ impl<'r> Analyzer<'r> {
                     "expected a const value",
                 );
             } else if name == "dynamic_requests" {
-                let diagnostics = self.diagnostics.mark();
-                match self.eval_const_input_expr(arg) {
-                    Some(InputValue::Bool(value)) => self.declared_dynamic_requests = Some(value),
-                    _ if self.diagnostics.errors_since(diagnostics) => {}
-                    _ => self.error_for_unknown_bool("library", name, arg.span()),
+                if self.fold_const(&expr) == Err(Unfolded::Other) {
+                    self.error_for_unknown_bool("library", name, arg.span());
+                } else if let Some(InputValue::Bool(value)) = self.eval_const_input_expr(arg) {
+                    self.declared_dynamic_requests = Some(value);
                 }
             }
         }
@@ -410,9 +409,11 @@ impl<'r> Analyzer<'r> {
                 );
             } else if !matches!(pname.as_str(), "timeframe" | "timeframe_gaps")
                 && self.fold_const(&hir) == Err(Unfolded::Other)
+                && !self.is_known_missing(&hir)
             {
                 // The value is read below and would be lost. A text that is too
-                // long is reported there. Nothing reads the two timeframe values.
+                // long is reported there, and a missing one means no short title.
+                // Nothing reads the two timeframe values.
                 if *pty == Type::Bool {
                     self.error_for_unknown_bool("indicator", pname, arg.span());
                 } else {
