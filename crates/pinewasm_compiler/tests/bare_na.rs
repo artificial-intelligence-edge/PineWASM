@@ -87,6 +87,85 @@ fn an_na_that_nothing_reads_does_nothing() {
 }
 
 #[test]
+fn a_nested_na_that_nothing_reads_does_nothing() {
+    // `f()` adds one element on the bars with a close above 2.
+    for body in [
+        "if close > 2\n        seen.push(1)\n        na\n    else if close > 1\n        na",
+        "if close > 2\n        seen.push(1)\n        na\n    else if close > 1\n        na\n    else\n        na",
+        "if close > 2\n        seen.push(1)\n        na\n    else\n        if close > 1\n            na",
+        "if close > 1\n        if close > 2\n            seen.push(1)\n            na\n    else\n        na",
+        "if close < 2\n        na\n    else\n        if close > 2\n            if close > 1\n                seen.push(1)\n                na\n        else\n            1.5",
+        "if close > 2\n        seen.push(1)\n        close > 3 ? na : na\n    else if close > 1\n        na",
+        "if close > 2\n        seen.push(1)\n        na\n    else\n        switch\n            close > 1 => na\n            => na",
+        "switch\n        close > 1 =>\n            if close > 2\n                seen.push(1)\n                na\n        => na",
+        "switch\n        close > 1 =>\n            if close > 2\n                seen.push(1)\n                na",
+    ] {
+        for program in [
+            format!("f() =>\n    {body}\nf()"),
+            format!("g() =>\n    {body}\nf() =>\n    g()\nf()"),
+            format!("method f(int n) =>\n    {body}\n1.f()"),
+        ] {
+            assert_eq!(
+                plotted(&format!("{program}\nplot(seen.size())")),
+                "[0.0,0.0,1.0,2.0]",
+                "{program}"
+            );
+        }
+    }
+    // The other branch may have a value of any type that can be missing.
+    for value in [
+        "1",
+        "1.5",
+        "'s'",
+        "color.red",
+        "array.new<int>()",
+        "label(na)",
+        "close",
+    ] {
+        for body in [
+            format!("if close > 1\n        if close > 2\n            seen.push(1)\n            na\n    else\n        {value}"),
+            format!("if close <= 1\n        {value}\n    else\n        if close > 2\n            seen.push(1)\n            na"),
+            format!("switch\n        close > 1 =>\n            if close > 2\n                seen.push(1)\n                na\n        => {value}"),
+        ] {
+            assert_eq!(
+                plotted(&format!("f() =>\n    {body}\nf()\nplot(seen.size())")),
+                "[0.0,0.0,1.0,2.0]",
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(
+        codes("close > 2 ? na : close > 1 ? na : na\nplot(close)"),
+        ["W0002"]
+    );
+}
+
+#[test]
+fn a_nested_na_takes_the_type_around_it() {
+    for (body, expected) in [
+        (
+            "float x = if close > 3\n    na\nelse if close > 2\n    na\nelse\n    na\nplot(na(x) ? 7 : 8)",
+            "[7.0,7.0,7.0,7.0]",
+        ),
+        (
+            "x = close > 3 ? 5 : close > 2 ? na : na\nplot(x)",
+            "[null,null,null,5.0]",
+        ),
+        (
+            "x = close > 2 ? (close > 3 ? na : na) : 5\nplot(x)",
+            "[5.0,5.0,null,null]",
+        ),
+        // An omitted `else` gives empty text, and the explicit `na` no text.
+        (
+            "string x = switch\n    close > 2 =>\n        if close > 3\n            na\n    => \"s\"\nplot(x == \"s\" ? 1 : x == \"\" ? 2 : 3)",
+            "[1.0,1.0,2.0,3.0]",
+        ),
+    ] {
+        assert_eq!(plotted(body), expected, "{body}");
+    }
+}
+
+#[test]
 fn a_discarded_na_warns_where_another_value_warns() {
     for place in [
         "@",
@@ -123,6 +202,8 @@ fn an_na_whose_value_is_used_still_needs_a_type() {
         "var x = na",
         "x = if close > 2\n    na\nelse\n    na",
         "x = if close > 2\n    na",
+        "x = if close > 2\n    na\nelse if close > 1\n    na\nelse\n    na",
+        "x = close > 2 ? na : close > 1 ? na : na",
         "x = for i = 0 to 2\n    na",
         "f() =>\n    na\nx = f()",
         "f() =>\n    na\nplot(f())",
@@ -144,6 +225,12 @@ fn an_na_whose_value_is_used_still_needs_a_type() {
     let boolean =
         codes("f() =>\n    if close > 2\n        true\n    else\n        na\nf()\nplot(close)");
     assert_eq!(boolean, ["E0220"]);
+    let nested = codes(
+        "f() =>\n    if close > 2\n        if close > 3\n            na\n    else\n        true\nf()\nplot(close)",
+    );
+    assert_eq!(nested, ["E0220"]);
+    let used = codes("bool x = switch\n    close > 2 =>\n        if close > 3\n            na\n    => true\nplot(close)");
+    assert_eq!(used, ["E0220"]);
     // A tuple needs a tuple beside it.
     let tuple =
         codes("f() =>\n    if close > 2\n        [1, 2]\n    else\n        na\nf()\nplot(close)");
@@ -174,7 +261,12 @@ fn an_array_of_na_size_starts_empty() {
         "array.new<P>(@, P.new(1))",
         "array.new<E>(@)",
     ] {
-        for size in ["na", "close > 2 ? na : na", "int(na)"] {
+        for size in [
+            "na",
+            "close > 2 ? na : na",
+            "close > 3 ? na : close > 2 ? na : na",
+            "int(na)",
+        ] {
             let body = format!(
                 "type P\n    float v\nenum E\n    a\n    b\nx = {}\nplot(x.size())",
                 constructor.replace('@', size)
@@ -199,6 +291,8 @@ fn a_bare_na_index_is_an_int() {
             "[7.0,7.0,7.0,7.0]",
         ),
         ("a.set(na, 9)\nplot(a.sum())", "[3.0,3.0,3.0,3.0]"),
+        // The end of `fill` is optional, and `na` is its default.
+        ("a.fill(9, 1, na)\nplot(a.sum())", "[10.0,10.0,10.0,10.0]"),
     ] {
         assert_eq!(plotted(&format!("{array}{body}")), expected, "{body}");
     }

@@ -843,7 +843,9 @@ positions are inferable:
   marker is not drawn and the message shows `NaN`. The size of an array
   constructor and the index arguments of the array functions are ints. Some
   parameters still refuse a bare `na` with `E0220`, such as the lengths of
-  `ta.*`, the fields of `timestamp` and the ID of a drawing or a collection.
+  `ta.*`, the fields of `timestamp`, the session and time zone of `time` and
+  `time_close`, the ID in a drawing setter or `delete` call, and the ID of a
+  collection.
 - **An arithmetic operand** — `na` adopts the other operand's type.
   `close + na` is float and `1 + na` is int. Both yield `na`.
   Comparisons with the literal `na` on either side fail with `E0207`.
@@ -862,13 +864,15 @@ positions are inferable:
   (`close > 0 ? close : na` is float, `c ? na : 2` is int). When **both**
   branches are `na`, the surrounding context's expected type applies, as
   for a parenthesized `na`: `plot(c ? na : na)` is float, while
-  `x = c ? na : na` is `E0220` on each side.
+  `x = c ? na : na` is `E0220` on each side. A nested ternary with only `na`
+  branches counts as `na`: `c ? 1 : d ? na : na` is int.
 - **A value that nothing reads** — a bare `na` may stand as a statement, and may
   end a branch of an `if` or `switch` statement, a loop body, or a function that
   is called as a statement. It does nothing. It warns where another discarded
   value warns (`W0002`, see [Statements](#statements-and-scoping)). In a function that is
   called as a statement, a bare `na` beside a branch with a value still takes the
-  type of that value, and a boolean branch rejects it with `E0220`.
+  type of that value. Beside a boolean branch of an `if` or a ternary it is
+  `E0220`, and beside a tuple `E0225`.
 
 Everywhere else — an *unannotated* declaration `x = na`, a `var`
 initializer without an annotation, unary `-na`, an
@@ -3337,8 +3341,8 @@ from the end. On a nonempty array, `insert(-1, value)` inserts before the
 last element and `insert(-a.size(), value)` prepends to `a`. An index equal
 to the size appends, including at zero on an empty array. The endpoints of
 `slice` and `fill` must be nonnegative. With an `na` index, `get` returns `na`
-and `set` changes nothing. `insert`, `remove`, `slice`, `fill` and `percentrank`
-stop the run.
+and `set` changes nothing. `insert`, `remove`, `slice`, `percentrank` and the
+start index of `fill` stop the run. An `na` end index of `fill` fills to the end.
 Element typing is strict: `array<int>` is not `array<float>`, and the only
 implicit element coercion is int → float widening (`E0234` otherwise). A
 non-array receiver is `E0235`.

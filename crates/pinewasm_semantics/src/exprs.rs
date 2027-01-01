@@ -349,6 +349,17 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Whether `expr` is an `na` literal, or a ternary whose arms are all `na`.
+    pub(crate) fn is_only_na(expr: &ast::Expr) -> bool {
+        match Self::ungroup_expr(expr) {
+            ast::Expr::Na { .. } => true,
+            ast::Expr::Ternary { then_e, else_e, .. } => {
+                Self::is_only_na(then_e) && Self::is_only_na(else_e)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn analyze_ident(&mut self, ident: &ast::Ident, offset: u32) -> HirExpr {
         // The selected signature's binder determines when this argument
         // runs, including named arguments supplied out of parameter order.
@@ -1661,15 +1672,15 @@ impl<'r> Analyzer<'r> {
         // An `na` literal branch adopts the other branch's type, mirroring
         // the binary-operand rule, so a lone `na` arm is analyzed second; two
         // `na` branches fall back to the outer expectation (E0220 on each side
-        // when there is none).
+        // when there is none). A nested ternary of `na` arms counts as `na`.
         //
         // A nested ternary recurses through this function once per level, so
         // it holds only the condition and the two arms, in one pair of arm
         // slots for every case:
         // everything after them is in `finish_ternary`, whose frame is gone
         // before the next level.
-        let then_na = Self::na_literal_span(then_e).is_some();
-        let else_na = Self::na_literal_span(else_e).is_some();
+        let then_na = Self::is_only_na(then_e);
+        let else_na = Self::is_only_na(else_e);
         let else_first = then_na && !else_na;
         let (first_e, second_e) = if else_first {
             (else_e, then_e)
@@ -2084,6 +2095,26 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// True when a branch can only give `na`: [`Self::value_block_is_na`] for a
+    /// tail that may also be a ternary, `if` or `switch` with such branches.
+    fn value_block_is_only_na(stmts: &[ast::Stmt]) -> bool {
+        match stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => Self::is_only_na(expr),
+            Some(ast::Stmt::If(nested)) => {
+                Self::value_block_is_only_na(&nested.then_branch)
+                    && nested
+                        .else_branch
+                        .as_ref()
+                        .is_none_or(|stmts| Self::value_block_is_only_na(stmts))
+            }
+            Some(ast::Stmt::Switch(nested)) => nested
+                .arms
+                .iter()
+                .all(|arm| Self::value_block_is_only_na(&arm.body)),
+            _ => false,
+        }
+    }
+
     /// `if cond ... else ...` used as a value. Desugars to a hidden
     /// non-persistent result slot: each branch stores its (type-unified)
     /// value into the slot, and the expression reads the slot at offset 0.
@@ -2123,7 +2154,7 @@ impl<'r> Analyzer<'r> {
         let else_na = if_expr
             .else_branch
             .as_ref()
-            .is_none_or(|b| Self::value_block_is_na(b));
+            .is_none_or(|b| Self::value_block_is_only_na(b));
 
         let then_span = if_expr.cond.span().to(span);
         let (then_block, mut then_val) = match (then_na, else_na) {
@@ -2131,10 +2162,12 @@ impl<'r> Analyzer<'r> {
             // type as the then-branch expectation.
             (true, false) => {
                 let else_stmts = if_expr.else_branch.as_ref().expect("else present");
+                // Only an `na` in there that no branch gives a type takes the
+                // outer one.
                 let (else_block, else_val) = match self.analyze_branch_value_block(
                     else_stmts,
                     span,
-                    None,
+                    expected,
                     control_qualifier,
                     request_control,
                 ) {
@@ -2223,6 +2256,19 @@ impl<'r> Analyzer<'r> {
                 (Vec::new(), Some(default))
             }
         };
+        // A nested `if`, `switch` or ternary of `na` branches took the outer type.
+        // Where that does not fit the other branch, take its type instead, as an
+        // `na` literal does.
+        if let Some(other) = &else_val {
+            if !then_na
+                && Self::value_block_is_only_na(&if_expr.then_branch)
+                && !then_val.ty.is_error()
+                && !matches!(other.kind, HirExprKind::Tuple { .. })
+                && Self::unify_two_types(&then_val.ty, &other.ty).is_none()
+            {
+                then_val = self.analyze_na_literal(then_val.span, Some(&other.ty));
+            }
+        }
         self.finish_if_expr(cond_hir, then_block, then_val, else_block, else_val, span)
     }
 
@@ -2349,6 +2395,8 @@ impl<'r> Analyzer<'r> {
             block: Vec<HirStmt>,
             value: HirExpr,
             is_na: bool,
+            /// A nested `if`, `switch` or ternary of `na` branches.
+            nested_na: bool,
         }
         let mut arms: Vec<ArmData> = Vec::new();
         let mut seen_default = false;
@@ -2396,8 +2444,9 @@ impl<'r> Analyzer<'r> {
             // An `na`-literal arm's value is discarded (a `ConstNa` of the
             // unified type is materialized later); analyze it with a dummy
             // float expectation only to suppress a premature `E0220`, and to
-            // run the arm's leading statements.
-            let expect = if is_na { Some(&Type::Float) } else { None };
+            // run the arm's leading statements. In another arm, only an `na`
+            // that no branch gives a type takes the outer one.
+            let expect = if is_na { Some(&Type::Float) } else { expected };
             let Some((block, value)) = self.analyze_branch_value_block(
                 &arm.body,
                 arm.span,
@@ -2415,6 +2464,7 @@ impl<'r> Analyzer<'r> {
                 block,
                 value,
                 is_na,
+                nested_na: !is_na && Self::value_block_is_only_na(&arm.body),
             });
         }
         self.leave_nesting(links);
@@ -2466,7 +2516,7 @@ impl<'r> Analyzer<'r> {
         // expectation as a fallback for the all-`na` / unmatched-`na` case).
         let mut unified: Option<Type> = None;
         for arm in &arms {
-            if arm.is_na || arm.value.ty.is_error() {
+            if arm.is_na || arm.nested_na || arm.value.ty.is_error() {
                 continue;
             }
             unified = Some(match unified {
@@ -2488,6 +2538,19 @@ impl<'r> Analyzer<'r> {
                     }
                 },
             });
+        }
+        // An arm of nested `na` branches took the outer type. It counts as a
+        // literal `na` where that does not fit the other arms.
+        for arm in arms.iter_mut().filter(|arm| arm.nested_na) {
+            let ty = &arm.value.ty;
+            match &unified {
+                _ if ty.is_error() => {}
+                None => unified = Some(ty.clone()),
+                Some(other) => match Self::unify_two_types(other, ty) {
+                    Some(both) => unified = Some(both),
+                    None => arm.is_na = true,
+                },
+            }
         }
         let result_ty = match unified.or_else(|| expected.filter(|t| !t.is_error()).cloned()) {
             Some(t) => t,

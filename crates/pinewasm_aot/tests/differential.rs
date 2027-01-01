@@ -17144,6 +17144,7 @@ fn a_bare_na_without_another_type_gives_equal_native_values() {
     for (name, body) in [
         ("discarded", "var int n = 0\nna\nif close > open\n    n += 1\nelse\n    na\nfor i = 0 to 2\n    na\nplot(n)"),
         ("discarded_call", "var n = array.new<int>(1, 0)\nf() =>\n    if close > open\n        n.set(0, n.get(0) + 1)\n        na\nf()\nplot(n.get(0))"),
+        ("discarded_nested", "var n = array.new<int>(1, 0)\nf() =>\n    if close > open\n        if bar_index > 1\n            n.set(0, n.get(0) + 1)\n            na\n    else if close < open\n        na\n    else\n        \"s\"\nf()\nplot(n.get(0))"),
         ("array_size", "var a = array.new<float>(na, 3)\na.push(close)\nplot(a.sum())\nplot(a.size())"),
         ("array_index", "a = array.from(close, open)\na.set(na, 1)\nplot(a.get(na))\nplot(a.sum())"),
         ("marker", "plotshape(na)\nplotchar(na, \"x\", \"\", location.top)\nplot(close)"),
