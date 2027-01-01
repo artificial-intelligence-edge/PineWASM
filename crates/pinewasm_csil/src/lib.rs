@@ -119,7 +119,7 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 
-/// A TA call that reads a numeric parameter each time it runs
+/// A TA call that reads a number or a flag each time it runs
 /// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
 /// the lower versions allow. Readers without it reject such programs instead
 /// of leaving the values on the stack and running the placeholders.

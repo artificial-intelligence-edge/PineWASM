@@ -3075,7 +3075,7 @@ fn ta_extended_batch_const_argument_violations_are_e0219() {
     let (_, diagnostics) = check("indicator(\"TA\")\nn = bar_index\nplot(ta.tsi(close, n, 25))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
-    // ta.kcw's useTrueRange is a bool literal.
+    // ta.kcw's useTrueRange is a simple bool, not an int.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.kcw(close, 5, 2, 1))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 }
