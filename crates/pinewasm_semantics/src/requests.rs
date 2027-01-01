@@ -1162,8 +1162,32 @@ impl<'r> Analyzer<'r> {
         // becomes a program of its own (`request_program.rs`).
         let before = self.diagnostics.mark();
         let older = !dynamic && self.newer_calls.len() == newer;
-        let requested = self.analyze_requested(expression_arg, span, shape, evaluator, older);
-        if evaluator == Evaluator::Either {
+        let cftc_code = (shape != RequestShape::Tuple)
+            .then(|| self.requested_cftc_code(expression_arg))
+            .flatten();
+        let requested = if cftc_code.is_some() {
+            if ok && !chart_tf {
+                self.error(
+                    codes::E0244,
+                    "`request.security` can only read `syminfo.cftc_code` on the chart's timeframe",
+                    timeframe_arg.span(),
+                    "pass `\"\"` or `timeframe.period`: the code of a symbol is the same on every timeframe",
+                );
+                ok = false;
+            }
+            Some(RequestedExpression {
+                tuple_result: false,
+                ok: true,
+                needs_program: false,
+                types: Vec::new(),
+                trees: Vec::new(),
+                program: None,
+                changed: None,
+            })
+        } else {
+            self.analyze_requested(expression_arg, span, shape, evaluator, older)
+        };
+        if evaluator == Evaluator::Either && cftc_code.is_none() {
             for diagnostic in self.diagnostics.kept_since_mut(before) {
                 if diagnostic.code.as_deref() == Some(codes::E0244) {
                     diagnostic.notes.push(
@@ -1296,6 +1320,9 @@ impl<'r> Analyzer<'r> {
 
         if !ok {
             return self.error_expr(span);
+        }
+        if let Some(code) = cftc_code {
+            return self.cftc_code_of_symbol(code, symbol_hir, evaluator, span);
         }
         if dynamic {
             // An expression that needs a program, or that a loop changes, was
@@ -1500,6 +1527,94 @@ impl<'r> Analyzer<'r> {
         } else {
             results.pop().expect("scalar security expression")
         }
+    }
+
+    /// The read of `syminfo.cftc_code`, when `expression` is exactly that
+    /// variable. A request has no other text result.
+    fn requested_cftc_code(&mut self, expression: &ast::Expr) -> Option<HirExpr> {
+        let mut inner = expression;
+        while let ast::Expr::Group { inner: grouped, .. } = inner {
+            inner = grouped;
+        }
+        let code = BuiltinSeries::SyminfoCftcCode;
+        let named = matches!(inner, ast::Expr::Ident(name) if name.name == code.name());
+        // A variable of the script can have the same name.
+        named
+            .then(|| self.analyze_expr(inner))
+            .filter(|value| matches!(&value.kind, HirExprKind::ReadBuiltin { series, offset: 0 } if *series == code))
+    }
+
+    /// `code`, the chart's `syminfo.cftc_code`, for a request of `symbol`. The host
+    /// supplies the code of the chart's symbol alone, so any other symbol gives
+    /// `na`. The names of the chart's symbol are those that `request.security`
+    /// knows in the run: `na`, `""`, `syminfo.tickerid`, `syminfo.ticker` and
+    /// `syminfo.prefix + ":" + syminfo.ticker`. A name that the script writes out is
+    /// compared too, because there is no host series to prefer.
+    fn cftc_code_of_symbol(
+        &mut self,
+        code: HirExpr,
+        symbol: HirExpr,
+        evaluator: Evaluator,
+        span: Span,
+    ) -> HirExpr {
+        let value = |kind, ty| HirExpr {
+            kind,
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        if evaluator == Evaluator::Chart {
+            return value(code.kind, Type::String);
+        }
+        let text = |kind| value(kind, Type::String);
+        let info = |series| text(HirExprKind::ReadBuiltin { series, offset: 0 });
+        let binary = |op, lhs, rhs, ty| {
+            let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+            value(HirExprKind::Binary { op, lhs, rhs }, ty)
+        };
+        // The symbol is worked out once, where the request stands.
+        let slot = self.allocate_synthetic_slot(Type::String, span);
+        let name = || {
+            text(HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset: 0,
+            })
+        };
+        let missing = HirExprKind::CallPure {
+            func: PureFunc::Na,
+            args: vec![name()],
+        };
+        let prefix = binary(
+            BinOp::Add,
+            info(BuiltinSeries::SyminfoPrefix),
+            text(HirExprKind::ConstString(":".into())),
+            Type::String,
+        );
+        let qualified = binary(
+            BinOp::Add,
+            prefix,
+            info(BuiltinSeries::SyminfoTicker),
+            Type::String,
+        );
+        let charts = [
+            info(BuiltinSeries::SyminfoTickerid),
+            info(BuiltinSeries::SyminfoTicker),
+            qualified,
+        ]
+        .into_iter()
+        .fold(value(missing, Type::Bool), |found, own| {
+            let same = binary(BinOp::Eq, name(), own, Type::Bool);
+            binary(BinOp::Or, found, same, Type::Bool)
+        });
+        let result = text(HirExprKind::Ternary {
+            cond: Box::new(charts),
+            then_e: Box::new(code),
+            else_e: Box::new(Self::missing_value(&Type::String, span)),
+        });
+        text(HirExprKind::EvalSequence {
+            bindings: vec![(slot, symbol)],
+            result: Box::new(result),
+        })
     }
 
     /// The value of type `ty` that `read` gives. A tree and the host work with floats, so

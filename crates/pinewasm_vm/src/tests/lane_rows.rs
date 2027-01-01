@@ -567,6 +567,7 @@ fn full_feed() -> crate::MarketData {
     let s = &mut data.syminfo;
     s.expiration_date = Some(1_800_000_000_000);
     s.current_contract = "CME_MINI:ESZ2026".to_string();
+    s.cftc_code = "13874A".to_string();
     s.employees = Some(1200);
     s.shareholders = Some(34);
     s.shares_outstanding_float = Some(1.5e9);

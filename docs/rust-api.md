@@ -606,6 +606,7 @@ field StrategyTrade::pnl
 field StrategyTrade::qty
 field StrategyTrade::sign
 field SymInfo::basecurrency
+field SymInfo::cftc_code
 field SymInfo::country
 field SymInfo::currency
 field SymInfo::current_contract
@@ -869,6 +870,7 @@ variant BuiltinSeries::StrategyPositionEntryName
 variant BuiltinSeries::StrategyPositionSize
 variant BuiltinSeries::StrategyWinTrades
 variant BuiltinSeries::SyminfoBasecurrency
+variant BuiltinSeries::SyminfoCftcCode
 variant BuiltinSeries::SyminfoCountry
 variant BuiltinSeries::SyminfoCurrency
 variant BuiltinSeries::SyminfoCurrentContract

@@ -188,6 +188,10 @@ clocks or a nonempty `requestFeeds` requires rebuilding a complete history
 snapshot. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
+For a futures symbol, `syminfo.cftc_code` can hold the code of the Commodity Futures
+Trading Commission, such as `"002602"`. Scripts read it to find the commitment of
+traders data of the symbol. Without it `syminfo.cftc_code` is `na`.
+
 To distinguish regular and extended trading hours, also supply
 `syminfo.regular_session_hours`. For example, on a chart with
 `session_hours` set to `0400-2000:23456`, set `regular_session_hours` to

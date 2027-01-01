@@ -776,6 +776,10 @@ pub struct SymInfo {
     /// currently follows; empty when unavailable, which reads as `na`.
     #[serde(default)]
     pub current_contract: String,
+    /// `syminfo.cftc_code` — the code of the Commodity Futures Trading
+    /// Commission for the symbol; empty when unavailable, which reads as `na`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cftc_code: String,
     // ---- the numeric `syminfo.*` surface. `mintick` lives on
     // `MarketData` (it predates this struct); these are the rest. ----
     /// `syminfo.minmove` — the minimum-move numerator (default 1).
@@ -908,6 +912,7 @@ impl Default for SymInfo {
             main_tickerid: String::new(),
             isin: String::new(),
             current_contract: String::new(),
+            cftc_code: String::new(),
             minmove: default_minmove(),
             pricescale: default_pricescale(),
             pointvalue: default_pointvalue(),
@@ -931,6 +936,15 @@ impl Default for SymInfo {
             target_price_low: None,
             target_price_median: None,
         }
+    }
+}
+
+/// A host string of `SymInfo` that reads as `na` when it is empty.
+fn text_or_na(text: &str) -> Value {
+    if text.is_empty() {
+        Value::Na
+    } else {
+        Value::String(text.to_owned())
     }
 }
 
@@ -7708,13 +7722,9 @@ impl Vm {
             BuiltinSeries::SyminfoVolumetype => Value::String(self.data.syminfo.volumetype.clone()),
             BuiltinSeries::SyminfoIsin => Value::String(self.data.syminfo.isin.clone()),
             BuiltinSeries::SyminfoCurrentContract => {
-                let contract = &self.data.syminfo.current_contract;
-                if contract.is_empty() {
-                    Value::Na
-                } else {
-                    Value::String(contract.clone())
-                }
+                text_or_na(&self.data.syminfo.current_contract)
             }
+            BuiltinSeries::SyminfoCftcCode => text_or_na(&self.data.syminfo.cftc_code),
             BuiltinSeries::SyminfoMainTickerid => {
                 Value::String(self.data.syminfo.main_tickerid.clone())
             }

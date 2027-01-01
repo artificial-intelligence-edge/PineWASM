@@ -484,6 +484,8 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
   `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
   `session` (default `"regular"`); and numerics `minmove` (default `1`),
   `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  The strings `current_contract` and `cftc_code` are empty by default, which
+  their accessors read as `na`.
   `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
@@ -867,6 +869,11 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   reads the optional `SymInfo::expiration_date` — `na` by default for a
   non-expiring symbol. — **verified**:
   `syminfo_expiration_date_default_na_and_host_supplied`.
+  `syminfo.cftc_code` (`simple string`) is the code of the Commodity Futures Trading
+  Commission for a futures symbol, such as `"002602"`, or `na` when the host supplies
+  none. The Pine reference does not list this variable, but published scripts read
+  it, also [for another symbol](#the-cftc-code-of-a-symbol). — **verified**:
+  `cftc_code_is_the_hosts_code_or_na`.
 - **`syminfo.*` fundamentals** are company fundamental / analyst
   data the headless VM reads from optional `SymInfo` fields — **`na` by default**
   (there is no live fundamentals feed), host value when supplied. Names are listed in the
@@ -1392,12 +1399,22 @@ Indicators re-execute when the host supplies realtime updates
 (`varip_counts_ticks_var_counts_bars` covers the VM tick path).
 The four **drawing count caps** are _honored_:
 `max_lines_count`/`max_labels_count`/
-`max_boxes_count`/`max_polylines_count` (const int `1..=500`, `E0219` otherwise)
+`max_boxes_count`/`max_polylines_count` (const int, up to 500, or up to 100 for
+polylines; a negative value, and zero for polylines, is `E0219`)
 thread HIR → MIR → CSIL (`ProgramMetadata.drawing_caps`) to the VM's
 `DrawingRegistry`, where each **overrides** the default oldest-first live-object
 GC cap (default ~50) for its kind. `linefill` has no count parameter and keeps
 the default. **Verified**: `indicator_max_lines_count_overrides_the_gc_cap`
 (`max_lines_count=100` + 120 lines keeps the newest 100).
+A count above the limit is held at the limit, with warning `W0014`, here and in
+`strategy(...)`: `max_boxes_count = 1000` keeps the newest 500 boxes
+(`a_drawing_count_above_its_limit_is_held_there_with_a_warning`). *Assumed*: the
+Pine reference gives the limits and does not say what a greater number does.
+
+Published scripts also pass `linktoseries`, a bool that the Pine reference does not
+list. `indicator(...)` and `strategy(...)` accept it by name as a const bool and
+ignore it, with warning `W0014`
+(`linktoseries_has_no_effect_and_gives_a_warning`).
 
 ### Table cells
 
@@ -2455,6 +2472,22 @@ selector.
   stays on the exchange grid, ending no later than local midnight.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
+
+### The CFTC code of a symbol
+
+`request.security(symbol, "", syminfo.cftc_code)` is the one request with a text
+result. Scripts use it to look up the code of a futures symbol. The host supplies
+the code of the chart's symbol only, so the request gives that code when `symbol` is
+the chart's own, and `na` for every other symbol
+(`a_request_reads_the_cftc_code_of_the_charts_symbol_alone`).
+
+- The symbol is the chart's own when it is `na`, `""`, or exactly `syminfo.tickerid`,
+  `syminfo.ticker` or `syminfo.prefix + ":" + syminfo.ticker`. A name that the script
+  writes out counts as well. It can be another symbol on each call
+  (`the_symbol_of_a_cftc_code_request_can_change_in_the_run`).
+- The expression must be exactly `syminfo.cftc_code`, outside of a tuple, and the
+  timeframe the chart's own: `""` or `timeframe.period`. Anything else is `E0244`
+  (`a_cftc_code_request_keeps_the_other_rules_of_requests`).
 
 ### Prices selected on each execution
 

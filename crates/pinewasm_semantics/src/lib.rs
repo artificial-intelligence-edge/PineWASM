@@ -1186,6 +1186,9 @@ const OBJECT_FIELD_HISTORY_LABEL: &str =
 /// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
 const DRAWING_COUNT_LIMIT: i64 = 500;
 
+/// The largest `max_polylines_count`.
+const POLYLINE_COUNT_LIMIT: i64 = 100;
+
 /// What a call written as a statement returned, where the branches of a helper
 /// are compared.
 #[derive(Clone, PartialEq)]

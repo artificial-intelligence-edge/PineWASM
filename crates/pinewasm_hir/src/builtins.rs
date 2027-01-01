@@ -397,6 +397,10 @@ pub enum BuiltinSeries {
     /// continuous futures symbol currently follows, `simple string`; `na`
     /// when the host supplies none.
     SyminfoCurrentContract,
+    /// `syminfo.cftc_code` — the code of the Commodity Futures Trading
+    /// Commission for the symbol, `simple string`; `na` when the host supplies
+    /// none. The Pine reference does not list this variable.
+    SyminfoCftcCode,
 }
 
 impl BuiltinSeries {
@@ -514,6 +518,7 @@ impl BuiltinSeries {
             BuiltinSeries::SyminfoMainTickerid => "syminfo.main_tickerid",
             BuiltinSeries::SyminfoIsin => "syminfo.isin",
             BuiltinSeries::SyminfoCurrentContract => "syminfo.current_contract",
+            BuiltinSeries::SyminfoCftcCode => "syminfo.cftc_code",
             BuiltinSeries::SyminfoMintick => "syminfo.mintick",
             BuiltinSeries::SyminfoMinmove => "syminfo.minmove",
             BuiltinSeries::SyminfoPricescale => "syminfo.pricescale",
@@ -712,6 +717,7 @@ impl BuiltinSeries {
                 | BuiltinSeries::SyminfoMainTickerid
                 | BuiltinSeries::SyminfoIsin
                 | BuiltinSeries::SyminfoCurrentContract
+                | BuiltinSeries::SyminfoCftcCode
         )
     }
 
@@ -736,6 +742,7 @@ impl BuiltinSeries {
                 | BuiltinSeries::SyminfoMainTickerid
                 | BuiltinSeries::SyminfoIsin
                 | BuiltinSeries::SyminfoCurrentContract
+                | BuiltinSeries::SyminfoCftcCode
                 | BuiltinSeries::SyminfoExpirationDate
                 | BuiltinSeries::SyminfoMinmove
                 | BuiltinSeries::SyminfoPricescale
@@ -924,7 +931,7 @@ impl BuiltinSeries {
 
     /// Complete built-in-series registry in the compiler-defined iteration
     /// order.
-    pub const ALL: [BuiltinSeries; 135] = [
+    pub const ALL: [BuiltinSeries; 136] = [
         BuiltinSeries::Open,
         BuiltinSeries::High,
         BuiltinSeries::Low,
@@ -1060,6 +1067,7 @@ impl BuiltinSeries {
         BuiltinSeries::EarningsFutureTime,
         BuiltinSeries::SyminfoIsin,
         BuiltinSeries::SyminfoCurrentContract,
+        BuiltinSeries::SyminfoCftcCode,
     ];
 }
 

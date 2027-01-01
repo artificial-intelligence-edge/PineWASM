@@ -10708,6 +10708,32 @@ fn isin_host_string_matches_compiled_wasm() {
 }
 
 #[test]
+fn cftc_code_matches_compiled_wasm() {
+    let program = compile_csil(
+        "indicator(\"CFTC\")\ns = syminfo.cftc_code\n\
+         own = request.security(bar_index == 1 ? \"CBOT:ZW1!\" : \"CBOT:ZC1!\", \"\", syminfo.cftc_code)\n\
+         log.info(na(s) ? \"none\" : s)\nlog.info(na(own) ? \"none\" : own)\nplot(na(own) ? 1 : 0)\n",
+    );
+    let artifact = compile_program_to_wasm(&program).expect("the code compiles");
+    for (code, messages) in [
+        ("", ["none", "none", "none", "none"]),
+        ("002602", ["002602", "002602", "002602", "none"]),
+    ] {
+        let mut data = synthetic_data(2);
+        data.syminfo.prefix = "CBOT".to_string();
+        data.syminfo.ticker = "ZC1!".to_string();
+        data.syminfo.cftc_code = code.to_string();
+        let actual = run_aot(&artifact, &program, &data, &RunOptions::default());
+        assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
+        assert!(actual.mismatch.is_none(), "{:?}", actual.mismatch);
+        let logged: Vec<_> = (actual.vm_logs.iter())
+            .map(|log| log.message.as_str())
+            .collect();
+        assert_eq!(logged, messages);
+    }
+}
+
+#[test]
 fn empty_string_na_matches_compiled_wasm() {
     let program = compile_csil("indicator(\"Empty string availability\")\ns = bar_index == 0 ? \"\" : \"x\"\nplot(na(s) ? 1 : 0)\nlog.info(str.tostring(na(s)))\n");
     let artifact = compile_program_to_wasm(&program).expect("string na compiles");

@@ -457,6 +457,36 @@ plot(request.security("", "", syminfo.session == session.extended ? 1 : 0))
 }
 
 #[test]
+fn cftc_codes_match_the_interpreter() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("CFTC code")
+code = syminfo.cftc_code
+other = request.security(bar_index == 1 ? "CBOT:ZW1!" : "CBOT:ZC1!", "", syminfo.cftc_code)
+plot(na(code) ? 0 : 1)
+plot(na(other) ? 0 : 1)
+log.info(na(other) ? "none" : other)
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for (code, plots) in [
+        ("", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        ("002602", [[1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
+    ] {
+        let mut data = synthetic_data(3);
+        data.syminfo.prefix = "CBOT".to_string();
+        data.syminfo.ticker = "ZC1!".to_string();
+        data.syminfo.cftc_code = code.to_string();
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, code), Agreement::Finished);
+        assert_eq!(chart.plots, plots, "{code}");
+    }
+}
+
+#[test]
 fn calendar_offsets_in_linked_charts_match_the_interpreter() {
     const DAY: i64 = 86_400_000;
     const MINUTE: i64 = 60_000;

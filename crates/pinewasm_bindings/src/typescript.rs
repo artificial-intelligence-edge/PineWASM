@@ -288,6 +288,12 @@ export interface SymbolInfo {
    * as the host supplies it. Empty when unavailable, which reads as `na`.
    */
   readonly current_contract?: string;
+  /**
+   * `syminfo.cftc_code`: the code of the Commodity Futures Trading Commission
+   * for the symbol, such as "13874A". Empty when unavailable, which reads as
+   * `na`. The Pine reference does not list this variable.
+   */
+  readonly cftc_code?: string;
   readonly minmove?: IntegerInput;
   readonly pricescale?: IntegerInput;
   readonly pointvalue?: number;

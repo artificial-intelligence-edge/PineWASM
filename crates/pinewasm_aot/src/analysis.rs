@@ -6614,7 +6614,8 @@ pub fn host_builtin_vty(source: BuiltinSeries) -> Option<VTy> {
         | B::SyminfoTicker
         | B::SyminfoTickerid
         | B::SyminfoIsin
-        | B::SyminfoCurrentContract => VTy::Str,
+        | B::SyminfoCurrentContract
+        | B::SyminfoCftcCode => VTy::Str,
         // Optional fundamentals still have fixed runtime types when supplied.
         // Inferring their type from a consumer is only safe while they are na.
         B::SyminfoEmployees
