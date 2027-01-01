@@ -9,7 +9,7 @@ use crate::{
     MAX_REGEX_PATTERN_BYTES, REGEX_BACKTRACK_LIMIT, REGEX_DELEGATE_DFA_SIZE_LIMIT,
     REGEX_DELEGATE_SIZE_LIMIT,
 };
-use fancy_regex::{CompileError, Error as EngineError, Regex, RegexBuilder};
+use fancy_regex::{CompileError, Error as EngineError, ParseError, Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,10 +17,13 @@ use std::sync::Arc;
 const MAX_GROUP_DEPTH: usize = 64;
 /// A class without members. Unlike `(?!)` it can carry a quantifier.
 const NEVER: &str = r"[^\s\S]";
-/// The end of the text, or just before one final newline.
+/// The end of the text, or just before one final newline. The engine compiles
+/// a pattern that ends in this lookahead without backtracking.
 const END: &str = r"(?=\n?\z)";
-/// Comes before each property name that the engine looks up.
-const PROPERTY: &str = r"\p{";
+/// The same place in a form that can stand anywhere: it has a fixed width, it
+/// can carry a quantifier, and it makes the engine compile the items around it
+/// in separate parts. The engine's own `\Z` allows any number of newlines.
+const END_ANYWHERE: &str = r"(?:\Z(?!\n\n))";
 const WORD_BOUNDARY: &str =
     "(?:(?=[0-9A-Za-z_])(?<![0-9A-Za-z_])|(?<=[0-9A-Za-z_])(?![0-9A-Za-z_]))";
 const NO_WORD_BOUNDARY: &str =
@@ -86,6 +89,44 @@ const BLOCKS: [(&str, &str); 32] = [
     ("TransportandMapSymbols", r"\u{1F680}-\u{1F6FF}"),
 ];
 
+/// The blocks above, and `ASCII`, that share a letter with another block when
+/// case is ignored in Unicode: `k` and the Kelvin sign, for example.
+const SHARES_LETTERS: [&str; 9] = [
+    "ASCII",
+    "BasicLatin",
+    "Latin-1Supplement",
+    "LatinExtended-A",
+    "LatinExtended-B",
+    "GreekandCoptic",
+    "Greek",
+    "Cyrillic",
+    "LetterlikeSymbols",
+];
+
+/// The general categories. Pine has no long names for them.
+const CATEGORIES: [&str; 37] = [
+    "C", "Cc", "Cf", "Cn", "Co", "L", "LC", "Ll", "Lm", "Lo", "Lt", "Lu", "M", "Mc", "Me", "Mn",
+    "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps", "S", "Sc", "Sk", "Sm",
+    "So", "Z", "Zl", "Zp", "Zs",
+];
+/// Names after `Is` that are not a script.
+const BINARY_PROPERTIES: [&str; 14] = [
+    "Alphabetic",
+    "Assigned",
+    "Control",
+    "Digit",
+    "Emoji",
+    "Hex_Digit",
+    "Ideographic",
+    "Join_Control",
+    "Letter",
+    "Lowercase",
+    "Noncharacter_Code_Point",
+    "Punctuation",
+    "Uppercase",
+    "White_Space",
+];
+
 /// Where the newlines of a text are, as far as `$` and `\Z` can tell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FinalNewline {
@@ -137,6 +178,7 @@ impl UsedShape {
 #[derive(Debug)]
 enum PatternError {
     /// Syntax that has no known meaning in Pine, or none the engine can give.
+    /// The text completes "does not support".
     Unsupported(String),
     /// A pattern that is wrong in itself.
     Malformed(&'static str),
@@ -145,16 +187,14 @@ enum PatternError {
 impl PatternError {
     fn message(&self) -> String {
         match self {
-            Self::Unsupported(syntax) => {
-                format!("`str.match` does not support `{syntax}` in a pattern")
-            }
+            Self::Unsupported(syntax) => format!("`str.match` does not support {syntax}"),
             Self::Malformed(reason) => format!("`str.match` invalid regex pattern: {reason}"),
         }
     }
 }
 
-fn unsupported(syntax: impl Into<String>) -> PatternError {
-    PatternError::Unsupported(syntax.into())
+fn unsupported(syntax: impl std::fmt::Display) -> PatternError {
+    PatternError::Unsupported(format!("`{syntax}` in a pattern"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,29 +321,55 @@ struct Summary {
     used: UsedShape,
 }
 
+/// How to translate a pattern.
+#[derive(Clone, Copy)]
+struct Pass {
+    text: TextShape,
+    /// Capturing groups in the whole pattern, which an earlier pass counts.
+    groups: usize,
+    /// Write `$` and `\Z` so that the engine compiles the pattern in several
+    /// parts. Each part is smaller, but the search needs more steps.
+    in_parts: bool,
+    /// Ask the engine about each script name. Its own error does not say
+    /// which name it does not know.
+    check_names: bool,
+}
+
+/// What a quantifier would follow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Previous {
+    /// The start of the pattern, a group or an alternative.
+    Nothing,
+    Item,
+    Quantifier,
+    /// A quantifier with its `?` or `+`.
+    FullQuantifier,
+}
+
+#[derive(Default)]
+struct OpenGroup<'p> {
+    /// The modifiers to restore at the end of the group. A modifier inside a
+    /// capturing, lookaround or atomic group stays active after it.
+    restore: Option<Modifiers>,
+    /// The number of a capturing group.
+    number: Option<usize>,
+    name: Option<&'p str>,
+    lookbehind: bool,
+}
+
 struct Translator<'p, F> {
     reader: Reader<'p>,
     modifiers: Modifiers,
-    /// The modifiers to restore at the end of each open group. A modifier
-    /// inside a capturing, lookaround or atomic group stays active after it.
-    open: Vec<Option<Modifiers>>,
-    text: TextShape,
-    /// Capturing groups in the whole pattern.
-    groups: usize,
+    open: Vec<OpenGroup<'p>>,
+    previous: Previous,
+    pass: Pass,
     /// Capturing groups opened so far.
     opened: usize,
     used: UsedShape,
     emit: F,
 }
 
-/// Translate `pattern` for texts of the shape `text`. `groups` is the number
-/// of capturing groups in the whole pattern, which an earlier call counts.
-fn translate(
-    pattern: &str,
-    text: TextShape,
-    groups: usize,
-    emit: impl FnMut(&str),
-) -> Result<Summary, PatternError> {
+fn translate(pattern: &str, pass: Pass, emit: impl FnMut(&str)) -> Result<Summary, PatternError> {
     let mut translator = Translator {
         reader: Reader {
             rest: pattern,
@@ -311,8 +377,8 @@ fn translate(
         },
         modifiers: Modifiers::default(),
         open: Vec::new(),
-        text,
-        groups,
+        previous: Previous::Nothing,
+        pass,
         opened: 0,
         used: UsedShape::default(),
         emit,
@@ -332,7 +398,7 @@ fn swap_ascii_case(c: char) -> char {
     }
 }
 
-impl<F: FnMut(&str)> Translator<'_, F> {
+impl<'p, F: FnMut(&str)> Translator<'p, F> {
     fn emit(&mut self, text: &str) {
         (self.emit)(text);
     }
@@ -357,6 +423,7 @@ impl<F: FnMut(&str)> Translator<'_, F> {
 
     fn pattern(&mut self) -> Result<(), PatternError> {
         while let Some(token) = self.next()? {
+            let previous = std::mem::replace(&mut self.previous, Previous::Item);
             match token {
                 Token::Raw('.') => self.emit(if self.modifiers.dot_all {
                     "(?s:.)"
@@ -370,20 +437,32 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                 }),
                 Token::Raw('$') if self.modifiers.multiline => self.emit("(?m:$)"),
                 Token::Raw('$') | Token::Escape('Z') => self.end_of_text()?,
-                Token::Raw(c @ ('|' | '*' | '+' | '?')) => self.emit(c.encode_utf8(&mut [0; 4])),
-                Token::Raw('{') => self.braces()?,
+                Token::Raw('|') => {
+                    self.emit("|");
+                    self.previous = Previous::Nothing;
+                }
+                Token::Raw(c @ ('?' | '+')) if previous == Previous::Quantifier => {
+                    self.emit(c.encode_utf8(&mut [0; 4]));
+                    self.previous = Previous::FullQuantifier;
+                }
+                Token::Raw(c @ ('*' | '+' | '?')) => {
+                    self.quantifier_after(previous)?;
+                    self.emit(c.encode_utf8(&mut [0; 4]));
+                }
+                Token::Raw('{') => self.braces(previous)?,
                 Token::Raw('[') => self.class()?,
                 Token::Raw('(') => {
                     if self.open.len() == MAX_GROUP_DEPTH {
                         return Err(PatternError::Malformed("groups are nested too deeply"));
                     }
                     self.open_group()?;
+                    self.previous = Previous::Nothing;
                 }
                 Token::Raw(')') => {
-                    let restore = self.open.pop().ok_or(PatternError::Malformed(
+                    let group = self.open.pop().ok_or(PatternError::Malformed(
                         "a closing parenthesis has no opening parenthesis",
                     ))?;
-                    self.modifiers = restore.unwrap_or(self.modifiers);
+                    self.modifiers = group.restore.unwrap_or(self.modifiers);
                     self.emit(")");
                 }
                 Token::Raw(c) | Token::Literal(c) => self.literal(c),
@@ -416,32 +495,44 @@ impl<F: FnMut(&str)> Translator<'_, F> {
         }
     }
 
-    /// `$` without multiline mode, or `\Z`. The engine backtracks through a
-    /// lookahead, so use it only when a plain anchor would be wrong.
+    /// `$` without multiline mode, or `\Z`. The engine needs more steps for
+    /// [`END_ANYWHERE`] than for a plain anchor, so use that where it is right.
     fn end_of_text(&mut self) -> Result<(), PatternError> {
-        self.used.end = Some(self.text.end);
-        match self.text.end {
-            FinalNewline::Absent => self.emit(r"\z"),
-            FinalNewline::Only => self.emit("(?m:$)"),
-            FinalNewline::AfterOthers => {
-                // The engine refuses a quantifier on a bare lookahead, also
-                // when the lookahead is all that a group holds.
-                if let Some(Token::Raw('*' | '+' | '?' | '{' | ')')) = self.peek()? {
-                    self.emit("(?:");
-                    self.emit(END);
-                    self.emit("|");
-                    self.emit(NEVER);
-                    self.emit(")");
-                } else {
-                    self.emit(END);
-                }
-            }
+        // The engine accepts fewer items in a lookbehind when they are not
+        // plain. One form for every text keeps the pattern valid for all of
+        // them or for none.
+        if self.open.iter().any(|group| group.lookbehind) {
+            self.emit(END_ANYWHERE);
+            return Ok(());
         }
+        self.used.end = Some(self.pass.text.end);
+        let is_last = self.peek()?.is_none();
+        self.emit(match self.pass.text.end {
+            _ if self.pass.in_parts => END_ANYWHERE,
+            FinalNewline::Absent => r"\z",
+            FinalNewline::Only => "(?m:$)",
+            FinalNewline::AfterOthers if is_last => END,
+            FinalNewline::AfterOthers => END_ANYWHERE,
+        });
         Ok(())
     }
 
+    /// Start a quantifier, or explain why it cannot stand here.
+    fn quantifier_after(&mut self, previous: Previous) -> Result<(), PatternError> {
+        self.previous = Previous::Quantifier;
+        match previous {
+            Previous::Item => Ok(()),
+            Previous::Nothing => Err(PatternError::Malformed(
+                "a quantifier has nothing before it",
+            )),
+            Previous::Quantifier | Previous::FullQuantifier => Err(PatternError::Malformed(
+                "a quantifier follows another quantifier",
+            )),
+        }
+    }
+
     /// `{n}`, `{n,}`, `{n,m}`, `{n, m}` or `{,m}`. Any other brace is literal.
-    fn braces(&mut self) -> Result<(), PatternError> {
+    fn braces(&mut self, previous: Previous) -> Result<(), PatternError> {
         let mut reader = self.reader.clone();
         let comments = self.modifiers.comments;
         let skip = |reader: &mut Reader<'_>, wanted: bool| {
@@ -462,6 +553,7 @@ impl<F: FnMut(&str)> Translator<'_, F> {
             self.emit_literal('{');
             return Ok(());
         }
+        self.quantifier_after(previous)?;
         let count = |digits: &str| {
             digits
                 .parse::<u32>()
@@ -493,23 +585,18 @@ impl<F: FnMut(&str)> Translator<'_, F> {
             return Err(unsupported("(*"));
         }
         if !self.reader.rest.starts_with('?') {
-            // Comments mode can put a space here. Without it the engine would
-            // read `(` and `?` together.
-            if let Some(Token::Raw('*' | '+' | '?')) = self.peek()? {
-                return Err(PatternError::Malformed(
-                    "a quantifier has nothing before it",
-                ));
-            }
-            self.opened += 1;
             self.emit("(");
-            self.open.push(None);
+            self.open_capture(None);
             return Ok(());
         }
         for opener in ["?=", "?!", "?<=", "?<!", "?>"] {
             if self.reader.eat(opener) {
                 self.emit("(");
                 self.emit(opener);
-                self.open.push(None);
+                self.open.push(OpenGroup {
+                    lookbehind: opener.starts_with("?<"),
+                    ..OpenGroup::default()
+                });
                 return Ok(());
             }
         }
@@ -518,14 +605,22 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                 .reader
                 .eat_through('>')
                 .ok_or(PatternError::Malformed("a group name has no end"))?;
-            self.opened += 1;
             self.emit("(?<");
             self.emit(name);
             self.emit(">");
-            self.open.push(None);
+            self.open_capture(Some(name));
             return Ok(());
         }
         self.modifier_list()
+    }
+
+    fn open_capture(&mut self, name: Option<&'p str>) {
+        self.opened += 1;
+        self.open.push(OpenGroup {
+            number: Some(self.opened),
+            name,
+            ..OpenGroup::default()
+        });
     }
 
     /// A list such as `(?i)`, or the start of a group such as `(?i:...)`.
@@ -555,7 +650,10 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                 }
                 Some(':') if !empty || enable => {
                     self.emit("(?:");
-                    self.open.push(Some(outer));
+                    self.open.push(OpenGroup {
+                        restore: Some(outer),
+                        ..OpenGroup::default()
+                    });
                     return Ok(());
                 }
                 None => {
@@ -575,14 +673,7 @@ impl<F: FnMut(&str)> Translator<'_, F> {
     fn escape(&mut self, c: char) -> Result<(), PatternError> {
         match c {
             'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'h' | 'H' | 'p' | 'P' => {
-                let fold = self.modifiers.ignore_case && self.modifiers.unicode;
-                if fold {
-                    self.emit("(?i:");
-                }
-                self.predefined_class(c)?;
-                if fold {
-                    self.emit(")");
-                }
+                self.predefined_class(c, false)?;
             }
             'b' | 'B' => {
                 let brace = self.reader.rest.strip_prefix('{');
@@ -592,9 +683,9 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                 // The engine's own assertion uses the Unicode word characters.
                 // In an ASCII text they are the same as Pine's.
                 if !self.modifiers.unicode {
-                    self.used.ascii = Some(self.text.ascii);
+                    self.used.ascii = Some(self.pass.text.ascii);
                 }
-                self.emit(match (self.modifiers.unicode || self.text.ascii, c) {
+                self.emit(match (self.modifiers.unicode || self.pass.text.ascii, c) {
                     (true, 'b') => r"\b",
                     (true, _) => r"\B",
                     (false, 'b') => WORD_BOUNDARY,
@@ -614,9 +705,13 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                     number = longer;
                     self.reader.advance();
                 }
-                if number > self.groups {
+                if number > self.pass.groups {
                     self.emit(NEVER);
                 } else {
+                    let own = |group: &OpenGroup<'_>| group.number == Some(number);
+                    if self.open.iter().any(own) {
+                        return Err(own_group_reference(format!(r"\{number}")));
+                    }
                     self.open_reference();
                     self.emit(&format!(r"\{number})"));
                 }
@@ -637,6 +732,9 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                         None => r"\k".into(),
                     }));
                 };
+                if self.open.iter().any(|group| group.name == Some(name)) {
+                    return Err(own_group_reference(format!(r"\k<{name}>")));
+                }
                 self.open_reference();
                 self.emit(r"\k<");
                 self.emit(name);
@@ -664,9 +762,9 @@ impl<F: FnMut(&str)> Translator<'_, F> {
 
     /// `\d`, `\w`, `\s`, `\h`, `\p` and their negations, inside or outside a
     /// class.
-    fn predefined_class(&mut self, c: char) -> Result<(), PatternError> {
+    fn predefined_class(&mut self, c: char, in_class: bool) -> Result<(), PatternError> {
         let set = match c.to_ascii_lowercase() {
-            'p' => return self.property(c == 'P'),
+            'p' => return self.property(c == 'P', in_class),
             'h' => HORIZONTAL_SPACE,
             _ if self.modifiers.unicode => {
                 self.emit("\\");
@@ -683,7 +781,8 @@ impl<F: FnMut(&str)> Translator<'_, F> {
         Ok(())
     }
 
-    fn property(&mut self, negated: bool) -> Result<(), PatternError> {
+    /// `\p` or `\P` with its name, in one of the forms that the manual lists.
+    fn property(&mut self, negated: bool, in_class: bool) -> Result<(), PatternError> {
         let rest = self.reader.rest;
         let name = if self.reader.eat("{") {
             self.reader.eat_through('}')
@@ -693,52 +792,83 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                 .map(|_| &rest[..rest.len() - self.reader.rest.len()])
         }
         .ok_or(PatternError::Malformed(r"a \p has no complete name"))?;
-        let (key, value) = name.split_once('=').unwrap_or(("", name));
-        let block = if key.eq_ignore_ascii_case("block") || key.eq_ignore_ascii_case("blk") {
-            Some(value)
-        } else {
-            name.strip_prefix("In")
-        };
-        self.emit(if negated { "[^" } else { "[" });
-        // Without Unicode mode, `(?i)` lets a class of one letter case match
-        // the ASCII letters of the other.
-        let folds = self.modifiers.ignore_case && !self.modifiers.unicode;
-        if let Some(block) = block {
-            let (_, set) = BLOCKS
-                .iter()
-                .find(|(known, _)| known.eq_ignore_ascii_case(block))
-                .ok_or_else(|| {
-                    unsupported(format!(r"\{}{{{name}}}", if negated { 'P' } else { 'p' }))
-                })?;
-            self.emit(set);
-        } else if let Some((posix, ascii, unicode)) = POSIX
+        let syntax = || format!(r"\{}{{{name}}}", if negated { 'P' } else { 'p' });
+        let unknown = || unsupported(syntax());
+        let Modifiers {
+            ignore_case,
+            unicode,
+            ..
+        } = self.modifiers;
+        let known = |names: &[&str], name: &str| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+
+        // Whether the property is about the case of letters. Only then does
+        // `(?i)` change what it matches.
+        let mut cased = false;
+        // A block that `(?iU)` would extend, if it is part of a class.
+        let mut shares_letters = false;
+        let set = if let Some((posix, ascii, unicode_set)) = POSIX
             .iter()
-            .find(|(known, ..)| known.eq_ignore_ascii_case(name))
+            .find(|(posix, ..)| posix.eq_ignore_ascii_case(name))
         {
-            self.emit(if self.modifiers.unicode {
-                unicode
-            } else if folds && matches!(*posix, "Lower" | "Upper") {
-                "A-Za-z"
-            } else {
-                ascii
-            });
+            cased = matches!(*posix, "Lower" | "Upper");
+            shares_letters = *posix == "ASCII";
+            (if unicode { *unicode_set } else { *ascii }).to_owned()
         } else {
-            self.emit(PROPERTY);
-            self.emit(name);
-            self.emit("}");
-            let value = value
-                .get(..2)
-                .filter(|is| is.eq_ignore_ascii_case("is"))
-                .map_or(value, |_| &value[2..]);
-            if folds
-                && ["Lu", "Ll", "Lt", "Lowercase", "Uppercase"]
+            let (key, value) = match name.split_once('=') {
+                Some((key, value)) => (key, value),
+                None if name.starts_with("In") => ("block", &name[2..]),
+                None if name.starts_with("Is") => ("is", &name[2..]),
+                None => ("gc", name),
+            };
+            let is = key == "is" && !name.contains('=');
+            if known(&["block", "blk"], key) {
+                let (block, set) = BLOCKS
                     .iter()
-                    .any(|cased| cased.eq_ignore_ascii_case(value))
+                    .find(|(block, _)| block.eq_ignore_ascii_case(value))
+                    .ok_or_else(unknown)?;
+                shares_letters = SHARES_LETTERS.contains(block);
+                (*set).to_owned()
+            } else if (is || known(&["gc", "general_category"], key)) && CATEGORIES.contains(&value)
             {
-                self.emit("A-Za-z");
+                cased = matches!(value, "Ll" | "Lt" | "Lu");
+                format!(r"\p{{{value}}}")
+            } else if is && known(&BINARY_PROPERTIES, value) {
+                cased = known(&["Lowercase", "Uppercase"], value);
+                format!(r"\p{{{value}}}")
+            } else if (is || known(&["sc", "script"], key))
+                && !value.is_empty()
+                && value.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                let set = format!(r"\p{{Script={value}}}");
+                if self.pass.check_names && !engine_knows(&set) {
+                    return Err(unknown());
+                }
+                set
+            } else {
+                return Err(unknown());
             }
+        };
+        if shares_letters && in_class && ignore_case && unicode {
+            return Err(PatternError::Unsupported(format!(
+                "`{}` in a character class after `(?iU)`",
+                syntax()
+            )));
+        }
+        // A class has this group around it already.
+        let fold_unicode = cased && ignore_case && unicode && !in_class;
+        if fold_unicode {
+            self.emit("(?i:");
+        }
+        self.emit(if negated { "[^" } else { "[" });
+        self.emit(&set);
+        if cased && ignore_case && !unicode {
+            // The ASCII letters of the other case.
+            self.emit("A-Za-z");
         }
         self.emit("]");
+        if fold_unicode {
+            self.emit(")");
+        }
         Ok(())
     }
 
@@ -780,7 +910,7 @@ impl<F: FnMut(&str)> Translator<'_, F> {
                     self.emit("&&");
                 }
                 Token::Escape(c @ ('d' | 'D' | 'w' | 'W' | 's' | 'S' | 'h' | 'H' | 'p' | 'P')) => {
-                    self.predefined_class(c)?;
+                    self.predefined_class(c, true)?;
                 }
                 _ => self.class_range(token)?,
             }
@@ -867,16 +997,37 @@ fn class_character(token: Token) -> Result<char, PatternError> {
     })
 }
 
+/// The engine moves the start of a group before it matches what the group
+/// holds. Until the group ends, it cannot give the text of the last round.
+fn own_group_reference(reference: String) -> PatternError {
+    PatternError::Unsupported(format!("`{reference}` inside the group that it refers to"))
+}
+
+fn exceeds_size_limit(error: &EngineError) -> bool {
+    matches!(error, EngineError::CompileError(error)
+        if matches!(&**error, CompileError::InnerError(error) if error.size_limit().is_some()))
+}
+
 /// The message for a pattern that the engine does not accept.
 fn build_error_message(error: &EngineError) -> String {
+    if exceeds_size_limit(error) {
+        return format!(
+            "`str.match` pattern is too large: a compiled part exceeds the maximum of {REGEX_DELEGATE_SIZE_LIMIT} bytes"
+        );
+    }
     let reason = match error {
+        EngineError::ParseError(_, ParseError::TargetNotRepeatable) => {
+            "a quantifier follows an item that cannot repeat, such as a lookaround".into()
+        }
         // Leave out the position. It counts in the translated pattern.
         EngineError::ParseError(_, reason) => reason.to_string(),
         EngineError::CompileError(error) => match &**error {
-            CompileError::InnerError(error) if error.size_limit().is_some() => {
-                return format!(
-                    "`str.match` pattern is too large: a compiled part exceeds the maximum of {REGEX_DELEGATE_SIZE_LIMIT} bytes"
-                );
+            // The only feature that a translated pattern can ask for in vain.
+            CompileError::FeatureNotYetSupported(_) => {
+                return PatternError::Unsupported(
+                    r"a lookbehind with alternatives or repeats of different lengths that contain `$`, `\Z`, `\b`, a reference, an atomic group or another lookaround".into(),
+                )
+                .message();
             }
             error => error.to_string(),
         },
@@ -900,25 +1051,14 @@ fn is_syntax_error(error: &EngineError) -> bool {
         if matches!(&**error, CompileError::InnerError(error) if error.syntax_error().is_some()))
 }
 
-/// The first `\p{...}` name in `pattern` that the engine does not know. Its
-/// own error does not say which one it is.
-fn unknown_property(pattern: &str, text: TextShape, groups: usize) -> Option<String> {
-    let mut unknown = None;
-    let mut is_name = false;
-    let _ = translate(pattern, text, groups, |piece| {
-        if is_name && unknown.is_none() {
-            // A size limit of one byte stops the build right after the name
-            // is resolved.
-            let known = RegexBuilder::new(&format!(r"\p{{{piece}}}"))
-                .delegate_size_limit(1)
-                .build();
-            if known.is_err_and(|error| is_syntax_error(&error)) {
-                unknown = Some(piece.to_owned());
-            }
-        }
-        is_name = piece == PROPERTY;
-    });
-    unknown
+/// Whether the engine knows the name in `property`.
+fn engine_knows(property: &str) -> bool {
+    // A size limit of one byte stops the build right after the name is
+    // resolved.
+    !RegexBuilder::new(property)
+        .delegate_size_limit(1)
+        .build()
+        .is_err_and(|error| is_syntax_error(&error))
 }
 
 type Compiled = Result<Arc<Regex>, String>;
@@ -977,28 +1117,29 @@ impl Vm {
         text: TextShape,
         pc: usize,
     ) -> Result<Compiled, RuntimeError> {
-        let (used, compiled) = match translate(pattern, text, usize::MAX, |_| ()) {
+        let mut pass = Pass {
+            text,
+            groups: usize::MAX,
+            in_parts: false,
+            check_names: false,
+        };
+        let (used, compiled) = match translate(pattern, pass, |_| ()) {
             Ok(Summary { groups, used }) => {
-                let translated = self.translated_regex(pattern, text, groups, pc)?;
-                // RegexBuilder owns one pattern string and build() clones it
-                // into the compiled representation. Charge both before either
-                // allocation.
-                self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
-                let compiled = RegexBuilder::new(&translated)
-                    .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-                    .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                    .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT)
-                    .build()
-                    .map(Arc::new)
-                    .map_err(|error| {
-                        let unknown = is_syntax_error(&error)
-                            .then(|| unknown_property(pattern, text, groups))
-                            .flatten();
-                        match unknown {
-                            Some(name) => unsupported(format!(r"\p{{{name}}}")).message(),
-                            None => build_error_message(&error),
+                pass.groups = groups;
+                let mut built = self.build_regex(pattern, pass, pc)?;
+                if used.end.is_some() && built.as_ref().is_err_and(exceeds_size_limit) {
+                    pass.in_parts = true;
+                    built = self.build_regex(pattern, pass, pc)?;
+                }
+                let compiled = built.map(Arc::new).map_err(|error| {
+                    if is_syntax_error(&error) {
+                        pass.check_names = true;
+                        if let Err(unknown) = translate(pattern, pass, |_| ()) {
+                            return unknown.message();
                         }
-                    });
+                    }
+                    build_error_message(&error)
+                });
                 (used, compiled)
             }
             Err(error) => (UsedShape::default(), Err(error.message())),
@@ -1020,16 +1161,32 @@ impl Vm {
         Ok(compiled)
     }
 
+    fn build_regex(
+        &mut self,
+        pattern: &str,
+        pass: Pass,
+        pc: usize,
+    ) -> Result<Result<Regex, EngineError>, RuntimeError> {
+        let translated = self.translated_regex(pattern, pass, pc)?;
+        // RegexBuilder owns one pattern string and build() clones it into the
+        // compiled representation. Charge both before either allocation.
+        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
+        Ok(RegexBuilder::new(&translated)
+            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+            .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
+            .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT)
+            .build())
+    }
+
     /// Measure the translated pattern, charge it, then write it.
     fn translated_regex(
         &mut self,
         pattern: &str,
-        text: TextShape,
-        groups: usize,
+        pass: Pass,
         pc: usize,
     ) -> Result<String, RuntimeError> {
         let mut bytes = 0;
-        let _ = translate(pattern, text, groups, |piece| bytes += piece.len());
+        let _ = translate(pattern, pass, |piece| bytes += piece.len());
         if bytes > MAX_REGEX_PATTERN_BYTES {
             return Err(self.fail(
                 RuntimeErrorKind::StringLimitExceeded,
@@ -1041,7 +1198,7 @@ impl Vm {
         }
         self.reserve_string_bytes(bytes, pc)?;
         let mut translated = String::with_capacity(bytes);
-        let _ = translate(pattern, text, groups, |piece| translated.push_str(piece));
+        let _ = translate(pattern, pass, |piece| translated.push_str(piece));
         Ok(translated)
     }
 }

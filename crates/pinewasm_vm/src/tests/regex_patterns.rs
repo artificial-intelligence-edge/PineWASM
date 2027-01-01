@@ -167,6 +167,65 @@ fn str_match_accepts_a_quantifier_on_an_end_anchor() {
 }
 
 #[test]
+fn str_match_accepts_an_end_anchor_in_a_lookbehind() {
+    // The three texts have no final newline, only a final one, and others
+    // before it. A pattern must not work for one of them and stop on another.
+    for (text, newline) in [("ab", ""), ("ab\n", "\n"), ("x\nab\n", "\n")] {
+        check(&[
+            (text, r"(?<=ab\Z)\n", newline),
+            (text, r"(?<=ab$)\n", newline),
+            (text, r"(?<=,|$)\n", newline),
+            (text, r"(?<=(?:ab|,)$)\n", newline),
+            (text, r"(?<=a|(b)$)\n", newline),
+            (text, r"(?<!a$)\n", newline),
+            (text, r"(?<!^|$)b", "b"),
+            (text, r"(?<!b$)[ab]", "a"),
+            (text, r"(?<=ab$)", ""),
+        ]);
+    }
+    check(&[
+        ("x\nab\n", r"ab(?<=b$)\n", "ab\n"),
+        ("ab,\ncd,\n", r"\n(?<!,$)", "\n"),
+        ("ab\n\n", r"(?<=ab$)\n", ""),
+        ("ab\n\n", r"(?<=b\n$)\n", "\n"),
+    ]);
+}
+
+#[test]
+fn str_match_end_anchors_keep_large_patterns_in_parts() {
+    for text in ["ab cd", "ab cd\n", "x\nab cd\n"] {
+        for anchor in [r"\Z", "$"] {
+            check(&[(
+                text,
+                &format!(r"\p{{L}}{{1,5}} \p{{L}}{{1,5}}{anchor}"),
+                "ab cd",
+            )]);
+        }
+    }
+    check(&[("abc de", r"^\p{L}{1,4}(?:\Z| \p{L}{1,4}\Z)", "abc de")]);
+}
+
+/// The engine has no cheap form of `$` inside a group for a text with several
+/// newlines that also ends in one. A result must never be wrong there, so the
+/// call names the limit.
+#[test]
+fn str_match_end_anchors_can_reach_the_step_limit_in_lines_of_text() {
+    let pattern = "^$|^(?:[A-Z]+[,\n]?)+$";
+    let lines = "AAPL,MSFT\nGOOG,AMZN\nNVDA,TSLA?";
+    check(&[
+        (lines, pattern, ""),
+        (&format!("{lines}\n"), "^(?:[A-Z]+[,\n]?)+$", ""),
+        ("AAPL\nMSFT\n", pattern, "AAPL\nMSFT\n"),
+    ]);
+    let error = call(&mut new_vm(), &format!("{lines}\n"), pattern).unwrap_err();
+    assert!(
+        error.message.contains("100000 backtracking steps"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn str_match_end_anchors_do_not_add_backtracking() {
     let letters = format!("{}?", "A".repeat(30));
     let long = "AAPL MSFT ".repeat(3_000);
@@ -301,6 +360,108 @@ fn str_match_unicode_properties() {
         // Two negated properties in one class are alternatives.
         ("a", r"[\P{L}\P{N}]", "a"),
         ("x", r"[\p{L}&&[^\p{Lu}]]", "x"),
+    ]);
+}
+
+#[test]
+fn str_match_property_names_of_the_manual() {
+    check(&[
+        ("жa", r"\p{sc=Latin}", "a"),
+        ("жa", r"\p{IsLatn}", "a"),
+        ("aB", r"\p{IsLu}", "B"),
+        ("aB", r"(?i)\p{gc=Lu}+", "aB"),
+        ("1é", r"\p{IsAlphabetic}", "é"),
+        ("1é", r"\p{IsLetter}", "é"),
+        ("a!", r"\p{IsPunctuation}", "!"),
+        ("a\u{FF11}", r"\p{IsDigit}", "\u{FF11}"),
+        ("a\n", r"\p{IsControl}", "\n"),
+    ]);
+}
+
+/// The first and the last character of each block, from the public list of
+/// Unicode blocks, and the characters next to them.
+#[test]
+fn str_match_blocks_have_the_unicode_ranges() {
+    let blocks = [
+        ("BasicLatin", '\u{0}', '\u{7F}'),
+        ("Latin-1Supplement", '\u{80}', '\u{FF}'),
+        ("LatinExtended-A", '\u{100}', '\u{17F}'),
+        ("LatinExtended-B", '\u{180}', '\u{24F}'),
+        ("GreekandCoptic", '\u{370}', '\u{3FF}'),
+        ("Greek", '\u{370}', '\u{3FF}'),
+        ("Cyrillic", '\u{400}', '\u{4FF}'),
+        ("Hebrew", '\u{590}', '\u{5FF}'),
+        ("Arabic", '\u{600}', '\u{6FF}'),
+        ("Thai", '\u{E00}', '\u{E7F}'),
+        ("GeneralPunctuation", '\u{2000}', '\u{206F}'),
+        ("SuperscriptsandSubscripts", '\u{2070}', '\u{209F}'),
+        ("CurrencySymbols", '\u{20A0}', '\u{20CF}'),
+        ("LetterlikeSymbols", '\u{2100}', '\u{214F}'),
+        ("NumberForms", '\u{2150}', '\u{218F}'),
+        ("Arrows", '\u{2190}', '\u{21FF}'),
+        ("MathematicalOperators", '\u{2200}', '\u{22FF}'),
+        ("MiscellaneousTechnical", '\u{2300}', '\u{23FF}'),
+        ("BoxDrawing", '\u{2500}', '\u{257F}'),
+        ("BlockElements", '\u{2580}', '\u{259F}'),
+        ("GeometricShapes", '\u{25A0}', '\u{25FF}'),
+        ("MiscellaneousSymbols", '\u{2600}', '\u{26FF}'),
+        ("Dingbats", '\u{2700}', '\u{27BF}'),
+        ("CJKSymbolsandPunctuation", '\u{3000}', '\u{303F}'),
+        ("Hiragana", '\u{3040}', '\u{309F}'),
+        ("Katakana", '\u{30A0}', '\u{30FF}'),
+        ("CJKUnifiedIdeographs", '\u{4E00}', '\u{9FFF}'),
+        ("HangulSyllables", '\u{AC00}', '\u{D7AF}'),
+        ("HalfwidthandFullwidthForms", '\u{FF00}', '\u{FFEF}'),
+        (
+            "MiscellaneousSymbolsandPictographs",
+            '\u{1F300}',
+            '\u{1F5FF}',
+        ),
+        ("Emoticons", '\u{1F600}', '\u{1F64F}'),
+        ("TransportandMapSymbols", '\u{1F680}', '\u{1F6FF}'),
+    ];
+    let mut vm = new_vm();
+    for (name, first, last) in blocks {
+        let before = (first > '\0').then(|| char::from_u32(first as u32 - 1).unwrap());
+        let after = char::from_u32(last as u32 + 1);
+        // The name has the same meaning in any letter case.
+        for name in [name.to_owned(), name.to_lowercase()] {
+            let pattern = format!(r"\p{{In{name}}}");
+            for (c, inside) in [(first, true), (last, true)]
+                .into_iter()
+                .chain(before.into_iter().chain(after).map(|c| (c, false)))
+            {
+                let text = c.to_string();
+                let matched = call(&mut vm, &text, &pattern).unwrap();
+                assert_eq!(matched == text, inside, "{pattern} on {c:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn str_match_case_mode_does_not_extend_a_block() {
+    check(&[
+        ("k", r"(?iU)\p{InLetterlikeSymbols}", ""),
+        ("s", r"(?iU)\p{InLatinExtended-A}", ""),
+        ("ok", r"(?iU)\P{InLetterlikeSymbols}+", "ok"),
+        ("\u{212A}", r"(?iU)\p{InBasicLatin}", ""),
+        ("\u{212A}", r"(?iU)\p{ASCII}", ""),
+        ("\u{B5}", r"(?iU)\p{InGreek}", ""),
+        // In a class, case is ignored for all members together.
+        ("k", r"(?i)[\p{InLetterlikeSymbols}]", ""),
+        ("k", r"(?U)[\p{InLetterlikeSymbols}]", ""),
+        ("xé", r"(?iU)[\p{InEmoticons}É]", "é"),
+    ]);
+    check_refused(&[
+        (
+            r"(?iU)[\p{InLatinExtended-A}]+",
+            r"does not support `\p{InLatinExtended-A}` in a character class after `(?iU)`",
+        ),
+        (
+            r"(?iU)[a\P{ASCII}]",
+            r"does not support `\P{ASCII}` in a character class after `(?iU)`",
+        ),
     ]);
 }
 
@@ -454,10 +615,41 @@ fn str_match_quantifiers() {
 }
 
 #[test]
+fn str_match_keeps_some_escapes_that_the_manual_does_not_list() {
+    check(&[
+        ("a\rb", r"a\rb", "a\rb"),
+        ("a\x0cb", r"a\fb", "a\x0cb"),
+        ("a\x07b", r"a\ab", "a\x07b"),
+        ("a\x1bb", r"a\eb", "a\x1bb"),
+        ("a\x0bb", r"a\vb", "a\x0bb"),
+        ("\r\x0c\x07\x1b\x0b", r"[\r\f\a\e\v]+", "\r\x0c\x07\x1b\x0b"),
+        ("a\r\nb", r"a\Rb", "a\r\nb"),
+        ("a\nb", r"a\Rb", "a\nb"),
+        ("ab", r"\Ga", "a"),
+        ("ab", r"\Gb", ""),
+    ]);
+}
+
+#[test]
+fn str_match_only_a_newline_ends_a_line() {
+    for c in ['\r', '\x0b', '\x0c', '\u{85}', '\u{2028}'] {
+        let text = format!("a{c}b");
+        check(&[
+            (&text, ".+", &text),
+            (&text, "(?m)^b", ""),
+            (&text, "(?m)a$", ""),
+            (&format!("a{c}"), "a$", ""),
+        ]);
+    }
+}
+
+#[test]
 fn str_match_modes() {
     check(&[
         ("ab\nc", ".+", "ab"),
         ("ab\nc", "(?s).+", "ab\nc"),
+        // The manual says that this matches the whole text. It means `(?s)`,
+        // by its own description of the two modifiers.
         ("ab\nc", "(?m).+", "ab"),
         ("ab\nc", "(?s:.)+", "ab\nc"),
         ("a\ny", "(?m)^[xyz]", "y"),
@@ -493,7 +685,7 @@ fn str_match_names_the_syntax_it_does_not_support() {
         (r"\P{InTibetan}", r"does not support `\P{InTibetan}`"),
         (r"\p{Block=Foo}", r"does not support `\p{Block=Foo}`"),
         (r"\p{IsFoo}", r"does not support `\p{IsFoo}`"),
-        (r"(a)\1\p{L}[\P{Foo}]", r"does not support `\p{Foo}`"),
+        (r"(a)\1\p{L}[\P{Foo}]", r"does not support `\P{Foo}`"),
         (r"a\Kb", r"does not support `\K`"),
         (r"\y", r"does not support `\y`"),
         (r"\0", r"does not support `\0`"),
@@ -515,6 +707,45 @@ fn str_match_names_the_syntax_it_does_not_support() {
         ("[[:^alpha:]]", "does not support `[:^alpha:]`"),
         ("(?i)[[:alpha:]]", "does not support `[:alpha:]`"),
         (r"[a-\d]", r"does not support `-\d`"),
+        // Only the property names that the manual describes.
+        (r"\p{Letter}", r"does not support `\p{Letter}`"),
+        (r"\p{gc=Letter}", r"does not support `\p{gc=Letter}`"),
+        (
+            r"(?i)\p{Uppercase_Letter}",
+            r"does not support `\p{Uppercase_Letter}`",
+        ),
+        (r"\p{Latin}", r"does not support `\p{Latin}`"),
+        (r"\p{lu}", r"does not support `\p{lu}`"),
+        (r"\p{Any}", r"does not support `\p{Any}`"),
+        (r"\p{IsAny}", r"does not support `\p{IsAny}`"),
+        (r"\p{Age=6.0}", r"does not support `\p{Age=6.0}`"),
+        (r"\p{ L }", r"does not support `\p{ L }`"),
+        (r"\p{^L}", r"does not support `\p{^L}`"),
+        (
+            r"\p{Script!=Latin}",
+            r"does not support `\p{Script!=Latin}`",
+        ),
+        (r"\p{Script:Latin}", r"does not support `\p{Script:Latin}`"),
+        (r"(?<=(?>a|bc))x", "does not support a lookbehind with"),
+    ]);
+}
+
+/// The engine would read a wrong part of the text for such a reference, and
+/// could stop the whole process.
+#[test]
+fn str_match_refuses_a_reference_inside_its_own_group() {
+    check_refused(&[
+        (r"(?:(\1|a)b)+", r"`\1` inside the group"),
+        (r"(?:(\1?\w):)+", r"`\1` inside the group"),
+        (r"(?i)(a|\1b)+", r"`\1` inside the group"),
+        (r"(?:(?<n>\k<n>?\w),)+", r"`\k<n>` inside the group"),
+        (r"(?:(?<n>\1?\w),)+", r"`\1` inside the group"),
+        (r"(a)(b(?:c(?=\2)))+", r"`\2` inside the group"),
+    ]);
+    check(&[
+        ("abab", r"(?:(a)b\1?)+", "aba"),
+        ("aba", r"(a)(b\1)", "aba"),
+        ("aba", r"(?<n>a)(b\k<n>)", "aba"),
     ]);
 }
 
@@ -531,7 +762,19 @@ fn str_match_explains_a_malformed_pattern() {
         ("[+-&&[^x]]", "less than its start"),
         ("a{3,1}", "less than its minimum"),
         ("a{99999999999999999999}", "too large a count"),
-        ("a**", "invalid regex pattern"),
+        ("a**", "follows another quantifier"),
+        ("a{2}{2}", "follows another quantifier"),
+        ("a+{2}", "follows another quantifier"),
+        ("a*{2,}", "follows another quantifier"),
+        ("a?{1,2}", "follows another quantifier"),
+        ("a{2}*", "follows another quantifier"),
+        ("a+?{2}", "follows another quantifier"),
+        ("a+?+", "follows another quantifier"),
+        ("(?x)a+ {2}", "follows another quantifier"),
+        ("{2}", "nothing before it"),
+        ("a|*", "nothing before it"),
+        ("a(?=b)?", "such as a lookaround"),
+        ("(?:(?!b))?", "such as a lookaround"),
         ("(?i)*", "invalid regex pattern"),
         ("a\\", "no character after it"),
         (r"\x6", "does not name a Unicode character"),
@@ -548,6 +791,7 @@ fn str_match_names_the_limit_that_it_reached() {
     for (text, pattern, limit) in [
         ("abcdefgh", r"(?U)\w{8}", "262144 bytes"),
         ("abcdefgh", r"\w{8000}", "262144 bytes"),
+        ("ABCDEFGHIJ", r"(?i)\p{Lu}{10}", "262144 bytes"),
         (&*"a".repeat(600), r"(\w+) \1", "100000 backtracking steps"),
     ] {
         let mut vm = new_vm();

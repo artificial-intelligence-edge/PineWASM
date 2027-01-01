@@ -754,12 +754,17 @@ Pine string literals.
 - `\h` matches a tab, a space and the Unicode horizontal spaces, with and
   without `(?U)`.
 - `$` and `\Z` match at the end of the text and before one final `\n`. `\z`
-  matches only at the end. After `(?m)`, `$` matches before every `\n`.
+  matches only at the end. After `(?m)`, `$` matches before every `\n` and at the
+  end of the text.
 - `(?i)` ignores the case of ASCII letters. With `(?U)` it ignores the case of
   all letters.
 - `(?x)` ignores white space and comments, also inside a character class.
-- `\p{L}` and `\p{gc=L}` name a category. `\p{IsLatin}` and
-  `\p{Script=Latin}` name a script. `\p{InBasicLatin}` and
+- `\p{L}` and `\p{gc=L}` name a category by its short name. `\p{IsLatin}` and
+  `\p{Script=Latin}` name a script. `\p{IsL}` also names a category, and
+  `\p{IsAlphabetic}` a property. The known properties are `Alphabetic`,
+  `Assigned`, `Control`, `Digit`, `Emoji`, `Hex_Digit`, `Ideographic`,
+  `Join_Control`, `Letter`, `Lowercase`, `Noncharacter_Code_Point`,
+  `Punctuation`, `Uppercase` and `White_Space`. `\p{InBasicLatin}` and
   `\p{Block=BasicLatin}` name a block. The POSIX names `Lower`, `Upper`,
   `ASCII`, `Alpha`, `Digit`, `Alnum`, `Punct`, `Graph`, `Print`, `Blank`,
   `Cntrl`, `XDigit` and `Space` use ASCII characters, or Unicode characters
@@ -778,17 +783,29 @@ The known blocks are `BasicLatin`, `Latin-1Supplement`, `LatinExtended-A`,
 `MiscellaneousSymbolsandPictographs`, `Emoticons` and
 `TransportandMapSymbols`.
 
-A pattern with another block, an unknown property or syntax that the manual
-does not list, such as `(?P<name>...)`, `(?#...)`, `\K` or `[[:alpha:]]`, stops
-the script with an error that names it. Some extensions stay available: `{,m}`
-for at most `m` times, and the escapes `\G`, `\R`, `\r`, `\f`, `\a`, `\e` and
-`\v`.
+A pattern with another block, another property name such as `\p{Letter}`, or
+syntax that the manual does not list, such as `(?P<name>...)`, `(?#...)`, `\K`
+or `[[:alpha:]]`, stops the script with an error that names it. So do a
+quantifier after another quantifier (`a{2}{2}`) or after a lookaround, and
+these forms, which the regex engine cannot search:
+
+- a reference inside the group that it refers to, such as `(a|\1b)+`;
+- `\p{ASCII}` or a block with letters that have another case outside the block,
+  such as `\p{InBasicLatin}`, in a character class after `(?iU)`. They work
+  outside a class;
+- a lookbehind whose alternatives or repeats have different lengths and contain
+  an atomic group. The same can happen with `$`, `\Z`, `\b`, a reference or
+  another lookaround there.
+
+Some extensions stay available: `{,m}` for at most `m` times, and the escapes
+`\G`, `\R`, `\r`, `\f`, `\a`, `\e` and `\v`.
 
 The manual leaves some points open. These rules are **assumed**, pinned by
 tests: the exact characters of `\s` (tab to carriage return, and space) and of
 `\h` (tab, U+0020, U+00A0, U+1680, U+180E, U+2000 to U+200A, U+202F, U+205F and
-U+3000); only `\n` ends a line; block and POSIX names have the same meaning in
-any letter case; `\12` means group 12 only when that many groups are open or
+U+3000); only `\n` ends a line; `(?m)` does not change `.`, although one example
+in the manual says so; block and POSIX names have the same meaning in any
+letter case; `\12` means group 12 only when that many groups are open or
 closed before it, and otherwise group 1 and the character `2`; a modifier such
 as `(?i)` inside `(?:...)` ends with that group, but inside any other group it
 stays active after the group. One difference remains: a reference such as
@@ -797,7 +814,11 @@ stays active after the group. One difference remains: a reference such as
 Three limits apply, and the error names the one that a call reached. The
 pattern can have 16 KiB, before and after translation. Each compiled part can
 have 256 KiB. A search can take 100,000 backtracking steps. Unicode classes are
-large, so `(?U)\w{8}` reaches the second limit, while `\w{8}` does not.
+large, so `(?U)\w{8}` and `(?i)\p{Lu}{10}` reach the second limit, while
+`\w{8}` does not. In a text that has several newlines and ends in one, `$` or
+`\Z` inside a group or alternative needs more steps. The same holds for `\b` in
+a text with non-ASCII characters. There, a pattern with nested repeats,
+such as `^$|^(?:[A-Z]+[,\n]?)+$`, can reach the third limit.
 
 `str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
 separator) → array<string>` builds a fresh heap `array<string>` (an empty
