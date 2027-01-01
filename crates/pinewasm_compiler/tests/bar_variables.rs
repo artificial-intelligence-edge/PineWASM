@@ -335,6 +335,28 @@ fn history_goes_back_by_bars_in_code_that_skips_bars() {
     ]);
 }
 
+/// A `var` is initialized once, so the offset counts back from that bar. However the
+/// offset is written, there is no diagnostic.
+#[test]
+fn history_in_a_var_initializer_counts_back_from_its_bar() {
+    check(&[
+        ("var v = X[1]\nplot(v)", |_, x| back(x, 0, 1)),
+        ("n = input.int(1)\nvar v = X[n]\nplot(v)", |_, x| {
+            back(x, 0, 1)
+        }),
+        ("const int N = 0\nvar v = (X)[N]\nplot(v)", |_, x| x[0]),
+        ("varip v = X[bar_index % 3]\nplot(v)", |_, x| x[0]),
+        (
+            "f(int n) =>\n    var v = X[n]\n    v\nplot(f(0))",
+            |_, x| x[0],
+        ),
+        (
+            "n = input.int(1)\nfloat v = na\nif bar_index > 2\n    var w = X[n]\n    v := w\nplot(v)",
+            |bar, x| (bar > 2).then(|| back(x, 3, 1)).flatten(),
+        ),
+    ]);
+}
+
 #[test]
 fn a_loop_reads_the_value_of_the_bar_on_every_pass() {
     fn n(value: Option<f64>) -> f64 {
@@ -530,6 +552,14 @@ fn a_call_still_counts_the_bars_on_which_it_runs() {
         ("plot(close > open ? ta.tr(false) : na)", &["W0004"]),
         ("plot(close > open ? (ta.obv + 1)[1] : na)", &["W0004"]),
         (
+            "n = input.int(1)\nvar v = (ta.obv + 1)[n]\nplot(v)",
+            &["W0004"],
+        ),
+        (
+            "n = input.int(1)\nvar v = ta.obv()[n]\nplot(v)",
+            &["W0004", "W0004"],
+        ),
+        (
             "plot(close > open and ta.ema(close, 3) > 1 ? 1 : 0)",
             &["W0008"],
         ),
@@ -594,8 +624,8 @@ fn unsettled() -> MarketData {
 }
 
 /// `ta.vwap` needs the day of each bar on every bar. A branch that an input turns off
-/// does not ask for it, unless a condition that changes from bar to bar, or a loop, is
-/// around the read as well.
+/// does not ask for it, unless a condition that changes from bar to bar, a loop, or a
+/// `once` is around the read as well.
 #[test]
 fn ta_vwap_in_skipped_code_needs_a_settled_day() {
     let show = "show = input.bool(false)\nfloat v = na\n";
@@ -615,6 +645,13 @@ fn ta_vwap_in_skipped_code_needs_a_settled_day() {
             true,
         ),
         ("if show\n    for i = 0 to 1\n        v := ta.vwap", true),
+        (
+            "while show and close > ta.vwap\n    v := 1\n    break",
+            true,
+        ),
+        ("for i = 0 to show ? int(ta.vwap) : 0\n    v := i", true),
+        ("once show\n    v := ta.vwap", true),
+        ("once show and close > ta.vwap\n    v := 1", true),
         // Only the request reads it, and its bars are days.
         (
             "v := request.security(syminfo.tickerid, \"1D\", close > open ? ta.vwap : na)",

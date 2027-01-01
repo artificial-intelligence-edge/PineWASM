@@ -3263,11 +3263,18 @@ impl<'r> Analyzer<'r> {
                 // as the literal compound path, so the same branch
                 // guard applies.
                 self.note_stateful("history of an expression", span);
-                self.warn_if_not_executed_every_bar(
-                    "history of an expression",
-                    "the hidden series backing this history",
-                    span,
-                );
+                // A name that stands for a call is a variable such as `ta.obv`,
+                // in code that runs on every bar. A `var` initializer needs the
+                // value of its one bar only, as in `analyze_bar_variable`.
+                let bar_variable =
+                    direct_identifier && matches!(base.kind, HirExprKind::CallTaState { .. });
+                if !bar_variable {
+                    self.warn_if_not_executed_every_bar(
+                        "history of an expression",
+                        "the hidden series backing this history",
+                        span,
+                    );
+                }
                 let slot = self.allocate_synthetic_slot(ty.clone(), span);
                 HirExprKind::MaterializeHistoryDynamic {
                     slot,

@@ -283,15 +283,16 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   **engine-backed** stateful call site (`fixnan`, `math.sum`, and the
   `ta.*` batch from `ta.ema` through the oscillators, cumulative volume
   studies (including the variable-style `ta.obv` family, referenced as
-  bare names), and pivots — see `docs/language-support.md`. A mention of such
-  a variable that can miss bars, or repeat within one, is no site: all of them
-  read one hidden series slot, which one site ahead of the script's own code
-  stores on every bar)
+  bare names), and pivots — see `docs/language-support.md`)
   owns one entry of `ta_state: Vec<TaState>`, allocated from the program's
   `ta_states` declaration table at run start (state ids are assigned by
   the compiler in syntactic order; the validator guarantees each id is
-  used by at most one `CALL_TA` site). Unlike the slot-based pair above,
-  no hidden series slot is involved: the VM keeps **ring buffers** for
+  used by at most one `CALL_TA` site). A mention of a variable such as
+  `ta.obv` that can miss bars, or repeat within one, is not a site. All such
+  mentions read one hidden series slot. One site ahead of the script's own
+  code stores the variable in that slot on every bar.
+  Unlike in the slot-based pair above,
+  the state itself is in no hidden series slot: the VM keeps **ring buffers** for
   window functions (generally rescanned on every advance rather than kept as
   running aggregates, so float cancellation error never accumulates;
   metered as the window length — see the limits table) and **scalar

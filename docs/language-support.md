@@ -1619,7 +1619,7 @@ loop changes ([Requests in loops](runtime.md#requests-in-loops)). See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
 
 The built-in variables such as `ta.obv`, `ta.vwap` and `ta.tr`, written without
-parentheses, are no calls. They have
+parentheses, are not calls. They have
 [one value per bar](#variable-style-stateful-built-ins--taobv-tavwap-and-friends), so
 a loop body, a `while` condition and the end of a `for` can read them, also with a
 changing offset as in `ta.obv[i]`
@@ -2707,7 +2707,7 @@ Shared rules:
   the variable retains that computed result unless reassigned. Whether the
   initial result is `na` depends on the call's inputs and warmup
   ([`ta_call_in_var_initializer_warns_w0004`](../crates/pinewasm_semantics/src/tests.rs)).
-  The built-in variables such as `ta.obv` are no calls and never warn.
+  The built-in variables such as `ta.obv` are not calls and never warn.
 
 ### Engine-backed stateful built-ins — `fixnan`, `math.sum`, and the `ta.*` batch
 
@@ -2992,9 +2992,9 @@ every bar (*assumed*, because the manual does not speak of local blocks).
 initialized. In a requested expression, the value is that of the requested bars.
 
 A mention that runs on every bar, or that only an input or a chart property turns
-off, calculates the variable where it stands. All other mentions share one
-calculation per bar, ahead of the script's own code. A call with parentheses, such as
-`ta.tr(false)` or `ta.ema(close, 9)`, keeps its own state, which advances only when
+off, calculates the variable where it stands. All other mentions, including those in a
+loop or a `once` block, share one calculation per bar, ahead of the script's own code.
+A call with parentheses, such as `ta.tr(false)` or `ta.ema(close, 9)`, keeps its own state, which advances only when
 the call runs. A program that was compiled before this rule keeps one state for each
 mention until the script is compiled again.
 
@@ -3002,6 +3002,7 @@ Pinned by
 [`a_variable_has_its_value_in_code_that_skips_bars`](../crates/pinewasm_compiler/tests/bar_variables.rs),
 [`a_lazy_condition_reads_the_value_of_the_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
 [`history_goes_back_by_bars_in_code_that_skips_bars`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`history_in_a_var_initializer_counts_back_from_its_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
 [`a_flag_that_turns_on_later_does_not_start_the_count`](../crates/pinewasm_compiler/tests/bar_variables.rs),
 [`a_requested_expression_reads_the_value_of_the_requested_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
 [`a_library_reads_the_value_of_the_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
@@ -3088,9 +3089,10 @@ The average needs the day of every bar, also where the script reads it only on
 some bars. So on a feed whose day is not settled, a script stops even if the branch
 that reads `ta.vwap` never runs. An input that is off prevents this only where it
 alone decides, as in `show and close > ta.vwap`. In
-`show and close > open and close > ta.vwap`, or in a loop inside `if show`, the
-average is calculated whatever `show` is. Supply a `tradingDay` lane, or take the
-variable out of the script
+`show and close > open and close > ta.vwap` the average is calculated whatever `show`
+is. The same holds in a loop or a `once` block that `show` controls, and in the
+conditions of `while` and `once` and the end of a `for`. Supply a `tradingDay` lane,
+or take the variable out of the script
 ([`ta_vwap_in_skipped_code_needs_a_settled_day`](../crates/pinewasm_compiler/tests/bar_variables.rs)).
 
 A program compiled before the variable had a daily start keeps its sum over all

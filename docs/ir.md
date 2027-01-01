@@ -195,8 +195,8 @@ name resolution, type checking, and qualifier checking, and produces a
   (subjectless switches use the arm conditions directly); an unmatched
   switch stores `na` of the result type. Because the desugaring produces
   only ordinary `HirStmt::If`/`Assign`/`ReadVar` nodes, these forms are
-  **lazy** (only the taken branch runs, so `W0004` *does* fire for `ta.*` in
-  a branch) and keep the stack-height-0 block-boundary invariant — the
+  **lazy** (only the taken branch runs, so `W0004` *does* fire for `ta.*`
+  calls in a branch) and keep the stack-height-0 block-boundary invariant — the
   existing `HirStmt::If` MIR lowering and CSIL validator merge rules apply
   unchanged.
 - **Effect calls are desugared into effect statements and metadata.** Numeric
