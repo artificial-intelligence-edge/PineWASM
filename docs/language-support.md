@@ -2307,7 +2307,9 @@ from bar to bar, because they follow the trading day and its sessions.
   chart's, every bar after the first is a change. Hosts must set
   `MarketData.timeframe`. `tf` is a `series string`. A literal, `const`,
   input or computed one all lower onto `time(tf)`. With no argument,
-  `timeframe.in_seconds()` measures the chart timeframe.
+  `timeframe.in_seconds()` measures the chart timeframe, and
+  `timeframe.change()` uses the chart's timeframe, as `timeframe.change("")`
+  does (*assumed*: the reference names no default).
 
 **Drawing-style constants.** The drawing namespaces contribute a set
 of enum-like *style* constants — `xloc.*`, `yloc.*`, `extend.*`,
@@ -2737,7 +2739,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.cross(a, b)` | **bool** | `crossover or crossunder`. |
 | `ta.barssince(condition)` | **int** | Bars since the condition was last true (0 on a true bar); `na` until it has ever been true. |
 | `ta.valuewhen(condition, source, occurrence)` | float, int, bool, or color, matching `source` | The `source` value captured on the `occurrence`-th most recent bar where `condition` was true (0 = most recent); `na` until enough occurrences exist. A captured `na` source stays `na`. The int path uses an f64 state cell, so integer values above 2^53 are not exact. |
-| `ta.linreg(source, length, offset)` | float | Least-squares line over the window (x = 0 oldest .. length−1 newest), evaluated at `x = length − 1 − offset`. `length` 1 has an undefined slope → `na` (*assumed*). |
+| `ta.linreg(source, length, offset)` | float | Least-squares line over the window (x = 0 oldest .. length−1 newest), evaluated at `x = length − 1 − offset`. A negative `offset` continues the line past the window: -1 is one bar after the newest. `length` 1 has an undefined slope → `na` (*assumed*). |
 | `ta.rising(source, length)` / `ta.falling(source, length)` | **bool** | True when the current value is greater/less than **every** one of the previous `length` values (compared with every value in the window, not bar-to-bar monotonicity). The comparison skips missing predecessors. During warm-up or when the current source is missing it returns false. |
 | `ta.cci(source, length)` | float | `(source − sma) / (0.015 · dev)` using the newest `length` present prices for both averages. A missing current price or zero mean absolute deviation gives `na`. |
 | `ta.cmo(source, length)` | float | `100 · (Σup − Σdown) / (Σup + Σdown)` over the last `length` bar-to-bar changes (warm-up: `length + 1` values); an all-flat window (0/0) is `na`. |
@@ -2911,7 +2913,7 @@ Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta
 
 #### Parameters read on each call
 
-The numeric parameters of these functions that are not lengths take every value
+The numbers and flags of these functions that are not lengths take every value
 up to the qualifier that the [Pine reference](https://www.tradingview.com/pine-script-reference/v6/) gives them:
 
 | Parameter | Qualifier | Values a call accepts | `na` |
@@ -2922,14 +2924,17 @@ up to the qualifier that the [Pine reference](https://www.tradingview.com/pine-s
 | `sigma` of `ta.alma` | `simple` | above 0 | stops the run |
 | `start`, `inc` and `max` of `ta.sar` | `simple` | above 0 (*assumed*) | stops the run |
 | `percentage` of `ta.percentile_linear_interpolation` and `ta.percentile_nearest_rank` | `simple` | 0 to 100 | stops the run |
-| `offset` of `ta.linreg` | `simple int` | 0 to 100,000 | stops the run |
+| `offset` of `ta.linreg` | `simple int` | -100,000 to 100,000 (the limits are *assumed*) | stops the run |
+| `biased` of `ta.stdev` and `ta.variance` | `series bool` | any bool | a bool is never `na` |
+| `useTrueRange` of `ta.kc` and `ta.kcw`, `floor` of `ta.alma` and `handle_na` of `ta.tr` | `simple bool` | any bool | a bool is never `na` |
 
 A literal, a value that the compiler can calculate from constants and an
-unchanged input keep the fixed form of the call. The call reads any other value
-each time it runs. So `ta.bb(close, 20, input.float(2.0) * 1.5)` follows the
+unchanged numeric input keep the fixed form of the call. The call reads any
+other value, and a flag from an input, each time it runs. So `ta.bb(close, 20, input.float(2.0) * 1.5)` follows the
 selected input, `ta.bb(close, 20, float(timeframe.multiplier) / 30.0)` uses the
 chart of the run, and `ta.supertrend(close > open ? 2 : 3, 10)` uses the factor
-of the bar. A `series` value for a `simple` parameter is `E0219`, and so is a
+of the bar. `ta.variance(close, 5, close > open)` divides by 5 on a bar that
+rises and by 4 on any other bar. The window is the same for both. A `series` value for a `simple` parameter is `E0219`, and so is a
 value that the compiler can calculate from constants, such as `-0.5 * 2`, if it
 is out of range. The compiler does not calculate every function of constants. A
 call such as `math.log(0.0)` is read when the `ta` call runs, so the rules below
@@ -2949,8 +2954,7 @@ the next bar, as on a bar without prices, and its average true range takes the
 bar in.
 
 The `occurrence` of `ta.valuewhen` sizes the values that the call keeps, so it
-follows the rules of a fixed length. The `simple bool` settings, such as `floor`
-of `ta.alma` and `useTrueRange` of `ta.kc`, still take only `true` or `false`.
+follows the rules of a fixed length.
 
 Native, linked chart and standalone modules read these parameters in their own
 code. A module hands the run to the interpreter where a value is out of range,
@@ -3641,7 +3645,7 @@ assignment.
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
-| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths other than pivot widths, values the program computes as `na`, and out-of-range values are rejected. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead, if it is an input itself or a calculation the program carries: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na`, or out of range without a carried calculation, is still `E0219`. Pivot widths written as constants and the `occurrence` of `ta.valuewhen` keep their own range rules and also accept a calculated fixed value. Boolean flags take only `true` or `false`. The [numeric parameters that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings and the ALMA offset and sigma, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. |
+| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths other than pivot widths, values the program computes as `na`, and out-of-range values are rejected. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead, if it is an input itself or a calculation the program carries: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na`, or out of range without a carried calculation, is still `E0219`. Pivot widths written as constants and the `occurrence` of `ta.valuewhen` keep their own range rules and also accept a calculated fixed value. The [numbers and flags that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings, the ALMA offset and sigma, and `biased`, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful call other than [those that keep one value per bar](#stateful-calls-in-a-loop-body) inside a `for`/`while` body, or a stateful call among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |

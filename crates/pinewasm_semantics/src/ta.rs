@@ -391,8 +391,8 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The formula of a length that the input defaults put outside its range,
-    /// when its chart call can check it. The call's state then starts with the
-    /// smallest legal value, which no executed call uses.
+    /// when its chart call can check it. The call's state then starts with a
+    /// legal value, which no executed call uses.
     fn out_of_range_formula(
         &self,
         length: &ast::Expr,
@@ -950,8 +950,8 @@ impl<'r> Analyzer<'r> {
         }
         // Every timeframe, literal or not, is lowered onto `time(timeframe)`
         // (`analyze_timeframe_change`), which validates a literal one.
-        if ta == TaFunc::TimeframeChange && args.len() == 1 {
-            return self.analyze_timeframe_change(func, args[0], span);
+        if ta == TaFunc::TimeframeChange && args.len() <= 1 {
+            return self.analyze_timeframe_change_call(func, args.first().copied(), span);
         }
         // The length's declared qualifier decides whether a length that has no
         // value before the first bar takes a run-time route, so the published
@@ -1058,6 +1058,24 @@ impl<'r> Analyzer<'r> {
             },
             None => self.error_expr(span),
         }
+    }
+
+    /// `timeframe.change` with or without its argument. Without it the
+    /// timeframe is the chart's, as `""` is.
+    fn analyze_timeframe_change_call(
+        &mut self,
+        func: &BuiltinFunction,
+        arg: Option<&ast::Expr>,
+        span: Span,
+    ) -> HirExpr {
+        if let Some(arg) = arg {
+            return self.analyze_timeframe_change(func, arg, span);
+        }
+        let chart = ast::Expr::Str {
+            value: String::new(),
+            span,
+        };
+        self.analyze_timeframe_change(func, &chart, span)
     }
 
     /// `timeframe.change(timeframe)`: whether the bar opens a new bucket of
@@ -2137,7 +2155,7 @@ impl<'r> Analyzer<'r> {
                             }
                             IntArgument::Runtime(offset) if param.name == "offset" => {
                                 run_parameters.push((params.len() as u32, whole_part(offset)));
-                                params.push(min);
+                                params.push(0.clamp(min, max));
                             }
                             IntArgument::Runtime(length) => runtime_length = Some(length),
                             IntArgument::Rejected => ok = false,
@@ -2200,21 +2218,23 @@ impl<'r> Analyzer<'r> {
                     None => params.push(i64::from(
                         default.expect("optional const params declare a default"),
                     )),
-                    Some(arg) => match self.ta_const_bool(func.name, param.name, arg) {
-                        Some(v) => params.push(i64::from(v)),
-                        None => ok = false,
-                    },
+                    Some(arg) => {
+                        let row = params.len() as u32;
+                        match self.ta_bool_argument(func.name, param, arg, row, &mut run_parameters)
+                        {
+                            Some(v) => params.push(i64::from(v)),
+                            None => ok = false,
+                        }
+                    }
                 },
-                TaParamKind::ConstTimeframe { default } => match arg {
-                    // Omitted: bake the default timeframe where the signature
-                    // declares one.
-                    None => params.push(default.expect("optional const params declare a default")),
-                    Some(arg) => match self.ta_const_timeframe(func.name, param.name, arg) {
+                // `analyze_timeframe_change` takes every call with this kind.
+                TaParamKind::ConstTimeframe => {
+                    match arg.and_then(|arg| self.ta_const_timeframe(func.name, param.name, arg)) {
                         // Bake the timeframe's length in seconds (>= 1).
                         Some(secs) => params.push(secs),
                         None => ok = false,
-                    },
-                },
+                    }
+                }
             }
         }
         if !ok {
@@ -2709,6 +2729,9 @@ impl<'r> Analyzer<'r> {
     ) -> IntArgument {
         let allow_runtime = mode.allow_runtime;
         let (min, max) = bounds.into_inner();
+        // What the state starts with where no legal value is known: the value
+        // of `CsilProgram::ta_call_input_placeholder`.
+        let placeholder = 0.clamp(min, max);
         let (negated, literal) = Self::unwrap_const_literal(arg);
         let apply_sign = |value: i64, negated| {
             if negated {
@@ -2783,7 +2806,7 @@ impl<'r> Analyzer<'r> {
                         return IntArgument::Fixed(
                             default
                                 .filter(|value| (min..=max).contains(value))
-                                .unwrap_or(min),
+                                .unwrap_or(placeholder),
                             Some(TaParamInput::DirectOnCall(input, negated)),
                         );
                     }
@@ -2876,7 +2899,7 @@ impl<'r> Analyzer<'r> {
             if let Some(hir) = &deferred {
                 self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
             }
-            return IntArgument::Fixed(min, Some(TaParamInput::FormulaOnCall(ops)));
+            return IntArgument::Fixed(placeholder, Some(TaParamInput::FormulaOnCall(ops)));
         }
         if value.is_some_and(|value| !(min..=max).contains(&value)) {
             // Only the input defaults are out of range: the call checks the
@@ -3202,30 +3225,64 @@ impl<'r> Analyzer<'r> {
         found
     }
 
-    /// A const `true`/`false` literal argument (`E0219` otherwise).
-    pub(crate) fn ta_const_bool(
+    /// Resolve a bool parameter of an engine call. A constant is fixed. Every
+    /// other bool within the qualifier limit of the parameter is read each time
+    /// the call runs, so it follows the selected input, the chart of the run
+    /// or, for a `series` parameter, the bar. Such a value goes to
+    /// `run_parameters`, and row `row` keeps the returned placeholder. Anything
+    /// else is `E0219`.
+    ///
+    /// This is on the stack while the argument is analyzed, so the rest is
+    /// kept out of it.
+    fn ta_bool_argument(
         &mut self,
         func_name: &str,
-        param_name: &str,
+        param: &TaParam,
         arg: &ast::Expr,
+        row: u32,
+        run_parameters: &mut Vec<(u32, HirExpr)>,
     ) -> Option<bool> {
-        let (negated, literal) = Self::unwrap_const_literal(arg);
-        match literal {
-            ast::Expr::Bool { value, .. } if !negated => Some(*value),
-            other => {
-                let hir = self.analyze_expr(other);
-                if hir.ty.is_error() {
-                    return None;
-                }
-                self.e0219(
-                    func_name,
-                    param_name,
-                    "must be `true` or `false`".to_string(),
-                    arg.span(),
-                );
-                None
-            }
+        let value = self.analyze_expr(arg);
+        self.resolve_bool_argument(func_name, param, value, arg.span(), row, run_parameters)
+    }
+
+    #[inline(never)]
+    fn resolve_bool_argument(
+        &mut self,
+        func_name: &str,
+        param: &TaParam,
+        value: HirExpr,
+        span: Span,
+        row: u32,
+        run_parameters: &mut Vec<(u32, HirExpr)>,
+    ) -> Option<bool> {
+        if value.ty.is_error() {
+            return None;
         }
+        let refused = if value.ty != Type::Bool {
+            let found = value.ty.describe();
+            format!("must be a bool, found {found}")
+        } else if value.qualifier > param.max_qualifier {
+            "must be a simple bool, found series bool".to_string()
+        } else {
+            // The initial value of a variable that changes later says nothing
+            // about the other bars.
+            let changes = if param.max_qualifier < Qualifier::Series {
+                self.defer_temporal_fixedness_at(&value, func_name, param.name, span);
+                false
+            } else {
+                self.temporal_dependencies(&value)
+            };
+            if let (false, Some(InputValue::Bool(flag))) =
+                (changes, self.const_input_value_from_hir(&value))
+            {
+                return Some(flag);
+            }
+            run_parameters.push((row, flag_number(value)));
+            return Some(false);
+        };
+        self.e0219(func_name, param.name, refused, span);
+        None
     }
 
     /// A const `timeframe` string literal for `timeframe.change`. Returns the
@@ -3277,6 +3334,28 @@ fn signed_float(hir: HirExpr, negated: bool) -> HirExpr {
         hir
     };
     Analyzer::coerce_int_to_float(signed)
+}
+
+/// A bool read at run time as the number of its stored form.
+fn flag_number(flag: HirExpr) -> HirExpr {
+    let number = |value| {
+        Box::new(HirExpr {
+            kind: HirExprKind::ConstFloat(value),
+            ty: Type::Float,
+            qualifier: Qualifier::Const,
+            span: flag.span,
+        })
+    };
+    HirExpr {
+        ty: Type::Float,
+        qualifier: flag.qualifier,
+        span: flag.span,
+        kind: HirExprKind::Ternary {
+            then_e: number(1.0),
+            else_e: number(0.0),
+            cond: Box::new(flag),
+        },
+    }
 }
 
 /// The whole part of an int read at run time, which can hold a kept fraction,

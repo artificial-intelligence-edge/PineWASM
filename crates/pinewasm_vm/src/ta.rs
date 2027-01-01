@@ -223,6 +223,7 @@ impl RuntimeParamError {
             Some(Rule::FloatBits { positive: true }) => "greater than zero".to_owned(),
             Some(Rule::Percent) => "between 0 and 100".to_owned(),
             Some(Rule::IntRange { min, max }) => format!("between {min} and {max}"),
+            Some(Rule::Bool01) => "0 or 1".to_owned(),
             _ => "a number".to_owned(),
         };
         let found = if number.is_nan() {

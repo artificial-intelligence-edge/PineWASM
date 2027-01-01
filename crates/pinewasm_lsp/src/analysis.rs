@@ -956,15 +956,7 @@ fn ta_parameter(parameter: &TaParam) -> ParameterInfo {
             ),
             default.is_none(),
         ),
-        TaParamKind::ConstTimeframe { default } => (
-            format!(
-                "{qualifier} string{}",
-                default
-                    .map(|value| format!(" = {value}s"))
-                    .unwrap_or_default()
-            ),
-            default.is_none(),
-        ),
+        TaParamKind::ConstTimeframe => (format!("{qualifier} string"), false),
     };
     ParameterInfo {
         label: parameter.name.to_string(),

@@ -2644,6 +2644,54 @@ fn runtime_ta_parameters_match_the_interpreter() {
     }
 }
 
+/// A call reads a flag that comes from an input or from the bar, and an offset
+/// of either sign, in the module's own code.
+#[test]
+fn flags_and_negative_offsets_follow_each_run() {
+    for (call, value) in [
+        ("a = ta.stdev(close, 5, b)", "a"),
+        ("a = ta.variance(close, 5, close > open)", "a"),
+        ("a = ta.variance(close, 5, b and close > open)", "a"),
+        (
+            "[a, c, d] = ta.kc(close, 5, n * 0.5, b)",
+            "a + c * 2 + d * 3",
+        ),
+        ("a = ta.kcw(close, 5, 2, b)", "a"),
+        ("a = ta.alma(close, 6, 0.55, 2, b)", "a"),
+        ("a = ta.tr(b)", "a"),
+        ("a = ta.linreg(close, 5, n)", "a"),
+        ("a = ta.linreg(close, 5, n * 2 - 1)", "a"),
+        ("a = ta.linreg(close, 5, b ? n : -n)", "a"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"P\")\nb = input.bool(true)\nn = input.int(1)\n{call}\nplot({value})\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{call}");
+        for (flag, offset) in [(true, 1), (false, -1), (true, -7), (false, 3), (true, 1)] {
+            let options = RunOptions {
+                inputs: [
+                    (0, pinewasm_hir::InputValue::Bool(flag)),
+                    (1, pinewasm_hir::InputValue::Int(offset)),
+                ]
+                .into(),
+                ..RunOptions::default()
+            };
+            for bars in [1, 3, 90] {
+                let data = synthetic_data(bars);
+                let reference = run(&program, &data, &options);
+                let chart = run_chart(&module, &program, &data, &options);
+                assert_eq!(
+                    assert_agrees(&reference, &chart, &source),
+                    Agreement::Finished,
+                    "{call} {flag} {offset}"
+                );
+            }
+        }
+    }
+}
+
 /// A parameter out of range stops the interpreter at its call. The module
 /// hands that run back, and also one whose `ta.supertrend` factor is `na`,
 /// which the interpreter finishes.
@@ -2654,7 +2702,7 @@ fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
         ("ta.alma(close, 6, 0.85, x - 1)", 1.0),
         ("ta.sar(x - 1, 0.02, 0.2)", 0.5),
         ("ta.percentile_nearest_rank(close, 7, x * 20)", 5.5),
-        ("ta.linreg(close, 5, math.round(x) - 2)", 1.0),
+        ("ta.linreg(close, 5, math.round(x) * -40000)", 3.0),
     ] {
         let source = format!(
             "//@version=6\nindicator(\"P\")\nx = input.float(2.0)\nplot(bar_index < 20 ? close : {call})\n"

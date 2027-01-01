@@ -1089,8 +1089,8 @@ pub struct TaStateDecl {
     #[serde(with = "ta_params_serde")]
     pub params: Vec<i64>,
     /// The parameters that the call reads each time it runs, one bit each
-    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
-    /// parameter order, above the operands of the function. The entry in
+    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats (1 or 0
+    /// for a flag), in parameter order, above the operands of the function. The entry in
     /// `params` is then only a legal placeholder. Zero when every parameter
     /// is fixed for the run.
     #[serde(default, skip_serializing_if = "no_runtime_params")]
@@ -1118,6 +1118,10 @@ impl TaStateDecl {
             (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
                 "percentage"
             }
+            (TaFunc::Stdev | TaFunc::Variance, 1) => "biased",
+            (TaFunc::Kc | TaFunc::Kcw, 2) => "useTrueRange",
+            (TaFunc::Alma, 3) => "floor",
+            (TaFunc::Tr, 0) => "handle_na",
             _ => return None,
         })
     }

@@ -5657,6 +5657,23 @@ fn runtime_ta_parameters_match_the_interpreter() {
     }
 }
 
+#[test]
+fn flags_and_negative_offsets_match_the_interpreter() {
+    let source = "indicator(\"P\")\nb = input.bool(false)\nn = input.int(-2)\n\
+        plot(ta.stdev(close, 5, close > open))\nplot(ta.variance(close, 5, b))\n\
+        plot(ta.variance(close, 1, close > open))\nplot(ta.kcw(close, 5, 1.5, b))\n\
+        [m, u, l] = ta.kc(close, 5, n * 0.5, b)\nplot(u)\nplot(l)\n\
+        plot(ta.alma(close, 6, 0.55, 2, b))\nplot(ta.tr(not b))\nplot(ta.tr(b))\n\
+        plot(ta.linreg(close, 5, -3))\nplot(ta.linreg(close, 5, n))\n\
+        plot(ta.linreg(close, 5, n - 1))\nplot(ta.linreg(close, 5, math.round(n * 1.5)))\n";
+    let program = compile_csil(source);
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    for bars in [1, 6, 120] {
+        differential(source, &synthetic_data(bars));
+    }
+}
+
 // ---- fallback classification -------------------------------------------------
 
 #[test]
@@ -16568,7 +16585,8 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
         "x := ta.rsi(close, LEN)",
         "x := ta.wma(close, LEN)",
         "x := ta.vwma(close, LEN)",
-        "x := ta.linreg(close, 10, LEN)",
+        // The offset is legal from -100,000.
+        "x := ta.linreg(close, 10, LEN - 100000)",
         "x := ta.sma(close, LEN)",
         "x := ta.change(close, LEN)",
         "[di, dm, adx] = ta.dmi(4, LEN)\n    x := adx",

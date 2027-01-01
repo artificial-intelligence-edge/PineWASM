@@ -89,7 +89,7 @@ pub(crate) fn expected_engine_param_rules(function: TaFunc) -> &'static [TaParam
         TaFunc::Linreg => &[
             LEN,
             TaParamRule::IntRange {
-                min: 0,
+                min: -100_000,
                 max: 100_000,
             },
         ],
