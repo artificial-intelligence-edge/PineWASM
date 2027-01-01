@@ -930,8 +930,8 @@ pub(crate) fn append_scalar(
     };
     match (value, pattern) {
         (Value::String(s), _) => out.push_str(s),
-        // Arithmetic can leave a negative zero. The size of a flat position
-        // is one, for example. A plain field shows it without the sign.
+        // Arithmetic can leave a negative zero, for example
+        // `-1 * (close - close)`. A plain field shows it without the sign.
         (Value::Float(v), _) if plain && *v == 0.0 => out.push('0'),
         (Value::Float(v), Some(pattern)) => out.push_str(&format_pattern(*v, pattern)),
         (Value::Int(i), Some(pattern)) => out.push_str(&format_pattern_int(*i, pattern)),
