@@ -157,8 +157,11 @@ impl<'r> Analyzer<'r> {
                     "expected a const value",
                 );
             } else if name == "dynamic_requests" {
-                if let Some(InputValue::Bool(value)) = self.eval_const_input_expr(arg) {
-                    self.declared_dynamic_requests = Some(value);
+                let diagnostics = self.diagnostics.mark();
+                match self.eval_const_input_expr(arg) {
+                    Some(InputValue::Bool(value)) => self.declared_dynamic_requests = Some(value),
+                    _ if self.diagnostics.errors_since(diagnostics) => {}
+                    _ => self.error_for_unknown_bool("library", name, arg.span()),
                 }
             }
         }
@@ -405,6 +408,16 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     "expected a const value",
                 );
+            } else if !matches!(pname.as_str(), "timeframe" | "timeframe_gaps")
+                && self.fold_const(&hir) == Err(Unfolded::Other)
+            {
+                // The value is read below and would be lost. A text that is too
+                // long is reported there. Nothing reads the two timeframe values.
+                if *pty == Type::Bool {
+                    self.error_for_unknown_bool("indicator", pname, arg.span());
+                } else {
+                    self.error_for_unknown_string("indicator", pname, arg.span());
+                }
             }
         }
         if let Some(limit) = max_bars_back {
@@ -866,16 +879,27 @@ impl<'r> Analyzer<'r> {
         match self.checked_declaration_argument(func, param, ConstArgType::String, arg) {
             Ok(Some(InputValue::String(value))) => Some(value),
             Ok(_) => {
-                self.error(
-                    codes::E0205,
-                    format!("`{func}` {param} must be a constant string"),
-                    arg.span(),
-                    "the compiler cannot work out this value; write the string directly",
-                );
+                self.error_for_unknown_string(func, param, arg.span());
                 None
             }
             Err(()) => None,
         }
+    }
+
+    /// Report a const string argument of a declaration that does not fold.
+    fn error_for_unknown_string(&mut self, func: &str, param: &str, span: Span) {
+        self.error(
+            codes::E0205,
+            format!("`{func}` {param} must be a constant string"),
+            span,
+            "the compiler cannot work out this value; write the string directly",
+        );
+    }
+
+    /// Report a const bool argument of a declaration that does not fold.
+    fn error_for_unknown_bool(&mut self, func: &str, param: &str, span: Span) {
+        let reason = "must be a const bool expression".to_string();
+        self.e0219(func, param, reason, span);
     }
 
     /// A const int strategy declaration argument within an inclusive range.
@@ -988,12 +1012,7 @@ impl<'r> Analyzer<'r> {
             Some(InputValue::Bool(value)) => Some(value),
             _ => {
                 if !self.diagnostics.errors_since(diagnostics) {
-                    self.e0219(
-                        "strategy",
-                        param,
-                        "must be a const bool expression".to_string(),
-                        arg.span(),
-                    );
+                    self.error_for_unknown_bool("strategy", param, arg.span());
                 }
                 None
             }

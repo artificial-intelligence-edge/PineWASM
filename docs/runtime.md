@@ -1384,7 +1384,12 @@ accepted only with a `timeframe` argument. In `indicator(...)` and
 included, is `E0219`. A value that the compiler does not work out for a
 declaration is `E0205`, even if it would be one of the four. Examples are the
 result of a `switch` or `if`, a variable that is assigned again, a name from a
-tuple, and a call such as `string()` or `str.replace()`. `dynamic_requests = false` keeps
+tuple, and a call such as `str.replace()`. The other arguments of
+`indicator(...)`, `strategy(...)` and `library(...)` follow the same rule: such
+a string is `E0205`, and such a bool or number is `E0219`. The default does not
+take its place. The exceptions are `timeframe` and `timeframe_gaps` in
+`indicator(...)` and `overlay` in `library(...)`: they have no effect, so only
+their type and qualifier are checked. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and
 timeframes, as it does for `strategy(...)` and `library(...)`. An input or
 chart property can cause `and` or `or` to skip the right operand. A request

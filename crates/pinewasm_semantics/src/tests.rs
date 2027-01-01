@@ -5326,6 +5326,7 @@ fn declaration_format_accepts_only_the_documented_values() {
                 (String::new(), format!("\"I\", \"S\", false, {value}")),
                 (format!("F = {value}\n"), "\"I\", format=F".to_string()),
                 (String::new(), format!("\"I\", format=\"{value}\"")),
+                (String::new(), format!("\"I\", format=string({value})")),
                 (
                     String::new(),
                     format!("\"I\", format=1 > 2 ? format.mintick : ({value})"),
@@ -5417,7 +5418,6 @@ fn declaration_format_that_does_not_fold_is_an_error_and_is_not_dropped() {
             ),
             ("F = format.price\nF := format.volume\n", "F"),
             ("f() => [format.price, 1]\n[F, G] = f()\n", "F"),
-            ("", "string(format.price)"),
             ("", "str.lower(\"FORMAT.PRICE\")"),
             ("", "str.replace(\"format.pricx\", \"x\", \"e\")"),
         ] {
@@ -5432,6 +5432,179 @@ fn declaration_format_that_does_not_fold_is_an_error_and_is_not_dropped() {
                 "{declaration}: {before}{value}"
             );
         }
+    }
+}
+
+/// A chosen and a rejected value for each `indicator()` argument that the
+/// compiler reads and that is not an int. The chosen one is not the default.
+const READ_ARGUMENTS: [(&str, &str, &str); 5] = [
+    ("shorttitle", "\"S\"", "\"T\""),
+    ("overlay", "true", "false"),
+    ("explicit_plot_zorder", "true", "false"),
+    ("behind_chart", "false", "true"),
+    ("dynamic_requests", "false", "true"),
+];
+
+/// Ways to give `F` the value `chosen` that the compiler does not work out.
+fn values_from_blocks(chosen: &str, other: &str) -> [String; 5] {
+    [
+        format!("const bool P = true\nF = if P\n    {chosen}\nelse\n    {other}\n"),
+        format!("F = switch\n    1 > 2 => {other}\n    => {chosen}\n"),
+        format!("F = switch 2\n    1 => {other}\n    2 => {chosen}\n    => {other}\n"),
+        format!("F = {other}\nF := {chosen}\n"),
+        format!("f() => [{chosen}, 1]\n[F, G] = f()\n"),
+    ]
+}
+
+fn error_codes_and_messages(src: &str) -> Vec<(String, String)> {
+    analyze_src(src)
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+        .collect()
+}
+
+#[test]
+fn indicator_values_that_do_not_fold_are_errors_and_are_not_dropped() {
+    for (position, (name, chosen, other)) in READ_ARGUMENTS.into_iter().enumerate() {
+        let expected = if name == "shorttitle" {
+            (
+                "E0205".to_string(),
+                "`indicator` shorttitle must be a constant string".to_string(),
+            )
+        } else {
+            (
+                "E0219".to_string(),
+                format!("invalid `indicator` argument `{name}`: must be a const bool expression"),
+            )
+        };
+        for before in values_from_blocks(chosen, other) {
+            let mut calls = vec![format!("\"I\", {name}=F")];
+            match position {
+                0 => calls.push("\"I\", F".to_string()),
+                1 => calls.push("\"I\", \"S\", F".to_string()),
+                _ => {}
+            }
+            if name != "shorttitle" {
+                calls.push(format!("\"I\", {name}=not F"));
+                calls.push(format!("\"I\", {name}=(F ? true : false)"));
+            }
+            for arguments in calls {
+                let source = format!("{before}indicator({arguments})\nplot(close)\n");
+                assert_eq!(
+                    error_codes_and_messages(&source),
+                    [expected.clone()],
+                    "{source}"
+                );
+                // `strategy()` gives the same answer.
+                let (code, message) = &expected;
+                assert_eq!(
+                    error_codes_and_messages(&source.replace("indicator(", "strategy(")),
+                    [(code.clone(), message.replace("indicator", "strategy"))],
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn indicator_values_that_fold_are_recorded() {
+    for (name, chosen, other) in READ_ARGUMENTS {
+        for (before, value) in [
+            (String::new(), chosen.to_string()),
+            (format!("F = {chosen}\nG = F\n"), "G".to_string()),
+            (
+                "const bool P = true\n".to_string(),
+                format!("P ? {chosen} : {other}"),
+            ),
+            (format!("f() => {chosen}\nF = f()\n"), "F".to_string()),
+            (format!("var F = {chosen}\n"), "F".to_string()),
+        ] {
+            let source = format!("{before}indicator(\"I\", {name}={value})\nplot(close)\n");
+            let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+            let recorded = match name {
+                "shorttitle" => info.shorttitle.as_deref() == Some("S"),
+                "overlay" => info.overlay,
+                "explicit_plot_zorder" => info.explicit_plot_zorder,
+                "behind_chart" => !info.behind_chart,
+                _ => {
+                    // The value is not in the output. It refuses a local request.
+                    let local = "if close > open\n    x = request.security(syminfo.tickerid, \"1W\", close)\n";
+                    let errors = error_codes_and_messages(&format!("{source}{local}"));
+                    matches!(errors.as_slice(), [(code, _)] if code == "E0242")
+                }
+            };
+            assert!(recorded, "{source}: {info:?}");
+        }
+    }
+}
+
+#[test]
+fn indicator_values_with_an_error_of_their_own_are_reported_once() {
+    for (name, _, _) in READ_ARGUMENTS {
+        for (before, value, code) in [
+            ("F = format.unknown\n", "F", "E0201"),
+            ("", "close", "E0205"),
+            ("", "5", "E0205"),
+        ] {
+            let errors = error_codes_and_messages(&format!(
+                "{before}indicator(\"I\", {name}={value})\nplot(close)\n"
+            ));
+            let codes: Vec<_> = errors.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [code], "{name}={value}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn library_dynamic_requests_that_does_not_fold_is_an_error() {
+    let export = "export g() => 1\n";
+    for before in values_from_blocks("false", "true") {
+        for arguments in ["\"L\", dynamic_requests=F", "\"L\", false, F"] {
+            let source = format!("{before}library({arguments})\n{export}");
+            assert_eq!(
+                error_codes_and_messages(&source),
+                [(
+                    "E0219".to_string(),
+                    "invalid `library` argument `dynamic_requests`: must be a const bool expression"
+                        .to_string()
+                )],
+                "{source}"
+            );
+        }
+    }
+    for (before, value) in [
+        ("", "false"),
+        ("F = false\n", "F"),
+        ("", "1 > 2"),
+        ("", "not true"),
+    ] {
+        analyze_ok(&format!(
+            "{before}library(\"L\", dynamic_requests={value})\n{export}"
+        ));
+    }
+}
+
+#[test]
+fn a_declaration_value_from_a_long_string_reports_its_length_once() {
+    // Each line doubles the text, up to more than the compiler joins.
+    let mut before = "s0 = \"abcdefgh\"\n".to_string();
+    for i in 0..20 {
+        before.push_str(&format!("s{} = s{i} + s{i}\n", i + 1));
+    }
+    for (call, tail) in [
+        ("indicator(\"I\", overlay=s20 == \"x\")", "plot(close)\n"),
+        ("indicator(\"I\", shorttitle=s20)", "plot(close)\n"),
+        (
+            "library(\"L\", dynamic_requests=s20 == \"x\")",
+            "export g() => 1\n",
+        ),
+    ] {
+        let errors = error_codes_and_messages(&format!("{before}{call}\n{tail}"));
+        assert_eq!(errors.len(), 1, "{call}: {errors:?}");
+        assert!(errors[0].1.contains("longer than"), "{call}: {errors:?}");
     }
 }
 
