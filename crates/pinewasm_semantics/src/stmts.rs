@@ -1643,7 +1643,19 @@ impl<'r> Analyzer<'r> {
                 targets,
                 value,
                 span,
-            } => self.analyze_destructure(targets, value, *span).0,
+            } => {
+                let (statement, declared) = self.analyze_destructure(targets, value, *span);
+                if self.discarded_tails.contains(span) {
+                    let types = declared.iter().map(|id| &self.symbols[id.0 as usize].ty);
+                    let tuple = if types.clone().any(Type::is_error) {
+                        DiscardedTuple::Failed
+                    } else {
+                        DiscardedTuple::Declared(types.cloned().collect())
+                    };
+                    self.discarded_tuples.insert(*span, tuple);
+                }
+                statement
+            }
             ast::Stmt::Expr { expr, span } => self.analyze_expr_stmt(expr, *span, is_block_tail),
             ast::Stmt::If(if_stmt) => self.analyze_if(if_stmt),
             ast::Stmt::Once(once) => self.analyze_once(once),

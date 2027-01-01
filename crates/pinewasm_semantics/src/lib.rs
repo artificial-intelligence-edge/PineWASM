@@ -280,14 +280,14 @@ struct Analyzer<'r> {
     /// A direct function call used only for effects by an expression statement.
     discarded_call: Option<Span>,
     /// What each call written as a statement returned last, by the span of the
-    /// call. A call that returned a single value or nothing has no entry. See
+    /// call, and what each last tuple declaration of a branch declared. A call that returned a single value or nothing has no entry. See
     /// [`Self::check_discarded_branches`].
     discarded_tuples: HashMap<Span, DiscardedTuple>,
     /// The same for the helper whose body was just analyzed as statements: such
     /// a body hands over no value, so this says what it would have returned.
     /// The statement that called the helper takes it.
     statement_body_tuple: Option<DiscardedTuple>,
-    /// The last expressions of the branches of the helper whose body is being
+    /// The last statements of the branches of the helper whose body is being
     /// analyzed as statements. A tuple literal may stand there.
     discarded_tails: Vec<Span>,
     indicator: Option<IndicatorInfo>,
@@ -1192,6 +1192,9 @@ const DRAWING_COUNT_LIMIT: i64 = 500;
 enum DiscardedTuple {
     /// A tuple with elements of these types; `None` for a bare `na`.
     Elements(Vec<Option<Type>>),
+    /// The variables of a last tuple declaration have these types. They can
+    /// give an `na` of another branch its type, but are not compared.
+    Declared(Vec<Type>),
     /// Nothing usable: an error that is already reported.
     Failed,
 }

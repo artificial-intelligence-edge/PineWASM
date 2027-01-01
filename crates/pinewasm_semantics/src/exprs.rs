@@ -205,8 +205,8 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Analyze a tuple expression `[e0, e1, ...]`. Legal only when
-    /// `allow_tuple` (a destructuring RHS or a function-body tail); anywhere
-    /// else is `E0225`. Elements are analyzed as ordinary scalar expressions,
+    /// `allow_tuple` (the last statement of a function or value block, a
+    /// statement in a local block or a request expression); anywhere else is `E0225`. Elements are analyzed as ordinary scalar expressions,
     /// and none may be a tuple itself: a method or library call that returns
     /// one is `E0225` here. An element may be a call that returns nothing
     /// (`[array.push(a, x), x]`); it runs in its place, and reading the target
@@ -223,8 +223,9 @@ impl<'r> Analyzer<'r> {
             self.diagnostics.push(
                 Diagnostic::error(
                     codes::E0225,
-                    "a tuple `[...]` is only allowed as the right-hand side of a \
-                     destructuring declaration or the last statement of a function body",
+                    "a tuple `[...]` is only allowed as the last statement of a function or \
+                     a value block, as a statement in a local block, or in a supported \
+                     `request` expression",
                 )
                 .with_label(span, "tuple not allowed here"),
             );

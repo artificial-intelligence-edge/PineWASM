@@ -1410,8 +1410,9 @@ creation and `array.pop`/`array.shift`/`array.remove` — may stand alone withou
 the warning. A call that returns a tuple may stand alone too, without a warning
 (see [Tuples](#tuples)): it runs, and nothing reads its values. The last expression of an `if`, `switch`,
 `for` or `while` block is that block's value, not a discarded one, and never
-warns. A tuple such as `[a, b]` is the exception: where nothing reads it, it
-always warns.
+warns. A tuple `[a, b]` is the exception: it warns at the end of such a block
+too when nothing uses the value of the block. Only the last tuple of a function
+that is called as a statement does not warn.
 
 **`if` / `else if` / `else`** — the condition must be `bool` (`E0208`;
 there is no implicit float→bool conversion, so `if close` is an error).
@@ -2170,7 +2171,9 @@ Rules:
   (`E0225`) with elements of matching types (`E0207`). A branch that ends in a
   loop can end it in a tuple too, but is not compared in such a statement, because nothing uses the
   [value of the loop](#loop-values). A branch that ends in a tuple declaration
-  beside a branch that ends in such a call or a loop is not compared either.
+  beside a branch that ends in such a call or a loop is not compared either, but
+  it gives an `na` of the other branches its type
+  ([`a_declaration_gives_an_na_of_another_branch_its_type`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
 - **A tuple declaration as the last statement.** In a function, a branch, a
   `switch` arm or a loop that gives a value, `[a, b] = f()` gives the tuple
   `[a, b]`, as `x = f()` gives `x`. The manual says that a call returns the
@@ -2179,12 +2182,17 @@ Rules:
   The number and the types of the items are checked as for a plain tuple. An item
   called `_` gives its value too (**assumed**,
   [`an_unnamed_item_keeps_its_value`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
+  An `if`, `switch` or loop that gives a tuple, declared or plain, cannot be
+  assigned to one variable (`E0212`).
 - **A tuple that nothing reads.** A tuple `[a, b]` can end a local block whose
   value is not used, such as an `if` before the real result of a function. It can
   also stand before the last statement of a block (**assumed**). Its items run
   once, from left to right, and are dropped with the warning `W0002`. The
   branches need not agree, and an `na` needs no type
   ([`an_unread_tuple_in_a_block_is_dropped_with_a_warning`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
+  The last tuple of a function that is called as a statement is different. It
+  does not warn, and its branches have to agree as described above
+  ([`the_last_tuple_of_a_helper_called_as_a_statement_stays_silent`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
 - **An element without a value.** An element may be a call that returns
   nothing, such as `array.push` or a setter: `f(x) => [array.push(a, x), x]`.
   It runs in its place, before the elements to its right. The target it is
@@ -3703,7 +3711,7 @@ assignment.
 | E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
-| W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. A tuple `[a, b]` that [nothing reads](#tuples) warns also at the end of a block. |
+| W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. A tuple `[a, b]` that [nothing reads](#tuples) warns also at the end of a block, but not as the last tuple of a function that is called as a statement. |
 | W0003 | warning | `//@version=` value above 6 (treated as 6) |
 | W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |

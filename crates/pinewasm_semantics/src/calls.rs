@@ -2706,7 +2706,9 @@ impl<'r> Analyzer<'r> {
     /// expression or an assignment must end in a tuple of the same size, with
     /// elements of matching types. The branches of `body` have just been
     /// analyzed one by one, as statements; this compares what they returned. A
-    /// branch that ends in a loop is left out, and so is a missing `else`.
+    /// branch that ends in a loop is left out, and so is a missing `else`. A
+    /// branch that ends in a tuple declaration is not compared either, but it can
+    /// give an `na` element its type.
     ///
     /// Returns what the body ends in, or `None` when that is no tuple.
     fn check_discarded_branches(&mut self, body: &[ast::Stmt]) -> Option<DiscardedTuple> {
@@ -2719,12 +2721,20 @@ impl<'r> Analyzer<'r> {
         if returned.contains(&Some(DiscardedTuple::Failed)) {
             return Some(DiscardedTuple::Failed);
         }
-        let mut types = returned.iter().find_map(|tuple| match tuple {
+        let (declared, compared): (Vec<_>, Vec<_>) = tails
+            .into_iter()
+            .zip(returned)
+            .partition(|(_, tuple)| matches!(tuple, Some(DiscardedTuple::Declared(_))));
+        let mut declared = declared.into_iter().filter_map(|(_, tuple)| tuple);
+        let Some(mut types) = compared.iter().find_map(|(_, tuple)| match tuple {
             Some(DiscardedTuple::Elements(types)) => Some(types.clone()),
             _ => None,
-        })?;
-        let conditional = tails.len() > 1;
-        for (&tail, tuple) in tails.iter().zip(returned) {
+        }) else {
+            return declared.next();
+        };
+        let conditional = compared.len() > 1;
+        let first = compared[0].0;
+        for (tail, tuple) in compared {
             let (code, message, label) = match tuple {
                 Some(DiscardedTuple::Elements(elements)) if elements.len() == types.len() => {
                     if Self::join_element_types(&mut types, elements) {
@@ -2750,11 +2760,24 @@ impl<'r> Analyzer<'r> {
             self.error(code, message, tail, label);
             return Some(DiscardedTuple::Failed);
         }
+        for tuple in declared {
+            match tuple {
+                DiscardedTuple::Declared(other) if other.len() == types.len() => {
+                    for (ty, other) in types.iter_mut().zip(other) {
+                        // An `na` is no `bool`.
+                        if ty.is_none() && other != Type::Bool {
+                            *ty = Some(other);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if conditional && types.contains(&None) {
             self.error(
                 codes::E0220,
                 "conditional tuple component has no type; every branch is `na`",
-                tails[0],
+                first,
                 "give at least one branch a typed value",
             );
             return Some(DiscardedTuple::Failed);
@@ -2780,14 +2803,16 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// The last expression or assignment of `stmts`, or of each branch of the
+    /// The last expression, assignment or tuple declaration of `stmts`, or of each branch of the
     /// `if` or `switch` that `stmts` ends in.
     fn branch_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
         match stmts.last() {
             Some(ast::Stmt::Expr { expr, .. }) => tails.push(expr.span()),
-            Some(ast::Stmt::Assign { span, .. } | ast::Stmt::Reassign { span, .. }) => {
-                tails.push(*span);
-            }
+            Some(
+                ast::Stmt::Assign { span, .. }
+                | ast::Stmt::Reassign { span, .. }
+                | ast::Stmt::Destructure { span, .. },
+            ) => tails.push(*span),
             Some(ast::Stmt::If(branch)) => {
                 Self::branch_tails(&branch.then_branch, tails);
                 if let Some(otherwise) = &branch.else_branch {

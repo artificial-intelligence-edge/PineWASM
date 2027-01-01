@@ -313,6 +313,79 @@ fn an_unread_declaration_stays_silent() {
     }
 }
 
+/// In a helper that is called as a statement, a last tuple declaration gives an
+/// `na` of another branch its type. It is not compared with the other branches.
+#[test]
+fn a_declaration_gives_an_na_of_another_branch_its_type() {
+    let helpers = "k(x) => [x, na]\nthree(x) => [x, x, x]\nflag(x) => [x, x > 1]\n\
+        add(x) => [x, array.new_float().push(x)]\n\
+        h(x) =>\n    if x > 15\n        for i = 0 to 1\n            i\n    else\n        [a, b] = g(x)\n";
+    let call = |branches: &str| format!("{helpers}f(x) =>\n{branches}f(close)\n");
+    for branches in [
+        "    if x > 12\n        [a, b] = g(x)\n    else\n        k(x)\n",
+        "    if x > 12\n        k(x)\n    else\n        [_, _] = g(x)\n",
+        "    if x > 15\n        for i = 0 to 1\n            g(x)\n    else if x > 12\n        [a, b] = g(x)\n    else\n        [x, na]\n",
+        "    switch\n        x > 15 => k(x)\n        x > 12 => [a, b] = g(x)\n        => k(x)\n",
+        // The size of this declaration does not fit, the next one gives the type.
+        "    switch\n        x > 15 => [a, b, c] = three(x)\n        x > 12 => [a, b] = g(x)\n        => k(x)\n",
+        // The declaration is in a helper that the branch calls.
+        "    if x > 12\n        h(x)\n    else\n        k(x)\n",
+        "    if x > 12\n        [a, b] = add(x)\n    else\n        k(x)\n",
+        // Accepted without an `na` too, whatever the declaration holds.
+        "    if x > 12\n        [a, b, c] = three(x)\n    else\n        g(x)\n",
+        "    if x > 12\n        [a, b] = flag(x)\n    else\n        g(x)\n",
+    ] {
+        let body = call(branches);
+        let result = run(&format!("{body}plot(close)\n"));
+        assert_eq!(plots(&body, &result), [each(|c| c)], "{body}");
+        assert_eq!(codes(&result), [""; 0], "{body}");
+    }
+    for branches in [
+        "    if x > 12\n        [a, b, c] = three(x)\n    else\n        k(x)\n",
+        // An `na` is no `bool`.
+        "    if x > 12\n        [a, b] = flag(x)\n    else\n        k(x)\n",
+    ] {
+        refused(&call(branches), "E0220", "`na` has no type");
+    }
+    // A declaration that fails for a reason of its own gives no second error.
+    refused(
+        &call("    if x > 12\n        [a, b] = missing(x)\n    else\n        k(x)\n"),
+        "E0202",
+        "missing",
+    );
+    // The branches that are compared still have to agree.
+    refused(
+        &call("    switch\n        x > 15 => [a, b] = g(x)\n        x > 12 => three(x)\n        => k(x)\n"),
+        "E0225",
+        "tuples of different sizes",
+    );
+}
+
+/// The last tuple of a helper that is called as a statement does not warn. Its
+/// branches have to agree, unless one of them ends in a loop.
+#[test]
+fn the_last_tuple_of_a_helper_called_as_a_statement_stays_silent() {
+    for function in [
+        "f(x) =>\n    [x, 1]\n",
+        "f(x) =>\n    if x > 12\n        [x, 1]\n",
+        "f(x) =>\n    for i = 0 to 1\n        [x, 1]\n",
+    ] {
+        let result = run(&format!("{function}f(close)\nplot(close)\n"));
+        assert_eq!(plots(function, &result), [each(|c| c)], "{function}");
+        assert_eq!(codes(&result), [""; 0], "{function}");
+    }
+    refused(
+        "f(x) =>\n    if x > 12\n        [na, x]\nf(close)\n",
+        "E0220",
+        "component has no type",
+    );
+    refused(
+        "f(x) =>\n    if x > 12\n        [1, x]\n    else\n        [1, x, 2]\nf(close)\n",
+        "E0225",
+        "tuples of different sizes",
+    );
+}
+
 /// The value of a leftover `if`, `switch` or loop in front of the real result,
 /// or of a tuple on a line of its own, is dropped.
 #[test]
@@ -378,8 +451,19 @@ fn a_tuple_in_any_other_place_is_still_refused() {
         "x = [close, open]\n",
         "if up\n    ([close, open])\n",
         "x = if up\n    [a, b] = g(close)\n    [a, b] + 1\n",
+        // A literal on the right side, also in the last statement.
+        "[a, b] = [1, 2]\n",
+        "f() =>\n    [a, b] = [1, 2]\n[x, y] = f()\n",
+        "[x, y] = if up\n    [a, b] = [1, 2]\n",
+        "[x, y] = for i = 0 to 5\n    [a, b] = [i, i]\n",
+        "x = for i = 0 to 5\n    [a, b] = [i, i]\n",
     ] {
-        refused(body, "E0225", "a tuple `[...]` is only allowed");
+        refused(
+            body,
+            "E0225",
+            "a tuple `[...]` is only allowed as the last statement of a function or a value \
+             block, as a statement in a local block, or in a supported `request` expression",
+        );
     }
     refused("if up\n    [g(close), 1]\n", "E0225", "`g` returns a tuple");
 }
