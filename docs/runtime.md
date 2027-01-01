@@ -847,12 +847,13 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   `2024-01-01T09:30:00Z`, `2024-01-01 09:30 +0530`, `2024-01`,
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
   In the ISO 8601 form, `T` or one space separates the date and the clock.
-  The seconds are optional. The zone is `Z`, `+05:30` or `+0530`, directly after
-  the clock or after one space. `UTC`, `GMT` and offsets such as `GMT+3` need the
-  space. Months and days can have one digit, as in `2024-1-1`; clock fields have
-  two. The spaces, the one-digit fields and the `UTC` and `GMT` names are not part
-  of ISO 8601 (assumed). `2024-01` is the first day of that month. It needs two
-  digits for the month and takes no clock.
+  The seconds are optional. The zone is `Z`, `+05:30`, `+0530` or `+05`, directly
+  after the clock or after one space. `UTC`, `GMT` and offsets such as `GMT+3`
+  need the space. Months and days can have one digit, as in `2024-1-1`; clock
+  fields and the hours of a plain offset have two. The spaces, the one-digit
+  fields, the `UTC` and `GMT` names and an offset such as `+0530` after a clock
+  with colons are not part of ISO 8601 (assumed). `2024-01` is the first day of
+  that month. It needs two digits for the month and takes no clock.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
   A two-digit year is read literally, so `1 Jan 24` is in the year 24.

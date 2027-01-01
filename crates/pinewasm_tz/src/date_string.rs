@@ -153,8 +153,9 @@ fn iso(text: &str) -> Option<i64> {
     instant(date, clock(time, true)?, TimeZone::Fixed(offset))
 }
 
-/// The zone after an ISO clock, in seconds east of UTC: `Z`, `±hh:mm` or
-/// `±hhmm`, optionally after one space, or UTC and GMT notation after one.
+/// The zone after an ISO clock, in seconds east of UTC: `Z`, `±hh:mm`,
+/// `±hhmm` or `±hh`, optionally after one space, or UTC and GMT notation after
+/// one.
 fn iso_zone(text: &str) -> Option<i32> {
     let name = text.strip_prefix(' ');
     let zone = name.unwrap_or(text);
@@ -164,7 +165,7 @@ fn iso_zone(text: &str) -> Option<i32> {
     if let Some(offset) = zone.strip_prefix(['+', '-']) {
         match offset.split_once(':') {
             Some((hours, minutes)) => digits(hours, 2).and(digits(minutes, 2))?,
-            None => digits(offset, 4)?,
+            None => digits(offset, 4).or_else(|| digits(offset, 2))?,
         };
     } else if name.is_none()
         || !(zone.starts_with("UTC") || zone.starts_with("GMT"))
