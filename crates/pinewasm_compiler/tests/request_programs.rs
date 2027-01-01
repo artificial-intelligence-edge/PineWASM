@@ -485,6 +485,30 @@ fn errors(code: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A source input can change with the run. A request whose symbol or timeframe is
+/// read each time that it runs, one for another symbol and one for lower bars
+/// refuse it, whatever its default is. The first one takes the same series by name.
+#[test]
+fn requests_that_take_no_source_input() {
+    let changing = "tf = bar_index % 2 == 0 ? \"60\" : \"120\"\nplot(request.security(syminfo.tickerid, tf, src))";
+    for series in ["close", "volume"] {
+        for (request, expected) in [
+            (changing, "E0244"),
+            ("plot(request.security(\"X:Y\", \"60\", src))", "E0244"),
+            (
+                "plot(array.size(request.security_lower_tf(syminfo.tickerid, \"1\", src)))",
+                "E0246",
+            ),
+        ] {
+            let found = errors(&format!("src = input.source({series})\n{request}"));
+            let codes: Vec<&str> = found.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [expected], "{series}: {request}");
+        }
+        let plain = errors(&format!("src = {series}\n{changing}"));
+        assert!(plain.is_empty(), "{series}: {plain:?}");
+    }
+}
+
 /// `code` has one error: the request in it uses `name`, which a loop changes.
 fn changes_in_a_loop(code: &str, name: &str) {
     let message = format!("`request.security` cannot evaluate this expression on the requested bars: it uses `{name}`, which changes in the loop around the call");
