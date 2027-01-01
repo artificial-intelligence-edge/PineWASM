@@ -88,6 +88,10 @@ launch one server process per root.
 | Folding | Function, method, and user-type regions |
 | Execute command | AST, HIR, MIR, CSIL, full-pipeline, and profiling inspection |
 
+A user function may have the name of a built-in variable. In `high() => high`, the
+name before `(` is then the function and any other `high` the built-in, in
+completion, hover, definition, references, rename and semantic tokens.
+
 Completion, hover and signature help use the compiler's drawing and
 footprint tables. For example, `line.new` shows both coordinate and
 `chart.point` overloads. A named argument such as `first_point` can select
