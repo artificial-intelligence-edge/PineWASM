@@ -15,7 +15,7 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 /// Parse a supported Pine date string to UTC milliseconds. A missing clock
 /// means midnight and a missing zone means UTC, even on a non-UTC chart.
 /// The year needs four digits and no sign. After a month name, two digits are
-/// enough ([`named_year`]).
+/// enough: 00 to 49 mean 2000 to 2049, and 50 to 99 mean 1950 to 1999.
 pub fn parse_date_string(text: &str) -> Result<i64, DateStringError> {
     parse(text).ok_or_else(|| {
         let wrong_year = |(year, named): (&str, bool)| {
