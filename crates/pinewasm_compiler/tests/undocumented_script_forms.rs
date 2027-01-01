@@ -174,7 +174,15 @@ fn linktoseries_has_no_effect_and_gives_a_warning() {
         let source = |argument: &str| {
             format!("const bool LINK = false\n{declaration}(\"T\"{argument}, overlay=true)\nplot(close)")
         };
-        for value in ["true", "false", "LINK"] {
+        // The last two are constants whose value the compiler does not work out.
+        let values = [
+            "true",
+            "false",
+            "LINK",
+            "bool(na)",
+            "str.length(\"ab\") > 1",
+        ];
+        for value in values {
             let argument = format!(", linktoseries={value}");
             // Spaces in its place leave the rest of the source where it is.
             let without = compile_src(&source(&" ".repeat(argument.len())));
@@ -223,6 +231,12 @@ fn linktoseries_is_a_named_constant_bool_of_two_declarations() {
     assert_eq!(
         codes(&format!("indicator({listed}, true)\nplot(close)")),
         ["E0204"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "indicator({listed}, true, linktoseries=true)\nplot(close)"
+        )),
+        ["W0014", "E0204"]
     );
 }
 
@@ -290,6 +304,136 @@ fn the_symbol_of_a_cftc_code_request_can_change_in_the_run() {
                 string code = request.security(f(), \"\", syminfo.cftc_code)\n\
                 plot(calls.size())";
     assert_eq!(plot(once, &data), [1.0, 2.0, 3.0, 4.0]);
+}
+
+/// Each way to name the chart's symbol, and another symbol.
+const FIRST_SYMBOLS: [(&str, f64); 7] = [
+    ("syminfo.tickerid", 1.0),
+    ("syminfo.ticker", 1.0),
+    ("syminfo.prefix + \":\" + syminfo.ticker", 1.0),
+    ("\"\"", 1.0),
+    ("\"CBOT:ZC1!\"", 1.0),
+    ("input.symbol(\"\")", 1.0),
+    ("\"CME:ES1!\"", 0.0),
+];
+
+#[test]
+fn a_loop_can_change_the_symbol_of_a_cftc_code_request() {
+    let data = market(2, corn("002602"));
+    let read = "na(request.security(s, \"\", syminfo.cftc_code)) ? 0 : 1";
+    for (first, charts) in FIRST_SYMBOLS {
+        // The first pass asks for `first`, and the second one for another symbol.
+        let body = format!("    r := r * 10 + ({read})\n    s := \"CBOT:ZW1!\"\nplot(r)");
+        for (head, body) in [
+            ("for i = 0 to 1", body.clone()),
+            ("for x in array.from(1, 2)", body.clone()),
+            ("while n < 2", format!("    n += 1\n{body}")),
+            (
+                "for i = 0 to 1",
+                format!("    for j = 0 to 0\n        r := r * 10 + ({read})\n    s := \"CBOT:ZW1!\"\nplot(r)"),
+            ),
+            (
+                "for i = 0 to 1",
+                "    r := r * 10 + code(s)\n    s := \"CBOT:ZW1!\"\nplot(r)".to_string(),
+            ),
+            (
+                "for i = 0 to 1",
+                format!("    alias = s\n    r := r * 10 + ({})\n    s := \"CBOT:ZW1!\"\nplot(r)",
+                    read.replace("(s,", "(alias,")),
+            ),
+        ] {
+            let source = format!(
+                "code(s) => {read}\nstring s = {first}\nint r = 0\nint n = 0\n{head}\n{body}"
+            );
+            assert_eq!(plot(&source, &data), [charts * 10.0; 2], "{source}");
+        }
+        // The condition of a `while` is checked before every pass.
+        let condition = format!(
+            "string s = {first}\nint n = 0\n\
+             while n < 5 and not na(request.security(s, \"\", syminfo.cftc_code))\n    \
+             n += 1\n    s := \"CBOT:ZW1!\"\nplot(n)"
+        );
+        assert_eq!(plot(&condition, &data), [charts; 2], "{condition}");
+    }
+    // The code is known on the chart's timeframe alone.
+    let timeframe = "indicator(\"T\")\nstring tf = \"\"\nfor i = 0 to 1\n    \
+                     string code = request.security(\"\", tf, syminfo.cftc_code)\n    \
+                     tf := \"D\"\nplot(close)";
+    assert_eq!(codes(timeframe), ["E0244"]);
+}
+
+#[test]
+fn a_symbol_without_a_value_gives_no_cftc_code() {
+    let data = market(3, corn("002602"));
+    // The first bar has no bar before it.
+    let history = "string s = close > 1000 ? \"CBOT:ZW1!\" : syminfo.tickerid\n\
+                   plot(na(request.security(s[1], \"\", syminfo.cftc_code)) ? 0 : 1)";
+    assert_eq!(plot(history, &data), [0.0, 1.0, 1.0]);
+    // Without a current contract this symbol is `na` for the whole run.
+    let fixed =
+        "plot(na(request.security(syminfo.current_contract, \"\", syminfo.cftc_code)) ? 0 : 1)";
+    assert_eq!(plot(fixed, &data), [1.0; 3]);
+}
+
+#[test]
+fn the_end_of_a_for_holds_no_cftc_code_request() {
+    for (symbol, _) in FIRST_SYMBOLS {
+        for end in [
+            format!("na(request.security({symbol}, \"\", syminfo.cftc_code)) ? 1 : 2"),
+            format!("passes({symbol})"),
+        ] {
+            let source = format!(
+                "indicator(\"T\")\n\
+                 passes(s) => na(request.security(s, \"\", syminfo.cftc_code)) ? 1 : 2\n\
+                 int n = 0\nfor i = 1 to {end}\n    n += 1\nplot(n)"
+            );
+            assert_eq!(codes(&source), ["E0244"], "{source}");
+        }
+    }
+    let ahead = "string code = request.security(\"\", \"\", syminfo.cftc_code)\n\
+                 int n = 0\nfor i = 1 to str.length(code)\n    n += 1\nplot(n)";
+    assert_eq!(plot(ahead, &market(2, corn("002602"))), [6.0, 6.0]);
+}
+
+#[test]
+fn a_request_can_hold_a_cftc_code_request() {
+    let data = market(3, corn("002602"));
+    for (symbol, charts) in FIRST_SYMBOLS {
+        let source = format!(
+            "plot(request.security(\"\", \"\", \
+             na(request.security({symbol}, \"\", syminfo.cftc_code)) ? 0 : 1))"
+        );
+        assert_eq!(plot(&source, &data), [charts; 3], "{source}");
+    }
+    // The day is complete on its last bar here.
+    let day = "plot(nz(request.security(\"\", \"D\", \
+               na(request.security(\"\", \"\", syminfo.cftc_code)) ? 0 : 1), 5))";
+    assert_eq!(plot(day, &data), [5.0, 5.0, 1.0]);
+    // The host works out what is requested for another symbol.
+    let other = "indicator(\"T\")\nplot(request.security(\"CBOT:ZW1!\", \"\", \
+                 na(request.security(\"\", \"\", syminfo.cftc_code)) ? 0 : 1))";
+    assert_eq!(codes(other), ["E0244"]);
+}
+
+#[test]
+fn a_refused_text_request_names_the_one_that_works() {
+    for source in [
+        "x = syminfo.cftc_code\nstring c = request.security(\"\", \"\", x)",
+        "f(x) => request.security(\"\", \"\", x)\nstring c = f(syminfo.cftc_code)",
+        "f() => syminfo.cftc_code\nstring c = request.security(\"\", \"\", f())",
+        "x = syminfo.cftc_code\nstring c = request.security(\"CBOT:ZW1!\", \"\", x)",
+        "[p, c] = request.security(\"\", \"\", [close, syminfo.cftc_code])",
+    ] {
+        let result = compile_src(&format!("indicator(\"T\")\n{source}\nplot(close)"));
+        assert_eq!(result.diagnostics.len(), 1, "{source}");
+        assert_eq!(result.diagnostics[0].code.as_deref(), Some("E0244"));
+        assert!(
+            (result.diagnostics[0].notes.iter())
+                .any(|note| note.contains("is `syminfo.cftc_code`, written in the call")),
+            "{source}: {:?}",
+            result.diagnostics[0].notes
+        );
+    }
 }
 
 #[test]

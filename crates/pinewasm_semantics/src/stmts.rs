@@ -879,22 +879,22 @@ impl<'r> Analyzer<'r> {
         args: &'a [ast::CallArg],
     ) -> Option<(Vec<Option<&'a ast::Expr>>, Vec<&'a ast::Expr>)> {
         const LINK_TO_SERIES: &str = "linktoseries";
+        // The parameter has no position, so it stands behind every positional
+        // argument, also behind those that are too many.
+        let positional = args.iter().filter(|arg| arg.name.is_none()).count();
         let mut names = params.to_vec();
+        names.resize(params.len().max(positional), "");
         names.push(LINK_TO_SERIES);
-        let (mut bound, mut overflow) = self.bind_call_args(func, &names, args)?;
-        let Some(link) = bound.pop().flatten() else {
+        let (mut bound, _) = self.bind_call_args(func, &names, args)?;
+        let link = bound.pop().flatten();
+        let overflow = bound.drain(params.len()..).flatten().collect();
+        let Some(link) = link else {
             return Some((bound, overflow));
         };
-        let named = |arg: &ast::CallArg| {
-            (arg.name.as_ref()).is_some_and(|name| name.name == LINK_TO_SERIES)
-        };
-        if !args.iter().any(named) {
-            // One positional argument too many: the parameter has no position.
-            overflow.insert(0, link);
-        } else if self
-            .const_declaration_argument(func, LINK_TO_SERIES, ConstArgType::Bool, link)
-            .is_some()
-        {
+        // A constant without a known value, such as `bool(na)`, has no effect either.
+        let before = self.diagnostics.mark();
+        self.const_declaration_argument(func, LINK_TO_SERIES, ConstArgType::Bool, link);
+        if !self.diagnostics.errors_since(before) {
             self.warning(
                 codes::W0014,
                 format!("`{func}` argument `{LINK_TO_SERIES}` has no effect"),

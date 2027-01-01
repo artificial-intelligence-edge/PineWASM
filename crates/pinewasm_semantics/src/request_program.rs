@@ -116,6 +116,11 @@ pub(crate) struct Refusal {
 pub(crate) const MERGED: &str = "the reason is `gaps` or `lookahead`, which published versions \
     do not take for a price of a symbol that the run works out";
 
+/// The note where a requested text is refused.
+pub(crate) const ONE_TEXT: &str =
+    "the one text that it can request is `syminfo.cftc_code`, written in \
+    the call as the whole expression";
+
 /// The note where an expression is refused that could only be a program because the
 /// script had no steps left for it.
 pub(crate) fn program_after_steps() -> String {
@@ -159,7 +164,13 @@ impl Analyzer<'_> {
         let after_steps = self.request_expansion.script_is_spent();
         if let Some(value) = values.iter().find(|value| output_lane(&value.ty).is_none()) {
             let refusal = Refusal::new(typed("a result", &value.ty), value.span);
+            let before = self.diagnostics.mark();
             self.refuse_request_program(expression, &refusal, after_steps);
+            if value.ty == Type::String {
+                for error in self.diagnostics.kept_since_mut(before) {
+                    error.notes.push(ONE_TEXT.into());
+                }
+            }
             return None;
         }
         let assign = |symbol, value: HirExpr| HirStmt::Assign {

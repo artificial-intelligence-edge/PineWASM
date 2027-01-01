@@ -1627,8 +1627,8 @@ pub struct IndicatorInfo {
     /// present, each **overrides** the VM's default oldest-first eviction limit
     /// for that drawing kind (see `DrawingRegistry`); `None` keeps the default.
     /// Const int up to 500, or 100 for polylines: a greater value is held there
-    /// (`W0014`), and a negative one is `E0219`. `max_boxes_count` maps to the
-    /// `box.*` registry cap.
+    /// (`W0014`). A negative one is `E0219`, and so are zero polylines.
+    /// `max_boxes_count` maps to the `box.*` registry cap.
     #[serde(default)]
     pub max_lines_count: Option<u32>,
     #[serde(default)]

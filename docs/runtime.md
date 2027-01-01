@@ -2481,13 +2481,27 @@ the code of the chart's symbol only, so the request gives that code when `symbol
 the chart's own, and `na` for every other symbol
 (`a_request_reads_the_cftc_code_of_the_charts_symbol_alone`).
 
-- The symbol is the chart's own when it is `na`, `""`, or exactly `syminfo.tickerid`,
+- The symbol is the chart's own when it is `""`, or exactly `syminfo.tickerid`,
   `syminfo.ticker` or `syminfo.prefix + ":" + syminfo.ticker`. A name that the script
   writes out counts as well. It can be another symbol on each call
   (`the_symbol_of_a_cftc_code_request_can_change_in_the_run`).
+- A symbol that is `na` for the whole run is the chart's own, as for a price. One that
+  is read on each call and is `na` there, such as `names[1]` on the first bar, gives `na`.
+  A price stops the run at that point
+  (`a_symbol_without_a_value_gives_no_cftc_code`).
+- In a loop the request always reads the present symbol, also where the loop changes it
+  below the call. A price with a fixed symbol [keeps the one from before the
+  loop](#requests-in-loops)
+  (`a_loop_can_change_the_symbol_of_a_cftc_code_request`).
 - The expression must be exactly `syminfo.cftc_code`, outside of a tuple, and the
-  timeframe the chart's own: `""` or `timeframe.period`. Anything else is `E0244`
+  timeframe the chart's own: `""` or `timeframe.period`, which no loop around the call
+  changes. Anything else is `E0244`
   (`a_cftc_code_request_keeps_the_other_rules_of_requests`).
+- The end of a `for` does not hold it (`E0244`), as [any other newer
+  request](#requests-in-loops). Work it out ahead of the loop
+  (`the_end_of_a_for_holds_no_cftc_code_request`).
+- It can stand in the expression of another request for the chart's own symbol, where it
+  gives the same code (`a_request_can_hold_a_cftc_code_request`).
 
 ### Prices selected on each execution
 
@@ -3114,7 +3128,8 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, another request,
+  `for`, a `varip` variable, another request (except one of
+  [`syminfo.cftc_code`](#the-cftc-code-of-a-symbol)),
   `ta.pivot_point_levels`, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a
   value that the host supplies for the chart's bars alone (`bid`, `ask`,
   `dividends.future_*`, `earnings.future_*`, `chart.*_visible_bar_time`), or a result of
@@ -3182,7 +3197,7 @@ for i = 1 to 3
 - **The end of a `for`.** It holds only requests that published versions accept there: those
   of a float or a bool that the [tree](#compound-sub-expressions) holds. Any other request is
   refused (`E0244`), written in the end or in a function that the end calls: one that runs as
-  a program, one of an int, one that stands in a second loop and holds a stateful
+  a program, one of an int, one of `syminfo.cftc_code`, one that stands in a second loop and holds a stateful
   call, such as a `ta.*` call or the history of a calculation
   (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
   whose symbol the run works out. So is one with [a symbol or a timeframe that
@@ -3214,7 +3229,8 @@ for i = 1 to 3
 - **The timeframe and the symbol of a fixed request.** In the body of a loop
   and in the end of a `for`, one that
   the loop changes below the call has its value from before the loop on every pass, whatever
-  the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
+  the expression is (`older_requests_keep_the_values_from_before_the_loop`). Only a request of
+  [`syminfo.cftc_code`](#the-cftc-code-of-a-symbol) reads the present symbol. [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
 - **TradingView.** Its error CE10052 refuses loop variables and mutable variables from the
