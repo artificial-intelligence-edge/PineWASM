@@ -2366,12 +2366,14 @@ if bar_index == 1
 line.set_x2(l, bar_index + 5)
 ```
 
-- A setter on an `na` line, label, box or linefill does nothing. The first
-  example of `strategy.entry` in the
+- A setter on an `na` line, label, box, linefill or polyline does nothing. The
+  limit order example of `strategy.entry` in the
   [Pine v6 reference](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy.entry)
   needs this.
 - A setter of a whole table, such as `table.set_bgcolor`, does nothing on an
-  `na` table. *Assumed.*
+  `na` table. *Assumed.* `table.set_position` has two gaps, on every table: it
+  does not remove another table that is already at the new position, and it does
+  not check the text of the position.
 - A copy of an `na` drawing is `na`, and no drawing is created. *Assumed.*
 - A getter and `line.get_price` return `na`. `delete` does nothing.
 - A deleted or evicted drawing follows the same rules, because `na(id)` is true
@@ -2426,17 +2428,19 @@ reuse the same heap-reference-object model, live registry, GC, and
   `drawings.tables`.
   - **Replacement receivers.** Creating a new table at an occupied position
     displaces the earlier table and makes its aliases `na`-observable. The VM
-    retains a runtime-only distinction: a full `table.cell` call on that
+    retains a runtime-only distinction: a `table.cell` call on that
     displaced receiver completes without modifying the replacement table.
-    Arguments still evaluate normally. The table-level setters do nothing on
-    a displaced table (*assumed*). A never-initialized `table t = na` remains
-    an error receiver for `table.cell`. Displaced and never-initialized
-    tables are error receivers for `table.cell_set_*`, `table.clear` and
-    `table.merge_cells`. The literal-`na` diagnostic
+    `table.cell_set_*`, `table.clear`, `table.merge_cells` and the table-level
+    setters do nothing on it either (*assumed*). Arguments still evaluate
+    normally, but the cell coordinates are not checked. A never-initialized
+    `table t = na` and a table that `table.delete` removed remain error
+    receivers for the functions that address cells. The literal-`na` diagnostic
     remains `NaFieldAccess`; zero-column tables raise PineWASM's own bounds
     error.
     [Direct-source tests](../crates/pinewasm_compiler/tests/table_displaced_cell.rs)
-    cover the narrow full-cell call and marker; the
+    cover the full-cell call and marker, and
+    [setter tests](../crates/pinewasm_compiler/tests/na_drawing_setters.rs) the
+    other functions; the
     [VM lifetime tests](../crates/pinewasm_vm/src/tests/table_displacement.rs)
     cover copied aliases, ordinary unavailable-value cases and rollback.
     Displaced table handles keep their identity inside collections. The
@@ -2461,8 +2465,8 @@ reuse the same heap-reference-object model, live registry, GC, and
     range (end defaults to start); and `table.merge_cells(table, start_column,
     start_row, end_column, end_row)` marks a rectangular span merged. An
     out-of-range `(column, row)` or an ordinary `na` table receiver is a
-    structured runtime error — never a panic; the displaced-receiver exception
-    above applies only to the full `table.cell` call. The populated cells serialize under
+    structured runtime error — never a panic. A displaced receiver is the
+    exception described above. The populated cells serialize under
     `drawings.tables[i].cells` as `{ column, row, merged?, attrs }` entries in
     `(column, row)` order.
 - **`polyline`** — `polyline.new(points, curved?, closed?, xloc?, line_color?,

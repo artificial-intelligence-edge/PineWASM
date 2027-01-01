@@ -1818,10 +1818,11 @@ fn a_runtime_error_is_the_interpreters() {
     }
 }
 
-/// A setter whose drawing or point is a bare `na`, or a constructor with such
-/// a point, stops both engines at the same instruction.
+/// A table-cell function on a bare `na`, and a bare `na` point for a setter of
+/// a live drawing or for a constructor, stop both engines at the same
+/// instruction.
 #[test]
-fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
+fn a_bare_na_table_or_point_stops_like_the_interpreter() {
     for call in [
         "table.cell(na, 0, 0, \"x\")",
         "table.clear(na, 0, 0)",

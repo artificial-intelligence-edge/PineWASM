@@ -1185,8 +1185,8 @@ pub enum CsilInstr {
         kind: DrawKind,
     },
     /// Pop a drawing-object handle and remove it from `kind`'s live registry
-    /// (push nothing). An `na` receiver is a structured runtime error; deleting
-    /// an already-absent handle is a no-op. Metering: 1 unit.
+    /// (push nothing). Deleting an `na` handle, or one that is already absent,
+    /// is a no-op. Metering: 1 unit.
     DeleteDrawing {
         kind: DrawKind,
     },
@@ -1196,7 +1196,8 @@ pub enum CsilInstr {
     /// `column`, then the table object handle, and write each attribute of the
     /// cell at (`column`, `row`). Pushes nothing. An `na` receiver or an
     /// out-of-range coordinate (against the table's declared `columns`×`rows`)
-    /// is a structured runtime error. Metering: `attrs.len()` units (min 1).
+    /// is a structured runtime error. On a table that another table replaced,
+    /// this and the next two instructions do nothing. Metering: `attrs.len()` units (min 1).
     /// See docs/ir.md (table cells).
     SetCell {
         #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]

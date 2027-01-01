@@ -1885,7 +1885,8 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         feature_of(&gated("var label t = na\nx = label.get_y(t)\n"))
     );
-    // Only the getter's implicit guard is suppressed. An explicit test of
+    // Only the implicit guards of getters, setters and copies are
+    // suppressed. An explicit test of
     // a possibly retired drawing id still needs the host.
     assert_eq!(
         feature_of(&gated(

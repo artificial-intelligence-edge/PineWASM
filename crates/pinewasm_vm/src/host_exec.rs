@@ -1098,11 +1098,9 @@ impl Vm {
         let row = self.pop(pc)?;
         let column = self.pop(pc)?;
         let obj = self.pop(pc)?;
-        // Full table.cell lowers all attributes, including omitted defaults.
-        // A call on a deleted table completes without writing; a call on a
-        // never-assigned table errors. The early return below applies only
-        // when all attributes are set.
-        if matches!(obj, Value::DisplacedTable(_)) && attrs == CellAttr::all() {
+        // A table that another table replaced has no cells left. A call on it
+        // does nothing, but a call on a never-assigned table errors.
+        if matches!(obj, Value::DisplacedTable(_)) {
             return Ok(());
         }
         let h = self.object_handle(&obj, pc)?;
@@ -1132,6 +1130,10 @@ impl Vm {
         let start_row = self.pop(pc)?;
         let start_col = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        // As for `exec_set_cell`: a replaced table has no cells left.
+        if matches!(obj, Value::DisplacedTable(_)) {
+            return Ok(());
+        }
         let h = self.object_handle(&obj, pc)?;
         let (sc, sr) = self.table_cell_coord(h, &start_col, &start_row, pc)?;
         let (ec, er) = self.table_cell_coord(h, &end_col, &end_row, pc)?;
@@ -1171,6 +1173,10 @@ impl Vm {
         let start_row = self.pop(pc)?;
         let start_col = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        // As for `exec_set_cell`: a replaced table has no cells left.
+        if matches!(obj, Value::DisplacedTable(_)) {
+            return Ok(());
+        }
         let h = self.object_handle(&obj, pc)?;
         let (sc, sr) = self.table_cell_coord(h, &start_col, &start_row, pc)?;
         let (ec, er) = self.table_cell_coord(h, &end_col, &end_row, pc)?;

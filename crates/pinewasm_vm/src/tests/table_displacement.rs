@@ -182,42 +182,40 @@ fn aot_host_state_roundtrip_keeps_the_identity_allocator() {
     assert_eq!(identity(&second, table), 48);
 }
 
+/// Every cell function completes on a table that another table replaced, and
+/// stops on a table variable that was never assigned.
 #[test]
-fn only_full_table_cell_distinguishes_displacement_from_literal_na() {
+fn cell_functions_distinguish_displacement_from_literal_na() {
     let program = compile("indicator(\"Receiver policy\")\ntable t = na\nplot(close)\n");
     let data = data_from_close(&[1.0]);
     let mut vm = crate::Vm::new(&program, &data, &RunOptions::default()).unwrap();
     let reservation = vm.bytes_reserved;
-    let push = |vm: &mut crate::Vm, receiver: Value, attrs: &[CellAttr]| {
-        vm.stack = vec![Value::Int(42), receiver, Value::Int(0), Value::Int(0)];
-        vm.stack.extend(std::iter::repeat_n(Value::Na, attrs.len()));
-    };
-    push(&mut vm, retired(7), CellAttr::all());
-    vm.exec_set_cell(CellAttr::all(), 0).unwrap();
-    assert_eq!(vm.stack, vec![Value::Int(42)]);
-    assert_eq!(vm.bytes_reserved, reservation);
-    assert!(vm.drawings.table_cells.is_empty());
-
-    push(&mut vm, Value::Na, CellAttr::all());
-    assert_eq!(
-        vm.exec_set_cell(CellAttr::all(), 0).unwrap_err().kind,
-        RuntimeErrorKind::NaFieldAccess
-    );
-    for &attr in CellAttr::all() {
-        for receiver in [Value::Na, retired(7)] {
-            push(&mut vm, receiver, &[attr]);
-            assert_eq!(
-                vm.exec_set_cell(&[attr], 0).unwrap_err().kind,
-                RuntimeErrorKind::NaFieldAccess
-            );
+    let all = CellAttr::all();
+    let attr_lists = std::iter::once(all).chain(all.chunks(1));
+    type Call<'a> = Box<dyn Fn(&mut crate::Vm) -> Result<(), crate::RuntimeError> + 'a>;
+    let mut calls: Vec<(usize, Call)> = attr_lists
+        .map(|attrs| -> (usize, Call) {
+            (
+                2 + attrs.len(),
+                Box::new(move |vm| vm.exec_set_cell(attrs, 0)),
+            )
+        })
+        .collect();
+    calls.push((4, Box::new(|vm| vm.exec_clear_cells(0))));
+    calls.push((4, Box::new(|vm| vm.exec_merge_cells(0, &mut 1_000))));
+    for (operands, call) in &calls {
+        for (receiver, error) in [
+            (retired(7), None),
+            (Value::Na, Some(RuntimeErrorKind::NaFieldAccess)),
+            (Value::Int(0), Some(RuntimeErrorKind::TypeMismatch)),
+        ] {
+            vm.stack = vec![Value::Int(42), receiver];
+            vm.stack
+                .extend(std::iter::repeat_n(Value::Int(0), *operands));
+            assert_eq!(call(&mut vm).err().map(|error| error.kind), error);
             assert_eq!(vm.stack, vec![Value::Int(42)]);
         }
     }
-    push(&mut vm, Value::Int(0), CellAttr::all());
-    assert_eq!(
-        vm.exec_set_cell(CellAttr::all(), 0).unwrap_err().kind,
-        RuntimeErrorKind::TypeMismatch
-    );
     assert_eq!(vm.bytes_reserved, reservation);
     assert!(vm.drawings.table_cells.is_empty());
 }

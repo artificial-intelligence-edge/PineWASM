@@ -678,10 +678,10 @@ and field access. Each drawing kind (`line`/`label`/`box`/`chart.point`, plus
 object type seeded into `object_types`, so `<ns>.new(...)` lowers to `NEW_OBJECT`,
 setters to `SET_FIELD`, getters to `GET_FIELD`, and `.copy` to `COPY_OBJECT`.
 These opcodes raise `NaFieldAccess` on an `na` handle, so the compiler puts a
-test in front of them: a getter and `.copy` lower to `na(id) ? na : …`, and a
-setter writes only when `na(id)` is false. The id and the arguments are
-evaluated before the test. A setter whose drawing is a `<ns>.new(...)` call has no
-test.
+test in front of them: a getter and `.copy` of a registered drawing lower to
+`na(id) ? na : …`, and a setter writes only when `na(id)` is false. The id and the
+arguments are evaluated before the test. `chart.point.copy` has no test. The
+function form of a setter or `.copy` on a `<ns>.new(...)` call has none either.
 The drawing namespaces add **no new opcodes** — they are new `DrawKind`
 variants flowing through the existing `REGISTER_DRAWING`/`DELETE_DRAWING`
 tags, so `table.new`/`polyline.new`/`linefill.new` and their setters/getters
@@ -711,7 +711,8 @@ and each `table.cell_set_<attr>(...)` (one attribute). `CLEAR_CELLS` and
 `MERGE_CELLS` each pop `end_row`, `end_column`, `start_row`, `start_column`,
 then the table handle, and respectively remove or merge-flag every cell in the
 inclusive range. An `na` receiver raises `NaFieldAccess`; an out-of-range
-`(column, row)` raises `CollectionIndexOutOfBounds` — never a panic. Each pushes
+`(column, row)` raises `CollectionIndexOutOfBounds` — never a panic. On a table
+that a later table at the same position replaced, all three do nothing. Each pushes
 a placeholder `na` for the void mutator's discard. The cell grid rides along
 with the drawing registry through realtime snapshot/rollback and is serialized
 under `drawings.tables[i].cells` (see runtime.md). **Metering:** `SET_CELL` costs `attrs.len()` units (min 1); the range

@@ -1408,7 +1408,8 @@ cells written by `table.cell(...)` / `table.cell_set_<attr>(...)` /
 `table.merge_cells(...)` exist — and bounded by the table's declared
 `columns × rows` (validated at `table.new`); a `(column, row)` outside those
 bounds is a structured `CollectionIndexOutOfBounds` runtime error, and an `na`
-table receiver is a `NaFieldAccess` error — never a panic. Each cell holds the
+table receiver is a `NaFieldAccess` error — never a panic. On a table that a
+later table at the same position replaced, the cell functions do nothing. Each cell holds the
 optional attributes `text`/`width`/`height`/`text_color`/`text_halign`/
 `text_valign`/`text_size`/`bgcolor`/`tooltip`/`text_font_family`/
 `text_formatting` plus a `merged` flag; `table.clear(start_column, start_row,

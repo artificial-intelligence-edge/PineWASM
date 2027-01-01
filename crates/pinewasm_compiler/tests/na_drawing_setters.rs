@@ -1,10 +1,10 @@
 //! A script often declares `var line l = na`, creates the line on a later bar
 //! and calls its setters on every bar. A setter on a drawing that is `na` does
 //! nothing, and a copy of one is `na`. The functions that address the cells of
-//! a table and objects of user-defined types still need a live object.
+//! a table and objects of user-defined types still need an object.
 //!
-//! The first example of `strategy.entry` in the Pine v6 reference calls two
-//! setters on a line before the line exists.
+//! The limit order example of `strategy.entry` in the Pine v6 reference calls
+//! two setters on a line before the line exists.
 
 use pinewasm_compiler::{
     compile, run_program, CompileOptions, MarketData, Program, RealtimeSim, RunOptions, RunResult,
@@ -152,6 +152,8 @@ fn the_drawing_can_come_from_any_expression() {
         "f() =>\n    line l = na\n    l\nf().set_x1(4)\nline.set_style(f(), line.style_dashed)\n",
         "line l = na\nlabel b = na\n(close > 11 ? l : na).set_x1(1)\nlabel.set_text(b, close > 11 ? \"a\" : \"b\")\n",
         "line l = na\nlinefill.set_color(linefill.new(l, l, color.red), color.blue)\n",
+        "polyline p = na\np.set_closed(true)\npolyline.set_line_color(p, color.red)\n\
+         polyline.set_fill_color(na, color.red)\n",
         "label b = na\nbox x = na\nb.set_text_formatting(text.format_bold + text.format_italic)\n\
          b.set_size(bar_index + 10)\nx.set_text_size(12)\n",
     ] {
@@ -415,6 +417,41 @@ plot(close)
                 Value::Color { g: 0, b: 255, .. }
             ));
         }
+    }
+}
+
+/// A new table in the same position takes the place of `old`. The functions
+/// that address cells do nothing on `old` and leave the new table alone.
+#[test]
+fn cell_functions_do_nothing_on_a_replaced_table() {
+    for call in [
+        "table.cell(old, f(0), 1, \"x\")",
+        "old.cell_set_text(f(0), 1, \"x\")",
+        "table.cell_set_bgcolor(old, f(0), 1, color.red)",
+        "table.clear(old, f(0), 0)",
+        "old.clear(f(0), 0, 1, 1)",
+        "table.merge_cells(old, f(0), 0, 1, 1)",
+        "saved.get(0).merge_cells(f(0), 0, 1, 1)",
+    ] {
+        let body = format!(
+            "var calls = array.new_int()\nf(int x) =>\n    calls.push(x)\n    x\n\
+             var table old = table.new(position.top_left, 2, 2)\nvar saved = array.from(old)\n\
+             var table new = table.new(position.top_left, 1, 1)\n\
+             if barstate.isfirst\n    new.cell(0, 0, \"kept\")\n\
+             {call}\nplot(calls.size())\nplot(na(old) ? 1 : 0)\n"
+        );
+        let result = run(&body);
+        assert_eq!(
+            plots_of(&body, &result),
+            [some([1.0, 2.0, 3.0]), all(1.0)],
+            "{call}"
+        );
+        let tables = &result.drawings.tables;
+        assert_eq!(tables.len(), 1, "{call}");
+        assert_eq!(tables[0].cells.len(), 1, "{call}");
+        let cell = &tables[0].cells[0];
+        assert_eq!((cell.column, cell.row, cell.merged), (0, 0, false));
+        assert_eq!(cell.attrs["text"], Value::String("kept".into()), "{call}");
     }
 }
 
