@@ -464,7 +464,8 @@ impl<'r> Analyzer<'r> {
         }
         let mut sub_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in &args[1..] {
-            let hir = self.analyze_expr(&a.value);
+            // A bare `na` is a float, as in `str.format`.
+            let hir = self.analyze_expr_expecting(&a.value, Some(&Type::Float));
             if !hir.ty.is_error() && !format_substitution(&hir.ty) {
                 self.error(
                     codes::E0205,
@@ -1228,8 +1229,9 @@ impl<'r> Analyzer<'r> {
                 // and not `0`/`false` (so a conditional such as `cond ? price : na`
                 // draws only where its condition holds). Analyze without a bool
                 // expectation so a numeric data series types naturally; the
-                // lowering derives presence.
-                let hir = self.analyze_expr(arg);
+                // lowering derives presence. A bare `na` is a float, as in
+                // `plot`, and draws nothing.
+                let hir = self.analyze_expr_expecting(arg, Some(&Type::Float));
                 if !hir.ty.is_error() && hir.ty != Type::Bool && !is_numeric(&hir.ty) {
                     self.error(
                         codes::E0205,

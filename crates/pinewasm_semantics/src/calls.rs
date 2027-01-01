@@ -2499,7 +2499,10 @@ impl<'r> Analyzer<'r> {
             ))
         } else {
             self.allow_tuple_expr = true;
-            self.analyze_value_block(&def.body, def.span, None)
+            // Nothing reads the result of a call written as a statement, so a
+            // bare `na` that no other branch gives a type may have any type.
+            let unread = discard_result.then_some(&Type::Float);
+            self.analyze_value_block(&def.body, def.span, unread)
         };
         if imported {
             self.check_exported_globals(def, body_names, span);
