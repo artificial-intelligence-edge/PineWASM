@@ -2554,8 +2554,9 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.mfi", TaFunc::Mfi, vec![src("series"), length()]),
         ta_engine_function("ta.wpr", TaFunc::Wpr, vec![length()]),
         // Variable-style builtins: empty signatures. They read market data
-        // directly, are referenced as bare names (`ta.obv`), and keep
-        // per-site state like every other engine function.
+        // directly and are referenced as bare names (`ta.obv`). A mention that
+        // can miss bars reads a value that is worked out ahead of the script
+        // (`analyze_bar_variable`).
         ta_engine_function("ta.obv", TaFunc::Obv, vec![]),
         ta_engine_function("ta.accdist", TaFunc::AccDist, vec![]),
         ta_engine_function("ta.nvi", TaFunc::Nvi, vec![]),

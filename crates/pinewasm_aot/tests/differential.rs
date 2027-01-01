@@ -16245,6 +16245,113 @@ fn ta_vwap_variable_restarts_each_day_in_vm_and_wasm() {
     }
 }
 
+/// The `ta.*` variables have the value of the bar in code that skips bars and in
+/// loops, in the interpreter and in every kind of module.
+#[test]
+fn ta_variables_in_skipped_code_keep_their_values_in_vm_and_wasm() {
+    let mut data = hourly_timeframe_feed();
+    for bar in 0..data.bars() {
+        data.close[bar] += (bar * 7 % 5) as f64 * 0.125;
+        data.volume[bar] = 1000.0 + (bar * 11 % 7) as f64 * 100.0;
+    }
+    let names = [
+        "obv", "pvt", "accdist", "nvi", "pvi", "wad", "vwap", "tr", "wvad", "iii",
+    ];
+    let forms =
+        "plot(X)\nplot(bar_index % 3 == 2 ? X : na)\nplot(bar_index % 3 == 2 ? X[1] : na)\n\
+                 plot(bar_index % 3 == 2 and X > 1 ? 1 : 0)\n";
+    let sum = "f_X() =>\n    float s = 0\n    for i = 0 to 1\n        s += nz(ta.X[i])\n    s\nplot(f_X())\n";
+    let body: String = names
+        .iter()
+        .map(|name| forms.replace('X', &format!("ta.{name}")) + &sum.replace('X', name))
+        .collect();
+    let trades = "if close > open and close > ta.vwap\n    strategy.entry(\"L\", strategy.long)\n\
+                  if close < open and close < ta.vwap\n    strategy.close(\"L\")\n";
+    for (source, module_type) in [
+        (
+            format!("//@version=6\nindicator(\"V\")\n{body}"),
+            StandaloneWasmModuleType::Indicator,
+        ),
+        (
+            format!("//@version=6\nstrategy(\"V\")\n{body}{trades}"),
+            StandaloneWasmModuleType::Strategy,
+        ),
+    ] {
+        let program = compile_csil(&source);
+        let out = differential_program(&program, &data, "the ta variables in skipped code");
+        let number = |value: &Value| match value {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            _ => f64::NAN,
+        };
+        for (name, plots) in names.iter().zip(out.plots.chunks(5)) {
+            let lane =
+                |slot: usize| -> Vec<f64> { plots[slot].values.iter().map(number).collect() };
+            let value = lane(0);
+            let before = |bar: usize| if bar == 0 { f64::NAN } else { value[bar - 1] };
+            let some = |value: f64| if value.is_nan() { 0.0 } else { value };
+            for bar in 0..data.bars() {
+                let runs = bar % 3 == 2;
+                let only = |value: f64| if runs { value } else { f64::NAN };
+                for (slot, expected) in [
+                    (1, only(value[bar])),
+                    (2, only(before(bar))),
+                    (3, f64::from(u8::from(runs && value[bar] > 1.0))),
+                    (4, 0.0 + some(value[bar]) + some(before(bar))),
+                ] {
+                    let found = lane(slot)[bar];
+                    assert!(
+                        found == expected || (found.is_nan() && expected.is_nan()),
+                        "ta.{name}, plot {slot}, bar {bar}: {found}, not {expected}"
+                    );
+                }
+            }
+        }
+        let wasm = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            },
+        )
+        .expect("the ta variables can run standalone");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        let clock = "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",\"bars\":";
+        host.evaluate(&standalone_wasm_wire(&data, None).replace("\"bars\":", clock))
+            .expect("the module runs");
+        for (slot, plot) in out.plots.iter().enumerate() {
+            for (found, expected) in host.plot_lane(slot).iter().zip(&plot.values) {
+                let expected = number(expected);
+                assert!(
+                    *found == expected || (found.is_nan() && expected.is_nan()),
+                    "plot {slot}: {found}, not {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// A request calculates the variable on the requested bars in native and linked code too.
+#[test]
+fn ta_variables_in_skipped_requested_code_match_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    for name in ["obv", "nvi", "vwap"] {
+        let read = |value: &str| {
+            format!(
+                "request.security(syminfo.tickerid, \"240\", bar_index % 2 == 1 ? {value} : na)"
+            )
+        };
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator(\"R\")\nz = ta.{name}\nplot({})\nplot({})\n",
+            read(&format!("ta.{name}")),
+            read("z"),
+        ));
+        let out = differential_program(&program, &data, "a requested ta variable");
+        assert_eq!(out.plots[0].values, out.plots[1].values, "ta.{name}");
+        assert!(out.plots[0].values.iter().any(|value| *value != Value::Na));
+    }
+}
+
 /// A program compiled when the variable `ta.vwap` was a running sum keeps it.
 #[test]
 fn an_earlier_ta_vwap_variable_keeps_its_running_sum_in_vm_and_wasm() {

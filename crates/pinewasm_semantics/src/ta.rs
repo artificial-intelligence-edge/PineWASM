@@ -1885,15 +1885,128 @@ impl<'r> Analyzer<'r> {
             .collect()
     }
 
+    /// Whether the code being analyzed runs exactly once on every bar, or on none
+    /// because of an input or a chart property. Everything else can miss bars or
+    /// repeat within one.
+    fn runs_on_every_bar(&self) -> bool {
+        self.loop_depth == 0
+            && self.repeated_operand_depth == 0
+            && !self.in_conditional_branch()
+            && self.ternary_branch_depth == 0
+            && self.conditional_stateful_context.is_none()
+            && self.changing_controls == 0
+    }
+
+    /// Read a built-in variable that `ta.*` calculates, such as `ta.obv`, as it was
+    /// `offset` bars ago.
+    ///
+    /// The variable has one value on every bar, wherever the script reads it. A
+    /// mention that runs on every bar calculates it in place. The others read a
+    /// hidden variable that is assigned once per bar, ahead of the script.
+    pub(crate) fn analyze_bar_variable(
+        &mut self,
+        func: &BuiltinFunction,
+        ta: TaFunc,
+        offset: u32,
+        span: Span,
+    ) -> HirExpr {
+        if self.runs_on_every_bar() {
+            // A `var` initializer needs the value of its one bar only.
+            let initializer = std::mem::replace(&mut self.in_var_initializer, false);
+            let call = self.build_bar_variable(func, ta, span);
+            self.in_var_initializer = initializer;
+            if offset == 0 || call.ty.is_error() {
+                return call;
+            }
+            let ty = call.ty.clone();
+            let slot = self.allocate_synthetic_slot(ty.clone(), span);
+            return HirExpr {
+                kind: HirExprKind::MaterializeHistory {
+                    slot,
+                    expr: Box::new(call),
+                    offset,
+                },
+                ty,
+                qualifier: Qualifier::Series,
+                span,
+            };
+        }
+        let known = self.bar_variables.iter().find(|known| known.ta == ta);
+        let symbol = match known.map(|known| known.symbol) {
+            Some(symbol) => symbol,
+            None => match self.declare_bar_variable(func, ta, span) {
+                Some(symbol) => symbol,
+                None => return self.error_expr(span),
+            },
+        };
+        HirExpr {
+            kind: HirExprKind::ReadVar { symbol, offset },
+            ty: func.ret.clone(),
+            qualifier: Qualifier::Series,
+            span,
+        }
+    }
+
+    /// Calculate the variable ahead of the script, and return the hidden variable
+    /// that holds it. `None` after reporting an error.
+    #[inline(never)]
+    fn declare_bar_variable(
+        &mut self,
+        func: &BuiltinFunction,
+        ta: TaFunc,
+        span: Span,
+    ) -> Option<SymbolId> {
+        let mut statements = Vec::new();
+        let (symbol, _) = self.ahead_of_script(|this| {
+            let mut declared = None;
+            this.analyze_into(&mut statements, |this| {
+                let value = this.build_bar_variable(func, ta, span);
+                if value.ty.is_error() {
+                    return None;
+                }
+                let symbol = SymbolId(this.allocate_synthetic_slot(value.ty.clone(), span).0);
+                declared = Some(symbol);
+                Some(HirStmt::Assign {
+                    symbol,
+                    value,
+                    init: true,
+                    span,
+                })
+            });
+            declared
+        });
+        let symbol = symbol?;
+        self.bar_variables.push(BarVariable {
+            ta,
+            symbol,
+            statements,
+        });
+        Some(symbol)
+    }
+
+    /// The call that calculates a variable. Bare `ta.tr` means `ta.tr(false)`. Bare
+    /// `ta.vwap` is the VWAP of `hlc3` since the start of the day. The others have
+    /// no operands.
+    fn build_bar_variable(&mut self, func: &BuiltinFunction, ta: TaFunc, span: Span) -> HirExpr {
+        if ta == TaFunc::Vwap {
+            return self.build_bare_vwap_call(func, span);
+        }
+        let args = if ta == TaFunc::Tr {
+            vec![ast::CallArg {
+                name: None,
+                value: ast::Expr::Bool { value: false, span },
+                span,
+            }]
+        } else {
+            Vec::new()
+        };
+        self.analyze_ta_engine_call(func, ta, &args, span)
+    }
+
     /// Build the bare **variable** `ta.vwap`: the anchored engine call over
     /// `hlc3`, which starts again each day and has a value from its first run
-    /// on. Applies the same in-loop rejection and not-every-bar warning as the
-    /// generic engine path.
-    pub(crate) fn build_bare_vwap_call(&mut self, func: &BuiltinFunction, span: Span) -> HirExpr {
-        if self.reject_stateful_in_loop("stateful `ta.vwap`", span) {
-            return self.error_expr(span);
-        }
-        self.warn_if_not_executed_every_bar("`ta.vwap`", "this call's series state", span);
+    /// on.
+    fn build_bare_vwap_call(&mut self, func: &BuiltinFunction, span: Span) -> HirExpr {
         let source = HirExpr {
             kind: HirExprKind::ReadBuiltin {
                 series: BuiltinSeries::Hlc3,

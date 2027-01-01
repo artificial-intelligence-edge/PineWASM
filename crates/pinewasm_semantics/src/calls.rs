@@ -891,16 +891,41 @@ impl<'r> Analyzer<'r> {
         );
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
+        let (stmts, scope) = self.ahead_of_script(|this| {
+            this.lib_ctx.push(LibFrame { unit });
+            let mut stmts = Vec::new();
+            for stmt in &globals {
+                this.analyze_stmt_into(stmt, &mut stmts);
+            }
+            this.note_library_flow(&stmts);
+            this.lib_ctx.pop();
+            stmts
+        });
+        // The library's global init statements run at the very top of the main
+        // body (before the main script's own statements), so their slots are
+        // initialized before any call site reads them.
+        self.lib_global_stmts.extend(stmts);
+        self.lib_globals.insert(unit, scope.clone());
+        scope
+    }
+
+    /// Analyze code that runs on every bar ahead of the script, whatever code is the
+    /// first to need it. It sees no variable of the script. Returns what `analyze`
+    /// returns, and the variables in its scope.
+    pub(crate) fn ahead_of_script<R>(
+        &mut self,
+        analyze: impl FnOnce(&mut Self) -> R,
+    ) -> (R, HashMap<String, SymbolId>) {
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
-        // These statements belong to the library's top level, even when first
-        // requested by a helper. The caller's function boundary belongs to the
-        // saved scope stack, not to this independent namespace initialization.
+        // These statements belong to the top level, even when first requested by a
+        // helper. The caller's function boundary belongs to the saved scope stack.
         let saved_function_scope_bases = std::mem::take(&mut self.function_scope_bases);
-        // Library globals are emitted before all caller statements. Analyze
-        // them in their own unconditional context, then restore the caller's
-        // scheduling and assignment context before expanding the actual body.
+        // They are emitted before all caller statements. Analyze them in their own
+        // unconditional context, then restore the caller's scheduling and assignment
+        // context.
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let saved_request_branch_depth = std::mem::replace(&mut self.request_branch_depth, 0);
+        let saved_changing_controls = std::mem::replace(&mut self.changing_controls, 0);
         let saved_conditional_stateful_context = self.conditional_stateful_context.take();
         let saved_ternary_branch_depth = std::mem::replace(&mut self.ternary_branch_depth, 0);
         let saved_conditional_operand_depth =
@@ -910,7 +935,7 @@ impl<'r> Analyzer<'r> {
         let saved_loops_around = std::mem::take(&mut self.loops_around);
         let saved_stateful_constructs = self.stateful_constructs;
         // They are the chart's own code, also where a requested expression or the end of a
-        // loop is the first to use the library. They run before what the script changes.
+        // loop is the first to need them. They run before what the script changes.
         let saved_inside_request = std::mem::replace(&mut self.inside_request, false);
         let saved_in_request_expression = std::mem::replace(&mut self.in_request_expression, false);
         let saved_earlier_changes = std::mem::take(&mut self.earlier_changes);
@@ -918,19 +943,14 @@ impl<'r> Analyzer<'r> {
         let saved_assignment_controls = std::mem::take(&mut self.assignment_controls);
         let saved_in_var_initializer = std::mem::replace(&mut self.in_var_initializer, false);
         let saved_defer_tuple_na = std::mem::replace(&mut self.defer_tuple_na, false);
-        self.lib_ctx.push(LibFrame { unit });
-        let mut stmts = Vec::new();
-        for stmt in &globals {
-            self.analyze_stmt_into(stmt, &mut stmts);
-        }
-        self.note_library_flow(&stmts);
-        self.lib_ctx.pop();
+        let result = analyze(self);
         let scope = std::mem::replace(&mut self.scopes, saved_scopes)
             .pop()
             .unwrap_or_default();
         self.function_scope_bases = saved_function_scope_bases;
         self.branch_depth = saved_branch_depth;
         self.request_branch_depth = saved_request_branch_depth;
+        self.changing_controls = saved_changing_controls;
         self.conditional_stateful_context = saved_conditional_stateful_context;
         self.ternary_branch_depth = saved_ternary_branch_depth;
         self.conditional_operand_depth = saved_conditional_operand_depth;
@@ -947,12 +967,7 @@ impl<'r> Analyzer<'r> {
         self.assignment_controls = saved_assignment_controls;
         self.in_var_initializer = saved_in_var_initializer;
         self.defer_tuple_na = saved_defer_tuple_na;
-        // The library's global init statements run at the very top of the main
-        // body (before the main script's own statements), so their slots are
-        // initialized before any call site reads them.
-        self.lib_global_stmts.extend(stmts);
-        self.lib_globals.insert(unit, scope.clone());
-        scope
+        (result, scope)
     }
 
     /// Inline-expand a user-defined function call at this call site

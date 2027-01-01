@@ -1569,7 +1569,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// [`Self::analyze_stmt_into`] for the statement that `analyze` makes.
-    fn analyze_into(
+    pub(crate) fn analyze_into(
         &mut self,
         out: &mut Vec<HirStmt>,
         analyze: impl FnOnce(&mut Self) -> Option<HirStmt>,
@@ -3333,6 +3333,7 @@ impl<'r> Analyzer<'r> {
         // stateful calls do not have the intermittent gaps W0004 describes.
         let control_qualifier = cond.qualifier;
         let request_control = self.unresolved_request_control(&cond);
+        let around = self.enter_changing_control(&cond);
         let then_branch =
             self.analyze_block(&if_stmt.then_branch, control_qualifier, request_control);
         let else_branch = match &if_stmt.else_branch {
@@ -3346,6 +3347,7 @@ impl<'r> Analyzer<'r> {
             }
             None => Vec::new(),
         };
+        self.changing_controls = around;
         self.rendering_inline.attach(
             rendering_inline_provenance::Anchor::Condition(if_stmt.span),
             &cond,
@@ -3609,6 +3611,7 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let around = self.changing_controls;
         let mut links = 0;
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
@@ -3626,6 +3629,7 @@ impl<'r> Analyzer<'r> {
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
+                self.enter_changing_control(condition);
             }
             let body = self.analyze_block(&arm.body, control_qualifier, request_control);
             match cond {
@@ -3644,6 +3648,7 @@ impl<'r> Analyzer<'r> {
             }
         }
         self.leave_nesting(links);
+        self.changing_controls = around;
         if !ok {
             return None;
         }

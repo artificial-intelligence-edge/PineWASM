@@ -2481,19 +2481,7 @@ fn ta_vwap_variable_is_an_anchored_call_over_hlc3() {
     let hlc3 = call.find("hlc3").expect("the source");
     assert!(hlc3 < call.find("%tfc0").expect("the anchor"), "{dump}");
 
-    let (_, diagnostics) = check("indicator(\"VW\")\nplot(bar_index > 1 ? ta.vwap : na)\n");
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].code.as_deref(), Some("W0004"));
-    assert!(diagnostics[0].message.starts_with("`ta.vwap`"));
-
-    for (body, code) in [
-        ("plot(hlc3.vwap())", "E0202"),
-        ("ta.vwap := 2", "E0217"),
-        (
-            "float s = 0\nfor i = 0 to 1\n    s += ta.vwap\nplot(s)",
-            "E0222",
-        ),
-    ] {
+    for (body, code) in [("plot(hlc3.vwap())", "E0202"), ("ta.vwap := 2", "E0217")] {
         let (_, diagnostics) = check(&format!("indicator(\"VW\")\n{body}\n"));
         assert_eq!(error_codes(&diagnostics), vec![code], "{body}");
         assert!(diagnostics
@@ -3321,9 +3309,39 @@ fn stateful_ta_in_a_loop_body_is_e0222() {
     // Engine-backed ta.ema inside a loop body.
     let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = ta.ema(close, 3)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
-    // A variable-style engine builtin referenced by bare name.
-    let (_, diagnostics) = check("indicator(\"L\")\nwhile close > 0\n    x = ta.obv\n");
+    let (_, diagnostics) = check("indicator(\"L\")\nwhile close > 0\n    x = ta.cum(close)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
+}
+
+/// A mention of a `ta.*` variable that can miss bars, or repeat within one, reads a
+/// hidden variable that the first statement of the script assigns. One that runs on
+/// every bar holds the call itself, as do the run-once `var` initializers.
+#[test]
+fn ta_variables_in_skipped_code_read_one_value_ahead_of_the_script() {
+    let (dump, diagnostics) = check(
+        "indicator(\"V\")\nplot(close)\nplot(close > open ? ta.obv : na)\n\
+         for i = 0 to 1\n    log.info(str.tostring(ta.obv[i]))\n",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(dump.matches("CallTaState").count(), 1, "{dump}");
+    assert!(dump.find("CallTaState") < dump.find("Plot"), "{dump}");
+
+    for body in [
+        "plot(ta.obv)",
+        "f() => ta.obv\nplot(f())",
+        "var x = ta.obv\nplot(x)",
+        "show = input.bool(true)\nplot(show ? ta.obv : na)",
+        "plot(request.security(syminfo.tickerid, \"W\", close > open ? ta.obv : na))",
+    ] {
+        let source = format!("indicator(\"V\")\nplot(close)\n{body}\n");
+        let parsed = parse(&source);
+        let result = analyze(&parsed.program);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(
+            matches!(result.hir.body[0], pinewasm_hir::HirStmt::Plot { .. }),
+            "{body}: nothing runs ahead of the script"
+        );
+    }
 }
 
 #[test]

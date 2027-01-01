@@ -577,42 +577,8 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
             if let Some(ta) = func.variable_ta() {
-                // Bare `ta.tr` means `ta.tr(false)`. Bare `ta.vwap` is
-                // the VWAP of `hlc3` since the start of the day. The other
-                // variable forms have no operands.
-                let call = if ta == TaFunc::Vwap {
-                    self.build_bare_vwap_call(func, ident.span)
-                } else {
-                    let bare_args = if ta == TaFunc::Tr {
-                        vec![ast::CallArg {
-                            name: None,
-                            value: ast::Expr::Bool {
-                                value: false,
-                                span: ident.span,
-                            },
-                            span: ident.span,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    let func = func.clone();
-                    self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span)
-                };
-                if offset == 0 || call.ty.is_error() {
-                    return call;
-                }
-                let ty = call.ty.clone();
-                let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                return HirExpr {
-                    kind: HirExprKind::MaterializeHistory {
-                        slot,
-                        expr: Box::new(call),
-                        offset,
-                    },
-                    ty,
-                    qualifier: Qualifier::Series,
-                    span: ident.span,
-                };
+                let func = func.clone();
+                return self.analyze_bar_variable(&func, ta, offset, ident.span);
             }
             self.error(
                 codes::E0216,
@@ -1295,6 +1261,7 @@ impl<'r> Analyzer<'r> {
                     && self.unresolved_request_control(&first),
             );
             self.request_branch_depth += request_control;
+            let outer = self.enter_changing_control(&first);
             let saved = std::mem::take(&mut self.pending_stmts);
             let before_rhs = self.user_function_values;
             let rhs_hir = self.analyze_expr_in_conditional_context(
@@ -1304,6 +1271,7 @@ impl<'r> Analyzer<'r> {
                 series_lhs,
             );
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
+            self.changing_controls = outer;
             self.request_branch_depth -= request_control;
             self.drop_skipped_default_origin(op, &first, before_rhs);
             rhs_hir
@@ -1679,6 +1647,7 @@ impl<'r> Analyzer<'r> {
         };
         let outer = if then_na && else_na { expected } else { None };
         let before_first = self.user_function_values;
+        let around = self.enter_changing_control(&cond_hir);
         let first = self.analyze_ternary_arm(first_e, outer, series_condition);
         let second_expected = if then_na != else_na {
             Some(&first.0.ty)
@@ -1687,6 +1656,7 @@ impl<'r> Analyzer<'r> {
         };
         let before_second = self.user_function_values;
         let second = self.analyze_ternary_arm(second_e, second_expected, series_condition);
+        self.changing_controls = around;
         self.keep_selected_default_origin(&cond_hir, else_first, before_first, before_second);
         self.finish_ternary(cond, cond_hir, first, second, else_first, span)
     }
@@ -2105,6 +2075,8 @@ impl<'r> Analyzer<'r> {
         let cond_hir = self.analyze_expr_expecting(&if_expr.cond, Some(&Type::Bool));
         let control_qualifier = cond_hir.qualifier;
         let request_control = self.unresolved_request_control(&cond_hir);
+        // An error below leaves the count as it is: the script is refused.
+        let around = self.enter_changing_control(&cond_hir);
         if !cond_hir.ty.is_error() && cond_hir.ty != Type::Bool {
             self.error(
                 codes::E0208,
@@ -2153,6 +2125,7 @@ impl<'r> Analyzer<'r> {
                     Some(pair) => pair,
                     None => return self.error_expr(span),
                 };
+                self.changing_controls = around;
                 return self.finish_if_expr(
                     cond_hir,
                     then_block,
@@ -2224,6 +2197,7 @@ impl<'r> Analyzer<'r> {
                 (Vec::new(), Some(default))
             }
         };
+        self.changing_controls = around;
         self.finish_if_expr(cond_hir, then_block, then_val, else_block, else_val, span)
     }
 
@@ -2360,6 +2334,7 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let around = self.changing_controls;
         let mut links = 0;
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
@@ -2392,6 +2367,7 @@ impl<'r> Analyzer<'r> {
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
+                self.enter_changing_control(condition);
             }
             let is_na = Self::value_block_is_na(&arm.body);
             // An `na`-literal arm's value is discarded (a `ConstNa` of the
@@ -2419,6 +2395,7 @@ impl<'r> Analyzer<'r> {
             });
         }
         self.leave_nesting(links);
+        self.changing_controls = around;
         if !ok {
             return self.error_expr(span);
         }

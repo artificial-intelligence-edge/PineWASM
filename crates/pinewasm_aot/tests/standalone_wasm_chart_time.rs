@@ -1933,6 +1933,29 @@ fn the_ta_vwap_variable_stops_where_the_day_is_not_settled() {
             "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset"
         )
     );
+
+    // An input that is off does not help where a condition that changes from bar to
+    // bar decides as well, because the average needs every bar. Alone it does.
+    for (condition, stops) in [
+        ("show and close > ta.vwap", false),
+        ("show and close > open and close > ta.vwap", true),
+    ] {
+        let source = format!(
+            "strategy(\"VW\")\nshow = input.bool(false)\nplot({condition} ? 1 : 0)\n\
+             if close > open\n    strategy.entry(\"L\", strategy.long)\n\
+             if close < open\n    strategy.close(\"L\")\n"
+        );
+        let wasm = build(&source).expect("standalone");
+        let (zone, session) = ("America/New_York", overnight);
+        if stops {
+            assert!(interpreter_error(&source, &hourly, "60", zone, session).contains("buckets"));
+            assert!(module_error(&wasm, &hourly, "60", zone, session).contains("is not settled"));
+        } else {
+            let trades =
+                assert_matches_interpreter_on(&source, &wasm, &hourly, "60", zone, session);
+            assert!(trades > 0);
+        }
+    }
 }
 
 #[test]

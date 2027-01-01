@@ -181,8 +181,8 @@ name resolution, type checking, and qualifier checking, and produces a
   types stand; mixed int/float coerces the int side; an `na` literal
   branch adopts the other branch's type; `E0207` otherwise), and the
   result qualifier joins the condition and both branches. Only the
-  selected branch runs, so series-controlled branches
-  warn `W0004` like `if`/`switch` expression branches.
+  selected branch runs, so stateful calls in series-controlled branches
+  warn `W0004` like those in `if`/`switch` expression branches.
 - **`if`/`switch` expressions desugar to a hidden result slot — no new
   opcodes.** When an `if`/`switch` is consumed as a value, the checker
   allocates a hidden non-persistent `%hN` slot (the same synthetic-symbol
@@ -848,7 +848,10 @@ An `CsilProgram` contains:
 - `ta_states` — engine-backed stateful call-site declarations
   (`TaStateDecl { func, params }`), indexed by the state id that
   `CALL_TA { state }` carries; rendered as `TA_STATE i func [params]` in
-  the text dump. One entry per syntactic call site, in syntactic order;
+  the text dump. One entry per syntactic call site, in syntactic order. The
+  mentions of a variable such as `ta.obv` that can miss bars share one entry:
+  `HirStmt::Assign` stores its `CallTaState` in a hidden series slot at the
+  start of the body, and each of these mentions is a `ReadVar` of that slot;
   the validator requires each entry to be referenced by **at most one**
   instruction (per-call-site state is never shared). `params` holds the
   function's compile-time const parameters in signature order: window

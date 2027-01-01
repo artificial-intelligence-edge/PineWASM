@@ -178,6 +178,7 @@ struct RequestCheckpoint {
     input_default_warnings: usize,
     folded_widths: usize,
     lib_global_stmts: usize,
+    bar_variables: usize,
     lib_units: Vec<usize>,
     expansion_nodes: usize,
     expansion_aborted: bool,
@@ -1765,6 +1766,7 @@ impl<'r> Analyzer<'r> {
             input_default_warnings: self.input_default_warnings.len(),
             folded_widths: self.folded_widths.len(),
             lib_global_stmts: self.lib_global_stmts.len(),
+            bar_variables: self.bar_variables.len(),
             lib_units: self.lib_globals.keys().copied().collect(),
             expansion_nodes: self.expansion_nodes,
             expansion_aborted: self.expansion_aborted,
@@ -1801,6 +1803,8 @@ impl<'r> Analyzer<'r> {
         self.folded_widths.truncate(before.folded_widths);
         // The globals of a library that the expression was the first to use.
         self.lib_global_stmts.truncate(before.lib_global_stmts);
+        // Their states are gone from `ta_states`.
+        self.bar_variables.truncate(before.bar_variables);
         self.lib_globals
             .retain(|unit, _| before.lib_units.contains(unit));
         self.expansion_nodes = before.expansion_nodes;
@@ -1825,6 +1829,7 @@ impl<'r> Analyzer<'r> {
         // without making history calls inside the program intermittent.
         let branch = std::mem::take(&mut self.branch_depth);
         let ternary = std::mem::take(&mut self.ternary_branch_depth);
+        let changing = std::mem::take(&mut self.changing_controls);
         let conditional = self.conditional_stateful_context.take();
         let initializer = std::mem::take(&mut self.in_var_initializer);
         let loop_depth = std::mem::take(&mut self.loop_depth);
@@ -1876,6 +1881,7 @@ impl<'r> Analyzer<'r> {
         self.in_var_initializer = initializer;
         self.conditional_stateful_context = conditional;
         self.ternary_branch_depth = ternary;
+        self.changing_controls = changing;
         self.branch_depth = branch;
         result
     }

@@ -5920,17 +5920,17 @@ fn ta_vwap_variable_skips_a_bar_with_a_missing_price() {
     assert_eq!(plots[0], [Some(10.0), None, Some(11.0)]);
 }
 
-/// Each mention keeps its own state, which advances only when the mention runs.
-/// Its first run starts a segment, also in the middle of a day.
+/// The average holds every bar of the day, also those on which the mention does
+/// not run.
 #[test]
-fn ta_vwap_variable_in_skipped_code_averages_the_bars_it_runs_on() {
+fn ta_vwap_variable_in_skipped_code_averages_every_bar_of_the_day() {
     let prices = [
         10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
     ];
     let data = vwap_feed(6, &prices, &[1.0; 12]);
     let mut expected = [None; 12];
-    expected[2] = Some(12.0);
-    expected[5] = Some(21.0);
+    expected[2] = Some(11.0);
+    expected[5] = Some(20.5);
     expected[8] = Some(30.0);
     expected[11] = Some(31.5);
     for body in [
@@ -5989,6 +5989,51 @@ fn ta_vwap_variable_restarts_on_a_live_bar_that_opens_a_day() {
         floats(&outcome.plots[1].values),
         [None, None, Some(40.0), Some(55.0)]
     );
+}
+
+/// A tick that does not read a variable still counts, and a tick is taken back
+/// before the next one of its bar.
+#[test]
+fn ta_variables_in_skipped_code_follow_every_live_tick() {
+    let read = |name: &str| {
+        compile(&format!(
+            "indicator(\"L\")\nfloat x = na\nif close > 12\n    x := {name}\nplot(x)\n"
+        ))
+    };
+    let live = |bar_index: usize, price: f64, is_bar_close: bool| Tick {
+        time: 1_704_067_200_000 + (22 + bar_index as i64) * 3_600_000,
+        volume: 1.0,
+        ..tick(bar_index, price, is_bar_close)
+    };
+    let prices = [10.0, 12.0];
+    let mut data = ohlcv(&prices, &prices, &prices, &prices, &[4.0, 6.0]);
+    data.timeframe = "60".into();
+    data.time = vec![
+        1_704_067_200_000 + 22 * 3_600_000,
+        1_704_067_200_000 + 23 * 3_600_000,
+    ];
+    // The live bars are the first ones of a day. They close at 13, 12 and 15.
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![
+                live(2, 11.0, false),
+                live(2, 13.0, true),
+                live(3, 14.0, false),
+                live(3, 12.0, true),
+                live(4, 15.0, true),
+            ],
+        }),
+        ..RunOptions::default()
+    };
+    for (name, expected) in [
+        // 6, then 6 + 1, 7 - 1 and 6 + 1.
+        ("ta.obv", [None, None, Some(7.0), None, Some(7.0)]),
+        ("ta.vwap", [None, None, Some(13.0), None, Some(40.0 / 3.0)]),
+    ] {
+        let outcome = run(&read(name), &data, &options);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values), expected, "{name}");
+    }
 }
 
 /// The day of `ta.vwap` is the trading day. Where it is not settled the run
