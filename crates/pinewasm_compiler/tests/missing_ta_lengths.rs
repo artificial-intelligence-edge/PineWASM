@@ -516,27 +516,68 @@ fn a_pivot_width_can_follow_an_average_that_warms_up() {
     assert!(found >= 5, "{found} pivots");
 }
 
-/// A call without a length costs one instruction, whatever the next length is.
+/// A length that a selected input leaves without a value keeps its check, in a
+/// skipped call too. The same value as the input's default gives `na`.
+#[test]
+fn a_selected_input_without_a_length_still_stops_the_run() {
+    let data = market();
+    let selected = RunOptions {
+        inputs: HashMap::from([(0, InputValue::Int(0))]),
+        ..RunOptions::default()
+    };
+    for call in ["ta.sma(close, 5 % m)", "ta.highest(5 % m)"] {
+        for body in [
+            format!("plot({call})\n"),
+            format!("plot(bar_index > 2 ? {call} : na)\n"),
+        ] {
+            let source =
+                |value| format!("//@version=6\nindicator(\"T\")\nm = input.int({value})\n{body}");
+            let error = &run(&source(3), &data, &selected).runtime_errors[0];
+            assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength, "{body}");
+            assert!(error.message.contains("calculated length from inputs {0}"));
+            let values = numbers(&completed(&source(0), &data).plots[0].values);
+            assert_eq!(values, vec![None; BARS], "{body}");
+        }
+    }
+}
+
+/// The smallest budget for each bar that completes a run with this length.
+fn least_budget(call: &str, length: &str, data: &MarketData) -> u64 {
+    let source = format!(
+        "//@version=6\nindicator(\"T\")\nint n = bar_index < 0 ? 7 : {length}\nplot({call})\n"
+    );
+    (1..1000)
+        .find(|budget| {
+            let options = RunOptions {
+                max_instructions_per_bar: *budget,
+                ..RunOptions::default()
+            };
+            let errors = run(&source, data, &options).runtime_errors;
+            assert!(errors
+                .iter()
+                .all(|error| error.kind == RuntimeErrorKind::InstructionLimitExceeded));
+            errors.is_empty()
+        })
+        .expect("a budget that is enough")
+}
+
+/// A window without a length costs one instruction: as much as a window of
+/// length 1. The smallest pivot, with both widths 0, costs three.
 #[test]
 fn a_missing_length_costs_one_instruction() {
     let data = market();
-    for call in [
-        "ta.sma(close, n)",
-        "ta.highest(close, n)",
-        "ta.pivothigh(n, n)",
-    ] {
-        let source = format!(
-            "//@version=6\nindicator(\"T\")\nint n = bar_index < 80 ? na : 5000\nplot({call})\n"
-        );
-        let options = RunOptions {
-            max_instructions_per_bar: 1000,
-            ..RunOptions::default()
+    for call in CALLS {
+        let (length, more) = if call.contains("pivot") {
+            ("0", 2)
+        } else {
+            ("1", 0)
         };
-        let result = run(&source, &data, &options);
-        assert_eq!(result.runtime_errors[0].bar_index, Some(80), "{call}");
-        assert_ne!(
-            result.runtime_errors[0].kind,
-            RuntimeErrorKind::InvalidTaLength
+        let call = call.replace("x, 1, n", "x, n, n").replace("n, 1)", "n, n)");
+        let call = call.replace("(x,", "(close,");
+        assert_eq!(
+            least_budget(&call, "na", &data) + more,
+            least_budget(&call, length, &data),
+            "{call}"
         );
     }
 }

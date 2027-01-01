@@ -2620,6 +2620,14 @@ Shared rules:
   out of range still stops the run, and so does one beside a missing width. A
   literal `na` as the argument is `E0220`. `ta.ema` needs one length for the
   whole run: a `simple` length that is `na` stops it with `InvalidTaLength`.
+
+  A length that the run calculates from int inputs with only `+`, `-`, `*` and
+  `%`, as described above, keeps its own check. A selected value that leaves it
+  without a result still rejects the run or stops it at the call. For
+  `ta.sma(close, 5 % m)` with `m = input.int(3)`, that is the selection 0. With
+  `m = input.int(0)`, the length has no value to start with. It is then read on
+  each bar, and the result is `na`.
+
   See the [missing length
   tests](../crates/pinewasm_compiler/tests/missing_ta_lengths.rs).
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
