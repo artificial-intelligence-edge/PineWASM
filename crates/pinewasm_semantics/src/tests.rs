@@ -5510,6 +5510,43 @@ fn indicator_values_that_do_not_fold_are_errors_and_are_not_dropped() {
     }
 }
 
+/// Ways to give the bool `F` the value `na` by a `switch`.
+const MISSING_BOOLS: [&str; 5] = [
+    "F = switch\n    true => na\n    => true\n",
+    "F = switch\n    false => true\n    true => na\n",
+    "F = switch 2\n    2 => na\n    => false\n",
+    "const bool P = true\nF = switch\n    P => na\n    => true\n",
+    "F = switch\n    false => true\n",
+];
+
+#[test]
+fn a_declaration_bool_that_a_switch_leaves_missing_is_an_error() {
+    for before in MISSING_BOOLS {
+        for (declaration, name, tail) in [
+            ("indicator", "overlay", "plot(close)\n"),
+            ("indicator", "explicit_plot_zorder", "plot(close)\n"),
+            ("indicator", "behind_chart", "plot(close)\n"),
+            ("indicator", "dynamic_requests", "plot(close)\n"),
+            ("strategy", "overlay", "plot(close)\n"),
+            ("library", "dynamic_requests", "export g() => 1\n"),
+        ] {
+            for value in ["F", "(true ? F : true)"] {
+                let source = format!("{before}{declaration}(\"I\", {name}={value})\n{tail}");
+                assert_eq!(
+                    error_codes_and_messages(&source),
+                    [(
+                        "E0219".to_string(),
+                        format!(
+                            "invalid `{declaration}` argument `{name}`: must be a const bool expression"
+                        )
+                    )],
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn indicator_values_that_fold_are_recorded() {
     for (name, chosen, other) in READ_ARGUMENTS {
@@ -5593,6 +5630,8 @@ fn scale_none_is_not_reported_with_an_overlay_that_is_refused() {
     for declaration in ["indicator", "strategy"] {
         for (before, value, code) in [
             ("F = if true\n    true\nelse\n    false\n", "F", "E0219"),
+            (MISSING_BOOLS[0], "F", "E0219"),
+            (MISSING_BOOLS[1], "F", "E0219"),
             ("", "bool(na)", "E0219"),
             ("", "\"yes\"", "E0205"),
             ("", "input.bool(true)", "E0206"),

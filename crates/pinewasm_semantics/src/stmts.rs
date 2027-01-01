@@ -409,11 +409,12 @@ impl<'r> Analyzer<'r> {
                 );
             } else if !matches!(pname.as_str(), "timeframe" | "timeframe_gaps")
                 && self.fold_const(&hir) == Err(Unfolded::Other)
-                && !self.is_known_missing(&hir)
+                && !(pname == "shorttitle" && self.is_known_missing(&hir))
             {
-                // The value is read below and would be lost. A text that is too
-                // long is reported there, and a missing one means no short title.
-                // Nothing reads the two timeframe values.
+                // The value is read by this function and would be lost. A text
+                // that is too long is reported where it is read. A missing
+                // `shorttitle` means no short title, but a missing bool is an
+                // error. Nothing reads the two timeframe values.
                 if *pty == Type::Bool {
                     self.error_for_unknown_bool("indicator", pname, arg.span());
                 } else {
