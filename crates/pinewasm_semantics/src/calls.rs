@@ -371,18 +371,7 @@ impl<'r> Analyzer<'r> {
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
-                    _ => {
-                        self.error(
-                            codes::E0237,
-                            format!("type `{type_name}` has no method `{method}`"),
-                            callee.span,
-                            "a user-defined type supports `.new(...)` and `.copy(obj)`",
-                        );
-                        for arg in args {
-                            let _ = self.analyze_expr(&arg.value);
-                        }
-                        return self.error_expr(span);
-                    }
+                    _ => return self.analyze_type_member_call(type_name, callee, args, span),
                 }
             }
         }
@@ -580,6 +569,35 @@ impl<'r> Analyzer<'r> {
                 self.error_expr(span)
             }
         }
+    }
+
+    /// Analyze `Type.member(...)` with a member other than `new` and `copy`: a
+    /// method call on a variable with the name of the type, or an error. Not part
+    /// of `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_type_member_call(
+        &mut self,
+        type_name: &str,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let (prefix, member) = callee.name.rsplit_once('.').unwrap_or_default();
+        if self.type_called_by(prefix, member).is_none() {
+            if let Some(result) = self.try_method_call(callee, args, span) {
+                return result;
+            }
+        }
+        self.error(
+            codes::E0237,
+            format!("type `{type_name}` has no method `{member}`"),
+            callee.span,
+            "a user-defined type supports `.new(...)` and `.copy(obj)`",
+        );
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
     }
 
     /// Analyze a chained method call `receiver.method(args)`, where the

@@ -482,7 +482,7 @@ impl<'r> Analyzer<'r> {
         let Some((prefix, method)) = name.rsplit_once('.') else {
             return false;
         };
-        if self.object_type_name(prefix).is_some() {
+        if self.type_called_by(prefix, method).is_some() {
             return matches!(method, "new" | "copy");
         }
         // Like an explicit MethodCall, a dotted field receiver is bound
@@ -588,7 +588,7 @@ impl<'r> Analyzer<'r> {
             // A user function, or a method called as a function.
             return true;
         };
-        if self.object_type_name(prefix).is_some() {
+        if self.type_called_by(prefix, method).is_some() {
             return false;
         }
         if self.resolve_alias(prefix).is_some() {
