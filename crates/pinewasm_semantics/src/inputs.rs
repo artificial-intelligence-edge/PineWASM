@@ -1922,6 +1922,8 @@ impl<'r> Analyzer<'r> {
                     }
                     _ => Some(ActiveScalar::Na),
                 },
+                // A bool without data is false, as in a run.
+                op if op.is_comparison() => Some(ActiveScalar::Bool(false)),
                 _ => Some(ActiveScalar::Na),
             };
         }

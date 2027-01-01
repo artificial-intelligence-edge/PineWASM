@@ -1758,10 +1758,10 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (lower-timeframe bar magnifier data,
-/// synthetic-chart standard OHLC, and realtime tick scheduling) remain
-/// explicit metadata rather than being silently discarded; the runtime
-/// capability report documents whether the supplied feed can realize them.
+/// that require chart-host facilities (synthetic-chart standard OHLC and
+/// realtime tick scheduling) remain explicit metadata rather than being
+/// silently discarded; the runtime capability report documents whether the
+/// supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -1872,7 +1872,8 @@ pub struct StrategyInfo {
     /// Annual risk-free rate used by strategy performance ratios.
     #[serde(default = "default_strategy_risk_free_rate")]
     pub risk_free_rate: f64,
-    /// Request lower-timeframe intrabars for historical fill simulation.
+    /// Fill historical orders along the lower-timeframe bars that the host
+    /// supplies. The strategy result reports the bars that had none.
     #[serde(default)]
     pub use_bar_magnifier: bool,
     /// On synthetic charts, request host-supplied standard OHLC for fills.
@@ -2545,7 +2546,8 @@ impl UnOp {
 }
 
 /// A run-constant numeric history index. Arithmetic retains fractional Pine
-/// integer division; truncation happens only at an explicit cast or index use.
+/// integer division until an explicit cast (whole part) or the index use
+/// (rounded down).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HtfHistoryOffset {
     Int(i64),
@@ -2771,6 +2773,7 @@ pub enum HtfExpr {
     /// Boolean result marker. The secondary evaluator carries booleans as
     /// exact `0.0`/`1.0` cells; this root marker preserves the Pine result type
     /// at the CSIL stack and VM boundary without changing arithmetic nodes.
+    /// A missing result becomes false there.
     BoolResult(Box<HtfExpr>),
     /// A numeric constant (ints already widened to float — the secondary
     /// context is float-only).
@@ -2797,7 +2800,7 @@ pub enum HtfExpr {
         source: Box<HtfExpr>,
     },
     /// History whose offset is run-constant numeric input arithmetic.
-    /// Binds and truncates the index before evaluating requested bars.
+    /// Binds and rounds down the index before evaluating requested bars.
     HistoryInput {
         history_slot: u32,
         offset: HtfHistoryOffset,
@@ -2815,8 +2818,8 @@ pub enum HtfExpr {
     /// Unary negation of a sub-expression.
     Neg(Box<HtfExpr>),
     /// A binary arithmetic/comparison over two sub-expressions. Comparisons
-    /// yield `1.0`/`0.0` (the secondary context is float-typed); an `na`
-    /// operand propagates to `na`.
+    /// yield `1.0`/`0.0` (the secondary context is float-typed). With an `na`
+    /// operand, arithmetic gives `na` and a comparison gives `0.0`.
     Binary {
         op: BinOp,
         /// True when the HIR node was integer-typed (`int OP int -> int`).
@@ -3729,8 +3732,11 @@ pub enum HirExprKind {
     },
     /// A compound drawing setter that writes several fields of ONE object in a
     /// single call (`line.set_xy1`, `box.set_lefttop`, the `chart.point`-taking
-    /// setters, ...). `obj` is evaluated **once**; each `(field_idx, value)`
-    /// write targets that same handle. Produces **void**. Distinct from
+    /// setters, ...). `obj` is evaluated **once**, then every value, left to
+    /// right; only then does each `(field_idx, value)` write target that same
+    /// handle. A value that reads the object, as in
+    /// `line.set_xy2(l, x, line.get_price(l, x))`, therefore sees it as it was
+    /// before the call. Produces **void**. Distinct from
     /// [`HirExprKind::SetFieldExpr`] precisely so the receiver (which may be a
     /// side-effecting `<ns>.new(...)`) is not re-evaluated per field. An `na`
     /// receiver is a structured runtime error (each underlying field write
@@ -4013,7 +4019,7 @@ pub struct HirProgram {
     pub body: Vec<HirStmt>,
     /// Effective historical-buffer ceiling: the `max_bars_back` argument of
     /// the declaration, or the default without one, raised to the largest
-    /// top-level `max_bars_back(...)` call and the deepest literal history
+    /// `max_bars_back(...)` call and the deepest literal history
     /// offset. Semantics rejects a literal offset past the hard limit; dynamic
     /// offsets are checked by the VM against this carried value.
     #[serde(default = "default_max_bars_back")]

@@ -66,10 +66,17 @@ if the export depends on a library-global array, map, matrix, drawing or
 object. This check includes private helper calls, omitted parameter
 defaults, and scalars whose values depend on the object, also when the
 object only decides whether a scalar is assigned. Exports that the importer
-does not call are not checked. For example, a top-level
+does not call are not checked for this. For example, a top-level
 `a.push(1)` in a library does not run in the importer. An export that
 returns `a.size()` would therefore see the wrong size. Pass the array as
 a parameter or create it inside the function.
+
+The names in every function and method of a linked library are checked,
+exported or not, called or not. A reassigned parameter or global, a plot call,
+an unknown name or recursion in an unused function therefore refuses the
+importing script. The error carries the library's source id. Names from a
+library that the host did not supply are not reported in an unused function. See
+[bodies that no call reaches](language-support.md#uncalled-functions).
 
 ## Library-oriented syntax
 
@@ -92,14 +99,14 @@ forms are accepted in library source and in scripts that import it:
 
 Two propagation rules let the compiler accept common length and parameter shapes:
 
-- **Int lengths.** A length can be a literal, a const-valued variable or an
-  `input.int(...)`. The value flows into the call through inlined parameters, so
-  `lib.smooth(close, 14)` and `lib.smooth(close, input.int(14))` both link. When
-  a host overrides the input, the next run uses the selected length without a new
-  compilation. Some calculated lengths, such as `n / 2` in `ta.rma` with
-  `n = input.int(14)`, keep the value that the input's default gives and warn with
-  `W0010`. With an `input.int(...)` written inside the call, such a calculated
-  length is `E0219`. Functions such as `ta.sma` and `ta.change` also accept a
+- **Int lengths.** A length can be a literal, a const-valued variable, an
+  `input.int(...)` or a calculation from these, such as `n / 2`. The value flows
+  into the call through inlined parameters, so `lib.smooth(close, 14)` and
+  `lib.smooth(close, input.int(14))` both link. When a host overrides the input,
+  the next run uses the selected length without a new compilation. A request for
+  another symbol, some requests in loops, and a pivot width calculated in a form
+  such as `n / 2` keep the length that the input's default gives, and warn with
+  `W0010`. Functions such as `ta.sma` and `ta.change` also accept a
   length that changes from bar to bar. See
   [language support](language-support.md) for the rules of each function.
 - **History on a parameter.** A function parameter is a real per-bar slot, so

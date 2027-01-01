@@ -179,6 +179,7 @@ pub use pinewasm_csil::CsilProgram as Program;
 mod builtin_catalog;
 mod indexed_search;
 mod rendering_contract;
+mod unused_code;
 
 /// Return the versioned rendering domains, DTO fields, and ownership metadata
 /// consumed by first-party rendering hosts. The record is derived from the
@@ -207,7 +208,7 @@ use pinewasm_csil::{
 };
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
-    BuiltinSeries, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
+    BuiltinSeries, ChartType, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
 };
 #[doc(inline)]
 pub use pinewasm_hir::{
@@ -229,13 +230,13 @@ use pinewasm_span::{codes, has_errors, Diagnostics};
 pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 #[doc(inline)]
 pub use pinewasm_vm::{
-    AlertEvent, DrawingObject, Drawings, ExternalSourceLane, FillSeries, HostFootprint,
-    HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries, PlotTickSample, PolyPointDto,
-    RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions, RuntimeError, RuntimeErrorKind,
-    StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto, Tick, UpcomingEvents,
-    VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN,
-    DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN,
-    MAX_INCREMENTAL_BARS,
+    AlertEvent, BarMagnifierReport, DrawingObject, Drawings, ExternalSourceLane, FillSeries,
+    HostFootprint, HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries,
+    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions,
+    RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto,
+    Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
+    DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -248,6 +249,9 @@ pub struct CompileOptions {
     pub chart_background: Option<[u8; 3]>,
     /// Host chart foreground RGB; omitted uses the headless black default.
     pub chart_foreground: Option<[u8; 3]>,
+    /// Chart type of the bars the host supplies; omitted means a standard
+    /// chart. It sets all seven `chart.is_*` values and converts no bars.
+    pub chart_type: Option<ChartType>,
     /// Include a textual abstract-syntax-tree dump in [`CompileResult::ast_debug`].
     pub emit_ast: bool,
     /// Include a textual high-level-IR dump in [`CompileResult::hir_debug`].
@@ -277,6 +281,7 @@ impl CompileOptions {
         CompileOptions {
             chart_background: None,
             chart_foreground: None,
+            chart_type: None,
             emit_ast: true,
             emit_hir: true,
             emit_mir: true,
@@ -561,6 +566,16 @@ fn compile_stages(
     if has_errors(&result.diagnostics) {
         return result;
     }
+    // Said here, before the stages that can stop on old code.
+    if parsed.program.version.is_none() {
+        result.diagnostics.push(
+            Diagnostic::warning(
+                codes::W0013,
+                "script has no version line; treating as version 6",
+            )
+            .with_note("Add `//@version=6` on a line of its own. If the script was written for an earlier version, state that version instead and migrate the script: some of its code can mean something else in version 6."),
+        );
+    }
 
     // Resolve each `import` against the provided source map (no network) into a
     // flat library arena, compiling each library as an INDEPENDENT unit in its
@@ -579,15 +594,18 @@ fn compile_stages(
         }
     };
 
-    let themed_registry =
-        (options.chart_background.is_some() || options.chart_foreground.is_some()).then(|| {
-            pinewasm_semantics::BuiltinRegistry::standard_ref()
-                .with_chart_colors(options.chart_background, options.chart_foreground)
-        });
+    let chart_registry = (options.chart_background.is_some()
+        || options.chart_foreground.is_some()
+        || options.chart_type.is_some())
+    .then(|| {
+        pinewasm_semantics::BuiltinRegistry::standard_ref()
+            .with_chart_colors(options.chart_background, options.chart_foreground)
+            .with_chart_type(options.chart_type.unwrap_or_default())
+    });
     // Resolve + typecheck (with the resolved libraries linked in).
     let analysis = pinewasm_semantics::analyze_with_libraries(
         &parsed.program,
-        themed_registry
+        chart_registry
             .as_ref()
             .unwrap_or_else(|| pinewasm_semantics::BuiltinRegistry::standard_ref()),
         libs,
@@ -609,14 +627,19 @@ fn compile_stages(
         return result;
     }
 
-    // Lower to MIR.
-    let optimized_hir = if options.disable_distance_scan_optimization {
-        std::borrow::Cow::Borrowed(&hir)
+    // Lower to MIR. The distance scan matches whole loop bodies, so it comes
+    // before the removal of unused statements.
+    let optimized = if options.disable_distance_scan_optimization {
+        None
     } else {
-        indexed_search::optimize(&hir)
+        match indexed_search::optimize(&hir) {
+            std::borrow::Cow::Owned(optimized) => Some(optimized),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
     };
-    let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&optimized_hir);
-    drop(optimized_hir);
+    let mut hir = optimized.unwrap_or(hir);
+    unused_code::remove(&mut hir);
+    let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&hir);
     drop(hir);
     sw.timings.mir_ms = sw.lap();
     result.diagnostics.extend(mir_diagnostics);
@@ -986,6 +1009,14 @@ fn resolve_library(
     // Resolve this library's own imports (transitive), mapping each alias to an
     // arena index.
     let imports = resolve_import_items(&parsed.program.items, map, src_ids, arena, by_path, errors);
+    let aliases = parsed.program.items.iter().filter_map(|item| match item {
+        Item::Import(import) => Some(&import.alias.name),
+        _ => None,
+    });
+    let unresolved_imports = aliases
+        .filter(|alias| !imports.contains_key(*alias))
+        .cloned()
+        .collect();
 
     let bodies: Vec<&pinewasm_syntax::FuncDef> =
         functions.values().flatten().chain(&methods).collect();
@@ -999,6 +1030,7 @@ fn resolve_library(
         enums,
         globals,
         imports,
+        unresolved_imports,
     };
     Some(idx)
 }

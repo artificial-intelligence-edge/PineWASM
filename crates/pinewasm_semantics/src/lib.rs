@@ -33,6 +33,7 @@ mod stmts;
 mod suggestions;
 mod ta;
 mod ta_input_rows;
+mod uncalled_functions;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -42,6 +43,7 @@ pub use registry::{
     TIMESTAMP_TZ_PARAM_NAMES, TIMESTAMP_UTC_PARAM_NAMES, TIME_FUNCTION_PARAM_NAMES,
     VWAP_PARAM_NAMES,
 };
+pub use temporal_fixedness::expr_children;
 
 use inputs::{
     ActiveOrigin, ConstValue, DescriptionSize, HostDescription, Unfolded,
@@ -299,14 +301,14 @@ struct Analyzer<'r> {
     /// default, [`MAX_BARS_BACK_DEFAULT`].
     declared_max_bars_back: Option<u32>,
     /// The deepest history that one series is known to need: the largest
-    /// top-level `max_bars_back(source, n)` call or (settled at the end of
+    /// `max_bars_back(var, n)` call or (settled at the end of
     /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
     /// offset, 0 without either. It raises the ceiling and never lowers it.
     requested_max_bars_back: u32,
     /// Every literal history offset seen during analysis, paired with its
     /// source span, kept until the whole program is analyzed. Each one is a
     /// buffer requirement known at compile time, and a
-    /// `max_bars_back(source, n)` call or the `indicator(max_bars_back=n)`
+    /// `max_bars_back(var, n)` call or the `indicator(max_bars_back=n)`
     /// declaration may appear anywhere in the source, so the ceiling they
     /// settle together is only final once every item has been visited.
     max_bars_back_offsets: Vec<HistoryOffset>,
@@ -393,6 +395,13 @@ struct Analyzer<'r> {
     /// The formula over inputs of each run-time `ta.ema` length above, when
     /// the length has one.
     input_formula_ema_lengths: HashMap<SeriesSlot, Vec<pinewasm_hir::TaFormulaOp>>,
+    /// Of each int that a TA call reads when it runs ([`ta::IntArgument::OnCall`]
+    /// and [`ta::IntArgument::Runtime`]), the value the input defaults give, if
+    /// they give a legal one. A request for another symbol keeps it.
+    input_default_lengths: HashMap<pinewasm_hir::TaInputTarget, i64>,
+    /// Whether the requested expression being analyzed keeps an int argument at
+    /// the value the input defaults give.
+    request_keeps_default: std::cell::Cell<bool>,
     /// TA arguments that a `request.*()` expression lowered with the value
     /// the input defaults give. Lowering can visit one site more than once,
     /// so each is reported once (`W0010`) when analysis ends.
@@ -426,7 +435,8 @@ struct Analyzer<'r> {
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
     /// The variables that the code of a library's own variables declares, for each library
-    /// that is used. It runs ahead of the script ([`Self::is_library_variable`]).
+    /// that is used, and the variables that hold field defaults. That code runs ahead of
+    /// the script ([`Self::is_library_variable`]).
     library_variables: Vec<std::ops::Range<u32>>,
     /// What the statements being analyzed change ahead of the expression being
     /// analyzed ([`Self::note_changes`]).
@@ -662,8 +672,10 @@ struct Analyzer<'r> {
     /// The pivot widths that a second analysis of the script may fold; `None`
     /// in the first one.
     kept_widths: Option<HashSet<Site>>,
-    /// Definition-only lexical scans are independent of call-site arguments.
-    temporal_summarized_functions: HashSet<Span>,
+    /// The definitions of the functions and methods whose bodies a call
+    /// analyzed. A scan that depends on the definition alone runs once for each
+    /// of them, and [`Self::check_uncalled_functions`] checks the others.
+    analyzed_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
     /// the first declaration (shadowing).
     shadowed_builtins: HashMap<String, Span>,
@@ -764,10 +776,17 @@ struct Analyzer<'r> {
     /// arena index. A library global is analyzed a single time so its slot is
     /// shared across every call site (library-scoped state).
     lib_globals: HashMap<usize, HashMap<String, SymbolId>>,
-    /// The HIR init statements of every used library's top-level globals, in the
-    /// order the globals were first touched. Prepended to the main body so a
-    /// library global's slot is initialized before any call site reads it.
+    /// The statements that run ahead of the script: those that store a `ta.*`
+    /// variable for a field default ([`Self::store_field_default`]), then the
+    /// HIR init statements of every used library's top-level globals, in the
+    /// order the globals were first touched. Prepended to the main body so that
+    /// each slot is written before any call site reads it.
     lib_global_stmts: Vec<HirStmt>,
+    /// True while the types of a strategy or a library are collected: a field
+    /// default may read a `strategy.*` variable there. A strategy's declaration is
+    /// not analyzed yet, and a library does not know which script uses it, so each
+    /// construction checks the declaration ([`Self::analyze_object_new`]).
+    strategy_field_defaults: bool,
 }
 
 /// Why a function's own history stores can miss bars at its call site.
@@ -856,6 +875,9 @@ pub struct LibUnit {
     /// The library's own `import`s, mapping each local alias to the arena index
     /// of the imported unit. A body's `alias.fn(...)` resolves through this map.
     pub imports: HashMap<String, usize>,
+    /// The aliases of the library's `import`s whose path was not in the source
+    /// map. They are not in [`Self::imports`].
+    pub unresolved_imports: HashSet<String>,
 }
 
 /// The full set of libraries linked into one compile, as a flat arena.
@@ -1158,7 +1180,7 @@ struct HistoryOffset {
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
 /// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
-/// top-level `max_bars_back(source, N)` call, or simply a deeper literal
+/// `max_bars_back(var, N)` call, or simply a deeper literal
 /// offset, which states its own requirement.
 ///
 /// Buffers are sized from the history references a script makes, and
@@ -1172,15 +1194,15 @@ const MAX_BARS_BACK_DEFAULT: u32 = 500;
 const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
-const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
+const MAX_VARIABLES_PER_SCOPE: usize = 1_200;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
-/// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be
-/// a series value" message would contradict the field's own type; this one
-/// names the actual rule and the way around it.
-const OBJECT_FIELD_HISTORY_MESSAGE: &str = "`[]` cannot be applied directly to an object field";
-const OBJECT_FIELD_HISTORY_LABEL: &str =
-    "a field keeps no per-bar history; assign it to a variable and take that variable's history";
+/// `(arr.get(0).field)[1]`), or for one as the `var` of `max_bars_back`. A
+/// field read is `series`, so the generic "must be a series value" message
+/// would contradict the field's own type; this one names the actual rule and
+/// the way around it.
+const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of its own";
+const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
 /// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
@@ -1446,6 +1468,8 @@ impl<'r> Analyzer<'r> {
             ints_folded_through_calls: HashSet::new(),
             input_default_ema_lengths: HashMap::new(),
             input_formula_ema_lengths: HashMap::new(),
+            input_default_lengths: HashMap::new(),
+            request_keeps_default: std::cell::Cell::new(false),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_lowering: std::cell::Cell::default(),
             request_large_int: std::cell::Cell::default(),
@@ -1518,7 +1542,7 @@ impl<'r> Analyzer<'r> {
             temporal_fixedness: std::cell::RefCell::default(),
             folded_widths: Vec::new(),
             kept_widths: None,
-            temporal_summarized_functions: HashSet::new(),
+            analyzed_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
@@ -1541,6 +1565,7 @@ impl<'r> Analyzer<'r> {
             lib_ctx: Vec::new(),
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
+            strategy_field_defaults: false,
         }
     }
 
@@ -2039,13 +2064,16 @@ impl<'r> Analyzer<'r> {
         self.collect_library_functions();
         // After seeding (so built-in object receivers such as `line` resolve)
         // and before the main script's own types are collected.
+        self.strategy_field_defaults = true;
         self.collect_library_types();
+        self.strategy_field_defaults = false;
         self.qualify_library_signatures();
         self.collect_library_functions();
         self.collect_library_methods();
         let mut body = self.analyze_program(program);
         debug_assert!(self.arg_order_hoisting.is_empty());
         self.check_unevaluated_defaults();
+        self.check_uncalled_functions(program);
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
         // the main body or in another library — reads it.
@@ -2088,19 +2116,23 @@ impl<'r> Analyzer<'r> {
                 std::cmp::Ordering::Less => {
                     // Compiling earlier versions as v6 would change what
                     // unchanged-looking code computes, without any error.
-                    self.error(
+                    let label = if v.version == 5 {
+                        "run `pinewasm migrate FILE` to rewrite this script as version 6"
+                    } else {
+                        "convert the script to version 5, then run `pinewasm migrate FILE`"
+                    };
+                    let mut error = Diagnostic::error(
                         codes::E0249,
                         format!(
                             "`//@version={}` source must be migrated to version 6 before it can compile",
                             v.version
                         ),
-                        v.span,
-                        if v.version == 5 {
-                            "run `pinewasm migrate FILE` to rewrite this script as version 6"
-                        } else {
-                            "convert the script to version 5, then run `pinewasm migrate FILE`"
-                        },
-                    );
+                    )
+                    .with_label(v.span, label);
+                    if !v.exact {
+                        error = error.with_note("If this number is the release of the script itself, add `//@version=6` on a line of its own.");
+                    }
+                    self.diagnostics.push(error);
                 }
                 std::cmp::Ordering::Greater => {
                     self.warning(
@@ -2137,7 +2169,12 @@ impl<'r> Analyzer<'r> {
         // Collect type declarations after enums (a field may be enum-typed) and
         // before functions/statements, so a construction or a field typed as
         // another UDT may name a type declared anywhere in the source.
+        self.strategy_field_defaults = program
+            .items
+            .iter()
+            .any(|item| matches!(item, ast::Item::Strategy(_) | ast::Item::Library(_)));
         self.collect_types(program);
+        self.strategy_field_defaults = false;
         self.collect_functions(program);
         // Register imported library functions under their `alias.name`
         // keys, so a call `alias.fn(...)` resolves through the ordinary

@@ -470,7 +470,7 @@ const CONTROL: &str = r#"//@version=6
 indicator("eligibility control")
 var int n = 0
 n := 5
-plot(close, "Backtest Signal")
+plot(n > 0 ? close : 0, "Backtest Signal")
 "#;
 
 fn control() -> CsilProgram {
