@@ -365,8 +365,7 @@ impl<'r> Analyzer<'r> {
         }
         // `<ns>.copy(id)` — shallow copy, re-registered as a new live object.
         if member == "copy" {
-            let copy_expr = self.analyze_object_copy(kind.type_name(), args, span);
-            return Some(self.wrap_drawing_new(kind, copy_expr, span));
+            return Some(self.analyze_drawing_copy(kind, args, span));
         }
         // `<ns>.delete(id)` — remove from the live registry.
         if member == "delete" && kind.is_registered() {
@@ -698,6 +697,115 @@ impl<'r> Analyzer<'r> {
             span,
         };
         Some(Self::drawing_eval_sequence(bindings, result))
+    }
+
+    /// `<ns>.copy(id)`: a shallow copy, registered as a new live drawing. A
+    /// copy of an `na` drawing is `na` and registers nothing. `chart.point` is
+    /// no drawing: a copy of an `na` point keeps its structured error.
+    fn analyze_drawing_copy(
+        &mut self,
+        kind: DrawKind,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let mut copy = self.analyze_object_copy(kind.type_name(), args, span);
+        let mut bindings = Vec::new();
+        let mut guarded = None;
+        if let HirExprKind::CopyObject { obj, .. } = &mut copy.kind {
+            if kind.is_registered() && !Self::is_new_drawing(obj) {
+                let captured = self.capture_drawing_operand((**obj).clone(), &mut bindings);
+                **obj = captured.clone();
+                guarded = Some(captured);
+            }
+        }
+        let copy = self.wrap_drawing_new(kind, copy, span);
+        match guarded {
+            Some(obj) => {
+                Self::drawing_eval_sequence(bindings, Self::na_drawing_reads_na(&obj, copy))
+            }
+            None => copy,
+        }
+    }
+
+    /// Whether `expr` creates a drawing, such as `line.new(...)`. Its value is
+    /// never `na`.
+    fn is_new_drawing(expr: &HirExpr) -> bool {
+        matches!(expr.kind, HirExprKind::RegisterDrawing { .. })
+    }
+
+    /// Whether `expr` is a literal or a plain read of the current bar. It has
+    /// no effect and no state, so a setter may skip it or read it later.
+    fn is_plain_operand(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::ConstInt(_)
+            | HirExprKind::ConstFloat(_)
+            | HirExprKind::ConstBool(_)
+            | HirExprKind::ConstString(_)
+            | HirExprKind::ConstColor { .. }
+            | HirExprKind::ConstNa
+            | HirExprKind::ReadInput { .. }
+            | HirExprKind::ReadBuiltin { offset: 0, .. }
+            | HirExprKind::ReadVar { offset: 0, .. } => true,
+            HirExprKind::IntToFloat(inner) => Self::is_plain_operand(inner),
+            _ => false,
+        }
+    }
+
+    /// The setter `write(obj, values)`, which does nothing when `obj` is `na`.
+    /// `obj` and then every value are evaluated once, in that order, also when
+    /// `obj` is `na`. The test follows the values, because one of them can
+    /// delete the drawing.
+    fn analyze_drawing_write(
+        &mut self,
+        obj: HirExpr,
+        values: Vec<HirExpr>,
+        span: Span,
+        write: impl FnOnce(Box<HirExpr>, Vec<HirExpr>) -> HirExprKind,
+    ) -> HirExpr {
+        if Self::is_new_drawing(&obj) {
+            return Self::drawing_write(write(Box::new(obj), values), span);
+        }
+        let mut bindings = Vec::new();
+        // The slot gives a bare `na` its drawing type.
+        let obj = if matches!(obj.kind, HirExprKind::ReadVar { offset: 0, .. }) {
+            obj
+        } else {
+            self.capture_drawing_operand(obj, &mut bindings)
+        };
+        let values = values
+            .into_iter()
+            .map(|value| {
+                if Self::is_plain_operand(&value) {
+                    value
+                } else {
+                    self.capture_drawing_operand(value, &mut bindings)
+                }
+            })
+            .collect();
+        let write = Self::drawing_write(write(Box::new(obj.clone()), values), span);
+        let guarded = Self::skip_na_drawing(&obj, write);
+        if bindings.is_empty() {
+            guarded
+        } else {
+            Self::drawing_eval_sequence(bindings, guarded)
+        }
+    }
+
+    fn drawing_write(kind: HirExprKind, span: Span) -> HirExpr {
+        HirExpr {
+            kind,
+            ty: Type::Void,
+            qualifier: Qualifier::Simple,
+            span,
+        }
+    }
+
+    /// `write` only when the captured drawing `obj` is not `na`.
+    fn skip_na_drawing(obj: &HirExpr, write: HirExpr) -> HirExpr {
+        HirExpr {
+            qualifier: write.qualifier,
+            ..Self::na_drawing_reads_na(obj, write)
+        }
     }
 
     /// Keep a drawing operand inside the expression rather than hoisting it
@@ -1160,16 +1268,12 @@ impl<'r> Analyzer<'r> {
         }
         let recv_slot =
             self.allocate_synthetic_slot(Type::Object(kind.type_name().to_string()), span);
-        HirExpr {
-            kind: HirExprKind::SetFields {
-                obj: Box::new(obj),
-                recv_slot,
-                writes,
-            },
-            ty: Type::Void,
-            qualifier: Qualifier::Simple,
-            span,
-        }
+        let (field_idxs, values): (Vec<_>, Vec<_>) = writes.into_iter().unzip();
+        self.analyze_drawing_write(obj, values, span, |obj, values| HirExprKind::SetFields {
+            obj,
+            recv_slot,
+            writes: field_idxs.into_iter().zip(values).collect(),
+        })
     }
 
     /// Analyze a `chart.point`-taking setter `<ns>.<member>(id, point)`:
@@ -1209,6 +1313,7 @@ impl<'r> Analyzer<'r> {
         if obj.ty.is_error() || point.ty.is_error() {
             return self.error_expr(span);
         }
+        let is_new = Self::is_new_drawing(&obj);
         let mut bindings = Vec::new();
         let obj = self.capture_drawing_operand(obj, &mut bindings);
         let point = self.capture_drawing_operand(point, &mut bindings);
@@ -1230,15 +1335,20 @@ impl<'r> Analyzer<'r> {
         ];
         let recv_slot =
             self.allocate_synthetic_slot(Type::Object(kind.type_name().to_string()), span);
-        let result = HirExpr {
-            kind: HirExprKind::SetFields {
-                obj: Box::new(obj),
+        let write = Self::drawing_write(
+            HirExprKind::SetFields {
+                obj: Box::new(obj.clone()),
                 recv_slot,
                 writes,
             },
-            ty: Type::Void,
-            qualifier: Qualifier::Simple,
             span,
+        );
+        // The point's fields are read inside the write, so an `na` point
+        // stops the script only when the drawing is there.
+        let result = if is_new {
+            write
+        } else {
+            Self::skip_na_drawing(&obj, write)
         };
         Self::drawing_eval_sequence(bindings, result)
     }
@@ -1381,16 +1491,7 @@ impl<'r> Analyzer<'r> {
                     span,
                 }
             };
-            return HirExpr {
-                kind: HirExprKind::SetFieldExpr {
-                    obj: Box::new(obj),
-                    field_idx: idx,
-                    value: Box::new(value),
-                },
-                ty: Type::Void,
-                qualifier: Qualifier::Simple,
-                span,
-            };
+            return self.analyze_field_setter(obj, idx, value, span);
         }
         if args.len() != 2 {
             self.error(
@@ -1428,16 +1529,27 @@ impl<'r> Analyzer<'r> {
         ) else {
             return self.error_expr(span);
         };
-        HirExpr {
-            kind: HirExprKind::SetFieldExpr {
-                obj: Box::new(obj),
-                field_idx: idx,
-                value: Box::new(value),
-            },
-            ty: Type::Void,
-            qualifier: Qualifier::Simple,
-            span,
+        self.analyze_field_setter(obj, idx, value, span)
+    }
+
+    /// The write of a setter of one field.
+    fn analyze_field_setter(
+        &mut self,
+        obj: HirExpr,
+        field_idx: u32,
+        value: HirExpr,
+        span: Span,
+    ) -> HirExpr {
+        if obj.ty.is_error() {
+            return self.error_expr(span);
         }
+        self.analyze_drawing_write(obj, vec![value], span, |obj, mut values| {
+            HirExprKind::SetFieldExpr {
+                obj,
+                field_idx,
+                value: Box::new(values.remove(0)),
+            }
+        })
     }
 
     /// `<ns>.get_<field>(id)` — a field read producing the field's type.
@@ -1502,8 +1614,9 @@ impl<'r> Analyzer<'r> {
     /// of stopping the script, so a drawing variable that starts as `na` and is
     /// assigned on a later bar reads `na` on the earlier bars. The ternary's
     /// arms are not literals, so MIR lowers it to a branch and `read` runs only
-    /// for a live id. Field reads of a user-defined `na` object keep their
-    /// structured error.
+    /// for a live id. A setter and `copy` use the same test
+    /// ([`Self::skip_na_drawing`], [`Self::analyze_drawing_copy`]). Field
+    /// accesses of a user-defined `na` object keep their structured error.
     fn na_drawing_reads_na(obj: &HirExpr, read: HirExpr) -> HirExpr {
         let span = read.span;
         let is_na = HirExpr {

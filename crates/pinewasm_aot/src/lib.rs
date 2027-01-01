@@ -1926,8 +1926,9 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
         // timeframe.in_seconds() and ticker.standard() supply the chart
         // timeframe and ticker respectively.
         (Some(CsilInstr::ReadBuiltin { .. }), Some(CsilInstr::CallPure { .. })) => shared(pc + 1),
-        // Drawing getters lower to `na(id) ? na : id.field`. The false
-        // branch loads the captured receiver and reads its field.
+        // Drawing getters lower to `na(id) ? na : id.field`, and setters and
+        // `copy` use the same test. The false branch, which ends in a jump,
+        // loads its operands and then reads, writes or copies the drawing.
         (
             Some(CsilInstr::CallPure {
                 func: pinewasm_hir::PureFunc::Na,
@@ -1935,8 +1936,18 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
             }),
             Some(CsilInstr::JumpIfFalse { target }),
         ) => {
-            let field = (*target as usize).saturating_add(1);
-            matches!(main.code.get(field), Some(CsilInstr::GetField { .. })) && shared(field)
+            let guarded = *target as usize;
+            (guarded..main.code.len())
+                .take_while(|pc| !matches!(main.code[*pc], CsilInstr::Jump { .. }))
+                .find(|pc| {
+                    matches!(
+                        main.code[*pc],
+                        CsilInstr::GetField { .. }
+                            | CsilInstr::SetField { .. }
+                            | CsilInstr::CopyObject { .. }
+                    )
+                })
+                .is_some_and(shared)
         }
         _ => false,
     }

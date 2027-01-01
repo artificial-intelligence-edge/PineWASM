@@ -3711,8 +3711,8 @@ pub enum HirExprKind {
     },
     /// `<ns>.delete(id)` — remove a drawing object from its kind's live
     /// registry. A void expression (used as a bare statement); `id` evaluates
-    /// to the drawing handle. An `na` receiver is a structured runtime error;
-    /// deleting an id that is not (or no longer) live is a no-op.
+    /// to the drawing handle. Deleting an `na` id, or an id that is not (or no
+    /// longer) live, is a no-op.
     DeleteDrawing {
         kind: DrawKind,
         id: Box<HirExpr>,
@@ -3720,8 +3720,9 @@ pub enum HirExprKind {
     /// `<ns>.set_<field>(obj, value)` — a drawing setter: write field
     /// `field_idx` of `obj` and produce **void** (used as a bare statement).
     /// The expression form of [`HirStmt::SetField`] so the setter can flow
-    /// through the analyzer's expression-centric drawing dispatch. An `na`
-    /// receiver is a structured runtime error.
+    /// through the analyzer's expression-centric drawing dispatch. The write
+    /// itself is a structured runtime error on an `na` receiver, so the
+    /// analyzer evaluates this node only when the drawing is not `na`.
     SetFieldExpr {
         obj: Box<HirExpr>,
         field_idx: u32,
@@ -3734,7 +3735,8 @@ pub enum HirExprKind {
     /// [`HirExprKind::SetFieldExpr`] precisely so the receiver (which may be a
     /// side-effecting `<ns>.new(...)`) is not re-evaluated per field. An `na`
     /// receiver is a structured runtime error (each underlying field write
-    /// checks it). `recv_slot` is a hidden series slot that captures the
+    /// checks it), so the analyzer tests the drawing as for
+    /// [`HirExprKind::SetFieldExpr`]. `recv_slot` is a hidden series slot that captures the
     /// evaluated receiver so the MIR lowering can re-read the handle for each
     /// field write without re-evaluating `obj`.
     SetFields {

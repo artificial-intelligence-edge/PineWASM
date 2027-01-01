@@ -2351,13 +2351,43 @@ creations/mutations/deletions.
   `table.merge_cells` bind named arguments by their parameter names
   (`table_id` on table members, `id` elsewhere); an unknown or repeated name is
   `E0228`, and a named `table.clear` call that leaves `start_column` or
-  `start_row` unbound is `E0204`. A setter or a table-cell function on an
-  `na` object is a structured **runtime** error, `NaFieldAccess` (never a
-  panic). A getter on one returns `na`, and `delete` on one does nothing. A
-  bare `na` as the object follows the same rules as a variable that holds
-  `na`.
+  `start_row` unbound is `E0204`. An `na` object is no error, except for the
+  functions that address table cells (see below).
 
 See `tests/compile-pass/drawings.pine`.
+
+**Drawings that are `na`.** A script can declare `var line l = na`, create the
+line on a later bar and call its setters on every bar:
+
+```pine
+var line l = na
+if bar_index == 1
+    l := line.new(0, close, bar_index, close)
+line.set_x2(l, bar_index + 5)
+```
+
+- A setter on an `na` line, label, box or linefill does nothing. The first
+  example of `strategy.entry` in the
+  [Pine v6 reference](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy.entry)
+  needs this.
+- A setter of a whole table, such as `table.set_bgcolor`, does nothing on an
+  `na` table. *Assumed.*
+- A copy of an `na` drawing is `na`, and no drawing is created. *Assumed.*
+- A getter and `line.get_price` return `na`. `delete` does nothing.
+- A deleted or evicted drawing follows the same rules, because `na(id)` is true
+  for it. For a table that another table replaced, see **Replacement receivers**
+  below.
+- The arguments of the call still run, once each and in parameter order.
+  They run before the drawing is tested and before the first field is written.
+- `table.cell`, `table.cell_set_*`, `table.clear` and `table.merge_cells`
+  address cells, and an `na` table has none. They stop the run with
+  `NaFieldAccess`. This is *assumed* for all but `table.cell`.
+- An object of a user-defined type and a `chart.point` still stop the run with
+  `NaFieldAccess`. If `t` is `na`, `t.ln.set_x1(3)` stops at the read of `t.ln`.
+
+The object can come from any expression: a variable, its history, an element of
+a collection, a field, a function result or a bare `na`
+([tests](../crates/pinewasm_compiler/tests/na_drawing_setters.rs)).
 
 **Compound and point-taking setters.** Beyond the single-field
 `set_<field>`, the drawing namespaces offer setters that touch several fields at
@@ -2380,10 +2410,9 @@ handle, so a `<ns>.new(...)` receiver is never re-registered):
   `tooltip`/`text_font_family`/`text_formatting`; their single-field setters (`box.set_text`,
   `label.set_tooltip`, …) surface in the corresponding `drawings.*` DTO.
 
-For the setters, an `na` receiver (or, for the point setters, an `na` point) is
-a structured runtime error, never a panic. `line.get_price` on an `na` line
-returns `na`. An `na` point in `line.new`, `label.new` or `box.new` is the same
-runtime error as in a point setter.
+A point setter reads its point only when the drawing is there. Then an `na`
+point is the runtime error `NaFieldAccess`, never a panic. An `na` point in
+`line.new`, `label.new` or `box.new` is the same error. Both are *assumed*.
 
 **Additional drawing namespaces.** Three further stateful namespaces
 reuse the same heap-reference-object model, live registry, GC, and
@@ -2399,9 +2428,11 @@ reuse the same heap-reference-object model, live registry, GC, and
     displaces the earlier table and makes its aliases `na`-observable. The VM
     retains a runtime-only distinction: a full `table.cell` call on that
     displaced receiver completes without modifying the replacement table.
-    Arguments still evaluate normally. A never-initialized `table t = na`
-    remains an error receiver, as do displaced receivers for the existing
-    single-property and table-level setters. The literal-`na` diagnostic
+    Arguments still evaluate normally. The table-level setters do nothing on
+    a displaced table (*assumed*). A never-initialized `table t = na` remains
+    an error receiver for `table.cell`. Displaced and never-initialized
+    tables are error receivers for `table.cell_set_*`, `table.clear` and
+    `table.merge_cells`. The literal-`na` diagnostic
     remains `NaFieldAccess`; zero-column tables raise PineWASM's own bounds
     error.
     [Direct-source tests](../crates/pinewasm_compiler/tests/table_displaced_cell.rs)
@@ -3673,7 +3704,7 @@ assignment.
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
 | E0237 | error | User-defined type field or method resolution error |
-| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. (A getter on an `na` drawing object returns `na`, a setter on one is a structured **runtime** error, `NaFieldAccess`, not this compile code, and a delete on one is a no-op.) |
+| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. (A getter or a copy of an `na` drawing object returns `na`, and a setter or a delete on one is a no-op. A table-cell function on an `na` table is a structured **runtime** error, `NaFieldAccess`, not this compile code.) |
 | E0239 | error | Enum error. A duplicate enum name, a duplicate member within one enum, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |

@@ -1,7 +1,7 @@
 //! A bare `na` as the object argument of a drawing function takes the type of
 //! the parameter, so it acts like a variable of that type that holds `na`:
-//! `delete` does nothing, a getter returns `na`, and a setter stops the run
-//! with `NaFieldAccess`.
+//! `delete` and a setter do nothing, and a getter returns `na`. The functions
+//! that address the cells of a table stop the run with `NaFieldAccess`.
 
 use pinewasm_compiler::{
     compile_and_run, CompileOptions, MarketData, RunOptions, RunResult, RuntimeErrorKind, Value,
@@ -63,6 +63,11 @@ fn mutators() -> impl Iterator<Item = &'static DrawingFunctionSpec> {
         .filter(|spec| spec.ret == Type::Void)
 }
 
+/// The functions that address the cells of a table need a live table.
+fn needs_a_table(name: &str) -> bool {
+    name.starts_with("table.cell") || name == "table.clear" || name == "table.merge_cells"
+}
+
 /// A value for each parameter after the object.
 fn other_arguments(spec: &DrawingFunctionSpec) -> Vec<(&str, String)> {
     spec.overloads[0][1..]
@@ -100,8 +105,7 @@ fn other_arguments(spec: &DrawingFunctionSpec) -> Vec<(&str, String)> {
 
 #[test]
 fn every_mutator_takes_na_like_a_typed_missing_drawing() {
-    let mut deletes = 0;
-    let mut others = 0;
+    let (mut deletes, mut setters, mut cells) = (0, 0, 0);
     for spec in mutators() {
         let object = &spec.overloads[0][0];
         let Type::Object(kind) = &object.ty else {
@@ -121,20 +125,25 @@ fn every_mutator_takes_na_like_a_typed_missing_drawing() {
         ] {
             let body = format!("{call}plot(close)\n");
             let run = run_body(&body);
-            if name.ends_with(".delete") {
-                assert_ran(&body, &run);
-            } else {
+            if needs_a_table(name) {
                 assert_stopped(&body, &run);
+            } else {
+                assert_ran(&body, &run);
+                assert!(run.drawings.lines.is_empty(), "{body}");
+                assert!(run.drawings.tables.is_empty(), "{body}");
             }
         }
         if name.ends_with(".delete") {
             deletes += 1;
+        } else if needs_a_table(name) {
+            cells += 1;
         } else {
-            others += 1;
+            setters += 1;
         }
     }
     assert_eq!(deletes, 6);
-    assert!(others > 60, "only {others} setters");
+    assert!(setters > 50, "only {setters} setters");
+    assert!(cells > 10, "only {cells} cell functions");
 }
 
 #[test]
@@ -168,8 +177,8 @@ plot(close)
 }
 
 #[test]
-fn a_setter_on_na_that_never_runs_does_not_stop_the_script() {
-    let body = "if close < 0\n    line.set_x1(na, 1)\n    table.clear(na, 0, 0)\nplot(close)\n";
+fn a_cell_function_on_na_that_never_runs_does_not_stop_the_script() {
+    let body = "if close < 0\n    table.clear(na, 0, 0)\nplot(close)\n";
     assert_ran(body, &run_body(body));
 }
 

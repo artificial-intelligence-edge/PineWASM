@@ -3138,6 +3138,14 @@ impl<'r> Analyzer<'r> {
         while let HirExprKind::EvalSequence { result: value, .. } = &result.kind {
             result = value;
         }
+        // `line.copy(id)` is `na(id) ? na : <new line>`.
+        if let HirExprKind::Ternary { else_e, .. } = &result.kind {
+            if matches!(&else_e.kind, HirExprKind::RegisterDrawing { .. })
+                && else_e.span == result.span
+            {
+                result = else_e;
+            }
+        }
         let ignored_result_is_intentional = matches!(
             &result.kind,
             HirExprKind::RegisterDrawing { .. }

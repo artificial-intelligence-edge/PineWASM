@@ -1823,9 +1823,8 @@ fn a_runtime_error_is_the_interpreters() {
 #[test]
 fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
     for call in [
-        "line.set_x1(na, 1)",
-        "box.set_lefttop(na, 1, 2.0)",
         "table.cell(na, 0, 0, \"x\")",
+        "table.clear(na, 0, 0)",
         "label.set_point(label.new(bar_index, close), na)",
         "line.new(first_point=na, second_point=na)",
         "label.new(point=na)",
@@ -1845,6 +1844,70 @@ fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
             assert_agrees(&reference, &chart, call),
             Agreement::Stopped,
             "{call}"
+        );
+    }
+}
+
+/// A setter on an `na` drawing does nothing and a copy of one is `na`, before
+/// and after bar 6 creates the drawings.
+#[test]
+fn setters_and_copies_of_na_drawings_match_the_interpreter() {
+    let create = "var line l = na\nvar label b = na\nvar box x = na\nvar linefill f = na\ntable t = na\nvar table u = table.new(position.top_left, 1, 1)\n\
+                  if bar_index == 6\n    l := line.new(0, low, bar_index, high)\n    b := label.new(0, high, \"t\")\n    \
+                  x := box.new(0, high, 1, low)\n    f := linefill.new(l, line.new(0, low, 1, low), color.red)\n";
+    for setters in [
+        "l.set_x2(bar_index + 5)\nl.set_y2(close)\nl.set_color(close > open ? color.green : color.red)\nl.set_width(2)\n\
+         l.set_style(line.style_dashed)\nplot(l.get_x2())\nplot(l.get_y2())\n",
+        "b.set_text(\"bar \" + str.tostring(bar_index))\nb.set_text_formatting(text.format_bold + text.format_italic)\n\
+         b.set_size(size.large)\nb.set_xy(bar_index + 1, ta.cum(close))\nplot(b.get_x())\nplot(b.get_y())\n\
+         plot(str.length(b.get_text()))\n",
+        "x.set_top(high + 1)\nx.set_rightbottom(bar_index, low)\nx.set_text_size(12)\n\
+         x.set_xloc(1, bar_index * 2, xloc.bar_index)\nplot(x.get_top())\nplot(x.get_right())\nplot(x.get_bottom())\n",
+        "f.set_color(close > open ? color.green : color.red)\nlinefill.get_line1(f).set_x1(bar_index)\n\
+         t.set_bgcolor(color.new(color.blue, bar_index % 90))\nt.set_frame_width(bar_index % 3)\nu.set_border_width(bar_index % 3)\nplot(l.get_x1())\n",
+        "chart.point p = bar_index == 2 ? na : chart.point.from_index(bar_index, close)\nl.set_first_point(p)\n\
+         b.set_point(p)\nx.set_top_left_point(p)\nx.set_bottom_right_point(p)\nplot(l.get_y1())\nplot(b.get_x())\n",
+        "c = b.copy()\nc.set_y(1.0)\nlabel.copy(b)\nplot(na(c) ? 1 : 0)\nplot(array.size(label.all))\nplot(b.get_y())\n\
+         l.copy().set_x1(3)\nplot(array.size(line.all))\n",
+        "if bar_index == 8\n    l.delete()\nl.set_xy1(bar_index, close)\nc = l.copy()\nplot(na(c) ? 1 : 0)\nplot(l.get_x1())\n",
+        "m = map.new<string, line>()\nm.put(\"l\", l)\nm.get(\"l\").set_xy2(bar_index, close)\nm.get(\"x\").set_x1(1)\n\
+         g = matrix.new<box>(1, 1)\ng.get(0, 0).set_left(1)\na = array.from(l, na)\na.get(1).set_x1(4)\nl[1].set_x1(bar_index)\n\
+         plot(l.get_x1())\nplot(l.get_x2())\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Set\", overlay=true)\n{create}{setters}");
+        assert_source_matches(&source, &RunOptions::default(), &[0, 1, 6, 12]);
+    }
+    // A script without a constructor never has a drawing.
+    for body in [
+        "line l = na\nl.set_x2(bar_index)\nl.set_xy1(bar_index, close)\nc = l.copy()\nplot(na(c) ? close : 0)\n",
+        "type Holder\n    label b\nh = Holder.new()\nh.b.set_text(\"x\")\nlabel.copy(h.b)\nplot(close)\n",
+        "table.set_bgcolor(na, color.red)\nlabel.set_point(na, na)\nplot(close)\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Set\", overlay=true)\n{body}");
+        assert_source_matches(&source, &RunOptions::default(), &[0, 1, 5]);
+    }
+}
+
+/// An evicted label and a deleted box are `na`.
+#[test]
+fn setters_and_copies_of_retired_drawings_match_the_interpreter() {
+    for body in [
+        "old = label.new(0, 5.0)\nlabel.new(1, 6.0)\nold.set_y(9.0)\nc = old.copy()\nplot(na(c) ? 1 : 0)\n",
+        "old = box.new(0, 5.0, 1, 4.0)\nold.delete()\nold.set_top(9.0)\nold.set_lefttop(1, 9.0)\nc = box.copy(old)\nplot(na(c) and array.size(box.all) == 0 ? 1 : 0)\n",
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"Retired\", overlay=true, max_labels_count=1)\n{body}");
+        assert_source_matches(&source, &RunOptions::default(), &[1, 4]);
+        let outcome = run(
+            &compile_csil(&source),
+            &synthetic_data(4),
+            &RunOptions::default(),
+        );
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(
+            outcome.plots[0].values,
+            vec![Value::Float(1.0); 4],
+            "{body}"
         );
     }
 }

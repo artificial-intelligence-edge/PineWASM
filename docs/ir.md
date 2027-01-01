@@ -677,6 +677,11 @@ and field access. Each drawing kind (`line`/`label`/`box`/`chart.point`, plus
 `table`/`polyline`/`linefill`) is a synthetic
 object type seeded into `object_types`, so `<ns>.new(...)` lowers to `NEW_OBJECT`,
 setters to `SET_FIELD`, getters to `GET_FIELD`, and `.copy` to `COPY_OBJECT`.
+These opcodes raise `NaFieldAccess` on an `na` handle, so the compiler puts a
+test in front of them: a getter and `.copy` lower to `na(id) ? na : …`, and a
+setter writes only when `na(id)` is false. The id and the arguments are
+evaluated before the test. A setter whose drawing is a `<ns>.new(...)` call has no
+test.
 The drawing namespaces add **no new opcodes** — they are new `DrawKind`
 variants flowing through the existing `REGISTER_DRAWING`/`DELETE_DRAWING`
 tags, so `table.new`/`polyline.new`/`linefill.new` and their setters/getters

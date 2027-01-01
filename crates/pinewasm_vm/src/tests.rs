@@ -17291,8 +17291,7 @@ fn line_get_price_on_na_receiver_is_na() {
 #[test]
 fn drawing_getter_on_na_receiver_is_na() {
     // A getter on an `na` drawing id returns na. It used to raise
-    // NaFieldAccess (see `tests/drawing_na_getters.rs`). Setters on an `na`
-    // id keep the structured error.
+    // NaFieldAccess (see `tests/drawing_na_getters.rs`).
     let src = "indicator(\"D\")\n\
                type Holder\n    line ln = na\n\
                h = Holder.new()\n\
@@ -17608,23 +17607,17 @@ fn repeated_table_delete_does_not_leak_the_operand_stack() {
 }
 
 #[test]
-fn table_setter_on_na_receiver_is_runtime_error_not_panic() {
-    // A table setter on an `na` receiver raises a structured runtime error
-    // (NaFieldAccess), never a Rust panic.
+fn table_setter_on_na_receiver_does_nothing() {
+    // A table setter on an `na` receiver used to raise NaFieldAccess.
     let src = "indicator(\"D\")\n\
                type Holder\n    table t = na\n\
                h = Holder.new()\n\
                table.set_frame_width(h.t, 3)\n\
                plot(close)\n";
     let outcome = run_outcome(src, &[1.0], &RunOptions::default());
-    assert!(
-        outcome
-            .errors
-            .iter()
-            .any(|e| e.kind == RuntimeErrorKind::NaFieldAccess),
-        "expected na-field-access error, got {:?}",
-        outcome.errors
-    );
+    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), [Some(1.0)]);
+    assert!(outcome.drawings.tables.is_empty());
 }
 
 #[test]
@@ -30864,16 +30857,22 @@ plot(array.size(label.all))
 }
 
 #[test]
-fn retired_drawing_cannot_be_copied_after_eviction() {
+fn a_copy_of_an_evicted_drawing_is_na() {
     let source = r#"//@version=6
 indicator("Evicted copy", max_labels_count=1)
 l = label.new(0, 5.0, "old")
 label.new(0, 6.0, "new")
-label.copy(l)
+c = label.copy(l)
+plot(na(c) ? 1 : 0)
 "#;
     let result = run_outcome(source, &[1.], &RunOptions::default());
-    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
-    assert_eq!(result.errors[0].kind, RuntimeErrorKind::NaFieldAccess);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), [Some(1.)]);
+    assert_eq!(result.drawings.labels.len(), 1);
+    assert_eq!(
+        result.drawings.labels[0].fields.get("y"),
+        Some(&Value::Float(6.0))
+    );
 }
 
 #[test]

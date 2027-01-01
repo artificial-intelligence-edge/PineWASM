@@ -1449,8 +1449,10 @@ the drawing is still live. Deleting it or exceeding the drawing limit makes
 all aliases report missing, including earlier values held in history, arrays,
 matrices, maps or object fields. Getters return `na`, and setters and repeated
 deletes have no effect. Rolling back a live tick restores the live list, so
-the previous id works again if that tick alone removed it. Copying a deleted or
-evicted drawing raises a runtime error.
+the previous id works again if that tick alone removed it. A copy of a deleted
+or evicted drawing is `na` and creates nothing (*assumed*). A drawing id that
+was never assigned follows the same rules. See "Drawings that are `na`" in
+[`language-support.md`](language-support.md).
 
 For two `line` IDs or two `label` IDs, `==` and `!=` compare identity.
 An alias names the same drawing. A copy has its own ID even if all its
@@ -3270,8 +3272,8 @@ from the optional host table — allocating a `volume_row` heap object per host
 row, the `rows` array, then the `footprint` object — and pushes its handle. Each
 `footprint.*`/`volume_row.*` accessor is a plain field read (`GET_FIELD`) over
 that object, so an **`na` receiver is a structured `NaFieldAccess` runtime
-error** (never a panic), like the drawing object setters. Drawing getters
-differ: on an `na` drawing id they return `na`.
+error** (never a panic). Drawing objects differ: on an `na` drawing id, getters
+return `na` and setters do nothing.
 `footprint.get_row_by_price(fp, price)` (the `FOOTPRINT_ROW_BY_PRICE` opcode)
 scans the footprint's rows and returns the first `volume_row` whose
 `[down_price, up_price]` range contains `price`, or `na`.
