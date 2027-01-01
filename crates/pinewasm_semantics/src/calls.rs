@@ -384,18 +384,7 @@ impl<'r> Analyzer<'r> {
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
-                    _ => {
-                        self.error(
-                            codes::E0237,
-                            format!("type `{type_name}` has no method `{method}`"),
-                            callee.span,
-                            "a user-defined type supports `.new(...)` and `.copy(obj)`",
-                        );
-                        for arg in args {
-                            let _ = self.analyze_expr(&arg.value);
-                        }
-                        return self.error_expr(span);
-                    }
+                    _ => return self.unknown_type_function(type_name, method, args, callee, span),
                 }
             }
         }
@@ -766,8 +755,8 @@ impl<'r> Analyzer<'r> {
         let unit = self.resolve_alias(alias)?;
         (self.libs.units[unit].exported.contains(function)
             && self.names_builtin_call(name)
-            // As with any alias, a type of that name comes first.
-            && !self.names_declared_type(alias))
+            // As with any alias, `new` and `copy` of a type with that name come first.
+            && !(matches!(function, "new" | "copy") && self.names_declared_type(alias)))
         .then_some((unit, alias, function))
     }
 
@@ -804,11 +793,38 @@ impl<'r> Analyzer<'r> {
             return result;
         }
         match self.library_call(&callee.name, false) {
+            // As with any alias, a type of that name has no other function here.
+            Some((_, alias, fname)) if self.names_declared_type(alias) => {
+                self.unknown_type_function(alias, fname, args, callee, span)
+            }
             Some((unit, alias, fname)) => {
                 self.expand_lib_call(unit, alias, fname, callee, args, span)
             }
             None => self.error_expr(span),
         }
+    }
+
+    /// Report the call `Type.function(...)` of a function that types do not have.
+    /// Like [`Self::analyze_library_call`], this is not part of `analyze_call_expr`.
+    #[inline(never)]
+    fn unknown_type_function(
+        &mut self,
+        type_name: &str,
+        function: &str,
+        args: &[ast::CallArg],
+        callee: &ast::Ident,
+        span: Span,
+    ) -> HirExpr {
+        self.error(
+            codes::E0237,
+            format!("type `{type_name}` has no method `{function}`"),
+            callee.span,
+            "a user-defined type supports `.new(...)` and `.copy(obj)`",
+        );
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
     }
 
     /// Whether `name` is an object type that the current source declares.

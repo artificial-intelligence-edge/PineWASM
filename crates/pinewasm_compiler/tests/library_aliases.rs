@@ -439,6 +439,38 @@ fn a_variable_or_type_with_the_name_of_the_alias_comes_first() {
     );
 }
 
+/// A type with the name of the alias has `new` and `copy`. For every other exported
+/// name, an alias such as `ta` gives what any other alias gives, never the built-in.
+#[test]
+fn a_type_with_the_name_of_the_alias_does_not_bring_the_built_in_back() {
+    let exports = "export macd(float a, int b, int c, int d) => [1.0, 2.0, 3.0]\nexport sma(float a, int b) => 5.0\nexport entry(string a, string b) => 5.0";
+    let ty = |alias: &str| format!("type {alias}\n    float a\n");
+    for alias in ["ta", "qq"] {
+        let tuple = format!(
+            "{}[a, b, c] = {alias}.macd(close, 2, 3, 4)\nplot(a)\nplot(b)\nplot(c)",
+            ty(alias)
+        );
+        check(alias, exports, &tuple, &[1.0, 2.0, 3.0]);
+        let requested = format!("{}[a, b, c] = request.security(syminfo.tickerid, \"D\", {alias}.macd(close, 2, 3, 4))\nplot(a)\nplot(b)\nplot(c)", ty(alias));
+        check(alias, exports, &requested, &[1.0, 2.0, 3.0]);
+        let scalar = format!("{}plot({alias}.sma(close, 2))", ty(alias));
+        let message = format!("E0237: type `{alias}` has no method `sma`");
+        assert_eq!(errors(alias, exports, &scalar), [message]);
+    }
+    for alias in ["strategy", "qq"] {
+        let source = script(
+            "strategy(\"T\")",
+            alias,
+            &format!("{}{alias}.entry(\"a\", strategy.long)", ty(alias)),
+        );
+        let libraries = [library("M", exports)];
+        let compiled = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        let messages: Vec<_> = compiled.diagnostics.iter().map(|d| &d.message).collect();
+        assert!(!compiled.success, "{source}");
+        assert_eq!(messages, [&format!("type `{alias}` has no method `entry`")]);
+    }
+}
+
 #[test]
 fn a_method_call_on_a_built_in_value_does_not_go_through_the_alias() {
     check(
