@@ -53,6 +53,108 @@ fn a_space_before_a_minute_clock_folds_to_a_utc_time_input() {
 }
 
 #[test]
+fn a_space_before_the_clock_allows_seconds() {
+    for (date, expected) in [
+        ("2023-11-15 00:00:00", NOV_15_2023),
+        ("2024-02-29 23:59:59", 1_709_251_199_000),
+        ("1969-12-31 23:59:58", -2_000),
+        ("1900-03-01 00:00:01", -2_203_891_199_000),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+/// The separator, the seconds, the space before the zone and the spelling of
+/// the zone do not depend on each other.
+#[test]
+fn every_iso_clock_takes_every_zone_spelling() {
+    // 2023-11-15 and 1969-12-31, both at 09:30 in the named zone.
+    for (day, midnight) in [("2023-11-15", NOV_15_2023), ("1969-12-31", -DAY_MS)] {
+        for separator in ["T", " "] {
+            for (seconds, seconds_ms) in [("", 0), (":00", 0), (":15", 15_000)] {
+                for (zone, offset_minutes) in [
+                    ("Z", 0),
+                    (" Z", 0),
+                    ("+0000", 0),
+                    (" +0000", 0),
+                    ("-00:00", 0),
+                    (" +00:00", 0),
+                    ("+03:00", 180),
+                    (" +03:00", 180),
+                    ("+0530", 330),
+                    (" +0530", 330),
+                    ("-0500", -300),
+                    (" -0500", -300),
+                    (" -03:30", -210),
+                    (" +1400", 840),
+                    (" -14:00", -840),
+                    (" UTC", 0),
+                    (" GMT", 0),
+                    (" GMT+8", 480),
+                    (" GMT-3", -180),
+                    (" UTC-05", -300),
+                    (" UTC+05:30", 330),
+                    (" GMT+0530", 330),
+                ] {
+                    let date = format!("{day}{separator}09:30{seconds}{zone}");
+                    let expected = midnight + 9 * HOUR_MS + 30 * MINUTE_MS + seconds_ms
+                        - offset_minutes * MINUTE_MS;
+                    assert_eq!(input_time_default(&date), Ok(expected), "{date}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn iso_months_and_days_can_have_one_digit() {
+    for (date, expected) in [
+        ("2023-1-1", 1_672_531_200_000),
+        ("2023-01-1", 1_672_531_200_000),
+        ("2023-1-01", 1_672_531_200_000),
+        ("2023-11-5", NOV_15_2023 - 10 * DAY_MS),
+        ("2024-2-29", 1_709_164_800_000),
+        ("1969-12-1", -31 * DAY_MS),
+        ("2023-1-1 10:00", 1_672_567_200_000),
+        ("2023-1-1T10:00:00Z", 1_672_567_200_000),
+        ("2023-1-1 10:00 GMT-3", 1_672_578_000_000),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn an_iso_year_and_month_is_the_first_day_of_the_month() {
+    for (date, expected) in [
+        ("2021-09", 1_630_454_400_000),
+        ("2023-11", NOV_15_2023 - 14 * DAY_MS),
+        ("2024-03", 1_709_251_200_000),
+        ("1970-01", 0),
+        ("1969-12", -31 * DAY_MS),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn a_refused_date_names_the_accepted_forms() {
+    for argument in [
+        "\"2021-01-13:05:00\"",
+        "close > open ? \"2021-01-13:05:00\" : \"2021-01-13\"",
+    ] {
+        let source = format!("//@version=6\nindicator(\"t\")\nplot(timestamp({argument}))\n");
+        let result = compile(&source, CompileOptions::default());
+        let label = &result.diagnostics[0].labels[0].message;
+        // Each form that the message names is a date.
+        let forms: Vec<_> = label.split('"').skip(1).step_by(2).collect();
+        assert_eq!(forms.len(), 3, "{label}");
+        for form in forms {
+            assert!(input_time_default(form).is_ok(), "{form}");
+        }
+    }
+}
+
+#[test]
 fn iso_clock_without_seconds_folds() {
     assert_eq!(
         input_time_default("2023-11-15T09:30"),
@@ -267,7 +369,8 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
         "2023-11-15T00:00:00z",
         "2023-11-15T00:00:00+00:00Z",
         "2023-11-15T00:00Z+00:00",
-        "2023-11-15T00:00:00 Z",
+        "2023-11-15T00:00:00  Z",
+        "2023-11-15 00:00 Z Z",
         // RFC prefix requires matching local date, comma, clock and zone.
         "Tue, 15 Nov 2023 00:00:00 +0000",
         "Wed, 01 Jan 1970 00:00:00 +0530",
@@ -288,15 +391,21 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
         "10 Mar 2024 02:30 Missing/Zone",
         "15 Oct 2024 14:00 +1500",
         "15 Oct 2024 14:00 +0560",
-        // A space introduces only a zero-padded HH:MM clock without a zone.
+        // The clock has two digits in each field and one separator before it.
         "2023-11-15 9:00",
+        "2023-11-15 09:5",
+        "2023-11-15 09:05:5",
+        "2023-11-15 0900",
+        "2023-11-15 T09:00",
+        "2023-11-15T 09:00",
+        "2023-11-15:09:00",
         "2023-11-15  00:00",
         "2023-11-15 24:00",
         "2023-11-15 09:60",
         "2023-02-29 10:00",
-        "2023-11-15 00:00Z",
-        "2023-11-15 00:00+01:00",
-        "2023-11-15 00:00:00",
+        "2023-11-15 25:00",
+        "2023-11-15 00:00 ",
+        "2023-11-15 00:00:00.000",
         // Not calendar dates or clock times.
         "2023-02-29",
         "2023-02-30",
@@ -306,18 +415,37 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
         "2023-11-15T24:00",
         "2023-11-15T00:60",
         "2023-11-15T00:00:60",
-        // Offsets outside the fixed-offset range or not `±hh:mm`.
+        // Offsets outside the fixed-offset range or not `±hh:mm` or `±hhmm`.
         "2023-11-15T00:00:00+15:00",
         "2023-11-15T00:00:00+14:01",
         "2023-11-15T00:00:00-14:59",
         "2023-11-15T00:00:00+05:60",
-        "2023-11-15T00:00:00+0500",
+        "2023-11-15 00:00 +1401",
+        "2023-11-15 00:00 +0060",
+        "2023-11-15 00:00 +000",
+        "2023-11-15 00:00 +00000",
+        "2023-11-15 00:00 0000",
+        "2023-11-15 00:00 + 0000",
+        "2023-11-15 00:00  +0000",
+        "2023-11-15 00:00 +0000 ",
+        "2023-11-15 00:00 +0000 UTC",
+        "2023-11-15 00:00 +00:00:",
+        "2023-11-15 00:00 +é0",
         "2023-11-15T00:00:00+05",
         "2023-11-15T00:00:00+5:00",
-        "2023-11-15T00:00:00 +05:00",
         "2023-11-15T00:00:00+05:00:00",
         "2023-11-15T00:00:00+",
         "2023-11-15T00:00:00UTC+5",
+        // A zone name follows one space and is UTC or GMT notation.
+        "2023-11-15 00:00UTC",
+        "2023-11-15 00:00 UTC ",
+        "2023-11-15 00:00 UTC +3",
+        "2023-11-15 00:00 UTC+",
+        "2023-11-15 00:00 UTC+14:01",
+        "2023-11-15 00:00 UTC-15",
+        "2023-11-15 00:00 utc",
+        "2023-11-15 00:00 EST",
+        "2023-11-15 00:00 America/New_York",
         // An offset needs a clock.
         "2023-11-15+05:00",
         "2023-11-15-05:00",
@@ -328,14 +456,30 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
         "2023-11-15T00:00:",
         "2023-11-15T00:00:00:00",
         "2023-11-15T0:00",
-        "2023-11",
-        "2023-1-5",
+        // The year-month form has two month digits, no clock and no zone.
+        "2023-1",
+        "2023-00",
+        "2023-13",
+        "2023-",
+        "2023-11-",
+        "2023-11 00:00",
+        "2023-11T00:00",
+        "2023-11Z",
+        "2023",
+        "23-11",
+        "202311",
+        "2023-011-15",
+        "2023-11-015",
+        "2023-2-30",
+        "2023-0-1",
+        "2023-1-0",
         "23-11-15",
         "02023-11-15",
         "2023-11-15-",
         "2023-11-15 ",
         " 2023-11-15",
         "2023/11/15",
+        "15Nov 2023",
         "20231115",
         "2023-11-15t00:00",
         // Signs are not digits.

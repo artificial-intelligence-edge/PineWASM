@@ -14455,7 +14455,9 @@ impl Vm {
                     Value::Int(pinewasm_tz::parse_date_string(text).ok_or_else(|| {
                         self.fail(
                             RuntimeErrorKind::Unsupported,
-                            "timestamp date string is not a recognized calendar date or timezone"
+                            "timestamp date string is not a recognized calendar date or timezone; \
+                             use a date such as \"2025-01-31\", \"2025-01-31 09:30 +0000\" or \
+                             \"31 Jan 2025 09:30 UTC\""
                                 .into(),
                             pc,
                         )

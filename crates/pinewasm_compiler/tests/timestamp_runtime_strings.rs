@@ -108,6 +108,32 @@ plot(timestamp(dateString = text))
 }
 
 #[test]
+fn runtime_text_takes_the_same_iso_forms_as_constant_text() {
+    let p = program("plot(timestamp(input.string('1970-01-02')))");
+    for (text, expected) in [
+        ("2024-01-01 00:00 +0000", 1_704_067_200_000i64),
+        ("2024-01-01 00:00:00", 1_704_067_200_000),
+        ("2024-01-01 00:00+03:00", 1_704_056_400_000),
+        ("2024-01-01T00:00:00-0500", 1_704_085_200_000),
+        ("2024-01-01 10:00Z", 1_704_103_200_000),
+        ("2024-1-1", 1_704_067_200_000),
+        ("2024-01", 1_704_067_200_000),
+        ("2024-01-01 08:00:00 GMT+8", 1_704_067_200_000),
+        ("1969-12-31 23:59:59 UTC", -1_000),
+    ] {
+        let mut opts = RunOptions::default();
+        opts.inputs.insert(0, InputValue::String(text.into()));
+        let out = run(&p, &opts);
+        assert!(out.runtime_errors.is_empty(), "{:?}", out.runtime_errors);
+        assert_eq!(
+            out.plots[0].values,
+            vec![Value::Float(expected as f64); 4],
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn aliases_and_mixed_string_choices_follow_the_current_bar() {
     let p = program(
         r#"
@@ -272,8 +298,9 @@ fn malformed_runtime_strings_stop_only_when_selected() {
         "",
         "2023-02-29",
         "2023-02-29 10:00",
-        "2024-01-01 10:00Z",
-        "2024-01-01 10:00:00",
+        "2024-01-01 10:00 +000",
+        "2024-01-01:10:00",
+        "2024-13",
         "Sun, 01 Jan 2024 00:00:00 +0000",
         "1 Jan 2024 00:00 Area/Unknown",
         "1 Jan -9223372036854775808",
@@ -289,6 +316,7 @@ fn malformed_runtime_strings_stop_only_when_selected() {
         assert_eq!(err.kind, RuntimeErrorKind::Unsupported);
         assert_eq!(err.bar_index, Some(2));
         assert!(err.span.is_some());
+        assert!(err.message.contains("\"2025-01-31 09:30 +0000\""));
         assert!(text.is_empty() || !err.message.contains(text));
     }
 }

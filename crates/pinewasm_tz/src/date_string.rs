@@ -120,40 +120,59 @@ fn numeric(text: &str) -> Option<i64> {
     )
 }
 
-/// ISO YYYY-MM-DD with an optional T clock and zone, or YYYY-MM-DD HH:MM.
+/// ISO 8601 YYYY-MM-DD with an optional clock and zone, or YYYY-MM for the
+/// first day of the month. Pine scripts also write a space for the T and one
+/// digit for a month or a day below ten.
 fn iso(text: &str) -> Option<i64> {
-    // Pine's space-separated example uses a minute clock without a zone.
-    // Keep seconds and zone suffixes exclusive to the T form.
-    let split = text
-        .split_once('T')
-        .or_else(|| text.split_once(' ').filter(|(_, time)| time.len() == 5));
-    let (date, tail) = match split {
-        Some((date, clock)) => (date, Some(clock)),
+    let (date, tail) = match text.split_once(['T', ' ']) {
+        Some((date, tail)) => (date, Some(tail)),
         None => (text, None),
     };
     let mut d = date.split('-');
-    let year = d.next()?;
+    let year = digits(d.next()?, 4)?;
     let month = d.next()?;
-    let day = d.next()?;
+    let Some(day) = d.next() else {
+        if tail.is_some() {
+            return None;
+        }
+        return instant([year, digits(month, 2)?, 1], [0; 3], TimeZone::Fixed(0));
+    };
     if d.next().is_some() {
         return None;
     }
-    let date = [digits(year, 4)?, digits(month, 2)?, digits(day, 2)?];
+    let short = |s: &str| digits(s, 1).or_else(|| digits(s, 2));
+    let date = [year, short(month)?, short(day)?];
     let Some(tail) = tail else {
         return instant(date, [0; 3], TimeZone::Fixed(0));
     };
-    let (time, offset) = match tail.find(['+', '-']) {
-        Some(sign) => {
-            let (time, zone) = tail.split_at(sign);
-            let (hours, minutes) = zone[1..].split_once(':')?;
-            if digits(hours, 2)? * 60 + digits(minutes, 2)? > 14 * 60 {
-                return None;
-            }
-            (time, parse_fixed(zone)?)
-        }
-        None => (tail.strip_suffix('Z').unwrap_or(tail), 0),
+    let (time, zone) = match tail.find(|c: char| !c.is_ascii_digit() && c != ':') {
+        Some(end) => tail.split_at(end),
+        None => (tail, "Z"),
     };
+    let offset = iso_zone(zone)?;
     instant(date, clock(time, true)?, TimeZone::Fixed(offset))
+}
+
+/// The zone after an ISO clock, in seconds east of UTC: `Z`, `±hh:mm` or
+/// `±hhmm`, optionally after one space, or UTC and GMT notation after one.
+fn iso_zone(text: &str) -> Option<i32> {
+    let name = text.strip_prefix(' ');
+    let zone = name.unwrap_or(text);
+    if zone == "Z" {
+        return Some(0);
+    }
+    if let Some(offset) = zone.strip_prefix(['+', '-']) {
+        match offset.split_once(':') {
+            Some((hours, minutes)) => digits(hours, 2).and(digits(minutes, 2))?,
+            None => digits(offset, 4)?,
+        };
+    } else if name.is_none()
+        || !(zone.starts_with("UTC") || zone.starts_with("GMT"))
+        || zone.ends_with(char::is_whitespace)
+    {
+        return None;
+    }
+    parse_fixed(zone).filter(|offset| offset.abs() <= 14 * 3600)
 }
 
 fn clock(text: &str, fixed_width: bool) -> Option<[i64; 3]> {

@@ -844,8 +844,14 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   for a missing clock. Neither default depends on the chart, unlike the
   numeric form above.
   Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
-  `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
+  `2024-01-01T09:30:00Z`, `2024-01-01 09:30 +0530`, `2024-01`,
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
+  In the ISO 8601 form, `T` or one space separates the date and the clock.
+  The seconds are optional. The zone is `Z`, `+05:30` or `+0530`, directly after
+  the clock or after one space. `UTC`, `GMT` and offsets such as `GMT+3` need the
+  space (assumed). Months and days can have one digit, as in `2024-1-1`; clock
+  fields have two. A year and a month with two digits, as in `2024-01`, is the
+  first day of that month and takes no clock.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
   A two-digit year is read literally, so `1 Jan 24` is in the year 24.
@@ -853,7 +859,8 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   Invalid calendar dates in text known to the compiler produce `E0204`. A
   missing string gives `na`. A string declared as `string s = na` is empty
   text, which is not a date. An unrecognized runtime date or zone stops
-  execution with `Unsupported` at the call site.
+  execution with `Unsupported` at the call site. Both messages show examples of
+  accepted dates.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/
   `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
   are `CALL_PURE` builtins returning a **deterministic canonical ticker-id
