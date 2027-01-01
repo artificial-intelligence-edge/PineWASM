@@ -1990,9 +1990,7 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         | HirExprKind::BuildFootprint { .. }
         | HirExprKind::BuildFootprintRequest { .. } => "another request",
         HirExprKind::FootprintRowByPrice { .. } => "a footprint",
-        HirExprKind::ReadPivotLevels { .. } | HirExprKind::CallPivotPointLevels { .. } => {
-            "`ta.pivot_point_levels`"
-        }
+        HirExprKind::ReadPivotLevels { .. } => "`ta.pivot_point_levels`",
         HirExprKind::RegisterDrawing { kind, .. }
         | HirExprKind::DeleteDrawing { kind, .. }
         | HirExprKind::ReadDrawingsAll { kind } => {
@@ -2229,6 +2227,7 @@ impl Renumbered {
             | HirExprKind::IntToFloat(_)
             | HirExprKind::CallPure { .. }
             | HirExprKind::CallCollection { .. }
+            | HirExprKind::CallPivotPointLevels { .. }
             | HirExprKind::Tuple { .. }
             // `check_request_statement` refused the others.
             | HirExprKind::ReadDynamicSecurity { .. } | HirExprKind::ReadSecurity { .. }
@@ -2239,7 +2238,6 @@ impl Renumbered {
             | HirExprKind::BuildFootprintRequest { .. }
             | HirExprKind::ReadSecurityLowerTf { .. }
             | HirExprKind::ReadPivotLevels { .. }
-            | HirExprKind::CallPivotPointLevels { .. }
             | HirExprKind::FootprintRowByPrice { .. }
             | HirExprKind::RegisterDrawing { .. }
             | HirExprKind::DeleteDrawing { .. }

@@ -644,12 +644,25 @@ impl VmHost {
         self.core.state.take_alerts()
     }
 
+    /// The interpreter's message when it rejects this run's market data
+    /// ([`MarketData::validate`]), or `None` for data it accepts. The run
+    /// must then use the interpreter, for an indicator as for a strategy.
+    /// The module's first host call returns `ABI_MISMATCH` with this message
+    /// and [`VmHost::drain_strategy`] refuses with it, but a module that
+    /// makes no host call reads its lanes unchecked, so the loader should
+    /// check this before the run.
+    pub fn data_refusal(&self) -> Option<&str> {
+        self.core.state.data_refusal()
+    }
+
     /// Why this run's `strategy()` must rerun on the interpreter
     /// (a declaration setting, or a bar among the host's `bars` that the
     /// native bar loop cannot follow), or `None` when it can run natively.
     /// A strategy module's first host call returns `ABI_MISMATCH` with this
     /// reason, and [`VmHost::drain_strategy`] refuses, so the loader may
-    /// check it first and skip the run.
+    /// check it first and skip the run. Market data the interpreter rejects
+    /// are a reason here too, but both calls then give the message of
+    /// [`VmHost::data_refusal`] instead of this one.
     pub fn strategy_refusal(&self) -> Option<&'static str> {
         self.core.state.strategy_refusal(self.core.bars)
     }
@@ -662,13 +675,17 @@ impl VmHost {
     /// stream, so drain this before [`VmHost::drain_alerts`]. `Ok(None)` for
     /// an indicator, an already-drained run, or a run that stopped before its
     /// first bar ([`pre_bar_status`]), which the interpreter reports with no
-    /// strategy results; `Err` with the [`VmHost::strategy_refusal`] reason
-    /// when the run must use the interpreter.
+    /// strategy results; `Err` with the [`VmHost::data_refusal`] or
+    /// [`VmHost::strategy_refusal`] reason when the run must use the
+    /// interpreter.
     pub fn drain_strategy(
         &mut self,
         status: i32,
         bars_executed: u32,
     ) -> Result<Option<StrategyOutcome>, String> {
+        if let Some(why) = self.data_refusal() {
+            return Err(why.to_string());
+        }
         if let Some(why) = self.strategy_refusal() {
             return Err(why.to_string());
         }
@@ -710,6 +727,11 @@ impl VmHost {
             gc_site::COLLECT => return self.gc_collect(bar, cells, false),
             gc_site::COLLECT_IF_DUE => return self.gc_collect(bar, cells, true),
             _ => {}
+        }
+        // Data the interpreter rejects reroutes the run before any effect.
+        if let Some(why) = self.core.state.data_refusal() {
+            self.core.mismatch = Some(why.to_string());
+            return vm_status::ABI_MISMATCH;
         }
         // A strategy module's broker follows the module's bars; one this run
         // cannot follow, or a call for a bar the broker has already closed,
@@ -1448,7 +1470,7 @@ mod tests {
         needed_cells, operand_cell, save_budget, store_result, tag, vm_status, SiteSpec, VmHost,
         BUDGET_STOP_REASON, NATIVE_BUDGET_STOP_REASON,
     };
-    use crate::{MarketData, RunOptions, RuntimeErrorKind, Vm};
+    use crate::{IncrementalSession, MarketData, RunOptions, RuntimeErrorKind, Vm};
     use pinewasm_csil::{lower_mir, validate, CsilInstr, CsilProgram};
     use pinewasm_mir::Value;
     use pinewasm_span::has_errors;
@@ -1982,6 +2004,114 @@ mod tests {
             assert_eq!(vm.heap.arena_len(), BARS * PER_BAR);
             assert!((5..100).contains(&collections), "{made}: {collections}");
         }
+    }
+
+    /// A linked module makes one host call for each order, and the interpreter
+    /// it enters can be taken apart between calls. The room that orders hold
+    /// travels with it, so repeated calls do not add up there either, and it is
+    /// what the interpreter reserves for the same script.
+    #[test]
+    fn a_linked_host_reserves_order_memory_like_the_interpreter() {
+        const BARS: usize = 300;
+        let (mut host, program, data) = order_host(BARS);
+        let handle = |text: &str| host.core.strings.iter().position(|c| c == text).unwrap() as i64;
+        let ids = [handle("L"), handle("M")];
+        for bar in 0..BARS {
+            for (site, id) in ids.into_iter().enumerate() {
+                order_call(&mut host, site as u32, bar as u32, id, i64::MAX);
+            }
+            host.core.state.unpark();
+        }
+        // Two waiting orders and room for a third.
+        let expected = 3 * (2560 + 1 + 1);
+        let core = &mut host.core;
+        let vm = core
+            .state
+            .enter(&core.program, &core.options, BARS, BARS - 1);
+        assert_eq!(vm.order_memory_reserved, expected);
+        let session = IncrementalSession::new(&program, &data, &RunOptions::default()).unwrap();
+        assert!(session.result().errors.is_empty());
+        assert_eq!(session.vm.order_memory_reserved, expected);
+    }
+
+    /// An order through a linked module spends the module's instruction budget
+    /// for the order book it goes through, as in the interpreter: one more
+    /// unit for every 16 waiting orders.
+    #[test]
+    fn a_linked_host_charges_an_order_call_for_the_book_it_goes_through() {
+        let (mut host, _, _) = order_host(1);
+        for orders in 0..100i64 {
+            host.core.strings.push(format!("N{orders}"));
+            let id = host.core.strings.len() as i64 - 1;
+            let left = order_call(&mut host, 0, 0, id, 1_000);
+            assert_eq!(1_000 - left, orders / 16, "{orders} waiting orders");
+        }
+    }
+
+    /// A linked host over `bars` equal bars, whose two sites are the orders `L`
+    /// and `M`.
+    fn order_host(bars: usize) -> (VmHost, CsilProgram, MarketData) {
+        let program = compile(
+            "//@version=6\nstrategy(\"t\")\nstrategy.order(\"L\", strategy.long, limit = 0.5)\nstrategy.order(\"M\", strategy.long, limit = 0.5)\nplot(close)\n",
+        );
+        let data = MarketData {
+            open: vec![1.0; bars],
+            high: vec![1.0; bars],
+            low: vec![1.0; bars],
+            close: vec![1.0; bars],
+            volume: vec![1.0; bars],
+            ..MarketData::default()
+        };
+        // [id, direction, qty, limit, stop, oca_name, oca_type, comment,
+        //  alert_message, disable_alert]
+        let args = [
+            tag::STR,
+            tag::STR,
+            tag::F64,
+            tag::F64,
+            tag::F64,
+            tag::STR,
+            tag::STR,
+            tag::STR,
+            tag::STR,
+            tag::BOOL3,
+        ];
+        let sites: Vec<SiteSpec> = (0u32..)
+            .zip(&program.main().code)
+            .filter(|(_, i)| matches!(i, CsilInstr::Order { .. }))
+            .map(|(pc, _)| SiteSpec {
+                pc,
+                args: args.to_vec(),
+                ret: None,
+            })
+            .collect();
+        assert_eq!(sites.len(), 2);
+        let host = VmHost::new(
+            program.clone(),
+            data.clone(),
+            RunOptions::default(),
+            bars,
+            sites,
+        )
+        .linked();
+        (host, program, data)
+    }
+
+    /// Place a buy limit at 0.5 with the id `id` through `site`, and return what
+    /// is left of `budget`.
+    fn order_call(host: &mut VmHost, site: u32, bar: u32, id: i64, budget: i64) -> i64 {
+        let handle = |text: &str| host.core.strings.iter().position(|c| c == text).unwrap() as i64;
+        let (long, none) = (handle("strategy.long"), handle("strategy.oca.none"));
+        let na = f64::NAN.to_bits() as i64;
+        let price = 0.5f64.to_bits() as i64;
+        let mut cells = [budget, id, long, na, price, na, -1, none, -1, -1, 0];
+        assert_eq!(
+            host.vm_call(site, bar, &mut cells),
+            vm_status::OK,
+            "bar {bar}: {:?}",
+            host.abi_mismatch()
+        );
+        cells[0]
     }
 
     /// A host over `source` whose one site is its first `StrConcat`, with

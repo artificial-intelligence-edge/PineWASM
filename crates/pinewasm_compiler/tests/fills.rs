@@ -5,7 +5,9 @@
 //! These tests assert the *runtime values* a host renders with: which plots a
 //! band spans, and its per-bar color — not merely that the script compiles.
 
-use pinewasm_compiler::{compile, compile_and_run, CompileOptions, MarketData, RunOptions, Value};
+use pinewasm_compiler::{
+    compile, compile_and_run, CompileOptions, MarketData, PlotDisplay, RunOptions, Value,
+};
 
 fn data() -> MarketData {
     MarketData {
@@ -36,6 +38,314 @@ fn run_ok(source: &str) -> pinewasm_compiler::RunResult {
         run.runtime_errors
     );
     run
+}
+
+const RED: Value = Value::Color {
+    r: 242,
+    g: 54,
+    b: 69,
+    t: 0.0,
+    input_origin: None,
+};
+const BLUE: Value = Value::Color {
+    r: 41,
+    g: 98,
+    b: 255,
+    t: 0.0,
+    input_origin: None,
+};
+
+/// The script of the overload tests: two plots, two hlines and one `fill`.
+fn fill_script(call: &str) -> String {
+    format!(
+        "//@version=6\nindicator(\"fill overload\")\na = plot(close)\nb = plot(open)\n\
+         h = hline(1)\nj = hline(0)\n{call}\n"
+    )
+}
+
+/// The one band that `call` draws, as its color roles with their values.
+fn fill_lanes(call: &str) -> Vec<(pinewasm_hir::PlotColorRole, Vec<Value>)> {
+    let run = run_ok(&fill_script(call));
+    assert_eq!(run.fills.len(), 1, "{call}");
+    let lanes = run.fills[0].colors.iter();
+    lanes
+        .map(|lane| (lane.role, lane.values.iter().map(painted).collect()))
+        .collect()
+}
+
+/// `value` without the input that a color comes from.
+fn painted(value: &Value) -> Value {
+    match *value {
+        Value::Color { r, g, b, t, .. } => Value::Color {
+            r,
+            g,
+            b,
+            t,
+            input_origin: None,
+        },
+        _ => value.clone(),
+    }
+}
+
+fn gradient_lanes(
+    top: Vec<Value>,
+    bottom: Vec<Value>,
+    top_color: Vec<Value>,
+    bottom_color: Vec<Value>,
+) -> Vec<(pinewasm_hir::PlotColorRole, Vec<Value>)> {
+    use pinewasm_hir::PlotColorRole::{BottomColor, BottomValue, TopColor, TopValue};
+    vec![
+        (TopValue, top),
+        (BottomValue, bottom),
+        (TopColor, top_color),
+        (BottomColor, bottom_color),
+    ]
+}
+
+// A bare `na` in the third position is a color in one overload and a number in
+// the other, so the arguments after it decide.
+#[test]
+fn positional_na_top_value_selects_the_gradient_overload() {
+    let na = || vec![Value::Na; 4];
+    let red = || vec![RED; 4];
+    let blue = || vec![BLUE; 4];
+    let low = || [8.5, 10.5, 10.0, 9.5].map(Value::Float).to_vec();
+    let five = || vec![Value::Float(5.0); 4];
+    for (call, expected) in [
+        (
+            "fill(a, b, na, low, na, color.blue)",
+            gradient_lanes(na(), low(), na(), blue()),
+        ),
+        (
+            "fill(a, b, (na), low, color.red, color.blue)",
+            gradient_lanes(na(), low(), red(), blue()),
+        ),
+        (
+            "fill(h, j, na, low, color.red, na)",
+            gradient_lanes(na(), low(), red(), na()),
+        ),
+        // An int level becomes a float, and the colors can be left out.
+        (
+            "fill(a, b, na, 5)",
+            gradient_lanes(na(), five(), na(), na()),
+        ),
+        (
+            "fill(a, b, na, input.int(5), input.color(color.red), color.blue)",
+            gradient_lanes(na(), five(), red(), blue()),
+        ),
+        // The mean of the last two closes.
+        (
+            "fill(a, b, na, ta.sma(close, 2), na, color.blue)",
+            gradient_lanes(
+                na(),
+                vec![
+                    Value::Na,
+                    Value::Float(11.0),
+                    Value::Float(11.5),
+                    Value::Float(10.875),
+                ],
+                na(),
+                blue(),
+            ),
+        ),
+        (
+            "fill(a, b, na, close > 11 ? low : na, color.red, color.blue)",
+            gradient_lanes(
+                na(),
+                vec![Value::Na, Value::Float(10.5), Value::Na, Value::Na],
+                red(),
+                blue(),
+            ),
+        ),
+        // When the fourth argument is `na` too, the fifth decides: `editable`
+        // is a bool, which cannot be `na`.
+        (
+            "fill(a, b, na, na, na, na)",
+            gradient_lanes(na(), na(), na(), na()),
+        ),
+        (
+            "fill(a, b, na, (na), (na), color.blue)",
+            gradient_lanes(na(), na(), na(), blue()),
+        ),
+        (
+            "fill(a, b, na, na, color.red, color.blue)",
+            gradient_lanes(na(), na(), red(), blue()),
+        ),
+        (
+            "fill(a, b, na, na, close > 11 ? color.red : na, na)",
+            gradient_lanes(na(), na(), vec![Value::Na, RED, Value::Na, Value::Na], na()),
+        ),
+        // The title is given by name, so the fourth argument is not the title.
+        (
+            "fill(a, b, na, na, title = \"T\")",
+            gradient_lanes(na(), na(), na(), na()),
+        ),
+        // A ternary with two `na` branches is no bare `na`: `float(na)` makes
+        // the call a gradient, and then a level can be such a ternary.
+        (
+            "fill(a, b, float(na), close > 11 ? na : na, color.red, color.blue)",
+            gradient_lanes(na(), na(), red(), blue()),
+        ),
+        (
+            "fill(a, b, na, float(na), close > 11 ? na : na, color.blue)",
+            gradient_lanes(na(), na(), na(), blue()),
+        ),
+    ] {
+        assert_eq!(fill_lanes(call), expected, "{call}");
+    }
+}
+
+#[test]
+fn positional_na_gradient_binds_the_options_of_its_overload() {
+    for call in [
+        "fill(a, b, na, low, na, color.blue, \"T\", display.none, true, false)",
+        "fill(a, b, na, na, na, na, \"T\", display.none, true, false)",
+        "fill(a, b, na, na, title = \"T\", display = display.none, fillgaps = true, editable = false)",
+    ] {
+        let run = run_ok(&fill_script(call));
+        let fill = &run.fills[0];
+        assert_eq!(fill.title.as_deref(), Some("T"), "{call}");
+        assert!(!fill.style.editable && fill.style.fill_gaps, "{call}");
+        assert_eq!(fill.style.display, PlotDisplay::None, "{call}");
+        assert_eq!(fill.colors.len(), 4, "{call}");
+    }
+}
+
+// The arguments are analyzed once and in order: inline plots are not repeated,
+// and each call that takes an element off the array gets its own.
+#[test]
+fn positional_na_gradient_evaluates_each_argument_once_in_order() {
+    let source = r#"//@version=6
+indicator("order")
+next(array<float> values) =>
+    float value = values.shift()
+    value
+values = array.from(1.0, 2.0, 3.0, 4.0)
+fill(plot(next(values)), plot(next(values)), na, next(values), next(values) == 4 ? color.red : color.blue, color.blue)
+plot(values.size())
+"#;
+    let run = run_ok(source);
+    assert_eq!(run.plots.len(), 3);
+    assert_eq!(run.plots[0].values, vec![Value::Float(1.0); 4]);
+    assert_eq!(run.plots[1].values, vec![Value::Float(2.0); 4]);
+    assert_eq!(run.plots[2].values, vec![Value::Float(0.0); 4]);
+    let lanes = run.fills[0].colors.iter().map(|lane| lane.values.clone());
+    assert_eq!(
+        lanes.collect::<Vec<_>>(),
+        [
+            vec![Value::Na; 4],
+            vec![Value::Float(3.0); 4],
+            vec![RED; 4],
+            vec![BLUE; 4]
+        ]
+    );
+}
+
+#[test]
+fn positional_na_color_keeps_the_plain_overload() {
+    for (call, title, editable, show_last) in [
+        ("fill(a, b, na)", None, true, None),
+        ("fill(a, b, na, \"T\")", Some("T"), true, None),
+        (
+            "fill(a, b, na, \"T\" + \"U\", false, 5, true, display.all)",
+            Some("TU"),
+            false,
+            Some(5),
+        ),
+        (
+            "fill(a, b, na, title = \"T\", editable = false)",
+            Some("T"),
+            false,
+            None,
+        ),
+        ("fill(h, j, na, \"T\", false, true)", Some("T"), false, None),
+        // `na` is no title, and nothing after it asks for the gradient.
+        ("fill(a, b, na, na)", None, true, None),
+        ("fill(a, b, na, na, false)", None, false, None),
+        (
+            "fill(a, b, na, na, input.bool(true), 5)",
+            None,
+            true,
+            Some(5),
+        ),
+        ("fill(a, b, na, na, editable = false)", None, false, None),
+        ("fill(a, b, na, na, show_last = 3)", None, true, Some(3)),
+    ] {
+        let run = run_ok(&fill_script(call));
+        let fill = &run.fills[0];
+        assert_eq!(
+            fill_lanes(call),
+            [(pinewasm_hir::PlotColorRole::Color, vec![Value::Na; 4])],
+            "{call}"
+        );
+        assert_eq!(fill.title.as_deref(), title, "{call}");
+        assert_eq!(fill.style.editable, editable, "{call}");
+        assert_eq!(fill.style.show_last, show_last, "{call}");
+    }
+}
+
+#[test]
+fn positional_na_fill_reports_errors_of_the_selected_overload_once() {
+    for (call, expected) in [
+        (
+            "fill(a, b, na, low, true)",
+            "`fill` argument `top_color` must be color, found bool",
+        ),
+        (
+            "fill(a, b, na, unknown, color.red, color.blue)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, h, na, low, na, color.blue)",
+            "`fill` argument `plot2` must be plot, found hline",
+        ),
+        (
+            "fill(a, b, na, low, na, color.blue, close > 1 ? \"x\" : \"y\")",
+            "`fill` argument `title` must be const or weaker, found series",
+        ),
+        (
+            "fill(a, b, na, \"T\", na)",
+            "`na` cannot have type bool in Pine",
+        ),
+        (
+            "fill(a, b, na, na, 5)",
+            "`fill` argument `editable` must be bool, found int",
+        ),
+        (
+            "fill(a, b, na, color.red)",
+            "`fill` argument `title` must be string, found color",
+        ),
+        (
+            "fill(a, b, na, color.red, color.blue)",
+            "`fill` argument `bottom_value` must be float, found color",
+        ),
+        // The fifth argument has an error of its own, so the sixth decides.
+        (
+            "fill(a, b, na, na, unknown, color.blue)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, b, na, na, unknown, color.blue, \"T\", display.none, true, false)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, b, na, na, unknown, 5, true, display.all)",
+            "unknown identifier `unknown`",
+        ),
+        (
+            "fill(a, b, na, na, unknown, na)",
+            "unknown identifier `unknown`",
+        ),
+    ] {
+        let result = compile(&fill_script(call), CompileOptions::default());
+        let errors: Vec<&str> = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(errors, [expected], "{call}");
+    }
 }
 
 fn rgba(value: &Value) -> (u8, u8, u8, f64) {

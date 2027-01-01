@@ -390,7 +390,7 @@ impl<'r> Analyzer<'r> {
                 args,
                 type_args,
                 ..
-            } if self.call_orders_its_arguments(callee, type_args) => {
+            } if self.call_orders_its_arguments(callee, args, type_args) => {
                 self.frame_over(args.iter().map(|arg| &arg.value), child_depth)
             }
             // The receiver is bound to a hidden variable before the arguments.
@@ -444,7 +444,12 @@ impl<'r> Analyzer<'r> {
     /// (`ta.*` too: `ta.sma(array.pop(a), f())` pops before `f` runs).
     /// A user function or method stores each argument into its parameter
     /// temp as it is analyzed, so its arguments are already in order.
-    fn call_orders_its_arguments(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_orders_its_arguments(
+        &self,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        type_args: &[ast::Ident],
+    ) -> bool {
         if !type_args.is_empty() {
             return true;
         }
@@ -492,12 +497,12 @@ impl<'r> Analyzer<'r> {
         }
         // `receiver.method(...)` on a variable: a builtin collection or
         // drawing method, unless a user method of that name applies.
-        self.lookup_variable(prefix).is_some() && !self.calls_user_method(prefix, method)
+        self.lookup_variable(prefix).is_some() && !self.calls_user_method(prefix, method, args)
     }
 
     /// `prefix.method(...)` inlines a user method even when the receiver
     /// is a built-in value with no local symbol.
-    fn calls_user_method(&self, prefix: &str, method: &str) -> bool {
+    fn calls_user_method(&self, prefix: &str, method: &str, args: &[ast::CallArg]) -> bool {
         let key = if let Some(symbol) = self.lookup_variable(prefix) {
             Self::value_type_key(&self.symbols[symbol.0 as usize].ty)
         } else if let Some(ty) = self.builtin_receiver_type(prefix) {
@@ -505,7 +510,8 @@ impl<'r> Analyzer<'r> {
         } else {
             return false;
         };
-        self.find_method(&(key, method.to_string())).is_some()
+        self.find_named_method(prefix, &(key, method.to_string()), args)
+            .is_some()
     }
 
     /// Whether analyzing `expr` may append statements to `pending_stmts`: a
@@ -594,8 +600,9 @@ impl<'r> Analyzer<'r> {
         if self.resolve_alias(prefix).is_some() {
             return true;
         }
-        // A field chain binds its receiver; a user method inlines its body.
-        prefix.contains('.') || self.calls_user_method(prefix, method)
+        // A field chain binds its receiver; a user method inlines its body. The
+        // arguments only matter for an import alias, and that is settled above.
+        prefix.contains('.') || self.calls_user_method(prefix, method, &[])
     }
 
     /// Store the parts of `value` that a later sibling's hoisted statements

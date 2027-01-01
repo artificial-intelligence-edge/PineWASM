@@ -38,6 +38,9 @@ pub(super) struct Summary {
     /// hide one before a possibly reachable write. Normal typed HIR must
     /// discharge unresolved guards before fixed capture.
     pub potential_carried_reads: HashSet<Span>,
+    /// The declarations without a qualifier keyword that a `:=` in their scope
+    /// assigns to, before or after a read, also in code that never runs.
+    pub reassigned: HashSet<Span>,
     #[cfg(test)]
     pub(super) operation_counts: OperationCounts,
 }
@@ -72,6 +75,8 @@ struct Binding {
     explicit_qualifier: bool,
     read: bool,
     written: bool,
+    /// Assigned in code that never runs. No fact about the value follows.
+    dead_write: bool,
     carried_read: bool,
     loop_write: bool,
     unknown_effect: bool,
@@ -136,6 +141,9 @@ struct Scan<'r, 'p> {
     /// A short-circuited operand participates in type checking, but its
     /// writes and unknown call effects cannot change later control flow.
     skipped_operand: bool,
+    /// In a block that never runs. Only its declarations and its writes to
+    /// variables are noted, for [`Summary::reassigned`].
+    dead_code: bool,
     #[cfg(test)]
     operation_counts: OperationCounts,
 }
@@ -212,6 +220,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         .filter(|b| b.persistent && b.written && b.known_carried_read)
         .filter_map(|b| b.declaration)
         .collect();
+    let reassigned = reassigned(&scan.bindings);
     let floors = scan
         .bindings
         .into_iter()
@@ -258,19 +267,34 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         floors,
         known_carried_reads,
         potential_carried_reads,
+        reassigned,
         #[cfg(test)]
         operation_counts,
     }
 }
 
-/// Function bodies are instantiated by the normal analyzer. Retain only a
-/// possible temporal dependency here; parameter/capture values and overloads
-/// are resolved by that actual instantiation, never by this lexical pass.
-/// No declaration floor or known-Series proof is imported from this scan.
-pub(super) fn function_potential_reads(
-    body: &[ast::Stmt],
-    registry: &BuiltinRegistry,
-) -> HashSet<Span> {
+impl Summary {
+    /// Function bodies are instantiated by the normal analyzer. Retain only a
+    /// possible temporal dependency and the reassigned declarations here;
+    /// parameter/capture values and overloads are resolved by that actual
+    /// instantiation, never by this lexical pass. No declaration floor or
+    /// known-Series proof is imported from this scan.
+    pub(super) fn include_body(&mut self, body: &[ast::Stmt], registry: &BuiltinRegistry) {
+        let (carried, reassigned) = scan_body(body, registry);
+        self.potential_carried_reads.extend(carried);
+        self.reassigned.extend(reassigned);
+    }
+}
+
+fn reassigned(bindings: &[Binding]) -> HashSet<Span> {
+    let written = bindings
+        .iter()
+        .filter(|b| (b.written || b.dead_write) && !b.explicit_qualifier);
+    written.filter_map(|b| b.declaration).collect()
+}
+
+/// The declarations of `body` that may carry a read, and those that are reassigned.
+fn scan_body(body: &[ast::Stmt], registry: &BuiltinRegistry) -> (HashSet<Span>, HashSet<Span>) {
     let helpers = HelperDefinitions::new();
     let empty = HashSet::new();
     let mut scan = Scan::new(registry, &helpers, &empty, &empty);
@@ -278,14 +302,16 @@ pub(super) fn function_potential_reads(
         scan.stmt(statement);
     }
     if !scan.complete {
-        return HashSet::new();
+        return Default::default();
     }
     let unknown_effect_epochs = scan
         .scopes
         .iter()
         .map(|scope| scope.unknown_effect_epoch)
         .collect::<Vec<_>>();
-    scan.bindings
+    let reassigned = reassigned(&scan.bindings);
+    let carried = scan
+        .bindings
         .into_iter()
         .filter(|binding| {
             binding.persistent
@@ -295,7 +321,8 @@ pub(super) fn function_potential_reads(
                     || binding.loop_write)
         })
         .filter_map(|binding| binding.declaration)
-        .collect()
+        .collect();
+    (carried, reassigned)
 }
 
 fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {
@@ -329,6 +356,7 @@ impl<'r, 'p> Scan<'r, 'p> {
             unresolved_control: 0,
             dynamic_control: 0,
             skipped_operand: false,
+            dead_code: false,
             #[cfg(test)]
             operation_counts: OperationCounts::default(),
         }
@@ -351,7 +379,7 @@ impl<'r, 'p> Scan<'r, 'p> {
     }
     fn enter(&mut self) -> bool {
         if self.depth >= MAX_ANALYSIS_NESTING {
-            self.complete = false;
+            self.complete &= self.dead_code;
             return false;
         }
         self.depth += 1;
@@ -528,6 +556,9 @@ impl<'r, 'p> Scan<'r, 'p> {
     }
 
     fn read(&mut self, name: &str) {
+        if self.dead_code {
+            return;
+        }
         // Dotted field/method receivers are reads of the resolved head; a
         // namespace with no variable binding contributes no scalar read.
         let head = name.split('.').next().unwrap_or(name);
@@ -574,6 +605,15 @@ impl<'r, 'p> Scan<'r, 'p> {
         for arg in args {
             self.expr(&arg.value);
         }
+    }
+
+    /// Scan code that never runs.
+    fn dead(&mut self, code: impl FnOnce(&mut Self)) {
+        let operand = std::mem::replace(&mut self.skipped_operand, true);
+        let dead = std::mem::replace(&mut self.dead_code, true);
+        code(self);
+        self.skipped_operand = operand;
+        self.dead_code = dead;
     }
 
     fn block(&mut self, body: &[ast::Stmt]) {
@@ -624,8 +664,14 @@ impl<'r, 'p> Scan<'r, 'p> {
         self.unresolved_control += u32::from(unresolved);
         self.dynamic_control += u32::from(dynamic);
         match known {
-            Some(true) => taken(self),
+            Some(true) => {
+                taken(self);
+                if let Some(body) = else_branch {
+                    self.dead(|scan| scan.block(body));
+                }
+            }
             Some(false) => {
+                self.dead(taken);
                 if let Some(body) = else_branch {
                     self.block(body);
                 }
@@ -723,7 +769,8 @@ impl<'r, 'p> Scan<'r, 'p> {
             .and_then(|e| self.closed_value(e, 0));
         let mut unresolved_prior = false;
         let mut dynamic_prior = false;
-        for arm in &switch.arms {
+        let mut arms = switch.arms.iter();
+        for arm in arms.by_ref() {
             // A preceding alternative's ordinary writes are not facts in a
             // later alternative. Keep only immutable closed aliases here.
             self.clear_nonfixed();
@@ -752,12 +799,20 @@ impl<'r, 'p> Scan<'r, 'p> {
                 self.block(&arm.body);
                 self.unresolved_control -= u32::from(unresolved_prior || unresolved);
                 self.dynamic_control -= u32::from(dynamic_prior || dynamic);
+            } else {
+                self.dead(|scan| scan.block(&arm.body));
             }
             if known == Some(true) {
                 break;
             }
             unresolved_prior |= unresolved;
             dynamic_prior |= dynamic;
+        }
+        for arm in arms {
+            self.dead(|scan| {
+                arm.label.iter().for_each(|label| scan.expr(label));
+                scan.block(&arm.body);
+            });
         }
         self.clear_nonfixed();
     }
@@ -818,6 +873,9 @@ impl<'r, 'p> Scan<'r, 'p> {
                 // A compound assignment's desugared RHS includes its read.
                 self.expr(value);
                 if self.skipped_operand {
+                    if let Some(id) = self.lookup(&name.name) {
+                        self.bindings[id].dead_write = true;
+                    }
                     self.depth -= 1;
                     return;
                 }
@@ -947,6 +1005,8 @@ impl<'r, 'p> Scan<'r, 'p> {
                     self.dynamic_control -= u32::from(dynamic);
                     self.loop_depth -= 1;
                     self.clear_nonfixed();
+                } else {
+                    self.dead(|scan| scan.block(&loop_.body));
                 }
             }
             ast::Stmt::Break { .. } | ast::Stmt::Continue { .. } => {}
@@ -1003,11 +1063,13 @@ impl<'r, 'p> Scan<'r, 'p> {
                 let unresolved = known.is_none() && !dynamic;
                 self.unresolved_control += u32::from(unresolved);
                 self.dynamic_control += u32::from(dynamic);
-                if known != Some(false) {
-                    self.expr(then_e);
+                match known {
+                    Some(false) => self.dead(|scan| scan.expr(then_e)),
+                    _ => self.expr(then_e),
                 }
-                if known != Some(true) {
-                    self.expr(else_e);
+                match known {
+                    Some(true) => self.dead(|scan| scan.expr(else_e)),
+                    _ => self.expr(else_e),
                 }
                 self.unresolved_control -= u32::from(unresolved);
                 self.dynamic_control -= u32::from(dynamic);

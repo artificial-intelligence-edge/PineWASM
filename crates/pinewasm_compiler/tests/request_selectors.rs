@@ -1169,8 +1169,7 @@ export get() => nz(level) + total
 }
 
 /// A constant, an input, the chart's timeframe and symbol and a string built from
-/// constants and inputs keep the value from before the loop on every pass, as on
-/// `TradingView`.
+/// constants and inputs keep the value from before the loop on every pass.
 #[test]
 fn a_loop_keeps_the_value_that_an_older_form_had_before_it() {
     let inputs = "u = input.bool(true)\nn = input.int(1)\nt = input.timeframe(\"1D\")\ns = input.symbol(\"X:Y\")";

@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId, Type};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, Qualifier, SymbolId, Type};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
@@ -48,6 +48,10 @@ pub(crate) struct NamesFound {
     /// For each variable that a library's own code writes, what the lowered value
     /// and the conditions around the write read.
     library_flow: HashMap<SymbolId, Vec<SymbolId>>,
+    /// The least qualifier with which a variable chooses an overload: series for
+    /// one that a `:=` anywhere in its scope assigns to, the written one for a
+    /// parameter, and for others the strongest among those of their sources.
+    overload_qualifiers: HashMap<SymbolId, Qualifier>,
     /// The names of the parameters, whose variables are hidden.
     parameters: HashMap<SymbolId, String>,
 }
@@ -60,6 +64,17 @@ impl NamesFound {
     /// `variable` is the parameter `name` of a function.
     pub(crate) fn note_parameter(&mut self, variable: SymbolId, name: &str) {
         self.parameters.insert(variable, name.to_owned());
+    }
+
+    /// The least qualifier with which `variable` chooses an overload.
+    pub(crate) fn overload_qualifier(&self, variable: SymbolId) -> Qualifier {
+        let known = self.overload_qualifiers.get(&variable);
+        known.copied().unwrap_or(Qualifier::Const)
+    }
+
+    /// The qualifier of `variable` is written, whatever its value comes from.
+    pub(crate) fn settle_qualifier(&mut self, variable: SymbolId, written: Qualifier) {
+        self.overload_qualifiers.insert(variable, written);
     }
 
     /// The name of `variable`, if it is a parameter.
@@ -149,6 +164,24 @@ impl Analyzer<'_> {
         let mut names = found.split_off(since.min(found.len()));
         let mut seen = HashSet::with_capacity(names.len());
         names.retain(|name| seen.insert(*name));
+        let declared = self.symbols[variable.0 as usize].decl_span;
+        if !self.declared_qualifiers.contains_key(&variable) {
+            let known = &self.names.overload_qualifiers;
+            let least = if self.persistent_write_plan.reassigned.contains(&declared) {
+                Some(Qualifier::Series)
+            } else {
+                names
+                    .iter()
+                    .filter_map(|name| known.get(name))
+                    .max()
+                    .copied()
+            };
+            if let Some(least) = least {
+                let known = self.names.overload_qualifiers.entry(variable);
+                let known = known.or_insert(least);
+                *known = least.max(*known);
+            }
+        }
         let sources = self.names.sources.entry(variable).or_default();
         sources.extend_from_slice(&names);
         found.append(&mut names);
@@ -294,8 +327,9 @@ impl Analyzer<'_> {
         None
     }
 
-    /// Whether the code of a library's own variables declares `variable`. That code runs
-    /// ahead of the script, wherever the script is the first to use the library.
+    /// Whether the code of a library's own variables declares `variable`, or whether it
+    /// holds a field default. That code runs ahead of the script, wherever the script is
+    /// the first to use the library.
     pub(crate) fn is_library_variable(&self, variable: SymbolId) -> bool {
         let mut libraries = self.library_variables.iter();
         libraries.any(|variables| variables.contains(&variable.0))

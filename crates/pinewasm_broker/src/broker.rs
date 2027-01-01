@@ -27,6 +27,14 @@
 //! * **Both a limit and a stop on the same entry/order** create a stop-limit
 //!   order: crossing the stop activates its limit, which fills only when the
 //!   remaining path reaches the limit at that price or better.
+//! * **Levels on the tick grid**: every limit, stop and trailing level is a
+//!   whole number of ticks, like the market prices it is compared with, so a
+//!   price equal to the level reaches it, unless limit verification asks for
+//!   more ticks. An exit distance counts ticks from the entry price, or from
+//!   the best price for the trailing stop.
+//! * **A repeated call** that modifies a waiting order keeps what the order has
+//!   reached. An activated trailing stop keeps its best price, and an activated
+//!   stop-limit order stays activated while its stop is the same.
 //! * **Slippage**: `slippage` ticks × `mintick` are added adversely to market
 //!   and stop fills (worse for the filling side), not to limit-only fills.
 //! * **Commission**: `percent` (of fill notional), `cash_per_contract`, or
@@ -54,6 +62,46 @@ use alloc::vec::Vec;
 /// several lots, and an old entry can make a newly closed row immediately
 /// ineligible for detail retention.
 const MAX_RETAINED_FILLED_ORDERS: u64 = 9_000;
+
+/// What each part of the order state counts in [`Broker::order_memory_bytes`],
+/// without its texts. Each covers the struct, the spare room of the buffers
+/// that hold it and its copy in the run's result.
+///
+/// Only order calls reserve memory, so a fill must never need more than the
+/// orders and lots it uses up have already counted:
+/// - an order can become a lot and an alert, and a risk rule can then close that
+///   lot at once: `ORDER >= LOT + ALERT` and
+///   `ORDER >= ROW + SAMPLE + 2 * ALERT`;
+/// - a closed lot becomes a row, and a risk rule can add one alert:
+///   `LOT >= ROW + SAMPLE + ALERT`;
+/// - an order that closes part of a lot adds one row and leaves the lot, and a
+///   risk rule can then close the rest: `ORDER >= ROW + SAMPLE + 2 * ALERT`.
+///
+/// The differences also cover the fixed ids of the orders that risk rules place.
+/// `order_memory_never_grows_without_an_order_call` holds this.
+const ORDER_BYTES: u64 = 2560;
+const LOT_BYTES: u64 = 2048;
+const TRADE_ROW_BYTES: u64 = 1536;
+/// The profit sample that every closed trade keeps for the whole run.
+const TRADE_SAMPLE_BYTES: u64 = 128;
+const FILL_ALERT_BYTES: u64 = 256;
+/// A stored `strategy.exit()` recipe or one call site of a risk rule.
+const RULE_BYTES: u64 = 1536;
+/// One waiting entry that a stored exit names.
+const EXIT_TARGET_BYTES: u64 = 16;
+/// The best price of a trail that a call replaced in this script run.
+const REPLACED_TRAIL_BYTES: u64 = 96;
+/// The stop of an activated stop-limit order that a call replaced in this
+/// script run.
+const REPLACED_STOP_BYTES: u64 = 32;
+
+const _: () = assert!(ORDER_BYTES >= LOT_BYTES + FILL_ALERT_BYTES);
+const _: () = assert!(ORDER_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + 2 * FILL_ALERT_BYTES);
+const _: () = assert!(LOT_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + FILL_ALERT_BYTES);
+
+fn text_len(text: Option<&String>) -> u64 {
+    text.map_or(0, |text| text.len() as u64)
+}
 
 /// The ordinal of a closed-trade row's older boundary fill. The row leaves
 /// the retention window as soon as this fill does.
@@ -266,6 +314,41 @@ fn whole_steps(qty: f64, increment: f64) -> f64 {
     }
 }
 
+/// A running sum of filled lots or reservations.
+#[derive(Debug, Clone, Copy)]
+struct QtySum {
+    increment: f64,
+    steps: f64,
+    total: f64,
+}
+
+impl QtySum {
+    // Match f64::sum for an empty position, including its sign bit on the
+    // results wire.
+    fn new(increment: f64) -> Self {
+        Self {
+            increment,
+            steps: -0.0,
+            total: -0.0,
+        }
+    }
+
+    fn add(&mut self, qty: f64) {
+        if self.increment != 1.0 {
+            self.steps += libm::rint(qty / self.increment);
+        }
+        self.total += qty;
+    }
+
+    fn total(self) -> f64 {
+        if self.increment != 1.0 && self.steps.abs() < MAX_EXACT_STEPS {
+            self.steps * self.increment
+        } else {
+            self.total
+        }
+    }
+}
+
 /// How far script arithmetic on quantities of up to `scale` can miss the exact
 /// result: a few units in the last place of `scale`. The step cap keeps it
 /// below any real difference between two tradable quantities.
@@ -378,6 +461,28 @@ pub struct PendingOrder {
     exit_order_name: Option<String>,
 }
 
+impl PendingOrder {
+    /// The part of the texts that a closed-trade row can copy.
+    fn trade_text_bytes(&self) -> u64 {
+        self.id.len() as u64
+            + text_len(self.comment.as_ref())
+            + text_len(self.comment_profit.as_ref())
+            + text_len(self.comment_loss.as_ref())
+            + text_len(self.comment_trailing.as_ref())
+            + text_len(self.exit_order_name.as_ref())
+    }
+
+    fn text_bytes(&self) -> u64 {
+        self.trade_text_bytes()
+            + text_len(self.alert_message.as_ref())
+            + text_len(self.alert_profit.as_ref())
+            + text_len(self.alert_loss.as_ref())
+            + text_len(self.alert_trailing.as_ref())
+            + text_len(self.oca_name.as_ref())
+            + text_len(self.target_entry.as_ref())
+    }
+}
+
 /// The three `strategy.oca.*` policies.  The group identity is the pair
 /// `(oca_name, oca_type)`, so equal names with different types form distinct
 /// groups.
@@ -452,7 +557,7 @@ pub struct ExitMetadata {
     pub disable_alert: bool,
 }
 
-/// Which declared order price is being rounded to the tick.
+/// Which level is being rounded to the tick. A trail activation is a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrderPriceKind {
     Limit,
@@ -479,6 +584,107 @@ struct PersistentExit {
     metadata: ExitMetadata,
 }
 
+impl PersistentExit {
+    /// The part of the texts that a closed-trade row can copy.
+    fn trade_text_bytes(&self) -> u64 {
+        self.id.len() as u64
+            + text_len(self.metadata.comment.as_ref())
+            + text_len(self.metadata.comment_profit.as_ref())
+            + text_len(self.metadata.comment_loss.as_ref())
+            + text_len(self.metadata.comment_trailing.as_ref())
+    }
+
+    fn text_bytes(&self) -> u64 {
+        self.trade_text_bytes()
+            + text_len(self.metadata.alert_message.as_ref())
+            + text_len(self.metadata.alert_profit.as_ref())
+            + text_len(self.metadata.alert_loss.as_ref())
+            + text_len(self.metadata.alert_trailing.as_ref())
+            + text_len(self.metadata.oca_name.as_ref())
+    }
+
+    /// Whether [`Broker::exit_child_for_lot`] can make an order from this
+    /// recipe.
+    fn has_price_leg(&self) -> bool {
+        let level = |value: Option<f64>| value.is_some_and(f64::is_finite);
+        let ticks = |value: Option<f64>| value.is_some_and(|v| v.is_finite() && v >= 0.0);
+        level(self.limit)
+            || level(self.stop)
+            || ticks(self.profit)
+            || ticks(self.loss)
+            || (ticks(self.trail_offset) && (level(self.trail_price) || ticks(self.trail_points)))
+    }
+
+    /// Whether this recipe takes all of a new lot that earlier exits left, so
+    /// that a later recipe finds nothing to reserve.
+    fn takes_the_rest(&self) -> bool {
+        self.qty.is_none()
+            && self
+                .qty_percent
+                .is_none_or(|percent| percent.is_finite() && percent >= 100.0)
+    }
+}
+
+/// What one order call can add to the broker's state (see
+/// [`Broker::order_memory_bytes`]).
+#[derive(Debug, Clone, Copy)]
+pub enum OrderGrowth<'a> {
+    /// Nothing: the state as it is.
+    None,
+    /// `strategy.entry` or `strategy.order`: one waiting order, whose lot can
+    /// receive the exits that wait for it.
+    Opening,
+    /// `strategy.close` or `strategy.close_all`: one waiting order.
+    Closing,
+    /// `strategy.exit`: the orders and the stored recipe of this id are
+    /// replaced.
+    Exit {
+        id: &'a str,
+        from_entry: Option<&'a str>,
+    },
+    /// `strategy.cancel` of this id.
+    Cancel(&'a str),
+    /// A `strategy.risk.*` rule.
+    Risk,
+}
+
+/// The exit orders that the fill of one waiting entry can create.
+#[derive(Debug, Clone, Copy, Default)]
+struct LaterExits {
+    orders: u64,
+    text: u64,
+    /// One of them takes the rest of the lot, so no later recipe adds one.
+    complete: bool,
+}
+
+impl LaterExits {
+    fn add(&mut self, recipe: &PersistentExit, text: u64) {
+        if !self.complete && recipe.has_price_leg() {
+            self.orders += 1;
+            self.text += text;
+            self.complete = recipe.takes_the_rest();
+        }
+    }
+
+    /// The exits for every entry, then the `named` ones. The first are
+    /// dropped when the position closes, and the named ones then get the whole
+    /// lot, so a complete set does not remove them from the count.
+    fn then(self, named: Self) -> Self {
+        let both = |every: u64, named: u64| {
+            if self.complete {
+                every.max(named)
+            } else {
+                every + named
+            }
+        };
+        Self {
+            orders: both(self.orders, named.orders),
+            text: both(self.text, named.text),
+            complete: self.complete || named.complete,
+        }
+    }
+}
+
 /// A named exit issued after a matching opening order was placed but before it
 /// filled. The recipe is scoped to those exact order generations; unlike a
 /// no-`from_entry` persistent exit, it never attaches to later same-id entries.
@@ -486,6 +692,21 @@ struct PersistentExit {
 struct DeferredNamedExit {
     template: PersistentExit,
     eligible_opening_placements: Vec<u64>,
+}
+
+/// The best price of an active trail that a `strategy.exit()` call removed
+/// together with its waiting order.
+#[derive(Debug, Clone)]
+struct ReplacedTrail {
+    exit_id: String,
+    lot_id: u64,
+    best: f64,
+}
+
+impl ReplacedTrail {
+    fn key(&self) -> (u64, &str) {
+        (self.lot_id, &self.exit_id)
+    }
 }
 
 /// Full-run report state intentionally independent from the public retained
@@ -562,7 +783,8 @@ pub struct Broker {
     pointvalue: f64,
     /// Smallest tradable quantity increment.
     mincontract: f64,
-    /// Price observed by the current script execution, distinct from a later fill.
+    /// The last known price a script execution could observe, distinct from a
+    /// later fill. A missing price keeps it.
     execution_price: f64,
     pyramiding: u32,
     process_orders_on_close: bool,
@@ -620,6 +842,9 @@ pub struct Broker {
     /// `strategy.risk.max_intraday_loss` measures giveback from this high-water
     /// mark, while `session_start_equity` remains the loss-day baseline.
     intraday_peak_equity: f64,
+    /// No price is known yet in the current session, so its two baselines
+    /// above are not set. The first known price sets them.
+    session_awaits_price: bool,
     /// Last marked equity in the current session, used to close out the
     /// previous session when a new key starts.
     last_session_equity: Option<f64>,
@@ -634,6 +859,15 @@ pub struct Broker {
     persistent_exits: Vec<PersistentExit>,
     /// Named exits awaiting opening orders that already existed at the call.
     deferred_named_exits: Vec<DeferredNamedExit>,
+    /// Active trails that an exit call of the current script run removed. A
+    /// later order of the same id for the same lot continues them, in the same
+    /// call or a later one of the run: no price lies between the calls. Sorted
+    /// by [`ReplacedTrail::key`].
+    replaced_trails: Vec<ReplacedTrail>,
+    /// The placement and the stop of each activated stop-limit order that a
+    /// call of the current script run replaced. The order stays activated if
+    /// the run leaves it with the same stop.
+    replaced_activated_stops: Vec<(u64, f64)>,
     next_opening_placement_id: u64,
     /// Monotonic identity for each main-script calculation, including
     /// fill-triggered recalculations on the same available tick.
@@ -647,6 +881,10 @@ pub struct Broker {
     /// Explicit `alert_message` events produced by successful order fills,
     /// in fill order, until [`Self::take_order_fill_alerts`] drains them.
     order_fill_alerts: Vec<OrderFillAlert>,
+    /// What [`Self::order_memory_bytes`] counts for the profit sample and the
+    /// texts of every closed trade and for every order-fill alert so far. It
+    /// does not go down when a row leaves the retention window.
+    history_bytes: u64,
     /// Same-tick fills created by `strategy.close*(immediately=true)`.  The VM
     /// drains this counter after an execution to schedule
     /// `calc_on_order_fills` recalculation without exposing broker internals.
@@ -723,6 +961,9 @@ pub struct Broker {
     margin_calls: u32,
     /// A close-tick deficit is liquidated at the next available open.
     pending_close_margin: Option<(usize, f64)>,
+    /// The reason and alert of a risk rule that tripped while no price was
+    /// known. Its closing order waits for the next price.
+    unpriced_close: Option<(&'static str, Option<String>)>,
     /// Total liquidation account notional (`quantity * abs(fill price) *
     /// pointvalue * fill-bar symbol-to-account rate`).
     total_liquidated: f64,
@@ -1004,17 +1245,21 @@ impl Broker {
             current_session_key: None,
             session_start_equity: info.initial_capital(),
             intraday_peak_equity: info.initial_capital(),
+            session_awaits_price: false,
             last_session_equity: None,
             intraday_halt_key: None,
             pending: Vec::new(),
             persistent_exits: Vec::new(),
             deferred_named_exits: Vec::new(),
+            replaced_trails: Vec::new(),
+            replaced_activated_stops: Vec::new(),
             next_opening_placement_id: 1,
             opening_execution_id: 0,
             opening_execution_long_occupancy: 0,
             opening_execution_short_occupancy: 0,
             next_lot_id: 1,
             order_fill_alerts: Vec::new(),
+            history_bytes: 0,
             immediate_fill_count: 0,
             lots: Vec::new(),
             realized: 0.0,
@@ -1055,6 +1300,7 @@ impl Broker {
             ever_held_position: false,
             margin_calls: 0,
             pending_close_margin: None,
+            unpriced_close: None,
             total_liquidated: 0.0,
             largest_liquidation: 0.0,
             snapshots: Vec::new(),
@@ -1328,13 +1574,256 @@ impl Broker {
         ]
     }
 
+    /// The memory that the broker's orders, exit recipes, risk rules, lots, closed
+    /// trades and order-fill alerts can take after one more order call and
+    /// after every fill that can follow it, in accounted bytes. It is a
+    /// model of the payload with fixed sizes, equal on every platform.
+    ///
+    /// `text` is the number of text bytes the call can store, and
+    /// `trade_text` is the part that a closed-trade row can copy (ids and
+    /// comments).
+    ///
+    /// A call that replaces an order or cancels one gives the smaller
+    /// state's size, so a caller that keeps the largest value it has seen
+    /// reserves once for a state, not once for a call. A replaced entry still
+    /// counts one more order.
+    pub fn order_memory_bytes(
+        &self,
+        growth: OrderGrowth<'_>,
+        text: usize,
+        trade_text: usize,
+    ) -> usize {
+        let (text, trade_text) = (text as u64, trade_text as u64);
+        let from_entry = match growth {
+            OrderGrowth::Exit { from_entry, .. } => from_entry.filter(|entry| !entry.is_empty()),
+            _ => None,
+        };
+        let is_exit = matches!(growth, OrderGrowth::Exit { .. });
+        // What the call removes before it adds anything.
+        let keeps_recipe = |recipe: &PersistentExit| match growth {
+            OrderGrowth::Exit { id, .. } | OrderGrowth::Cancel(id) => recipe.id != id,
+            _ => true,
+        };
+        let keeps_order = |order: &PendingOrder| match growth {
+            OrderGrowth::Exit { id, .. } => order.id != id || order.target_lot.is_none(),
+            OrderGrowth::Cancel(id) => order.id != id,
+            _ => true,
+        };
+
+        let mut bytes = self.history_bytes + self.trades.len() as u64 * TRADE_ROW_BYTES;
+        // The longest text that a closed-trade row can copy from one order or lot.
+        let mut row_text = trade_text;
+
+        let mut rules = self.risk_rule_site_counts().iter().sum::<usize>() as u64;
+        let mut for_every_entry = LaterExits::default();
+        for recipe in self.persistent_exits.iter().filter(|r| keeps_recipe(r)) {
+            let recipe_text = recipe.text_bytes();
+            rules += 1;
+            bytes += recipe_text;
+            row_text = row_text.max(recipe.trade_text_bytes());
+            for_every_entry.add(recipe, recipe_text);
+        }
+        // The exits that name one waiting entry, sorted by the entry's placement.
+        let mut for_named_entry: Vec<(u64, LaterExits)> = Vec::new();
+        if !self.deferred_named_exits.is_empty() {
+            for_named_entry.extend(
+                self.live_placements()
+                    .into_iter()
+                    .map(|placement| (placement, LaterExits::default())),
+            );
+        }
+        let named_entry = |entries: &[(u64, LaterExits)], placement: u64| {
+            entries
+                .binary_search_by_key(&placement, |(placement, _)| *placement)
+                .ok()
+        };
+        for deferred in &self.deferred_named_exits {
+            let recipe = &deferred.template;
+            if !keeps_recipe(recipe) {
+                continue;
+            }
+            let recipe_text = recipe.text_bytes();
+            rules += 1;
+            bytes +=
+                recipe_text + deferred.eligible_opening_placements.len() as u64 * EXIT_TARGET_BYTES;
+            row_text = row_text.max(recipe.trade_text_bytes());
+            for placement in &deferred.eligible_opening_placements {
+                if let Some(index) = named_entry(&for_named_entry, *placement) {
+                    for_named_entry[index].1.add(recipe, recipe_text);
+                }
+            }
+        }
+
+        // `orders` counts the exit orders of a later fill too, and `openings`
+        // the entries that can become lots.
+        let (mut orders, mut openings, mut named_openings) = (0u64, 0u64, 0u64);
+        for order in self.pending.iter().filter(|order| keeps_order(order)) {
+            orders += 1;
+            bytes += order.text_bytes();
+            row_text = row_text.max(order.trade_text_bytes());
+            let Some(placement) = order.opening_placement_id.filter(|_| !order.reduce_only) else {
+                continue;
+            };
+            openings += 1;
+            let entry_id = order.id.len() as u64;
+            let named = named_entry(&for_named_entry, placement)
+                .map_or_else(LaterExits::default, |index| for_named_entry[index].1);
+            let later = for_every_entry.then(named);
+            orders += later.orders;
+            bytes += later.orders * entry_id + later.text;
+            let names_it = from_entry == Some(order.id.as_str());
+            if is_exit && (from_entry.is_none() || names_it) {
+                orders += 1;
+                bytes += text + entry_id;
+                named_openings += u64::from(names_it);
+            }
+        }
+
+        // What the replaced orders of this script run leave behind. A call that
+        // replaces a stop-limit order counts one more order, which covers its
+        // stop.
+        for trail in &self.replaced_trails {
+            if !matches!(growth, OrderGrowth::Cancel(id) if trail.exit_id == id) {
+                bytes += REPLACED_TRAIL_BYTES + trail.exit_id.len() as u64;
+            }
+        }
+        if let OrderGrowth::Exit { id, .. } = growth {
+            bytes += self.trails_to_replace(id).count() as u64
+                * (REPLACED_TRAIL_BYTES + id.len() as u64);
+        }
+        bytes += self.replaced_activated_stops.len() as u64 * REPLACED_STOP_BYTES;
+
+        let lots = self.lots.len() as u64;
+        let mut exit_lots = 0u64;
+        for lot in &self.lots {
+            let entry_id = lot.entry_id.len() as u64;
+            let entry_text = entry_id + text_len(lot.entry_comment.as_ref());
+            bytes += entry_text;
+            row_text = row_text.max(entry_text);
+            if is_exit && from_entry.is_none_or(|entry| lot.entry_id == entry) {
+                orders += 1;
+                bytes += text + entry_id;
+                exit_lots += 1;
+            }
+        }
+
+        let mut risk_message = 0u64;
+        for message in self.risk_messages() {
+            risk_message = risk_message.max(text_len(message));
+            bytes += text_len(message);
+        }
+        // A rule that tripped without a price holds the message for the close of
+        // the open trades, which count it already. A later call can give the
+        // rule a shorter one.
+        if let Some((_, message)) = &self.unpriced_close {
+            risk_message = risk_message.max(text_len(message.as_ref()));
+        }
+
+        match growth {
+            OrderGrowth::None | OrderGrowth::Cancel(_) => {}
+            OrderGrowth::Opening => {
+                // The entry id is a part of `text`.
+                orders += 1 + for_every_entry.orders;
+                openings += 1;
+                bytes += text + for_every_entry.orders * text + for_every_entry.text;
+            }
+            OrderGrowth::Closing => {
+                orders += 1;
+                bytes += text;
+            }
+            OrderGrowth::Exit { .. } => {
+                let stored = match from_entry {
+                    None => exit_lots + openings > 0,
+                    Some(_) => named_openings > 0,
+                };
+                if stored {
+                    rules += 1;
+                    bytes += text + named_openings * EXIT_TARGET_BYTES;
+                }
+            }
+            OrderGrowth::Risk => {
+                rules += 1;
+                bytes += text;
+                risk_message = risk_message.max(text);
+            }
+        }
+        // A lot ends as a row that copies the texts of the order that closes
+        // it. An order that closes a part of a lot copies the texts of the lot.
+        // A risk rule can close a lot, also a later one, with an alert.
+        bytes += orders * (ORDER_BYTES + row_text)
+            + lots * (LOT_BYTES + row_text)
+            + rules * RULE_BYTES
+            + (openings + lots) * risk_message;
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The number of orders, exit recipes with the entries they name, and lots
+    /// that an order call goes through.
+    pub fn order_scan_len(&self) -> usize {
+        let named: usize = self
+            .deferred_named_exits
+            .iter()
+            .map(|deferred| 1 + deferred.eligible_opening_placements.len())
+            .sum();
+        self.pending.len() + self.persistent_exits.len() + named + self.lots.len()
+    }
+
+    /// The number of open trades that a `strategy.exit` call can create an exit
+    /// order for. An empty `from_entry` names every trade.
+    pub fn exit_trade_count(&self, from_entry: Option<&str>) -> usize {
+        self.exit_lots(from_entry.filter(|entry| !entry.is_empty()))
+            .count()
+    }
+
+    /// The position in `replaced_trails` of the trail of exit `exit_id` on a lot.
+    fn replaced_trail(&self, lot_id: u64, exit_id: &str) -> Option<usize> {
+        self.replaced_trails
+            .binary_search_by(|trail| trail.key().cmp(&(lot_id, exit_id)))
+            .ok()
+    }
+
+    /// The lot and the best price of each active trail that a call of exit `id`
+    /// replaces. One that already continues a trail of this script run has the
+    /// best price of that one, so it is left out.
+    fn trails_to_replace<'a>(&'a self, id: &'a str) -> impl Iterator<Item = (u64, f64)> + 'a {
+        self.pending
+            .iter()
+            .filter(move |order| order.id == id)
+            .filter_map(|order| Some((order.target_lot?, order.trail_best?)))
+            .filter(move |(lot_id, _)| self.replaced_trail(*lot_id, id).is_none())
+    }
+
+    fn exit_lots<'a>(&'a self, from_entry: Option<&'a str>) -> impl Iterator<Item = &'a Lot> {
+        self.lots
+            .iter()
+            .filter(move |lot| from_entry.is_none_or(|entry| lot.entry_id == entry))
+    }
+
+    /// The alert message of each risk rule that has a place for one.
+    fn risk_messages(&self) -> impl Iterator<Item = Option<&String>> {
+        let amounts = self
+            .risk_max_drawdown_rules
+            .iter()
+            .chain(&self.risk_max_intraday_loss_rules)
+            .map(|rule| rule.config.2.as_ref());
+        let counts = self
+            .risk_max_intraday_filled_orders_rules
+            .iter()
+            .chain(&self.risk_max_cons_loss_days_rules)
+            .map(|rule| rule.config.1.as_ref());
+        amounts.chain(counts)
+    }
+
     /// Begin or continue a broker risk session. The VM supplies `session_key`
     /// from the bar's exchange-time trading day (or the bar index for
     /// higher-than-daily charts). Intraday halts expire when the key changes.
+    /// Without an `open`, the first known price of the session sets the
+    /// baselines of the loss rules.
     pub fn begin_session(&mut self, session_key: i64, bar: usize, open: f64) {
         let opening_equity = self.equity_at_price(open);
         if self.current_session_key == Some(session_key) {
-            if opening_equity.is_finite() {
+            if open.is_finite() && opening_equity.is_finite() {
+                self.set_session_baselines(opening_equity);
                 self.intraday_peak_equity = self.intraday_peak_equity.max(opening_equity);
             }
             if self.last_session_equity.is_none() {
@@ -1351,12 +1840,27 @@ impl Broker {
         self.current_session_key = Some(session_key);
         self.intraday_halt_key = None;
         self.intraday_filled_orders = 0;
-        self.session_start_equity = opening_equity;
-        self.intraday_peak_equity = opening_equity;
+        self.session_awaits_price = true;
+        if open.is_finite() {
+            self.set_session_baselines(opening_equity);
+        }
         self.last_session_equity = Some(opening_equity);
     }
 
+    /// Start the loss rules of a session at `equity`, once per session.
+    fn set_session_baselines(&mut self, equity: f64) {
+        if core::mem::take(&mut self.session_awaits_price) {
+            self.session_start_equity = equity;
+            self.intraday_peak_equity = equity;
+            self.last_session_equity = Some(equity);
+        }
+    }
+
     fn finish_session(&mut self, ending_equity: f64, bar: usize, open: f64) {
+        // A session without any price is neither a winning nor a losing one.
+        if self.session_awaits_price {
+            return;
+        }
         if ending_equity < self.session_start_equity - 1e-9 {
             self.consecutive_loss_days = self.consecutive_loss_days.saturating_add(1);
         } else {
@@ -1486,6 +1990,12 @@ impl Broker {
         let equity = self.initial_capital + self.realized;
         self.realized_peak = self.realized_peak.max(equity);
         self.realized_trough = self.realized_trough.min(equity);
+        self.history_bytes += TRADE_SAMPLE_BYTES
+            + trade.entry_id.len() as u64
+            + text_len(trade.entry_comment.as_ref())
+            + text_len(trade.exit_id.as_ref())
+            + text_len(trade.exit_order_name.as_ref())
+            + text_len(trade.comment.as_ref());
         self.trade_retention.record(&trade);
         self.trades.push_back(trade);
     }
@@ -1730,22 +2240,9 @@ impl Broker {
     /// the final sum can lose a whole step when many small lots follow a
     /// large one. Beyond the recoverable range keep the original sum.
     fn sum_quantities(&self, quantities: impl Iterator<Item = f64>) -> f64 {
-        if self.mincontract == 1.0 {
-            return quantities.sum();
-        }
-        // Match f64::sum for an empty position, including its sign bit on
-        // the results wire, just as for whole contracts above.
-        let mut steps = -0.0;
-        let mut total = -0.0;
-        for qty in quantities {
-            steps += libm::rint(qty / self.mincontract);
-            total += qty;
-        }
-        if steps.abs() < MAX_EXACT_STEPS {
-            steps * self.mincontract
-        } else {
-            total
-        }
+        let mut sum = QtySum::new(self.mincontract);
+        quantities.for_each(|qty| sum.add(qty));
+        sum.total()
     }
 
     /// What a request to close `requested` out of `open` takes, where the
@@ -1817,20 +2314,54 @@ impl Broker {
     /// fill simulator records fills at symbol precision even when input OHLC
     /// data may contain half-tick values.
     fn quantize_fill_price(&self, price: f64) -> f64 {
-        libm::round(price / self.mintick) * self.mintick
+        self.price_at_ticks(libm::round(price / self.mintick), price)
     }
 
-    /// Round a declared limit or stop price onto the tick grid for the
+    /// The price of a whole number of ticks, rounded from `price`. The tick
+    /// count of a huge price can overflow. A tick is far below the precision
+    /// of such a price, so it stays as it is.
+    fn price_at_ticks(&self, ticks: f64, price: f64) -> f64 {
+        let rounded = ticks * self.mintick;
+        if rounded.is_finite() {
+            rounded
+        } else {
+            price
+        }
+    }
+
+    /// Round a limit, stop or trailing level onto the tick grid for the
     /// order fill simulator: always toward the price that is
     /// harder to reach. A buy limit and a sell stop round down; a sell limit
-    /// and a buy stop round up. The rule depends only on the order's side and
-    /// kind, never on where the market is, so a stop already crossed still
-    /// rounds the same way, and the recorded trade shows the rounded price.
+    /// and a buy stop round up. A trailing exit's activation counts as a limit,
+    /// because the market reaches it in the favorable direction. The rule
+    /// depends only on the order's side and kind, never on where the market is,
+    /// so a stop already crossed still rounds the same way, and the recorded
+    /// trade shows the rounded price.
     fn round_order_price(&self, price: f64, buy: bool, kind: OrderPriceKind) -> f64 {
         if !price.is_finite() || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return price;
         }
-        let ticks = price / self.mintick;
+        self.price_at_tick(price / self.mintick, price, buy, kind)
+    }
+
+    /// The level `distance` ticks above `from`, or below it when negative,
+    /// rounded like [`Self::round_order_price`]. `from` must be on the grid, as
+    /// a fill or a market price is: the sum is taken in ticks, where a whole
+    /// distance is exact. `from + distance * mintick` can miss the grid price
+    /// by a float step, and then an exact touch would not reach the level.
+    fn price_ticks_away(&self, from: f64, distance: f64, buy: bool, kind: OrderPriceKind) -> f64 {
+        let level = from + distance * self.mintick;
+        if !from.is_finite() || !self.mintick.is_finite() || self.mintick <= 0.0 {
+            return level;
+        }
+        let ticks = libm::round(from / self.mintick) + distance;
+        self.price_at_tick(ticks, level, buy, kind)
+    }
+
+    /// The price of a level given in ticks, where `price` is that level before
+    /// rounding. See [`Self::round_order_price`] for the direction. The tick
+    /// must be finite and positive.
+    fn price_at_tick(&self, ticks: f64, price: f64, buy: bool, kind: OrderPriceKind) -> f64 {
         let up = match kind {
             OrderPriceKind::Limit => !buy,
             OrderPriceKind::Stop => buy,
@@ -1841,13 +2372,14 @@ impl Broker {
         // 2^24 ticks, where a fixed 1e-9 is below half a float step.
         let nearest = libm::round(ticks);
         let tolerance = 1e-9_f64.max(libm::fabs(ticks) * 16.0 * f64::EPSILON);
-        if libm::fabs(ticks - nearest) <= tolerance {
-            nearest * self.mintick
+        let whole = if libm::fabs(ticks - nearest) <= tolerance {
+            nearest
         } else if up {
-            libm::ceil(ticks) * self.mintick
+            libm::ceil(ticks)
         } else {
-            libm::floor(ticks) * self.mintick
-        }
+            libm::floor(ticks)
+        };
+        self.price_at_ticks(whole, price)
     }
 
     fn lot_profit_at(lot: &Lot, price: f64, pointvalue: f64, currency_rate: f64) -> f64 {
@@ -1969,7 +2501,8 @@ impl Broker {
             }
             previous = Some(price.to_bits());
             let equity = self.equity_at_price(price);
-            if !equity.is_finite() {
+            // A missing price is no new mark.
+            if !price.is_finite() || !equity.is_finite() {
                 continue;
             }
             self.equity_peak = self.equity_peak.max(equity);
@@ -2010,6 +2543,8 @@ impl Broker {
         self.opening_execution_id = self.opening_execution_id.saturating_add(1);
         self.opening_execution_long_occupancy = self.live_entry_occupancy(1.0);
         self.opening_execution_short_occupancy = self.live_entry_occupancy(-1.0);
+        self.replaced_trails.clear();
+        self.replaced_activated_stops.clear();
     }
 
     fn live_entry_occupancy(&self, sign: f64) -> u32 {
@@ -2056,10 +2591,30 @@ impl Broker {
     /// named exit that already bound to it. An opposite-direction call is a
     /// cancel-and-recreate operation and therefore receives the new order's
     /// identity and releases bindings to the cancelled generation.
+    ///
+    /// A modified stop-limit order stays activated while its stop is the same.
+    /// A new stop has to be reached itself.
     fn replace_opening(&mut self, index: usize, mut order: PendingOrder) {
-        let replaced_placement = self.pending[index].opening_placement_id;
-        if self.pending[index].sign.signum() == order.sign.signum() {
+        let replaced = &self.pending[index];
+        let replaced_placement = replaced.opening_placement_id;
+        if let (true, Some(placement), Some(stop)) = (
+            replaced.stop_limit_activated,
+            replaced_placement,
+            replaced.stop,
+        ) {
+            if !self.replaced_activated_stops.contains(&(placement, stop)) {
+                self.replaced_activated_stops.push((placement, stop));
+            }
+        }
+        if replaced.sign.signum() == order.sign.signum() {
             order.opening_placement_id = replaced_placement;
+            order.stop_limit_activated = order.limit.is_some()
+                && self
+                    .replaced_activated_stops
+                    .iter()
+                    .any(|(placement, stop)| {
+                        Some(*placement) == replaced_placement && Some(*stop) == order.stop
+                    });
         } else {
             self.discard_deferred_opening_placement(replaced_placement);
         }
@@ -2079,36 +2634,61 @@ impl Broker {
             .retain(|deferred| !deferred.eligible_opening_placements.is_empty());
     }
 
-    fn prune_deferred_named_exits(&mut self) {
-        let live: Vec<u64> = self
+    /// The placements of all waiting entries, in ascending order.
+    fn live_placements(&self) -> Vec<u64> {
+        let mut live: Vec<u64> = self
             .pending
             .iter()
             .filter_map(|order| order.opening_placement_id)
             .collect();
+        live.sort_unstable();
+        live
+    }
+
+    fn prune_deferred_named_exits(&mut self) {
+        if self.deferred_named_exits.is_empty() {
+            return;
+        }
+        let live = self.live_placements();
         for deferred in &mut self.deferred_named_exits {
             deferred
                 .eligible_opening_placements
-                .retain(|placement| live.contains(placement));
+                .retain(|placement| live.binary_search(placement).is_ok());
         }
         self.deferred_named_exits
             .retain(|deferred| !deferred.eligible_opening_placements.is_empty());
     }
 
-    /// Quantity in `lot_id` not already claimed by an earlier
-    /// `strategy.exit()` child. Exit reservations are deliberately distinct
-    /// from market closes and risk liquidation orders, which do not reserve a
-    /// portion of a trade while resting.
-    fn unreserved_lot_qty(&self, lot_id: u64) -> f64 {
-        let Some(lot) = self.lots.iter().find(|lot| lot.id == lot_id) else {
-            return 0.0;
-        };
-        let reserved = self.sum_quantities(
-            self.pending
-                .iter()
-                .filter(|order| order.target_lot == Some(lot_id))
-                .filter_map(|order| order.magnitude),
-        );
-        self.whole_steps(lot.qty.abs() - reserved).max(0.0)
+    /// The index in `lots` of each lot in `lot_ids`, with its quantity that no
+    /// earlier `strategy.exit()` child claimed. Exit reservations are
+    /// deliberately distinct from market closes and risk liquidation orders,
+    /// which do not reserve a portion of a trade while resting.
+    ///
+    /// `lot_ids` is in ascending order, like `lots`. One pass over the waiting
+    /// orders serves all of them, so an exit over many trades does not go
+    /// through the whole book for each trade.
+    fn unreserved_lots(&self, lot_ids: &[u64]) -> Vec<(usize, f64)> {
+        let mut reserved: Vec<QtySum> = lot_ids
+            .iter()
+            .map(|_| QtySum::new(self.mincontract))
+            .collect();
+        for order in &self.pending {
+            let (Some(lot_id), Some(qty)) = (order.target_lot, order.magnitude) else {
+                continue;
+            };
+            if let Ok(index) = lot_ids.binary_search(&lot_id) {
+                reserved[index].add(qty);
+            }
+        }
+        lot_ids
+            .iter()
+            .zip(reserved)
+            .filter_map(|(lot_id, reserved)| {
+                let index = self.lots.binary_search_by_key(lot_id, |lot| lot.id).ok()?;
+                let open = self.lots[index].qty.abs();
+                Some((index, self.whole_steps(open - reserved.total()).max(0.0)))
+            })
+            .collect()
     }
 
     /// Reconcile live child reservations after another order closes a trade
@@ -2152,16 +2732,13 @@ impl Broker {
         let long = lot.qty > 0.0;
         // Exiting a long sells; exiting a short buys.
         let exit_buys = !long;
+        let favorable = if long { 1.0 } else { -1.0 };
+        let level_at =
+            |distance, kind| self.price_ticks_away(lot.entry_price, distance, exit_buys, kind);
         let relative_limit = template
             .profit
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|points| {
-                if long {
-                    lot.entry_price + points * self.mintick
-                } else {
-                    lot.entry_price - points * self.mintick
-                }
-            });
+            .map(|points| level_at(favorable * points, OrderPriceKind::Limit));
         let absolute_limit = template
             .limit
             .filter(|value| value.is_finite())
@@ -2177,13 +2754,7 @@ impl Broker {
         let relative_stop = template
             .loss
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|points| {
-                if long {
-                    lot.entry_price - points * self.mintick
-                } else {
-                    lot.entry_price + points * self.mintick
-                }
-            });
+            .map(|points| level_at(-favorable * points, OrderPriceKind::Stop));
         let absolute_stop = template
             .stop
             .filter(|value| value.is_finite())
@@ -2199,14 +2770,11 @@ impl Broker {
         let relative_trail = template
             .trail_points
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|points| {
-                if long {
-                    lot.entry_price + points * self.mintick
-                } else {
-                    lot.entry_price - points * self.mintick
-                }
-            });
-        let absolute_trail = template.trail_price.filter(|value| value.is_finite());
+            .map(|points| level_at(favorable * points, OrderPriceKind::Limit));
+        let absolute_trail = template
+            .trail_price
+            .filter(|value| value.is_finite())
+            .map(|value| self.round_order_price(value, exit_buys, OrderPriceKind::Limit));
         let trail_activation = match (absolute_trail, relative_trail) {
             (Some(absolute), Some(relative)) => Some(if long {
                 absolute.min(relative)
@@ -2268,20 +2836,13 @@ impl Broker {
     ///
     /// A call for everything that is still unreserved takes all of it, and any
     /// smaller one rounds down to the quantity step.
-    fn add_exit_children<'a>(
-        &mut self,
-        template: &PersistentExit,
-        lot_ids: impl IntoIterator<Item = &'a u64>,
-    ) {
-        let lots: Vec<(u64, f64)> = lot_ids
-            .into_iter()
-            .map(|lot_id| (*lot_id, self.unreserved_lot_qty(*lot_id)))
-            .collect();
-        let initial_qty = self.sum_quantities(
-            lots.iter()
-                .filter_map(|(lot_id, _)| self.lots.iter().find(|lot| lot.id == *lot_id))
-                .map(|lot| lot.initial_qty),
-        );
+    ///
+    /// None of the lots has a child of this exit yet: `place_exit` removed
+    /// them, or the lot has just opened.
+    fn add_exit_children(&mut self, template: &PersistentExit, lot_ids: &[u64]) {
+        let lots = self.unreserved_lots(lot_ids);
+        let initial_qty =
+            self.sum_quantities(lots.iter().map(|(index, _)| self.lots[*index].initial_qty));
         let requested = if let Some(qty) = template.qty {
             if qty.is_finite() && qty > 0.0 {
                 qty
@@ -2307,16 +2868,19 @@ impl Broker {
             remaining_request = f64::INFINITY;
         }
 
-        for (lot_id, available) in lots {
+        for (index, available) in lots {
             let reserved = remaining_request.min(available);
             if reserved <= 0.0 {
                 continue;
             }
-            let Some(lot) = self.lots.iter().find(|lot| lot.id == lot_id) else {
-                continue;
-            };
-            if let Some(order) = self.exit_child_for_lot(template, lot, reserved) {
-                self.upsert_pending(order);
+            let lot = &self.lots[index];
+            if let Some(mut order) = self.exit_child_for_lot(template, lot, reserved) {
+                if order.trail_activation.is_some() {
+                    order.trail_best = self
+                        .replaced_trail(lot.id, &template.id)
+                        .map(|index| self.replaced_trails[index].best);
+                }
+                self.pending.push(order);
                 remaining_request = self.whole_steps(remaining_request - reserved);
             }
         }
@@ -2325,7 +2889,7 @@ impl Broker {
     fn attach_persistent_exits_to_lot(&mut self, lot_id: u64) {
         let templates = self.persistent_exits.clone();
         for template in templates {
-            self.add_exit_children(&template, core::iter::once(&lot_id));
+            self.add_exit_children(&template, &[lot_id]);
         }
     }
 
@@ -2340,7 +2904,7 @@ impl Broker {
             .map(|deferred| deferred.template.clone())
             .collect();
         for template in templates {
-            self.add_exit_children(&template, core::iter::once(&lot_id));
+            self.add_exit_children(&template, &[lot_id]);
         }
     }
 
@@ -2372,6 +2936,7 @@ impl Broker {
             return;
         }
         if let Some(message) = Self::alert_for_fill(order, kind) {
+            self.history_bytes += FILL_ALERT_BYTES + message.len() as u64;
             self.order_fill_alerts.push(OrderFillAlert {
                 bar: bar as u32,
                 message,
@@ -2817,7 +3382,20 @@ impl Broker {
 
         // A later call with the same exit id modifies the existing exit
         // children. Removing them first also releases their reservations so
-        // the updated call can reclaim quantity in source order.
+        // the updated call can reclaim quantity in source order. An active
+        // trail continues in the new child with its best price.
+        let replaced: Vec<ReplacedTrail> = self
+            .trails_to_replace(&id)
+            .map(|(lot_id, best)| ReplacedTrail {
+                exit_id: id.clone(),
+                lot_id,
+                best,
+            })
+            .collect();
+        if !replaced.is_empty() {
+            self.replaced_trails.extend(replaced);
+            self.replaced_trails.sort_by(|a, b| a.key().cmp(&b.key()));
+        }
         self.pending
             .retain(|order| !(order.id == id && order.target_lot.is_some()));
         self.persistent_exits
@@ -2836,13 +3414,7 @@ impl Broker {
             })
             .unwrap_or_default();
         let lot_ids: Vec<u64> = self
-            .lots
-            .iter()
-            .filter(|lot| {
-                from_entry
-                    .as_deref()
-                    .is_none_or(|entry| lot.entry_id == entry)
-            })
+            .exit_lots(from_entry.as_deref())
             .map(|lot| lot.id)
             .collect();
         if !lot_ids.is_empty() {
@@ -2871,6 +3443,7 @@ impl Broker {
     /// Cancel pending orders with the given id (`strategy.cancel`).
     pub fn cancel(&mut self, id: &str) {
         self.pending.retain(|o| o.id != id);
+        self.replaced_trails.retain(|trail| trail.exit_id != id);
         self.persistent_exits
             .retain(|persistent| persistent.id != id);
         self.deferred_named_exits
@@ -2883,6 +3456,7 @@ impl Broker {
         self.pending.clear();
         self.persistent_exits.clear();
         self.deferred_named_exits.clear();
+        self.replaced_trails.clear();
     }
 
     /// The signed size that a close targets: the whole position for
@@ -2964,9 +3538,30 @@ impl Broker {
     fn process_pending(
         &mut self,
         bar: usize,
-        [open, high, low, close]: [f64; 4],
+        prices: [f64; 4],
         window: FillWindow,
     ) -> (usize, bool) {
+        // Nothing trades without a price, so the whole book waits.
+        let Some([open, high, low, close]) = known_prices(prices) else {
+            return (0, false);
+        };
+        let tick = if window == FillWindow::Bar {
+            open
+        } else {
+            close
+        };
+        if !tick.is_finite() {
+            return (0, false);
+        }
+        // The session starts at this price, before anything fills at it.
+        if self.session_awaits_price {
+            self.set_session_baselines(self.equity_at_price(tick));
+        }
+        if let Some((reason, alert_message)) = self.unpriced_close.take() {
+            self.force_close_all(bar, tick, reason, alert_message);
+            self.persistent_exits.clear();
+            self.pending.retain(|order| !order.reduce_only);
+        }
         let mut queued_fills = 0;
         if matches!(window, FillWindow::Bar | FillWindow::Segment)
             && self
@@ -3021,8 +3616,8 @@ impl Broker {
             match self.fill_price(&mut order, open, high, low, close, window) {
                 Some((raw_price, kind)) => executable.push((order, raw_price, kind)),
                 None => {
-                    // Market orders always fill; a resting limit/stop that did
-                    // not trigger stays live for the next bar.
+                    // A market order fills at every known price; a resting
+                    // limit/stop that did not trigger stays live for the next bar.
                     still_pending.push(order);
                 }
             }
@@ -3233,8 +3828,8 @@ impl Broker {
         close: f64,
     ) -> Option<(f64, FillKind)> {
         let activation = order.trail_activation?;
-        let offset = order.trail_offset_ticks? * self.mintick;
-        if !activation.is_finite() || !offset.is_finite() || offset < 0.0 {
+        let offset_ticks = order.trail_offset_ticks?;
+        if !activation.is_finite() || !offset_ticks.is_finite() || offset_ticks < 0.0 {
             return None;
         }
         // A sell reduce order exits a long position; a buy reduce order exits
@@ -3246,11 +3841,15 @@ impl Broker {
         } else {
             [open, low, high, close]
         };
-        if order.trail_best.is_none()
-            && ((long_exit && open >= activation) || (!long_exit && open <= activation))
-        {
-            order.trail_best = Some(open);
-        }
+        // A gap can reach the open without a segment that leads to it, so the
+        // open itself starts or improves the trail.
+        order.trail_best = match order.trail_best {
+            Some(best) if long_exit => Some(best.max(open)),
+            Some(best) => Some(best.min(open)),
+            None if long_exit && open >= activation => Some(open),
+            None if !long_exit && open <= activation => Some(open),
+            None => None,
+        };
 
         for segment in path.windows(2) {
             let from = segment[0];
@@ -3260,11 +3859,12 @@ impl Broker {
             // stop at the segment start.  Fixed legs use the same better/worse
             // market-at-open behavior as ordinary limit/stop orders.
             let trailing_stop = order.trail_best.map(|best| {
-                if long_exit {
-                    best - offset
+                let distance = if long_exit {
+                    -offset_ticks
                 } else {
-                    best + offset
-                }
+                    offset_ticks
+                };
+                self.price_ticks_away(best, distance, !long_exit, OrderPriceKind::Stop)
             });
             if long_exit {
                 if let Some(limit) = order
@@ -3414,14 +4014,16 @@ impl Broker {
     }
 
     /// Price that must trade before a limit is verified. The queue assumption
-    /// changes eligibility, never the order's declared limit price.
+    /// changes eligibility, never the order's declared limit price. The limit is
+    /// on the tick grid and the assumption counts whole ticks, so rounding to
+    /// the nearest tick only removes the float error of the sum.
     fn limit_trigger_price(&self, buy: bool, limit: f64) -> f64 {
         let verification = self.backtest_fill_limits_assumption as f64 * self.mintick;
-        if buy {
+        self.quantize_fill_price(if buy {
             limit - verification
         } else {
             limit + verification
-        }
+        })
     }
 
     fn limit_reached_at_price(&self, buy: bool, limit: f64, price: f64) -> bool {
@@ -3929,11 +4531,15 @@ impl Broker {
         &mut self,
         bar: usize,
         raw_price: f64,
-        reason: &str,
+        reason: &'static str,
         alert_message: Option<String>,
     ) {
         let size = self.position_size();
-        if size == 0.0 || !raw_price.is_finite() {
+        if size == 0.0 {
+            return;
+        }
+        if !raw_price.is_finite() {
+            self.unpriced_close.get_or_insert((reason, alert_message));
             return;
         }
         let order = PendingOrder {
@@ -3997,7 +4603,7 @@ impl Broker {
         &mut self,
         bar: usize,
         raw_price: f64,
-        reason: &str,
+        reason: &'static str,
         alert_message: Option<String>,
     ) {
         if self.risk_halted {
@@ -4057,6 +4663,9 @@ impl Broker {
     }
 
     fn enforce_intraday_loss(&mut self, bar: usize, close: f64) {
+        if self.session_awaits_price {
+            return;
+        }
         let equity = self.equity_at_price(close);
         if !equity.is_finite() {
             return;
@@ -4122,6 +4731,22 @@ impl Broker {
 
     // -- equity / outcome ---------------------------------------------------
 
+    /// The price that values the open position: `price`, or the last known
+    /// price while `price` is missing.
+    fn marked_price(&self, price: f64) -> f64 {
+        if price.is_finite() {
+            price
+        } else {
+            self.execution_price
+        }
+    }
+
+    /// Forget the last known price, for the results of a run that stopped in its
+    /// first bar: it has no bar to value an open position at.
+    pub fn forget_price(&mut self) {
+        self.execution_price = f64::NAN;
+    }
+
     /// Unrealized profit of the open position marked to `price`, **including**
     /// the open lots' entry commission. `strategy.openprofit` is reduced
     /// by the commission paid to open the position, so the value is negative at
@@ -4130,7 +4755,10 @@ impl Broker {
     /// reflect the commission from the entry bar and keeps the two equity
     /// surfaces — the per-bar curve (via `realized`) and `strategy.equity` (via
     /// `net_profit`) — in agreement, since `realized == net_profit` on every bar.
+    ///
+    /// A missing price keeps the value of the last known one.
     pub fn open_profit(&self, price: f64) -> f64 {
+        let price = self.marked_price(price);
         if !price.is_finite() {
             return 0.0;
         }
@@ -4173,6 +4801,7 @@ impl Broker {
     /// `strategy.opentrades.capital_held`, the run report measures each
     /// bar at its close rather than retaining the lots' entry prices.
     fn margin_used_at(&self, price: f64) -> f64 {
+        let price = self.marked_price(price);
         if !price.is_finite() {
             return 0.0;
         }
@@ -4307,11 +4936,9 @@ impl Broker {
         if !raw.is_finite() || raw < 0.0 || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return f64::NAN;
         }
-        if direction > 0.0 {
-            libm::floor(raw / self.mintick) * self.mintick
-        } else {
-            libm::ceil(raw / self.mintick) * self.mintick
-        }
+        // A margin call closes a long at a falling price and a short at a
+        // rising one, so its price rounds like the stop of that exit.
+        self.round_order_price(raw, direction < 0.0, OrderPriceKind::Stop)
     }
 
     // Monetary sizing budgets, margin requirements and paid commissions
@@ -4447,7 +5074,9 @@ impl Broker {
         } else {
             self.quantize_fill_price(close)
         };
-        self.execution_price = close;
+        if close.is_finite() {
+            self.execution_price = close;
+        }
         self.enforce_max_drawdown(bar, close);
         self.enforce_intraday_loss(bar, close);
         self.mark_open_lots(high, low, close);
@@ -4624,16 +5253,20 @@ impl Broker {
             current_session_key: _,
             session_start_equity: _,
             intraday_peak_equity: _,
+            session_awaits_price: _,
             last_session_equity: _,
             intraday_halt_key: _,
             pending: _,
             persistent_exits: _,
             deferred_named_exits: _,
+            replaced_trails: _,
+            replaced_activated_stops: _,
             next_opening_placement_id: _,
             opening_execution_id: _,
             opening_execution_long_occupancy: _,
             opening_execution_short_occupancy: _,
             next_lot_id: _,
+            history_bytes: _,
             immediate_fill_count: _,
             lots: _,
             realized: _,
@@ -4669,6 +5302,7 @@ impl Broker {
             ever_held_position: _,
             margin_calls: _,
             pending_close_margin: _,
+            unpriced_close: _,
             total_liquidated: _,
             largest_liquidation: _,
             max_contracts_held: _,
@@ -4837,7 +5471,7 @@ impl Broker {
         } else {
             self.margin_short
         } / 100.0;
-        if deficit > 1e-9 && ratio > 0.0 && size != 0.0 {
+        if close.is_finite() && deficit > 1e-9 && ratio > 0.0 && size != 0.0 {
             let cover = self.quantize_qty(
                 deficit / (close * self.pointvalue * self.current_currency_rate * ratio),
             );
@@ -4941,6 +5575,7 @@ impl Broker {
     }
 
     fn report_aggregates(&self, final_close: f64) -> crate::StrategyReportAggregates {
+        let final_close = self.marked_price(final_close);
         let mut all = self.report_all.clone();
         let mut long = self.report_long.clone();
         let mut short = self.report_short.clone();
@@ -5260,7 +5895,8 @@ impl Broker {
     /// extreme, and same-bar exit children join the book for the next
     /// segment of the same bar. The per-bar snapshot marks each vertex so
     /// open-lot excursions accumulate the intrabar path exactly as the
-    /// interpreter records them.
+    /// interpreter records them. Without an open, the low comes first. A
+    /// missing price is skipped, so a segment starts at the last known one.
     ///
     /// Call once per bar before the script body executes; orders the body
     /// places become eligible on the next bar's walk (or this bar's
@@ -5275,7 +5911,8 @@ impl Broker {
         close: f64,
     ) -> Result<usize, BrokerError> {
         self.check_limits()?;
-        let high_first = (high - open).abs() <= (open - low).abs();
+        // Without an open, the low comes first.
+        let high_first = open.is_finite() && (high - open).abs() <= (open - low).abs();
         let path = if high_first {
             [open, high, low, close]
         } else {
@@ -5288,19 +5925,14 @@ impl Broker {
             // adjacent OHLC vertices. The previous vertex is the segment
             // open; passing `price` for every field would incorrectly treat
             // each vertex as a gap and fill at the extreme.
-            fills += self.process_fills(
-                bar,
-                previous_price,
-                previous_price.max(price),
-                previous_price.min(price),
-                price,
-                false,
-            );
+            fills += self.process_tick_segment(bar, previous_price, price).0;
             // Each vertex is one available OHLC point: existing lots
             // accumulate the path vertex by vertex, while a lot opened on
             // this segment cannot inherit earlier extrema.
             self.observe_market(bar, price, price, price, price);
-            previous_price = price;
+            if price.is_finite() {
+                previous_price = price;
+            }
         }
         self.capture_script_snapshot(bar);
         self.check_limits()?;
@@ -5349,6 +5981,25 @@ pub struct TradeView<'a> {
     pub exit_comment: Option<&'a str>,
     /// Direction sign (kept for completeness; `size` already carries it).
     _dir: f64,
+}
+
+/// `[open, high, low, close]` without its missing prices, or `None` if none is
+/// known. The first known price of the path stands in for a missing open, and
+/// the known extremes for a missing high or low. A missing close stays `NaN`.
+fn known_prices(prices: [f64; 4]) -> Option<[f64; 4]> {
+    let known = |price: f64| if price.is_finite() { price } else { f64::NAN };
+    let [open, high, low, close] = prices.map(known);
+    // `f64::max` and `f64::min` skip a missing operand.
+    let first = [open, low, high, close]
+        .into_iter()
+        .find(|price| price.is_finite())?;
+    let filled = |price: f64, other: f64| if price.is_finite() { price } else { other };
+    Some([
+        first,
+        filled(high, first.max(low).max(close)),
+        filled(low, first.min(high).min(close)),
+        close,
+    ])
 }
 
 /// `Some(s)` when `s` is non-empty, else `None` — trade ids default to the empty
@@ -5554,6 +6205,9 @@ impl<'a> LedgerTrade<'a> {
         .then_some(row)
     }
 }
+
+#[cfg(test)]
+mod order_memory_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6291,6 +6945,286 @@ mod tests {
                 fine.round_order_price(16777.314, buy, kind),
                 fine.quantize_fill_price(16777.314)
             );
+        }
+    }
+
+    const TICKS: [f64; 7] = [0.01, 0.1, 0.05, 0.25, 0.00001, 1.0 / 32.0, 0.0001];
+
+    const SIDES: [(bool, OrderPriceKind); 4] = [
+        (true, OrderPriceKind::Limit),
+        (false, OrderPriceKind::Limit),
+        (true, OrderPriceKind::Stop),
+        (false, OrderPriceKind::Stop),
+    ];
+
+    #[test]
+    fn a_distance_in_ticks_ends_on_the_price_of_its_tick() {
+        let step = if cfg!(miri) { 9_973 } else { 37 };
+        for mintick in TICKS {
+            let broker = Broker::new_with_symbol(&config(), mintick, 1.0, 1.0, "USD");
+            let price = |ticks: i64| ticks as f64 * mintick;
+            let check = |from: i64, ticks: i64| {
+                for (buy, kind) in SIDES {
+                    // The second form is a distance that a script worked out
+                    // from prices.
+                    for distance in [ticks as f64, (ticks as f64 / 100.0) / 0.01] {
+                        assert_eq!(
+                            broker.price_ticks_away(price(from), distance, buy, kind),
+                            price(from + ticks),
+                            "{from} {distance:+} at {mintick}, buy {buy}, {kind:?}"
+                        );
+                    }
+                }
+            };
+            for from in (-20_000..50_000).step_by(step) {
+                for ticks in [0, 1, 2, 3, 7, 30, 499] {
+                    check(from, ticks);
+                    check(from, -ticks);
+                }
+            }
+            // A distance of almost the whole price: the error of the
+            // price sum is large against the small price that is left.
+            for from in [10_000_019, 100_000_007, 1_000_000_000] {
+                check(from, 3 - from);
+            }
+        }
+    }
+
+    #[test]
+    fn a_distance_between_ticks_ends_at_the_harder_tick() {
+        for mintick in TICKS {
+            let broker = Broker::new_with_symbol(&config(), mintick, 1.0, 1.0, "USD");
+            for (distance, lower) in [(2.3, 2), (2.5, 2), (2.7, 2), (-2.3, -3), (-2.7, -3)] {
+                for from in [1_000, 1, -1_000] {
+                    for ((buy, kind), up) in SIDES.into_iter().zip([false, true, true, false]) {
+                        assert_eq!(
+                            broker.price_ticks_away(f64::from(from) * mintick, distance, buy, kind),
+                            f64::from(from + lower + i32::from(up)) * mintick,
+                            "{from} {distance:+} at {mintick}, buy {buy}, {kind:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_verification_price_is_the_price_of_its_tick() {
+        let step = if cfg!(miri) { 9_973 } else { 7 };
+        for mintick in TICKS {
+            for assumption in 0..=5_u32 {
+                let cfg = BrokerConfig {
+                    backtest_fill_limits_assumption: assumption,
+                    ..config()
+                };
+                let broker = Broker::new_with_symbol(&cfg, mintick, 1.0, 1.0, "USD");
+                let price = |ticks: i64| ticks as f64 * mintick;
+                for limit in (-5_000..50_000).step_by(step) {
+                    let past = i64::from(assumption);
+                    for (buy, ticks) in [(true, limit - past), (false, limit + past)] {
+                        assert_eq!(
+                            broker.limit_trigger_price(buy, price(limit)),
+                            price(ticks),
+                            "limit {limit}, {assumption} ticks past it at {mintick}, buy {buy}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One order of a random script, in whole ticks.
+    #[derive(Clone, Copy, Debug)]
+    enum TickOrder {
+        Entry {
+            id: u64,
+            sign: f64,
+            limit: Option<i32>,
+            stop: Option<i32>,
+        },
+        Exit {
+            id: u64,
+            from_entry: Option<u64>,
+            /// Profit, loss, trail points and trail offset.
+            distances: [Option<i32>; 4],
+            /// Limit, stop and trail price.
+            prices: [Option<i32>; 3],
+        },
+    }
+
+    /// The trades of `script` on `bars` at `mintick`: direction, entry bar and
+    /// price, exit bar and price, and the leg that closed.
+    fn trades_at_tick(
+        cfg: &BrokerConfig,
+        mintick: f64,
+        bars: &[[i32; 4]],
+        script: &[Vec<TickOrder>],
+    ) -> Vec<(f64, u32, f64, u32, f64, Option<String>)> {
+        // A written price as a script works it out: a base and a distance.
+        let price = |ticks: i32| f64::from(ticks - 7) * mintick + 7.0 * mintick;
+        let distance = |ticks: i32| f64::from(ticks) * mintick / mintick;
+        let mut broker = Broker::new_with_symbol(cfg, mintick, 1.0, 1.0, "USD");
+        for (index, (bar, orders)) in bars.iter().zip(script).enumerate() {
+            let [open, high, low, close] = bar.map(|ticks| f64::from(ticks) * mintick);
+            script_bar(&mut broker, index, (open, high, low, close), |b| {
+                for order in orders {
+                    match *order {
+                        TickOrder::Entry {
+                            id,
+                            sign,
+                            limit,
+                            stop,
+                        } => b.place_entry(
+                            alloc::format!("E{id}"),
+                            sign,
+                            Some(1.0),
+                            limit.map(price),
+                            stop.map(price),
+                            OrderMetadata::default(),
+                        ),
+                        TickOrder::Exit {
+                            id,
+                            from_entry,
+                            distances: [profit, loss, trail_points, trail_offset],
+                            prices: [limit, stop, trail_price],
+                        } => b.place_exit(
+                            alloc::format!("X{id}"),
+                            from_entry.map(|id| alloc::format!("E{id}")),
+                            None,
+                            None,
+                            profit.map(distance),
+                            limit.map(price),
+                            loss.map(distance),
+                            stop.map(price),
+                            trail_price.map(price),
+                            trail_points.map(distance),
+                            trail_offset.map(distance),
+                            ExitMetadata {
+                                comment_profit: Some("profit".into()),
+                                comment_loss: Some("loss".into()),
+                                comment_trailing: Some("trailing".into()),
+                                ..ExitMetadata::default()
+                            },
+                        ),
+                    }
+                }
+            });
+        }
+        broker
+            .trades
+            .iter()
+            .map(|trade| {
+                (
+                    trade.sign,
+                    trade.entry_bar,
+                    trade.entry_price,
+                    trade.exit_bar,
+                    trade.exit_price,
+                    trade.comment.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// With a tick of 1 every level is an exact integer. The same orders on
+    /// the same bars in decimal ticks must close the same trades on the same
+    /// bars, at the same number of ticks.
+    #[test]
+    fn decimal_ticks_trade_like_whole_ticks() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |bound: u64| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % bound
+        };
+        let runs = if cfg!(miri) { 3 } else { 3_000 };
+        let (mut closed, mut legs) = (0, [0; 3]);
+        for run in 0..runs {
+            let cfg = BrokerConfig {
+                initial_capital: 1e12,
+                margin_long: 0.0,
+                margin_short: 0.0,
+                pyramiding: 1 + below(3) as u32,
+                slippage: below(3) as u32,
+                backtest_fill_limits_assumption: below(4) as u32,
+                process_orders_on_close: below(4) == 0,
+                ..config()
+            };
+            let mut last = 100 + below(3_000) as i32;
+            let mut bars = Vec::new();
+            let mut script = Vec::new();
+            while bars.len() < 24 {
+                let open = last + below(5) as i32 - 2;
+                let close = open + below(9) as i32 - 4;
+                let high = open.max(close) + below(5) as i32;
+                let low = open.min(close) - below(5) as i32;
+                // The nearer extreme comes first on the assumed path. Decimal
+                // prices can break an exact tie either way, which is a
+                // matter of the path and not of the levels tested here.
+                if high - open == open - low {
+                    continue;
+                }
+                last = close;
+                bars.push([open, high, low, close]);
+                let mut orders = Vec::new();
+                if below(3) == 0 {
+                    let mut near = || (below(2) == 0).then(|| close + below(9) as i32 - 4);
+                    let (limit, stop) = (near(), near());
+                    orders.push(TickOrder::Entry {
+                        id: below(3),
+                        sign: if below(2) == 0 { 1.0 } else { -1.0 },
+                        limit,
+                        stop,
+                    });
+                }
+                if below(3) == 0 {
+                    let id = below(2);
+                    let from_entry = (below(2) == 0).then(|| below(3));
+                    let distances = [(); 4].map(|()| (below(2) == 0).then(|| below(8) as i32));
+                    let prices =
+                        [(); 3].map(|()| (below(4) == 0).then(|| close + below(13) as i32 - 6));
+                    orders.push(TickOrder::Exit {
+                        id,
+                        from_entry,
+                        distances,
+                        prices,
+                    });
+                }
+                script.push(orders);
+            }
+            let whole = trades_at_tick(&cfg, 1.0, &bars, &script);
+            closed += whole.len();
+            for (_, _, _, _, _, leg) in &whole {
+                for (count, name) in legs.iter_mut().zip(["profit", "loss", "trailing"]) {
+                    *count += usize::from(leg.as_deref() == Some(name));
+                }
+            }
+            for mintick in [0.1, 0.01, 0.05, 0.00001, 0.0001, 0.25, 1.0 / 32.0] {
+                let expected: Vec<_> = whole
+                    .iter()
+                    .cloned()
+                    .map(|(sign, entry_bar, entry, exit_bar, exit, leg)| {
+                        (
+                            sign,
+                            entry_bar,
+                            entry * mintick,
+                            exit_bar,
+                            exit * mintick,
+                            leg,
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    trades_at_tick(&cfg, mintick, &bars, &script),
+                    expected,
+                    "run {run}, tick {mintick}, {cfg:?}\n{bars:?}\n{script:?}"
+                );
+            }
+        }
+        if !cfg!(miri) {
+            assert!(closed > 5_000, "{closed} trades");
+            assert!(legs.iter().all(|count| *count > 500), "{legs:?}");
         }
     }
 
@@ -7960,6 +8894,538 @@ mod tests {
         );
     }
 
+    /// The liquidation that a close queued waits over a bar without a price.
+    #[test]
+    fn a_queued_margin_close_waits_for_a_price() {
+        let cfg = BrokerConfig {
+            initial_capital: 1000.0,
+            process_orders_on_close: true,
+            commission_type: "percent".into(),
+            commission_value: 1.0,
+            ..config()
+        };
+        for missing in [f64::NAN, f64::INFINITY] {
+            let mut broker = Broker::new_with_symbol(&cfg, 1.0, 1.0, 0.01, "USD");
+            drive_bar_walk(&mut broker, 0, 100.0, 100.0, 100.0, 100.0);
+            broker.place_entry(
+                "L".into(),
+                1.0,
+                Some(10.0),
+                None,
+                None,
+                OrderMetadata::default(),
+            );
+            broker.finish_bar(0, 100.0).unwrap();
+            let queued = broker.pending_close_margin;
+            assert!(queued.is_some());
+            broker.begin_session(1, 1, missing);
+            let fills = broker.process_bar_ticks(1, missing, missing, missing, missing);
+            assert_eq!(fills.unwrap(), 0);
+            // 1000 less the entry fee of 1 percent of 1000 is below the
+            // margin of 1000, but no price is known to liquidate at.
+            broker.finish_bar(1, missing).unwrap();
+            assert_eq!(broker.pending_close_margin, queued);
+            assert_eq!((broker.margin_calls, broker.trades.len()), (0, 0));
+            assert_eq!(broker.equity, [990.0, 990.0]);
+
+            broker.begin_session(2, 2, 110.0);
+            let fills = broker.process_bar_ticks(2, 110.0, 110.0, 110.0, 110.0);
+            assert_eq!(fills.unwrap(), 1);
+            assert_eq!(broker.margin_calls, 1);
+            assert_eq!(broker.trades[0].qty, 0.4);
+            assert_eq!(broker.trades[0].exit_price, 110.0);
+            assert!((broker.total_liquidated - 44.0).abs() < 1e-9);
+            assert_eq!(broker.take_immediate_fill_count(), 0);
+        }
+    }
+
+    /// A margin deficit that is only seen at a bar without a price is not
+    /// queued: here a new exchange rate makes it.
+    #[test]
+    fn no_margin_call_is_queued_without_a_price() {
+        let cfg = BrokerConfig {
+            initial_capital: 1000.0,
+            ..config()
+        };
+        let mut broker = Broker::new_with_symbol(&cfg, 1.0, 1.0, 0.01, "EUR");
+        broker.account_currency = "USD".into();
+        broker.sync_currency_rate(0, Some(1.0));
+        broker.place_entry(
+            "S".into(),
+            -1.0,
+            Some(5.0),
+            None,
+            None,
+            OrderMetadata::default(),
+        );
+        drive_bar_walk(&mut broker, 0, 100.0, 100.0, 100.0, 100.0);
+        assert_eq!(broker.position_size(), -5.0);
+        // 5 contracts at 100 need 1500 at this rate, more than the equity.
+        broker.sync_currency_rate(1, Some(3.0));
+        drive_bar_walk(&mut broker, 1, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(
+            (broker.pending_close_margin, broker.margin_calls),
+            (None, 0)
+        );
+        assert_eq!(broker.margin_used[1], 1500.0);
+        drive_bar_walk(&mut broker, 2, 100.0, 100.0, 100.0, 100.0);
+        assert!(broker.margin_calls > 0, "the next price makes the call");
+    }
+
+    /// A losing day halts at an open without a price. The close it owes is part
+    /// of the state that a checkpoint restores.
+    #[test]
+    fn a_checkpoint_keeps_a_waiting_risk_close() {
+        let mut broker = Broker::new(&config(), 0.01);
+        broker.set_max_cons_loss_days(1.0);
+        script_bar(&mut broker, 0, (100.0, 100.0, 100.0, 100.0), |b| {
+            b.place_entry(
+                "L".into(),
+                1.0,
+                Some(1.0),
+                None,
+                None,
+                OrderMetadata::default(),
+            );
+        });
+        script_bar(&mut broker, 1, (100.0, 100.0, 90.0, 90.0), |_| {});
+        let gap = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        script_bar(&mut broker, 2, gap, |_| {});
+        assert!(broker.risk_halted && broker.unpriced_close.is_some());
+        assert_eq!(broker.position_size(), 1.0);
+        let after = assert_bar_start_round_trip(&mut broker, 3, |broker| {
+            script_bar(broker, 3, (80.0, 95.0, 80.0, 95.0), |_| {});
+        });
+        assert_eq!(after.trades.len(), 1);
+        assert_eq!(after.trades[0].exit_price, 80.0);
+        assert!(after.unpriced_close.is_none());
+    }
+
+    /// Day 1 breaks a loss rule on a bar without a price. Day 2 begins without
+    /// one too, and there the script may trade again. At the next price the
+    /// risk close comes first and takes the exits of its position with it.
+    #[test]
+    fn a_waiting_risk_close_fills_before_a_new_order() {
+        let gap = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        let entry = |broker: &mut Broker, id: &str, sign: f64| {
+            broker.place_entry(
+                id.into(),
+                sign,
+                Some(1.0),
+                None,
+                None,
+                OrderMetadata::default(),
+            );
+        };
+        let mut broker = Broker::new(&config(), 0.01);
+        broker.begin_session(1, 0, 10.0);
+        entry(&mut broker, "L", 1.0);
+        broker.process_bar_ticks(0, 10.0, 10.0, 8.0, 8.0).unwrap();
+        broker.finish_bar(0, 8.0).unwrap();
+        broker.set_max_intraday_loss(1.0, RiskUnit::Cash);
+        broker.begin_session(1, 1, gap.0);
+        broker
+            .process_bar_ticks(1, gap.0, gap.1, gap.2, gap.3)
+            .unwrap();
+        assert!(broker.trading_blocked() && broker.unpriced_close.is_some());
+        broker.finish_bar(1, gap.3).unwrap();
+
+        script_bar(&mut broker, 2, gap, |broker| {
+            assert!(!broker.trading_blocked());
+            entry(broker, "S", -1.0);
+            broker.place_exit(
+                "X".into(),
+                Some("L".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(7.5),
+                None,
+                None,
+                None,
+                ExitMetadata::default(),
+            );
+        });
+        script_bar(&mut broker, 3, (7.0, 7.0, 7.0, 7.0), |_| {});
+        assert_eq!(broker.trades.len(), 1);
+        assert_eq!(broker.trades[0].exit_price, 7.0);
+        assert_eq!(
+            broker.trades[0].exit_id.as_deref(),
+            Some("risk.max_intraday_loss")
+        );
+        assert_eq!((broker.position_size(), broker.avg_price()), (-1.0, 7.0));
+        assert!(broker.pending.is_empty());
+    }
+
+    /// A direct caller can hand over a whole bar with missing prices.
+    #[test]
+    fn a_direct_bar_starts_at_its_first_known_price() {
+        let na = f64::NAN;
+        for (bar, limit, stop, expected) in [
+            ([na, 12.0, 8.0, 11.0], None, None, Some(8.0)),
+            ([na, 12.0, na, 11.0], None, None, Some(12.0)),
+            ([na, na, na, 11.0], None, None, Some(11.0)),
+            (
+                [f64::INFINITY, 12.0, 8.0, 11.0],
+                None,
+                Some(10.0),
+                Some(10.0),
+            ),
+            ([9.0, na, 8.0, 11.0], None, Some(10.0), Some(10.0)),
+            ([9.0, 12.0, na, 7.0], Some(8.0), None, Some(8.0)),
+            ([9.0, 12.0, 8.0, na], None, None, Some(9.0)),
+            ([na; 4], None, None, None),
+            ([f64::INFINITY; 4], None, Some(10.0), None),
+            ([f64::NEG_INFINITY; 4], Some(10.0), None, None),
+        ] {
+            let mut broker = Broker::new(&config(), 0.25);
+            broker.place_order(
+                "A".into(),
+                1.0,
+                Some(1.0),
+                limit,
+                stop,
+                OrderMetadata::default(),
+            );
+            let [open, high, low, close] = bar;
+            let fills = broker.process_fills(0, open, high, low, close, false);
+            assert_eq!(fills, usize::from(expected.is_some()), "{bar:?}");
+            assert_eq!(broker.pending.len(), 1 - fills, "{bar:?}");
+            if let Some(price) = expected {
+                assert_eq!(broker.avg_price(), price, "{bar:?}");
+            }
+        }
+    }
+
+    /// A missing price is no tick. So a bar whose path misses a price gives
+    /// the state of a walk over its known prices only, and a bar without any
+    /// price changes no order, lot, trade or value. The expected side never
+    /// passes a missing price to the fill rules.
+    #[test]
+    fn a_missing_price_is_a_tick_that_did_not_happen() {
+        let (mut closed, mut halted, mut called, mut gaps) = (0, 0, 0, 0);
+        for seed in 1..=if cfg!(miri) { 2_u64 } else { 300 } {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let config = BrokerConfig {
+                initial_capital: [250.0, 1000.0][next(2) as usize],
+                pyramiding: next(3) as u32,
+                process_orders_on_close: next(4) == 0,
+                backtest_fill_limits_assumption: if next(3) == 0 { 5 } else { 0 },
+                slippage: next(2) as u32 * 2,
+                ..config()
+            };
+            let mut gappy = Broker::new(&config, 0.25);
+            let mut known = Broker::new(&config, 0.25);
+            let rule = next(4);
+            for broker in [&mut gappy, &mut known] {
+                match rule {
+                    0 => broker.set_max_drawdown(60.0, RiskUnit::Cash),
+                    1 => broker.set_max_intraday_loss(15.0, RiskUnit::Cash),
+                    2 => broker.set_max_cons_loss_days(3.0),
+                    _ => {}
+                }
+            }
+            let mut close = 100.0;
+            for bar in 0..40 {
+                let mut price = |from: f64| from + (next(33) as f64 - 16.0) * 0.25;
+                let open = price(close);
+                let (a, b) = (price(open), price(open));
+                close = price(open);
+                let mut prices = [open, open.max(close).max(a), open.min(close).min(b), close];
+                let missing = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY][next(3) as usize];
+                let whole = next(8) == 0;
+                if whole {
+                    prices = [missing; 4];
+                } else if next(4) == 0 {
+                    prices[next(3) as usize] = missing;
+                }
+                let [open, high, low, last] = prices;
+                // The path model, written out on its own: a missing price
+                // makes the comparison false.
+                let clean = prices.map(|p| if p.is_finite() { p } else { f64::NAN });
+                let mut path = clean;
+                let high_first = (clean[1] - clean[0]).abs() <= (clean[0] - clean[2]).abs();
+                if !high_first {
+                    path.swap(1, 2);
+                }
+                let session = (bar / 3) as i64;
+                let before = known.clone();
+
+                gappy.begin_session(session, bar, open);
+                gappy
+                    .process_bar_ticks(bar, open, high, low, last)
+                    .expect("no caps set");
+                // A new day starts at the first known price of its first bar.
+                let mut start = clean[0];
+                if bar % 3 == 0 {
+                    start = path.into_iter().find(|p| !p.is_nan()).unwrap_or(start);
+                }
+                known.begin_session(session, bar, start);
+                if whole {
+                    known.capture_script_snapshot(bar);
+                    gaps += 1;
+                } else {
+                    let mut ticks = path.into_iter().filter(|p| !p.is_nan()).peekable();
+                    let mut previous = *ticks.peek().expect("a price");
+                    for price in ticks {
+                        known.process_fills(
+                            bar,
+                            previous,
+                            previous.max(price),
+                            previous.min(price),
+                            price,
+                            false,
+                        );
+                        known.observe_market(bar, price, price, price, price);
+                        previous = price;
+                    }
+                    known.capture_script_snapshot(bar);
+                }
+                assert!(
+                    broker_state(&gappy) == broker_state(&known),
+                    "seed {seed}, bar {bar}"
+                );
+                if whole {
+                    assert_eq!(gappy.lots.len(), before.lots.len(), "{seed}, {bar}");
+                    assert_eq!(gappy.trades, before.trades, "{seed}, {bar}");
+                    assert_eq!(gappy.realized, before.realized, "{seed}, {bar}");
+                }
+
+                let mut level = || (next(3) > 0).then(|| close + (next(25) as f64 - 12.0) * 0.25);
+                let (limit, stop, trail) = (level(), level(), level());
+                let sign = if next(2) == 0 { 1.0 } else { -1.0 };
+                let id = ["A", "B"][next(2) as usize].to_string();
+                let metadata = OrderMetadata {
+                    oca_name: Some("G".into()),
+                    oca_type: [OcaType::None, OcaType::Cancel, OcaType::Reduce][next(3) as usize],
+                    ..OrderMetadata::default()
+                };
+                let (command, offset) = (next(7), next(3) as f64 * 4.0);
+                for broker in [&mut gappy, &mut known] {
+                    broker.begin_script_execution();
+                    let (id, metadata) = (id.clone(), metadata.clone());
+                    match command {
+                        0 => broker.place_entry(id, sign, Some(2.0), limit, stop, metadata),
+                        1 | 2 => broker.place_entry(id, sign, Some(2.0), None, None, metadata),
+                        3 => broker.place_order(id, sign, Some(1.0), limit, stop, metadata),
+                        4 => {
+                            broker.place_close(None, None, None, OrderMetadata::default(), None);
+                        }
+                        _ => broker.place_exit(
+                            "X".into(),
+                            (command == 5).then_some(id),
+                            None,
+                            Some(50.0),
+                            None,
+                            limit,
+                            None,
+                            stop,
+                            trail,
+                            None,
+                            Some(offset),
+                            ExitMetadata::default(),
+                        ),
+                    }
+                    broker.finish_bar(bar, last).expect("no caps set");
+                }
+                assert!(gappy.equity[bar].is_finite(), "{seed}, {bar}");
+                assert!(gappy.margin_used[bar].is_finite(), "{seed}, {bar}");
+            }
+            assert!(gappy.trades.iter().all(|trade| trade.pnl.is_finite()
+                && trade.entry_price.is_finite()
+                && trade.exit_price.is_finite()));
+            closed += gappy.trades.len();
+            halted += usize::from(gappy.risk_halted);
+            called += gappy.margin_calls;
+        }
+        if !cfg!(miri) {
+            assert!(closed > 1000 && halted > 20 && called > 20 && gaps > 500);
+        }
+    }
+
+    /// Bars without any price, inside a day, at its start or for a whole day,
+    /// change no trade, value or day count against the feed without them. The
+    /// expected side never sees a missing price.
+    #[test]
+    fn bars_without_a_price_give_the_results_of_a_feed_without_them() {
+        type Command = (u64, f64);
+        // The day, the bar and what the script does on it.
+        type FeedBar = (i64, Option<(f64, f64, f64, f64)>, Command);
+        let run = |feed: &[FeedBar], rule: u64| {
+            let mut broker = Broker::new(&config(), 0.25);
+            match rule {
+                0 => broker.set_max_intraday_loss(6.0, RiskUnit::Cash),
+                // About 5 of the capital of 1,000,000.
+                1 => broker.set_max_intraday_loss(0.0005, RiskUnit::PercentOfEquity),
+                _ => broker.set_max_cons_loss_days(2.0),
+            }
+            let mut equity = Vec::new();
+            let mut bars = Vec::new();
+            for (bar, &(day, prices, (command, level))) in feed.iter().enumerate() {
+                let na = f64::NAN;
+                let (open, high, low, close) = prices.unwrap_or((na, na, na, na));
+                broker.begin_session(day, bar, open);
+                broker
+                    .process_bar_ticks(bar, open, high, low, close)
+                    .expect("no caps set");
+                broker.begin_script_execution();
+                if prices.is_some() {
+                    let metadata = OrderMetadata::default();
+                    match command {
+                        0 | 1 => {
+                            broker.place_entry("L".into(), 1.0, Some(1.0), None, None, metadata);
+                        }
+                        2 => broker.place_entry("S".into(), -1.0, Some(1.0), None, None, metadata),
+                        3 => {
+                            broker.place_entry(
+                                "L".into(),
+                                1.0,
+                                Some(1.0),
+                                Some(level),
+                                None,
+                                metadata,
+                            );
+                        }
+                        4 => {
+                            broker.place_close(None, None, None, metadata, None);
+                        }
+                        _ => {}
+                    }
+                }
+                broker.finish_bar(bar, close).expect("no caps set");
+                if prices.is_some() {
+                    equity.push(broker.equity[bar]);
+                    bars.push(bar as u32);
+                }
+            }
+            let priced = |bar: u32| bars.binary_search(&bar).expect("a bar with prices");
+            let trades: Vec<_> = broker
+                .trades
+                .iter()
+                .map(|t| {
+                    let ends = (priced(t.entry_bar), priced(t.exit_bar));
+                    (ends, t.entry_price, t.exit_price, t.pnl, t.exit_id.clone())
+                })
+                .collect();
+            let days = (broker.consecutive_loss_days, broker.risk_halted);
+            (trades, equity, days)
+        };
+        let mut halts = [0; 3];
+        for seed in 1..=if cfg!(miri) { 2_u64 } else { 600 } {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let mut feed: Vec<FeedBar> = Vec::new();
+            let mut close = 100.0;
+            for day in 0..24 {
+                // Every fifth day or so has no price at all.
+                let priced = if next(5) == 0 { 0 } else { 3 };
+                for _ in 0..next(3) + u64::from(priced == 0) {
+                    feed.push((day, None, (9, 0.0)));
+                }
+                for _ in 0..priced {
+                    let mut price = |from: f64| from + (next(33) as f64 - 16.0) * 0.25;
+                    let open = price(close);
+                    let (a, b) = (price(open), price(open));
+                    close = price(open);
+                    let bar = (open, open.max(close).max(a), open.min(close).min(b), close);
+                    feed.push((day, Some(bar), (next(8), close - 1.0)));
+                    if next(6) == 0 {
+                        feed.push((day, None, (9, 0.0)));
+                    }
+                }
+            }
+            // A new day ends the one before it, so both feeds end on one.
+            feed.push((24, Some((close, close, close, close)), (9, 0.0)));
+            let rule = next(3);
+            let known: Vec<FeedBar> = feed.iter().copied().filter(|b| b.1.is_some()).collect();
+            let expected = run(&known, rule);
+            assert_eq!(run(&feed, rule), expected, "seed {seed}, rule {rule}");
+            let by_rule = expected
+                .0
+                .iter()
+                .filter(|trade| trade.4.as_deref().is_some_and(|id| id.starts_with("risk.")));
+            halts[rule as usize] += by_rule.count();
+        }
+        if !cfg!(miri) {
+            assert!(halts.iter().all(|count| *count > 50), "{halts:?}");
+        }
+    }
+
+    /// The tick count of a huge price is not finite, but the price is known.
+    #[test]
+    fn a_huge_price_does_not_round_to_infinity() {
+        let mut broker = Broker::new(&config(), 0.01);
+        for price in [1e307, -1e307, 1.5] {
+            assert_eq!(broker.quantize_fill_price(price), price);
+        }
+        assert!(broker.quantize_fill_price(f64::NAN).is_nan());
+        assert_eq!(broker.quantize_fill_price(f64::INFINITY), f64::INFINITY);
+        for distance in [-5.0, 0.0, 5.0] {
+            let level = broker.price_ticks_away(1e307, distance, false, OrderPriceKind::Stop);
+            assert_eq!(level, 1e307, "{distance}");
+        }
+        broker.place_entry(
+            "L".into(),
+            1.0,
+            Some(1.0),
+            None,
+            None,
+            OrderMetadata::default(),
+        );
+        drive_bar_walk(&mut broker, 0, 10.0, 10.0, 10.0, 10.0);
+        broker.place_close(None, None, None, OrderMetadata::default(), None);
+        drive_bar_walk(&mut broker, 1, 1e307, 1e307, 1e307, 1e307);
+        assert_eq!(broker.trades[0].exit_price, 1e307);
+        assert_eq!(broker.equity[1], 1e307);
+    }
+
+    #[test]
+    fn a_huge_order_price_does_not_round_to_infinity() {
+        for (buy, limit, stop) in [
+            (true, None, Some(1e305)),
+            (false, Some(1e305), None),
+            (false, None, Some(1e305)),
+        ] {
+            let cfg = BrokerConfig {
+                initial_capital: 2e305,
+                margin_short: 100.0,
+                ..config()
+            };
+            let mut broker = Broker::new(&cfg, 0.0001);
+            let dir = if buy { 1.0 } else { -1.0 };
+            let order = OrderMetadata::default();
+            broker.place_entry("E".into(), dir, Some(1.0), limit, stop, order);
+            // The sell stop is reached on a way down, the others on a way up.
+            let open = if stop.is_some() && !buy {
+                1.2e305
+            } else {
+                10.0
+            };
+            let end = if open > 10.0 { 0.9e305 } else { 1e305 };
+            drive_bar_walk(&mut broker, 0, open, open.max(end), open.min(end), end);
+            assert_eq!(broker.lots.len(), 1, "{buy} {limit:?} {stop:?}");
+            assert_eq!(broker.lots[0].entry_price, 1e305);
+            if !buy {
+                // (capital + entry price) / 2, with a full margin.
+                let price = broker.margin_liquidation_price(0.0);
+                assert!((price / 1.5e305 - 1.0).abs() < 1e-9, "{price}");
+            }
+        }
+    }
+
     #[test]
     fn percent_quantity_uses_rounded_equity_and_the_entry_commission() {
         // Ten significant digits retain sub-cent equity at this account scale.
@@ -8580,5 +10046,412 @@ mod tests {
         assert_eq!(decoded.entry_order_ordinal, 0);
         assert!(LedgerTrade::from_trade(&decoded).is_none());
         assert!(LedgerTrade::from_trade(&trade).is_some());
+    }
+
+    /// A small repeatable random source for the order comparisons.
+    struct Draw(u64);
+
+    impl Draw {
+        fn below(&mut self, n: u64) -> u64 {
+            // SplitMix64.
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+
+        fn one_in(&mut self, n: u64) -> bool {
+            self.below(n) == 0
+        }
+
+        /// A walk of bars with gaps, on a tick of 0.25 so that every price
+        /// and every distance is exact.
+        fn bars(&mut self, count: usize) -> Vec<(f64, f64, f64, f64)> {
+            let mut last = 400_i64;
+            let mut step = |range: u64| self.below(range) as i64;
+            (0..count)
+                .map(|_| {
+                    let open = last + step(17) - 8;
+                    let close = open + step(25) - 12;
+                    let high = open.max(close) + step(9);
+                    let low = open.min(close) - step(9);
+                    last = close;
+                    let price = |ticks: i64| ticks as f64 * 0.25;
+                    (price(open), price(high), price(low), price(close))
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct TrailCall {
+        qty_percent: Option<f64>,
+        profit: Option<f64>,
+        loss: Option<f64>,
+        points: f64,
+        offset: f64,
+    }
+
+    impl TrailCall {
+        fn draw(draw: &mut Draw) -> Self {
+            let mut leg = |chance| draw.one_in(chance).then(|| (8 + draw.below(40)) as f64);
+            let (profit, loss) = (leg(3), leg(3));
+            Self {
+                qty_percent: None,
+                profit,
+                loss,
+                points: draw.below(16) as f64,
+                offset: draw.below(16) as f64,
+            }
+        }
+
+        fn place(&self, broker: &mut Broker, id: &str) {
+            broker.place_exit(
+                id.into(),
+                None,
+                None,
+                self.qty_percent,
+                self.profit,
+                None,
+                self.loss,
+                None,
+                None,
+                Some(self.points),
+                Some(self.offset),
+                ExitMetadata::default(),
+            );
+        }
+
+        fn place_without_trail(broker: &mut Broker, id: &str) {
+            broker.place_exit(
+                id.into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(if broker.position_size() < 0.0 {
+                    1e6
+                } else {
+                    0.25
+                }),
+                None,
+                None,
+                None,
+                ExitMetadata::default(),
+            );
+        }
+    }
+
+    /// How often a script places an order that is already waiting.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Repeat {
+        /// One call for each position or waiting order.
+        Never,
+        EveryRun,
+        /// Another version of the order first, then the order itself.
+        TwicePerRun,
+    }
+
+    fn trail_broker(pyramiding: u32, on_close: bool, slippage: u32) -> Broker {
+        let cfg = BrokerConfig {
+            initial_capital: 1e12,
+            pyramiding,
+            process_orders_on_close: on_close,
+            slippage,
+            margin_long: 0.0,
+            margin_short: 0.0,
+            close_entries_rule: "ANY".into(),
+            ..config()
+        };
+        Broker::new_with_symbol(&cfg, 0.25, 1.0, 1.0, "USD")
+    }
+
+    /// `(entry bar, exit bar, entry price, exit price, quantity)` of every
+    /// closed trade in a fixed order, with prices in quarter ticks.
+    fn sorted_trades(broker: &Broker) -> Vec<(u32, u32, i64, i64, i64)> {
+        let mut trades: Vec<_> = broker
+            .trades
+            .iter()
+            .map(|t| {
+                let scaled = |value: f64| (value * 16.0) as i64;
+                (
+                    t.entry_bar,
+                    t.exit_bar,
+                    scaled(t.entry_price),
+                    scaled(t.exit_price),
+                    scaled(t.qty),
+                )
+            })
+            .collect();
+        trades.sort_unstable();
+        trades
+    }
+
+    fn place_exits(broker: &mut Broker, repeat: Repeat, exits: &[(&str, TrailCall)]) {
+        let has_target = !broker.lots.is_empty()
+            || broker
+                .pending
+                .iter()
+                .any(|order| order.opening_placement_id.is_some());
+        for (id, call) in exits {
+            match repeat {
+                Repeat::Never => {
+                    let waits = broker.persistent_exits.iter().any(|exit| exit.id == *id);
+                    if has_target && !waits {
+                        call.place(broker, id);
+                    }
+                }
+                Repeat::EveryRun => call.place(broker, id),
+                Repeat::TwicePerRun => {
+                    TrailCall::place_without_trail(broker, id);
+                    call.place(broker, id);
+                }
+            }
+        }
+    }
+
+    /// A full exit with constant trailing values gives the same trades for one
+    /// call per position and for calls on every bar. The entries of a run
+    /// are the same in each form. A new one never reverses the position and
+    /// never waits beside an exit: an exit that is placed again moves to the
+    /// end of the book, so the two could fill in another order on one bar.
+    #[test]
+    fn repeated_trailing_exits_trade_like_a_single_call() {
+        let cases = if cfg!(miri) { 4 } else { 3_000 };
+        let (mut trades, mut held) = (0, 0);
+        for seed in 0..cases {
+            let mut draw = Draw(seed);
+            let bars = draw.bars(40);
+            let exit = [("X", TrailCall::draw(&mut draw))];
+            let (pyramiding, on_close) = (1 + draw.below(3) as u32, draw.one_in(2));
+            let slippage = draw.below(3) as u32;
+            let run = |repeat: Repeat| {
+                let mut draw = Draw(seed ^ 0x5EED);
+                let mut broker = trail_broker(pyramiding, on_close, slippage);
+                for (bar, prices) in bars.iter().enumerate() {
+                    script_bar(&mut broker, bar, *prices, |b| {
+                        place_exits(b, repeat, &exit);
+                        // The same draws in every form.
+                        let (enters, long) = (draw.one_in(4), draw.one_in(2));
+                        let (kind, distance) = (draw.below(3), draw.below(12) as f64 * 0.25);
+                        // An added entry is a market order, which waits for
+                        // no later call.
+                        let kind = if b.lots.is_empty() { kind } else { 0 };
+                        let sign = match b.position_sign() {
+                            0.0 if long => 1.0,
+                            0.0 => -1.0,
+                            sign => sign,
+                        };
+                        let waits = b.pending.iter().any(|o| o.opening_placement_id.is_some());
+                        if enters && !waits {
+                            let limit = (kind == 1).then_some(prices.3 - sign * distance);
+                            let stop = (kind == 2).then_some(prices.3 + sign * distance);
+                            let id = alloc::format!("E{bar}");
+                            b.place_entry(
+                                id,
+                                sign,
+                                Some(1.0),
+                                limit,
+                                stop,
+                                OrderMetadata::default(),
+                            );
+                        }
+                    });
+                }
+                sorted_trades(&broker)
+            };
+            let once = run(Repeat::Never);
+            for repeat in [Repeat::EveryRun, Repeat::TwicePerRun] {
+                assert_eq!(run(repeat), once, "seed {seed}, {repeat:?}, {exit:?}");
+            }
+            trades += once.len();
+            held += once.iter().filter(|t| t.1 > t.0 + 1).count();
+        }
+        if !cfg!(miri) {
+            assert!(
+                trades > 10_000 && held > 2_000,
+                "{trades} trades, {held} over more than two bars"
+            );
+        }
+    }
+
+    /// Two exits that share one trade keep a trail each.
+    #[test]
+    fn repeated_partial_trailing_exits_trade_like_single_calls() {
+        for seed in 0..if cfg!(miri) { 4 } else { 3_000 } {
+            let mut draw = Draw(seed);
+            let bars = draw.bars(40);
+            let mut half = TrailCall::draw(&mut draw);
+            half.qty_percent = Some(50.0);
+            let exits = [("X1", half), ("X2", TrailCall::draw(&mut draw))];
+            let sign = if draw.one_in(2) { 1.0 } else { -1.0 };
+            let run = |repeat: Repeat| {
+                let mut broker = trail_broker(1, false, 0);
+                // The first half ends the comparison: a repeated call for
+                // half of the trade is a new order after its fill.
+                let mut filled = false;
+                for (bar, prices) in bars.iter().enumerate() {
+                    script_bar(&mut broker, bar, *prices, |b| {
+                        filled |= !b.trades.is_empty();
+                        if !filled {
+                            place_exits(b, repeat, &exits);
+                        }
+                        if bar == 0 {
+                            let metadata = OrderMetadata::default();
+                            b.place_entry("E".into(), sign, Some(2.0), None, None, metadata);
+                        }
+                    });
+                }
+                sorted_trades(&broker)
+            };
+            assert_eq!(
+                run(Repeat::EveryRun),
+                run(Repeat::Never),
+                "seed {seed}, {exits:?}"
+            );
+        }
+    }
+
+    /// A stop-limit order gives the same fills for one call and for a call on
+    /// every bar while the position is flat.
+    #[test]
+    fn repeated_stop_limit_orders_fill_like_a_single_call() {
+        let mut late = 0;
+        for seed in 0..if cfg!(miri) { 4 } else { 3_000 } {
+            let mut draw = Draw(seed);
+            let bars = draw.bars(40);
+            let sign = if draw.one_in(2) { 1.0 } else { -1.0 };
+            let entry = draw.one_in(2);
+            let stop = 100.0 + sign * draw.below(24) as f64 * 0.25;
+            let limit = stop - sign * draw.below(24) as f64 * 0.25;
+            let on_close = draw.one_in(2);
+            let run = |repeat: Repeat| {
+                let mut broker = trail_broker(1, on_close, 0);
+                let mut first_fill = None;
+                for (bar, prices) in bars.iter().enumerate() {
+                    script_bar(&mut broker, bar, *prices, |b| {
+                        let place = |b: &mut Broker, stop: f64| {
+                            let (id, qty) = ("L".to_string(), Some(1.0));
+                            let metadata = OrderMetadata::default();
+                            if entry {
+                                b.place_entry(id, sign, qty, Some(limit), Some(stop), metadata);
+                            } else {
+                                b.place_order(id, sign, qty, Some(limit), Some(stop), metadata);
+                            }
+                        };
+                        if b.position_size() == 0.0 {
+                            if repeat == Repeat::TwicePerRun {
+                                place(b, stop + sign * 5.0);
+                            }
+                            if repeat != Repeat::Never || b.pending.is_empty() {
+                                place(b, stop);
+                            }
+                        }
+                    });
+                    if first_fill.is_none() && broker.position_size() != 0.0 {
+                        first_fill = Some((bar, broker.avg_price()));
+                    }
+                }
+                first_fill
+            };
+            let once = run(Repeat::Never);
+            for repeat in [Repeat::EveryRun, Repeat::TwicePerRun] {
+                assert_eq!(run(repeat), once, "seed {seed}, {repeat:?}");
+            }
+            late += usize::from(once.is_some_and(|(bar, _)| bar > 2));
+        }
+        assert!(cfg!(miri) || late > 500, "{late} fills after bar 2");
+    }
+
+    /// A broker with a long trade from 100 and an active trail `X` on it. Its
+    /// best price is 110.
+    fn broker_with_an_active_trail() -> (Broker, TrailCall) {
+        let trail = TrailCall {
+            points: 4.0,
+            offset: 12.0,
+            ..TrailCall::default()
+        };
+        let mut broker = trail_broker(1, false, 0);
+        script_bar(&mut broker, 0, (100.0, 100.0, 100.0, 100.0), |b| {
+            let metadata = OrderMetadata::default();
+            b.place_entry("L".into(), 1.0, Some(1.0), None, None, metadata);
+            trail.place(b, "X");
+        });
+        script_bar(&mut broker, 1, (100.0, 101.0, 99.5, 100.5), |_| {});
+        script_bar(&mut broker, 2, (102.0, 110.0, 102.0, 109.0), |_| {});
+        assert_eq!(best_prices(&broker), [Some(110.0)]);
+        (broker, trail)
+    }
+
+    fn best_prices(broker: &Broker) -> Vec<Option<f64>> {
+        broker
+            .pending
+            .iter()
+            .map(|order| order.trail_best)
+            .collect()
+    }
+
+    /// A best price that a call removed is only there for the rest of the
+    /// run, and only for the same exit.
+    #[test]
+    fn a_removed_trail_ends_with_its_run_or_a_cancel() {
+        let other_entry = |b: &mut Broker| {
+            b.place_exit(
+                "X".into(),
+                Some("S".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(50.0),
+                None,
+                None,
+                None,
+                ExitMetadata::default(),
+            );
+        };
+        for (cancel, best) in [(0, Some(110.0)), (1, None), (2, None), (3, Some(110.0))] {
+            let (mut broker, trail) = broker_with_an_active_trail();
+            broker.begin_script_execution();
+            other_entry(&mut broker);
+            assert_eq!(best_prices(&broker), []);
+            match cancel {
+                1 => broker.cancel("X"),
+                2 => broker.cancel_all(),
+                3 => broker.cancel("Y"),
+                _ => {}
+            }
+            trail.place(&mut broker, "X");
+            assert_eq!(best_prices(&broker), [best], "cancel {cancel}");
+        }
+        let (mut broker, trail) = broker_with_an_active_trail();
+        broker.begin_script_execution();
+        other_entry(&mut broker);
+        broker.begin_script_execution();
+        trail.place(&mut broker, "X");
+        assert_eq!(best_prices(&broker), [None], "a later run");
+
+        let (mut broker, trail) = broker_with_an_active_trail();
+        broker.begin_script_execution();
+        other_entry(&mut broker);
+        trail.place(&mut broker, "Y");
+        assert_eq!(best_prices(&broker), [None], "another id");
+    }
+
+    /// A bar that runs again starts from the trail it started with.
+    #[test]
+    fn a_bar_start_checkpoint_restores_a_trail() {
+        let (mut broker, trail) = broker_with_an_active_trail();
+        let after = assert_bar_start_round_trip(&mut broker, 3, |broker| {
+            script_bar(broker, 3, (109.0, 120.0, 108.0, 119.0), |b| {
+                TrailCall::place_without_trail(b, "X");
+                trail.place(b, "X");
+            });
+        });
+        assert_eq!(best_prices(&after), [Some(120.0)]);
     }
 }

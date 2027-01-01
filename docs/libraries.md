@@ -66,10 +66,17 @@ if the export depends on a library-global array, map, matrix, drawing or
 object. This check includes private helper calls, omitted parameter
 defaults, and scalars whose values depend on the object, also when the
 object only decides whether a scalar is assigned. Exports that the importer
-does not call are not checked. For example, a top-level
+does not call are not checked for this. For example, a top-level
 `a.push(1)` in a library does not run in the importer. An export that
 returns `a.size()` would therefore see the wrong size. Pass the array as
 a parameter or create it inside the function.
+
+The names in every function and method of a linked library are checked,
+exported or not, called or not. A reassigned parameter or global, a plot call,
+an unknown name or recursion in an unused function therefore refuses the
+importing script. The error carries the library's source id. Names from a
+library that the host did not supply are not reported in an unused function. See
+[bodies that no call reaches](language-support.md#uncalled-functions).
 
 ## Library-oriented syntax
 
@@ -82,30 +89,32 @@ forms are accepted in library source and in scripts that import it:
 | Trailing-dot floats (`8.`) | Equal to `8.0`; the dot stays separate before an identifier (`x.field`). |
 | Exponent literals (`10e10`, `2.5e-3`) | Float-typed. |
 | Line wrapping | A continuation line indented by a non-block amount joins the previous logical line. |
-| Typed / qualified parameters | `f(series float src, simple int n, array<color> shades)` — the qualifier is accepted and dropped; the type is recorded. A parameter literally named after a qualifier still works. |
+| Typed / qualified parameters | `f(series float src, simple int n, array<color> shades)` — the type and the qualifier are checked, and both take part in the choice of an overload. A parameter literally named after a qualifier still works. |
 | `array<T>` of any element / `T[]` sugar | `array<color>`, `int[]`, `MyType[]`. |
 | UDT / enum variable annotations | `Settings s = Settings.new(...)`, beyond the drawing types. |
 | Compound assignment | `+= -= *= /= %=` desugar to `x := x op e`. |
-| `input.*` UI metadata | `tooltip`, `inline`, `group`, `confirm`, and `options` (string inputs) — dialog-shaping only, no data-path effect. |
+| `input.*` UI metadata | `tooltip`, `inline`, `group`, `confirm`, and `options` (string, int, float, timeframe, session and enum inputs) — dialog-shaping only, no data-path effect. |
 | Negative input defaults | `input.float(defval=-0.1)`, `input.int(-5)`. |
 | Numeric `plotshape`/`plotchar` data | Accept `series int/float` as well as `series bool`; PineWASM plots a shape wherever the value is not `na` and not `0` (the `cond ? price : na` idiom). |
 
 Two propagation rules let the compiler accept common length and parameter shapes:
 
-- **Compile-time int lengths** (`Symbol::const_int`). A `ta.*` length is a
-  `simple int` in v6 — a literal, a const-valued variable, or an `input.int(...)`
-  (fixed for the run) all qualify. The value flows into the engine call through
-  inlined parameters, so `lib.smooth(close, 14)` and `lib.smooth(close, input.int(14))`
-  both link. The compile-time engine window is baked from that value (an input
-  uses its default; a reassignment clears the stamp). **Limitation:** a host
-  input-*override* does not resize the (compile-time) window — PineWASM has no
-  dynamic engine windows.
+- **Int lengths.** A length can be a literal, a const-valued variable, an
+  `input.int(...)` or a calculation from these, such as `n / 2`. The value flows
+  into the call through inlined parameters, so `lib.smooth(close, 14)` and
+  `lib.smooth(close, input.int(14))` both link. When a host overrides the input,
+  the next run uses the selected length without a new compilation. A request for
+  another symbol, some requests in loops, and a pivot width calculated in a form
+  such as `n / 2` keep the length that the input's default gives, and warn with
+  `W0010`. Functions such as `ta.sma` and `ta.change` also accept a
+  length that changes from bar to bar. See
+  [language support](language-support.md) for the rules of each function.
 - **History on a parameter.** A function parameter is a real per-bar slot, so
   `param[i]` indexes the values stored into it each bar — valid even when the
   argument is `simple`-qualified, and for a UDT field that holds a series
   (`kernels.rationalQuadratic(settings.source, …)` where the body does
-  `_src[i]`). Non-slot targets (const literals, enum members, drawing `.all`)
-  still require a series.
+  `_src[i]`). A literal such as `5[1]` and an enum member such as `E.a[1]` have
+  no history and are `E0209`. A drawing list such as `line.all[1]` is accepted.
 
 The linked tests in [`pine-v6-coverage.md`](pine-v6-coverage.md) exercise these
 rules with tracked test fixtures and in-memory source maps.

@@ -16,6 +16,7 @@ mod constant_pow;
 mod dispatch_profile;
 mod kernel_edges;
 mod loop_bound;
+mod map_na_keys;
 mod market_hours;
 mod math_chain;
 mod matrix_vectors;
@@ -1136,11 +1137,11 @@ fn dynamic_history_offset_reads_the_correct_historical_bar() {
 }
 
 #[test]
-fn fractional_static_int_history_offsets_truncate_toward_zero() {
-    // The test checks that fractional history offsets truncate toward zero for int-typed expressions,
-    // so close[2.5] reads close[2] and close[-0.5] reads close[0].
+fn fractional_static_int_history_offsets_round_down() {
+    // An int-typed offset can hold a fraction. It rounds down, so close[2.5]
+    // reads close[2], and close[-0.5] is close[-1], which is na.
     // Exercise both builtin and user-series dynamic history paths.
-    let source = "indicator(\"fractional history\")\nn = input.int(5) / 2\nm = input.int(1) / 2 - 1\nx = close * 2\nplot(n)\nplot(close[n] - close[2])\nplot(x[n] - x[2])\nplot(m)\nplot(close[m] - close)\nplot(x[m] - x)\n";
+    let source = "indicator(\"fractional history\")\nn = input.int(5) / 2\nm = input.int(1) / 2 - 1\nx = close * 2\nplot(n)\nplot(close[n] - close[2])\nplot(x[n] - x[2])\nplot(m)\nplot(close[m])\nplot(x[m])\n";
     let program = compile(source);
     let outcome = run(
         &program,
@@ -1158,13 +1159,80 @@ fn fractional_static_int_history_offsets_truncate_toward_zero() {
         vec![None, None, Some(0.0), Some(0.0)]
     );
     assert_eq!(floats(&outcome.plots[3].values), vec![Some(-0.5); 4]);
-    assert_eq!(floats(&outcome.plots[4].values), vec![Some(0.0); 4]);
-    assert_eq!(floats(&outcome.plots[5].values), vec![Some(0.0); 4]);
+    assert_eq!(floats(&outcome.plots[4].values), vec![None; 4]);
+    assert_eq!(floats(&outcome.plots[5].values), vec![None; 4]);
 }
 
 #[test]
-fn float_typed_history_offsets_truncate_toward_zero() {
-    // Literal and input-float history offsets both truncate toward zero, so
+fn history_offsets_between_minus_one_and_zero_read_as_minus_one() {
+    // The source of each offset must not matter: a literal, a constant
+    // division, a variable, an input, a series, a function argument.
+    let feed = [10.0, 20.0, 30.0, 40.0];
+    for offset in [
+        "-0.5",
+        "-1 / 2",
+        "x",
+        "off",
+        "n / 2 - 1",
+        "x * bar_index - 0.25",
+        "f(x)",
+        "-1",
+        "-1.5",
+    ] {
+        for target in ["bar_index", "close", "twice", "(close + 1)", "close[1]"] {
+            let plots = run_close(
+                &format!("//@version=6\nindicator(\"down\")\nf(float v) => v\nx = -0.5\noff = input.float(-0.001)\nn = input.int(1)\ntwice = close * 2\nplot({target}[{offset}])\n"),
+                &feed,
+            );
+            assert_eq!(plots, vec![vec![None; 4]], "{target}[{offset}]");
+        }
+        // Boolean history has no `na`: it reads `false`.
+        let plots = run_close(
+            &format!("//@version=6\nindicator(\"down\")\nf(float v) => v\nx = -0.5\noff = input.float(-0.001)\nn = input.int(1)\nup = close > 0\nplot(up[{offset}] ? 1 : 0)\n"),
+            &feed,
+        );
+        assert_eq!(plots, vec![vec![Some(0.0); 4]], "up[{offset}]");
+    }
+    // Zero has no sign here, and an offset from 0 up to 1 is the current bar.
+    for offset in ["-0.0", "0 * -1.5", "0.0", "0.001", "0.999", "1 / 2"] {
+        let plots = run_close(
+            &format!("//@version=6\nindicator(\"zero\")\nplot(close[{offset}])\n"),
+            &feed,
+        );
+        assert_eq!(plots, vec![feed.map(Some).to_vec()], "close[{offset}]");
+    }
+}
+
+#[test]
+fn a_window_length_still_drops_its_fraction_toward_zero() {
+    // A length is not a history offset. The error names the length 0.
+    let mut program = compile(
+        "indicator(\"L\")\nn = input.int(2)\nplot(ta.sma(close, bar_index < 0 ? n : n + 0))\n",
+    );
+    let main = &mut program.functions[0];
+    main.budget_reference = None;
+    let at = main
+        .code
+        .iter()
+        .position(|instr| matches!(instr, pinewasm_csil::CsilInstr::WindowMeanDynamic { .. }))
+        .expect("run-time length");
+    for length in [-0.5, 0.5] {
+        let mut program = program.clone();
+        // Replace the length just before the call reads it.
+        let main = &mut program.functions[0];
+        main.code[at - 1] = pinewasm_csil::CsilInstr::PushF64(length.into());
+        let outcome = run(&program, &data_from_close(&[1.0]), &RunOptions::default());
+        assert!(
+            outcome.errors[0].message.contains("length 0 is outside"),
+            "{:?}",
+            outcome.errors
+        );
+    }
+}
+
+#[test]
+fn float_typed_history_offsets_round_down() {
+    // Literal and input-float history offsets both round down, so
     // every one of these differences plots zero.
     let source = "//@version=6\nindicator(\"float history\")\noff = input.float(1.9)\nx = bar_index * 2\nplot(bar_index[1.9] - bar_index[1])\nplot(bar_index[0.5] - bar_index[0])\nplot(bar_index[2.5] - bar_index[2])\nplot(bar_index[off] - bar_index[1])\nplot(x[off] - x[1])\nplot((bar_index + 1)[off] - (bar_index + 1)[1])\n";
     let plots = run_close(source, &[10.0, 20.0, 30.0, 40.0]);
@@ -1624,8 +1692,8 @@ fn if_else_branches_choose_plot() {
 
 #[test]
 fn na_propagates_through_arithmetic_and_comparison() {
-    // close[1] is na on bar 0: na arithmetic → na; na comparison → na
-    // condition → treated as false → else branch.
+    // close[1] is na on bar 0: na arithmetic → na; a comparison with na is
+    // false → else branch.
     let source = "indicator(\"N\")\nd = close - close[1]\nup = d > 0\nplot(up ? d : na)\nplot(up ? na : d * 100)\n";
     let program = compile(source);
     let outcome = run(
@@ -1634,9 +1702,35 @@ fn na_propagates_through_arithmetic_and_comparison() {
         &RunOptions::default(),
     );
     assert!(outcome.errors.is_empty());
-    // Bar 0: d = na → condition na → else → d*100 = na. Bar 1: d=1 → then.
+    // Bar 0: d = na → condition false → else → d*100 = na. Bar 1: d=1 → then.
     assert_eq!(floats(&outcome.plots[0].values), vec![None, Some(1.0)]);
     assert_eq!(floats(&outcome.plots[1].values), vec![None, None]);
+}
+
+/// Inside a requested expression, arithmetic on a missing operand is missing and
+/// a comparison with one is false.
+#[test]
+fn a_requested_comparison_with_a_missing_operand_is_false() {
+    use pinewasm_hir::BinOp;
+    for (lhs, rhs) in [(None, Some(1.0)), (Some(1.0), None), (None, None)] {
+        for op in [
+            BinOp::Lt,
+            BinOp::Le,
+            BinOp::Gt,
+            BinOp::Ge,
+            BinOp::Eq,
+            BinOp::Ne,
+        ] {
+            assert_eq!(
+                super::Vm::htf_binary(op, false, lhs, rhs),
+                Some(0.0),
+                "{op:?}"
+            );
+        }
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem] {
+            assert_eq!(super::Vm::htf_binary(op, false, lhs, rhs), None, "{op:?}");
+        }
+    }
 }
 
 #[test]
@@ -1718,11 +1812,11 @@ fn lazy_or_skips_a_stateful_ta_call_in_the_rhs() {
                plot(x ? 1.0 : 0.0)\n";
     let outcome = run_outcome(src, &[1.0, 5.0, 2.0, 6.0], &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
-    // Bar 0: lhs false, rhs runs, change = 1 - na = na → `false or na` = na
-    //   → 0. Bar 1: lhs true, rhs skipped (no slot store) → 1.
+    // Bar 0: lhs false, rhs runs, change = 1 - na = na, and `na > -100` is
+    //   false → 0. Bar 1: lhs true, rhs skipped (no slot store) → 1.
     // Bar 2: lhs false, rhs runs, change = 2 - na(bar 1's unstored cell) =
-    //   na → 0 (eager evaluation would have stored 5.0 on bar 1 and plotted
-    //   1). Bar 3: lhs true → 1.
+    //   na, so false → 0 (eager evaluation would have stored 5.0 on bar 1 and
+    //   plotted 1). Bar 3: lhs true → 1.
     assert_eq!(
         floats(&outcome.plots[0].values),
         vec![Some(0.0), Some(1.0), Some(0.0), Some(1.0)]
@@ -1732,17 +1826,18 @@ fn lazy_or_skips_a_stateful_ta_call_in_the_rhs() {
 #[test]
 fn na_lhs_still_evaluates_rhs_for_kleene_logic() {
     // Short-circuiting only skips the rhs when the lhs alone decides
-    // (`false and`, `true or`). An na lhs must still evaluate the rhs:
-    // `na or true = true`, `na and false = false` (strong Kleene).
+    // (`false and`, `true or`). On bar 0 `close[1]` is na, so `up` is false:
+    // `or` still evaluates the rhs, and `and` skips it. The na-operand rows of
+    // the Kleene tables are checked in `kernel_edges::vm_ops_contracts`.
     let src = "indicator(\"K\")\n\
                up = close > close[1]\n\
                plot(up or close > 0 ? 1 : na)\n\
                plot(up and close < 0 ? 2 : 3)\n";
     let outcome = run_outcome(src, &[5.0, 6.0], &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
-    // Bar 0: up is na; `na or true` = true → 1. Bar 1: true or _ = true.
+    // Bar 0: up is false; `false or true` = true → 1. Bar 1: true or _ = true.
     assert_eq!(floats(&outcome.plots[0].values), vec![Some(1.0), Some(1.0)]);
-    // Bar 0: `na and false` = false → 3. Bar 1: `true and false` = false → 3.
+    // Bar 0: `false and _` = false → 3. Bar 1: `true and false` = false → 3.
     assert_eq!(floats(&outcome.plots[1].values), vec![Some(3.0), Some(3.0)]);
 }
 
@@ -1777,9 +1872,7 @@ fn and_short_circuits_hoisted_rhs_statements_from_an_inlined_udf() {
 
 #[test]
 fn missing_comparison_lhs_selects_false_branch_through_a_hoisted_rhs_desugar() {
-    // Exercise the branch result with supported syntax. This does not assert
-    // whether the intermediate comparison is internally false or missing;
-    // boolean missing-state normalization is not implemented yet.
+    // On bar 0 `close[1]` is na, so both comparisons are false.
     let src = "//@version=6\nindicator(\"K\")\n\
                f(x) =>\n    y = x\n    y > 999999.0\n\
                up = close > close[1]\n\
@@ -2493,7 +2586,7 @@ fn compound_history_of_int_series_stays_int() {
 #[test]
 fn string_series_history_via_variables_still_works() {
     // Strings flow through user slots and history reads like any value:
-    // s[1] is na on bar 0 (na == "a" is na → condition false), "a" after.
+    // s[1] is na on bar 0 (na == "a" is false), "a" after.
     let program = compile("indicator(\"S\")\ns = \"a\"\nt = s[1]\nplot(t == \"a\" ? 1 : na)\n");
     let outcome = run(
         &program,
@@ -3685,6 +3778,7 @@ fn realtime_trace_is_included_in_the_preallocation_budget() {
                 volume: 1.0,
                 time: 1_577_923_200_000,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: true,
             }],
         }),
@@ -3738,6 +3832,7 @@ fn realtime_preallocation_reserves_synthesized_identity_lanes() {
             volume: 1.0,
             time: next_time,
             trading_day: Some(synthetic.fallback_trading_day_for_time(next_time)),
+            time_now: None,
             is_bar_close: true,
         }],
     };
@@ -3849,8 +3944,10 @@ fn broker_growth_and_retained_strings_are_reserved_before_order_effects() {
         Value::Bool(false),
     ];
 
+    // An order, its id, and the id again for a trade row.
+    let order = 2560 + "L".len() + "L".len();
     let memory_limited = RunOptions {
-        max_vm_bytes_per_run: base + crate::STRATEGY_ORDER_RESERVATION_BYTES - 1,
+        max_vm_bytes_per_run: base + order - 1,
         ..defaults.clone()
     };
     let mut vm = crate::Vm::new(&program, &data, &memory_limited).expect("base strategy state");
@@ -3858,9 +3955,19 @@ fn broker_growth_and_retained_strings_are_reserved_before_order_effects() {
         .place_order(crate::OrderKind::Entry, &operands, 0)
         .expect_err("the order must reserve broker growth before mutating the book");
     assert_eq!(error.kind, RuntimeErrorKind::VmMemoryLimitExceeded);
+    assert_eq!((vm.bytes_reserved, vm.order_memory_reserved), (base, 0));
+
+    // A repeated call keeps room for one more order once, and then adds
+    // nothing.
+    let mut vm = crate::Vm::new(&program, &data, &defaults).expect("base strategy state");
+    for (call, reserved) in [order].into_iter().chain([2 * order; 99]).enumerate() {
+        vm.place_order(crate::OrderKind::Entry, &operands, 0)
+            .expect("the default limit holds two orders");
+        assert_eq!(vm.bytes_reserved - base, reserved, "call {call}");
+    }
 
     let string_limited = RunOptions {
-        max_vm_bytes_per_run: base + crate::STRATEGY_ORDER_RESERVATION_BYTES,
+        max_vm_bytes_per_run: base + order,
         max_string_bytes_per_run: "Lstrategy.long".len() - 1,
         ..defaults
     };
@@ -10044,6 +10151,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: crate::SYNTHETIC_EPOCH_MS + bar_index as i64 * crate::MS_PER_DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
@@ -10071,6 +10179,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         volume: 1.0,
                         time: 1_700_006_400_000,
                         trading_day: Some(1_699_920_000_000),
+                        time_now: None,
                         is_bar_close: true,
                     },
                     Tick {
@@ -10082,6 +10191,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         volume: 1.0,
                         time: derived_time,
                         trading_day: None,
+                        time_now: None,
                         is_bar_close: true,
                     },
                 ],
@@ -10629,11 +10739,16 @@ fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
 mod chart_relative_requests;
 #[path = "tests/collection_sizes.rs"]
 mod collection_sizes;
+#[path = "tests/daily_closes.rs"]
+mod daily_closes;
 #[path = "tests/day_session_buckets.rs"]
 mod day_session_buckets;
 mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+mod host_clock;
+#[path = "tests/order_memory.rs"]
+mod order_memory;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
 #[path = "tests/random_seed.rs"]
@@ -10644,6 +10759,8 @@ mod request_runs;
 mod request_selectors;
 #[path = "tests/run_sized_buffers.rs"]
 mod run_sized_buffers;
+#[path = "tests/strategy_replaced_orders.rs"]
+mod strategy_replaced_orders;
 #[path = "tests/time_htf_realtime.rs"]
 mod time_htf_realtime;
 mod vm_session_group;
@@ -12220,24 +12337,6 @@ fn map_get_absent_key_is_na() {
                map.put(m, \"a\", 10.0)\n\
                plot(map.get(m, \"missing\"))\n";
     assert_eq!(run_plot(src, &[1.0]), vec![None]);
-}
-
-#[test]
-fn map_na_key_is_a_structured_error() {
-    // An na key would create an unreachable entry (na != na); reject it.
-    // `na` in the key argument adopts the string key type, so this compiles;
-    // the na-key rejection is a runtime error.
-    let src = "indicator(\"C\")\n\
-               m = map.new_string_float()\n\
-               map.put(m, na, 10.0)\n\
-               plot(map.size(m))\n";
-    let program = compile(src);
-    let outcome = run(&program, &data_from_close(&[1.0]), &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "errors: {:?}", outcome.errors);
-    assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::TypeMismatch);
-    assert!(outcome.errors[0]
-        .message
-        .contains("map key must not be `na`"));
 }
 
 #[test]
@@ -20502,6 +20601,473 @@ fn strategy_short_trailing_exit_ratchets_across_bars() {
     assert_eq!(outcome.trades[0].pnl, 1.5);
 }
 
+/// Run `body` as a strategy on `bars` at `mintick`, with `options` added to
+/// the declaration, and return one row per closed trade: entry price, exit
+/// bar, exit price.
+fn fills_at_tick(
+    mintick: f64,
+    options: &str,
+    body: &str,
+    bars: &[(f64, f64, f64, f64)],
+) -> Vec<(f64, u32, f64)> {
+    let program = compile(&format!(
+        "//@version=6\nstrategy(\"S\", initial_capital=1000000, default_qty_value=1, margin_long=0, margin_short=0{options})\n{body}plot(close)\n"
+    ));
+    let data = MarketData {
+        mintick,
+        ..ohlc_data(bars)
+    };
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    outcome
+        .strategy
+        .expect("strategy outcome")
+        .trades
+        .iter()
+        .map(|trade| (trade.entry_price, trade.exit_bar, trade.exit_price))
+        .collect()
+}
+
+/// One market entry on the first bar, and one exit call on bar `placed`.
+fn entry_and_exit(side: &str, placed: usize, exit: &str) -> String {
+    format!(
+        "if bar_index == 0\n    strategy.entry(\"E\", strategy.{side})\nif bar_index == {placed}\n    strategy.exit(\"X\", \"E\", {exit})\n"
+    )
+}
+
+/// A price as the broker records it: a whole number of 0.1 ticks.
+fn tenths(ticks: i32) -> f64 {
+    f64::from(ticks) * 0.1
+}
+
+/// The market reaches 10.5 from below on bar 2, three ticks above an entry
+/// at 10.2, and no bar goes past it.
+const TOUCH_ABOVE: [(f64, f64, f64, f64); 4] = [
+    (10.2, 10.2, 10.2, 10.2),
+    (10.2, 10.3, 10.1, 10.2),
+    (10.2, 10.5, 10.1, 10.3),
+    (10.3, 10.3, 10.3, 10.3),
+];
+
+/// The mirror: three ticks below an entry at 10.5.
+const TOUCH_BELOW: [(f64, f64, f64, f64); 4] = [
+    (10.5, 10.5, 10.5, 10.5),
+    (10.5, 10.6, 10.4, 10.5),
+    (10.5, 10.6, 10.2, 10.4),
+    (10.4, 10.4, 10.4, 10.4),
+];
+
+/// The entry records 102 * 0.1 = 10.200000000000001. Adding 3 * 0.1 gives
+/// 10.500000000000002, one float step above 105 * 0.1, the price of the market.
+/// A distance in ticks counts ticks, so the exact touch fills the exit.
+#[test]
+fn an_exit_distance_in_ticks_fills_on_an_exact_touch() {
+    for (side, exit, bars, exit_ticks) in [
+        ("long", "profit=3", &TOUCH_ABOVE, 105),
+        ("short", "loss=3", &TOUCH_ABOVE, 105),
+        // Activates at 10.5 and leaves one tick below it.
+        ("long", "trail_points=3, trail_offset=1", &TOUCH_ABOVE, 104),
+        ("long", "loss=3", &TOUCH_BELOW, 102),
+        ("short", "profit=3", &TOUCH_BELOW, 102),
+        ("short", "trail_points=3, trail_offset=1", &TOUCH_BELOW, 103),
+        // 0.3 / 0.1 is 2.9999999999999996 ticks.
+        ("long", "profit=0.3 / syminfo.mintick", &TOUCH_ABOVE, 105),
+        ("long", "loss=0.3 / syminfo.mintick", &TOUCH_BELOW, 102),
+    ] {
+        let entry = if exit_ticks > 103 { 102 } else { 105 };
+        // The exit waits for the entry, or is placed once it has filled.
+        for placed in [0, 1] {
+            for options in ["", ", process_orders_on_close=true"] {
+                assert_eq!(
+                    fills_at_tick(0.1, options, &entry_and_exit(side, placed, exit), bars),
+                    [(tenths(entry), 2, tenths(exit_ticks))],
+                    "{side} {exit}, placed on bar {placed}{options}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exit_distance_in_ticks_fills_on_an_exact_touch_below_zero() {
+    let down = [
+        (-10.2, -10.2, -10.2, -10.2),
+        (-10.2, -10.1, -10.3, -10.2),
+        (-10.2, -10.1, -10.5, -10.3),
+        (-10.3, -10.3, -10.3, -10.3),
+    ];
+    for (side, exit) in [("long", "loss=3"), ("short", "profit=3")] {
+        assert_eq!(
+            fills_at_tick(0.1, "", &entry_and_exit(side, 0, exit), &down),
+            [(tenths(-102), 2, tenths(-105))],
+            "{side} {exit}"
+        );
+    }
+    // 2.3 ticks of 0.25 below -100 lie between -100.5 and -100.75.
+    let down = [
+        (-100.0, -100.0, -100.0, -100.0),
+        (-100.0, -99.75, -100.25, -100.0),
+        (-100.0, -99.75, -100.75, -100.25),
+        (-100.25, -100.25, -100.25, -100.25),
+    ];
+    for (side, exit) in [("long", "loss=2.3"), ("short", "profit=2.3")] {
+        assert_eq!(
+            fills_at_tick(0.25, "", &entry_and_exit(side, 0, exit), &down),
+            [(-100.0, 2, -100.75)],
+            "{side} {exit}"
+        );
+    }
+}
+
+/// A distance that a script works out from two prices carries their float
+/// noise. Past ten million ticks it is more than a billionth of a tick.
+#[test]
+fn an_exit_distance_worked_out_from_large_prices_fills_on_an_exact_touch() {
+    let (entry, low) = (126_780.71, 126_779.4);
+    let bars = [
+        (entry, entry, low, entry),
+        (entry, entry, entry, entry),
+        (entry, entry, low, entry),
+        (entry, entry, entry, entry),
+    ];
+    let trades = fills_at_tick(
+        0.01,
+        "",
+        &entry_and_exit("long", 0, "loss=(close - low) / syminfo.mintick"),
+        &bars,
+    );
+    assert_eq!(trades, [(12_678_071.0 * 0.01, 2, 12_677_940.0 * 0.01)]);
+}
+
+#[test]
+fn a_trailing_stop_fills_on_an_exact_touch() {
+    // Best 10.5 on bar 1. Three ticks below it is 10.2, the low of bar 2.
+    let long = [
+        (10.3, 10.3, 10.3, 10.3),
+        (10.3, 10.5, 10.3, 10.5),
+        (10.5, 10.5, 10.2, 10.4),
+        (10.4, 10.4, 10.4, 10.4),
+    ];
+    assert_eq!(
+        fills_at_tick(
+            0.1,
+            "",
+            &entry_and_exit("long", 0, "trail_price=10.4, trail_offset=3"),
+            &long
+        ),
+        [(tenths(103), 2, tenths(102))]
+    );
+    // Best 10.2 on bar 1, and bar 2 reaches 10.5.
+    let short = [
+        (10.4, 10.4, 10.4, 10.4),
+        (10.4, 10.4, 10.2, 10.2),
+        (10.2, 10.5, 10.2, 10.3),
+        (10.3, 10.3, 10.3, 10.3),
+    ];
+    assert_eq!(
+        fills_at_tick(
+            0.1,
+            "",
+            &entry_and_exit("short", 0, "trail_price=10.3, trail_offset=3"),
+            &short
+        ),
+        [(tenths(104), 2, tenths(105))]
+    );
+}
+
+/// The literal 9.6 is below 96 * 0.1, and 16.1 + 0.1 is above 162 * 0.1. The
+/// market still reaches both.
+#[test]
+fn a_trail_price_activates_on_an_exact_touch() {
+    let short = [
+        (9.9, 9.9, 9.9, 9.9),
+        (9.9, 10.0, 9.8, 9.9),
+        (9.9, 9.9, 9.6, 9.7),
+        (9.7, 9.7, 9.7, 9.7),
+    ];
+    assert_eq!(
+        fills_at_tick(
+            0.1,
+            "",
+            &entry_and_exit("short", 0, "trail_price=9.6, trail_offset=1"),
+            &short
+        ),
+        [(tenths(99), 2, tenths(97))]
+    );
+    let long = [
+        (16.1, 16.1, 16.1, 16.1),
+        (16.1, 16.1, 16.0, 16.1),
+        (16.1, 16.2, 16.0, 16.0),
+        (16.0, 16.0, 16.0, 16.0),
+    ];
+    // The literal 16.2 has no noise.
+    for price in ["close + syminfo.mintick", "16.2"] {
+        assert_eq!(
+            fills_at_tick(
+                0.1,
+                "",
+                &entry_and_exit("long", 0, &format!("trail_price={price}, trail_offset=1")),
+                &long
+            ),
+            [(tenths(161), 2, tenths(161))],
+            "{price}"
+        );
+    }
+}
+
+/// A trail price between two ticks activates at the one that is harder to
+/// reach. The market trades only at whole ticks, so 10.45 is reached at 10.5.
+#[test]
+fn a_trail_price_between_ticks_waits_for_the_harder_tick() {
+    let exit =
+        |side, price| entry_and_exit(side, 0, &format!("trail_price={price}, trail_offset=1"));
+    let fills = |side, price, bars: &[(f64, f64, f64, f64)]| {
+        fills_at_tick(0.1, "", &exit(side, price), bars)
+    };
+    assert_eq!(
+        fills("long", "10.45", &TOUCH_ABOVE),
+        [(tenths(102), 2, tenths(104))]
+    );
+    assert_eq!(fills("long", "10.55", &TOUCH_ABOVE), []);
+    assert_eq!(
+        fills("short", "10.25", &TOUCH_BELOW),
+        [(tenths(105), 2, tenths(103))]
+    );
+    assert_eq!(fills("short", "10.15", &TOUCH_BELOW), []);
+}
+
+/// The tick count of 1e308 overflows at a tick of 0.1. A trail price that the
+/// market has already passed is active at once. One that it never reaches leaves
+/// the stop-loss of the same exit in force.
+#[test]
+fn a_huge_trail_price_keeps_the_exit() {
+    // Bar 1 opens nearer to its high, so it goes there first.
+    let bars = |open: f64| {
+        [
+            (open, open, open, open),
+            (open, open + 0.1, open - 0.2, open),
+            (open, open, open, open),
+        ]
+    };
+    for (side, exit, bars, fill) in [
+        (
+            "short",
+            "trail_price=1e308, trail_offset=1, stop=10.8",
+            &bars(10.5)[..],
+            (tenths(105), 1, tenths(106)),
+        ),
+        (
+            "long",
+            "trail_price=-1e308, trail_offset=1, stop=9",
+            &bars(10.2),
+            (tenths(102), 1, tenths(102)),
+        ),
+        (
+            "long",
+            "trail_price=1e308, trail_offset=1, stop=10.2",
+            &TOUCH_BELOW,
+            (tenths(105), 2, tenths(102)),
+        ),
+    ] {
+        assert_eq!(
+            fills_at_tick(0.1, "", &entry_and_exit(side, 0, exit), bars),
+            [fill],
+            "{side} {exit}"
+        );
+    }
+}
+
+#[test]
+fn limit_verification_counts_whole_ticks_from_the_limit() {
+    let verified = ", backtest_fill_limits_assumption=3";
+    let long = |high| {
+        [
+            (10.1, 10.1, 10.1, 10.1),
+            (10.1, 10.1, 10.0, 10.1),
+            (10.1, high, 10.1, 10.2),
+            (10.1, 10.1, 10.1, 10.1),
+        ]
+    };
+    let exit = entry_and_exit("long", 0, "limit=10.2");
+    assert_eq!(
+        fills_at_tick(0.1, verified, &exit, &long(10.5)),
+        [(tenths(101), 2, tenths(102))]
+    );
+    // Two ticks past the limit are not three.
+    assert_eq!(fills_at_tick(0.1, verified, &exit, &long(10.4)), []);
+    let short = [
+        (10.6, 10.6, 10.6, 10.6),
+        (10.6, 10.7, 10.6, 10.6),
+        (10.6, 10.6, 10.2, 10.4),
+        (10.6, 10.6, 10.6, 10.6),
+    ];
+    // Alone, and beside a trailing leg that never activates.
+    for trailing in ["", ", trail_price=1, trail_offset=1"] {
+        assert_eq!(
+            fills_at_tick(
+                0.1,
+                verified,
+                &entry_and_exit("short", 0, &format!("limit=10.5{trailing}")),
+                &short
+            ),
+            [(tenths(106), 2, tenths(105))],
+            "{trailing}"
+        );
+    }
+    // The stop at 10.6 activates the limit at 10.5 on bar 1. Bar 2 trades
+    // three ticks below the limit. The market close fills on bar 3.
+    let stop_limit = "if bar_index == 0\n    strategy.entry(\"E\", strategy.long, limit=10.5, stop=10.6)\nif bar_index == 2\n    strategy.close(\"E\")\n";
+    let bars = [
+        (10.4, 10.4, 10.4, 10.4),
+        (10.4, 10.7, 10.4, 10.6),
+        (10.6, 10.6, 10.2, 10.3),
+        (10.3, 10.3, 10.3, 10.3),
+    ];
+    assert_eq!(
+        fills_at_tick(0.1, verified, stop_limit, &bars),
+        [(tenths(105), 3, tenths(103))]
+    );
+}
+
+/// Each lot gets its own level from its own entry price.
+#[test]
+fn an_exit_for_later_lots_fills_each_on_an_exact_touch() {
+    let body = "if bar_index == 0\n    strategy.entry(\"A\", strategy.long)\n    strategy.exit(\"X\", profit=3)\nif bar_index == 1\n    strategy.entry(\"B\", strategy.long)\n";
+    let bars = [
+        (10.2, 10.2, 10.2, 10.2),
+        (10.2, 10.3, 10.1, 10.2),
+        (10.3, 10.4, 10.2, 10.3),
+        (10.3, 10.5, 10.3, 10.4),
+        (10.4, 10.6, 10.4, 10.5),
+        (10.5, 10.5, 10.5, 10.5),
+    ];
+    assert_eq!(
+        fills_at_tick(0.1, ", pyramiding=2", body, &bars),
+        [(tenths(102), 3, tenths(105)), (tenths(103), 4, tenths(106))]
+    );
+}
+
+/// A distance of 2.3, 2.5 or 2.7 ticks ends between the second and the third
+/// tick. The level is the third, the one that is harder to reach.
+#[test]
+fn an_exit_distance_between_ticks_ends_at_the_harder_tick() {
+    let up = |high| {
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 100.25, 99.75, 100.0),
+            (100.0, high, 99.75, 100.25),
+            (100.25, 100.25, 100.25, 100.25),
+        ]
+    };
+    let down = |low| {
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 100.25, 99.75, 100.0),
+            (100.0, 100.25, low, 99.75),
+            (99.75, 99.75, 99.75, 99.75),
+        ]
+    };
+    // Best 101 on bar 1. The activation is far below it.
+    let trail = |low| {
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 101.0, 100.0, 101.0),
+            (101.0, 101.0, low, 100.75),
+            (100.75, 100.75, 100.75, 100.75),
+        ]
+    };
+    for ticks in ["2.3", "2.5", "2.7"] {
+        for (side, exit, second, third, level) in [
+            ("long", "profit=", up(100.5), up(100.75), 100.75),
+            ("short", "loss=", up(100.5), up(100.75), 100.75),
+            ("long", "loss=", down(99.5), down(99.25), 99.25),
+            ("short", "profit=", down(99.5), down(99.25), 99.25),
+            (
+                "long",
+                "trail_price=100.75, trail_offset=",
+                trail(100.5),
+                trail(100.25),
+                100.25,
+            ),
+        ] {
+            let body = entry_and_exit(side, 0, &format!("{exit}{ticks}"));
+            assert_eq!(
+                fills_at_tick(0.25, "", &body, &third),
+                [(100.0, 2, level)],
+                "{side} {exit}{ticks}"
+            );
+            assert_eq!(
+                fills_at_tick(0.25, "", &body, &second),
+                [],
+                "{side} {exit}{ticks}: the second tick does not reach the level"
+            );
+        }
+    }
+    // With both forms in one call, the nearer level wins.
+    for (exit, level) in [
+        ("profit=2.3, limit=100.5", 100.5),
+        ("profit=2.3, limit=101", 100.75),
+    ] {
+        assert_eq!(
+            fills_at_tick(0.25, "", &entry_and_exit("long", 0, exit), &up(100.75)),
+            [(100.0, 2, level)],
+            "{exit}"
+        );
+    }
+}
+
+/// The level counts from the recorded entry price, slippage included, and the
+/// exit slips from the level.
+#[test]
+fn an_exit_distance_with_slippage_fills_on_an_exact_touch() {
+    let body = entry_and_exit("long", 0, "loss=3");
+    let bars = [
+        (10.3, 10.3, 10.3, 10.3),
+        (10.3, 10.6, 10.3, 10.5),
+        (10.5, 10.6, 10.2, 10.3),
+        (10.3, 10.3, 10.3, 10.3),
+    ];
+    assert_eq!(
+        fills_at_tick(0.1, ", slippage=2", &body, &bars),
+        [(tenths(105), 2, tenths(100))]
+    );
+    // Here the entry records 10.7 and bar 1 reaches the stop at 10.4.
+    assert_eq!(
+        fills_at_tick(0.1, ", slippage=2", &body, &TOUCH_BELOW),
+        [(tenths(107), 1, tenths(102))]
+    );
+}
+
+#[test]
+fn an_exit_distance_in_ticks_fills_on_the_live_tick_that_reaches_it() {
+    let source = format!(
+        "//@version=6\nstrategy(\"S\", initial_capital=10000)\n{}plot(close)\n",
+        entry_and_exit("long", 0, "profit=3")
+    );
+    let program = compile(&source);
+    let json = serde_json::to_string(&program).expect("serialize");
+    let restored: CsilProgram = serde_json::from_str(&json).expect("restore");
+    let data = MarketData {
+        mintick: 0.1,
+        ..ohlc_data(&TOUCH_ABOVE[..2])
+    };
+    for program in [&program, &restored] {
+        let mut session =
+            IncrementalSession::new(program, &data, &RunOptions::default()).expect("session");
+        let mut trades = Vec::new();
+        for (price, last) in [(10.2, false), (10.1, false), (10.5, false), (10.3, true)] {
+            let outcome = session.advance(&[tick(2, price, last)]);
+            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+            let strategy = outcome.strategy.expect("strategy outcome");
+            trades.push(strategy.trades.len());
+            if let Some(trade) = strategy.trades.first() {
+                assert_eq!((trade.exit_bar, trade.exit_price), (2, tenths(105)));
+            }
+        }
+        assert_eq!(trades, [0, 0, 1, 1]);
+    }
+}
+
 #[test]
 fn strategy_close_and_close_all_immediately_fill_on_creation_tick() {
     for close_call in [
@@ -24747,7 +25313,7 @@ fn security_compound_history_offset_folds_a_simple_int_expression() {
 #[test]
 fn security_history_offset_accepts_the_int_spelling_of_a_division() {
     // With input n = 3, the offsets below are checked against the weekly buckets.
-    // A history offset consumes the truncated index. With n = 3,
+    // int() removes the fraction before the offset is read. With n = 3,
     // int(3 / 2) = int(1.5) = 1: bucket 2 reads bucket 1's close (113).
     let one = security_expr_plot(
         "//@version=6\nindicator(\"S\")\nn = input.int(3)\nplot(request.security(syminfo.tickerid, \"1W\", close[int(n / 2)]))\n",
@@ -26291,6 +26857,129 @@ fn a_month_in_timeframe_in_seconds() {
         assert_eq!(floats(&outcome.plots[1].values), vec![Some(1.0)], "{chart}");
     }
     assert_eq!(crate::timeframe_in_seconds("1M"), 2_592_000);
+}
+
+/// An empty timeframe is the omitted one in every form that a script can give
+/// it, on every chart. A declared `string` that is `na` is empty text. Any other `na`
+/// stays `na`.
+#[test]
+fn an_empty_timeframe_in_seconds_is_the_charts() {
+    let program = compile(
+        r#"indicator("T")
+tf = input.timeframe("", "Input TF")
+const string fixed = ""
+measure(string x) => timeframe.in_seconds(x)
+measureDefault(x = "") => timeframe.in_seconds(timeframe = x)
+string blank = bar_index % 2 == 0 ? "" : " "
+var string kept = "D"
+kept := ""
+string unset = na
+missing = bar_index < 0 ? "D" : na
+picked = switch tf
+    "" => timeframe.in_seconds(tf)
+    => -1
+plot(timeframe.in_seconds())
+plot(timeframe.in_seconds(""))
+plot(timeframe.in_seconds(timeframe = "  "))
+plot(timeframe.in_seconds(fixed))
+plot(timeframe.in_seconds(tf))
+plot(measure(""))
+plot(measure(tf))
+plot(measureDefault())
+plot(timeframe.in_seconds(blank))
+plot(timeframe.in_seconds(kept))
+plot(timeframe.in_seconds(str.trim(" ")))
+plot(picked)
+plot(timeframe.in_seconds(unset))
+plot(timeframe.in_seconds(missing))
+if timeframe.in_seconds() > timeframe.in_seconds(tf)
+    runtime.error("too low")
+"#,
+    );
+    let json = serde_json::to_string(&program).expect("serializes");
+    let stored: pinewasm_csil::CsilProgram = serde_json::from_str(&json).expect("deserializes");
+    for (chart, seconds) in [
+        ("30S", 30.0),
+        ("60", 3_600.0),
+        ("240", 14_400.0),
+        ("1D", 86_400.0),
+        (" 1W ", 604_800.0),
+        ("1M", 2_628_003.0),
+        ("3M", 7_884_009.0),
+        // The chart's own metadata keeps its nominal day.
+        ("", 86_400.0),
+        ("4H", 86_400.0),
+    ] {
+        let mut data = data_from_close(&[1.0, 2.0, 3.0]);
+        data.timeframe = chart.to_owned();
+        for program in [&program, &stored] {
+            let outcome = run(program, &data, &RunOptions::default());
+            assert!(outcome.errors.is_empty(), "{chart:?}: {:?}", outcome.errors);
+            let (na, lengths) = outcome.plots.split_last().expect("plots");
+            assert_eq!(lengths.len(), 13);
+            for (index, plot) in lengths.iter().enumerate() {
+                assert_eq!(
+                    floats(&plot.values),
+                    vec![Some(seconds); 3],
+                    "{chart:?}, plot {index}"
+                );
+            }
+            assert_eq!(floats(&na.values), vec![None; 3], "{chart:?}");
+        }
+    }
+    // A selected timeframe is measured itself, here above the chart's.
+    let mut data = data_from_close(&[1.0]);
+    data.timeframe = "60".to_owned();
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, pinewasm_hir::InputValue::String("1W".to_owned()));
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    for (index, seconds) in [(0, 3_600.0), (1, 3_600.0), (4, 604_800.0), (6, 604_800.0)] {
+        assert_eq!(
+            floats(&outcome.plots[index].values),
+            vec![Some(seconds)],
+            "plot {index}"
+        );
+    }
+}
+
+/// Inside a request an empty timeframe is the requested one, as the omitted
+/// argument is.
+#[test]
+fn an_empty_timeframe_in_seconds_is_the_requested_one_in_a_request() {
+    let source = |timeframe: &str, argument: &str| {
+        format!(
+            "indicator(\"T\")\ntf = input.timeframe(\"\")\n\
+             measure() => timeframe.in_seconds(\"\")\n\
+             plot(request.security(syminfo.tickerid, \"{timeframe}\", {argument}))\n"
+        )
+    };
+    let hour = 3_600_000;
+    for (chart, step, requested, seconds) in [
+        ("60", hour, "240", 14_400.0),
+        ("60", hour, "", 3_600.0),
+        ("1D", DAY_MS, "1W", 604_800.0),
+        ("1W", 7 * DAY_MS, "3M", 7_884_009.0),
+    ] {
+        // 2024-01-01, a Monday, 00:00 UTC.
+        let data = spaced_feed(1_704_067_200_000, step, 40, chart);
+        for argument in [
+            "timeframe.in_seconds()",
+            "timeframe.in_seconds(\"\")",
+            "timeframe.in_seconds(tf)",
+            "timeframe.in_seconds(bar_index % 2 == 0 ? \"\" : tf)",
+            "measure()",
+        ] {
+            let plots = run_data(&source(requested, argument), &data);
+            assert_eq!(
+                plots[0].last(),
+                Some(&Some(seconds)),
+                "{chart} -> {requested:?}: {argument}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -28440,6 +29129,36 @@ fn fx_margin_uses_current_rate_entry_capital_and_outstanding_commission() {
     assert_eq!(strategy.margin_calls, 0);
 }
 
+/// With 10 contracts and a margin of 50 %, a long is called at
+/// `2 * entry - capital / 5` and a short at `(entry + capital / 10) / 1.5`.
+#[test]
+fn a_margin_liquidation_price_on_a_tick_stays_on_it() {
+    for (side, entry, capital, ticks) in [
+        // On a tick: the quotient of the float price misses it.
+        ("long", 3002, "1502.5", 2999),
+        ("short", 1001, "505", 1004),
+        // Between two ticks: 299.86 and 300.3333.
+        ("long", 3002, "1502.7", 2998),
+        ("short", 3002, "1503", 3004),
+    ] {
+        let program = compile(&format!(
+            "//@version=6\nstrategy(\"S\", initial_capital={capital}, default_qty_value=10, margin_long=50, margin_short=50)\nif bar_index == 0\n    strategy.entry(\"E\", strategy.{side})\nplot(strategy.margin_liquidation_price)\n"
+        ));
+        let price = tenths(entry);
+        let data = MarketData {
+            mintick: 0.1,
+            ..ohlc_data(&[(price, price, price, price); 2])
+        };
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(
+            floats(&outcome.plots[0].values),
+            [None, Some(tenths(ticks))],
+            "{side} from {entry} ticks with {capital}"
+        );
+    }
+}
+
 #[test]
 fn fx_margin_call_reports_account_notional_at_the_liquidation_rate() {
     let program = compile(
@@ -28780,6 +29499,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     volume: 1.0,
                     time: 0,
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: false,
                 },
                 Tick {
@@ -28791,6 +29511,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     volume: 1.0,
                     time: 0,
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: true,
                 },
             ],
@@ -29236,7 +29957,7 @@ fn order_operands_reuse_stack_storage_and_preserve_prefix_on_failure() {
         vm.stack[start + 1] = Value::String("strategy.long".into());
         let pointer = vm.stack.as_ptr();
         let capacity = vm.stack.capacity();
-        let result = vm.exec_order_operands(kind, 0);
+        let result = vm.exec_order_operands(kind, 0, &mut 0);
         if string_limit == 0 {
             assert_eq!(
                 result.unwrap_err().kind,
@@ -29249,7 +29970,7 @@ fn order_operands_reuse_stack_storage_and_preserve_prefix_on_failure() {
         assert_eq!(vm.stack.as_ptr(), pointer);
         assert_eq!(vm.stack.capacity(), capacity);
         // Zero-argument commands must keep the entire prefix as well.
-        vm.exec_order_operands(crate::OrderKind::CancelAll, 0)
+        vm.exec_order_operands(crate::OrderKind::CancelAll, 0, &mut 0)
             .unwrap();
         assert_eq!(vm.stack, vec![Value::Int(42)]);
     }
@@ -29264,7 +29985,7 @@ fn order_operand_underflow_consumes_the_same_partial_stack() {
         vm.stack.resize(length, Value::String("partial".into()));
         let expected = vm.underflow(0);
         assert_eq!(
-            vm.exec_order_operands(crate::OrderKind::Entry, 0)
+            vm.exec_order_operands(crate::OrderKind::Entry, 0, &mut 0)
                 .unwrap_err(),
             expected
         );
@@ -30026,6 +30747,30 @@ fn na_of_empty_string_is_true_and_non_empty_is_false() {
     assert!(result.errors.is_empty());
     assert_eq!(result.logs[0].message, "true");
     assert_eq!(result.logs[1].message, "false");
+}
+
+#[test]
+fn missing_string_color_and_enum_comparisons_are_false_in_v6() {
+    for (ty, value) in [
+        ("string", "\"a\""),
+        ("color", "color.red"),
+        ("Kind", "Kind.one"),
+    ] {
+        for op in ["==", "!="] {
+            for expr in [
+                format!("missing {op} value"),
+                format!("value {op} missing"),
+                format!("missing {op} missing"),
+            ] {
+                let source = format!("//@version=6\nindicator(\"Missing comparison\")\nenum Kind\n    one\n    two\n{ty} value = {value}\n{ty} missing = close > 1e9 ? value : na\nresult = {expr}\nplot(not result ? 1 : 0)\n");
+                assert_eq!(
+                    run_plot(&source, &[1.0, 2.0]),
+                    vec![Some(1.0), Some(1.0)],
+                    "{ty}: {expr}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

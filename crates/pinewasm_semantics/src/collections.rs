@@ -36,7 +36,7 @@ impl<'r> Analyzer<'r> {
         }
         // Collection names use the same documented parameter binding as scalar
         // built-ins. Preserve trailing omissions for each operation's existing
-        // default handling. Variadic array.from has a separate surface.
+        // default handling. `array.from` binds its repeated parameter itself.
         let normalized_args = if func != CollectionFunc::ArrayFrom
             && args.iter().any(|arg| arg.name.is_some())
         {
@@ -89,20 +89,6 @@ impl<'r> Analyzer<'r> {
                     .collect::<Vec<_>>(),
             )
         } else {
-            for arg in args {
-                if arg.name.is_some() {
-                    self.error(
-                        codes::E0235,
-                        format!("`{}` does not take named arguments", func.name()),
-                        arg.value.span(),
-                        "pass arguments positionally",
-                    );
-                    for a in args {
-                        let _ = self.analyze_expr(&a.value);
-                    }
-                    return self.error_expr(span);
-                }
-            }
             None
         };
         let args = normalized_args.as_deref().unwrap_or(args);
@@ -1599,7 +1585,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `array.from(v0, v1, ...)` — element type inferred from the args; all
+    /// `array.from(arg0, arg1, ...)` — element type inferred from the args; all
     /// share one scalar, enum or object type (int widens to float when mixed).
     pub(crate) fn analyze_array_from(
         &mut self,
@@ -1616,23 +1602,27 @@ impl<'r> Analyzer<'r> {
             self.arity_error(func, "at most 255", args, span);
             return self.error_expr(span);
         }
+        let max = usize::from(ARRAY_FROM_MAX_ARGS);
+        let Some(args) = self.bind_repeated(func.name(), &["arg0"], max, args, span) else {
+            return self.error_expr(span);
+        };
         // Delay only bare na literals. All expressions with observable
         // effects are checked once, in argument order. A typed value that
         // happens to be missing still contributes its declared element type.
         let mut checked = Vec::with_capacity(args.len());
         let mut elem_ty: Option<Type> = None;
         let mut ok = true;
-        for arg in args {
-            if Self::na_literal_span(&arg.value).is_some() {
+        for arg in &args {
+            if Self::na_literal_span(arg).is_some() {
                 checked.push(None);
                 continue;
             }
-            let hir = self.analyze_expr(&arg.value);
+            let hir = self.analyze_expr(arg);
             if hir.ty.is_text_format() {
                 self.error(
                     codes::E0234,
                     "array elements cannot have built-in text_format type",
-                    arg.value.span(),
+                    arg.span(),
                     "formatting constants are not string or numeric array elements",
                 );
                 ok = false;
@@ -1641,7 +1631,7 @@ impl<'r> Analyzer<'r> {
                 self.error(
                     codes::E0234,
                     "array elements cannot have built-in plot_display type",
-                    arg.value.span(),
+                    arg.span(),
                     "display constants are not string or numeric array elements",
                 );
                 ok = false;
@@ -1652,7 +1642,7 @@ impl<'r> Analyzer<'r> {
                 self.error(
                     codes::E0234,
                     format!("`array.from` cannot store {} directly", hir.ty.describe()),
-                    arg.value.span(),
+                    arg.span(),
                     "store the collection in a user-defined object's field instead",
                 );
                 ok = false;
@@ -1670,7 +1660,7 @@ impl<'r> Analyzer<'r> {
                                 prev.describe(),
                                 hir.ty.describe()
                             ),
-                            arg.value.span(),
+                            arg.span(),
                             "use elements of the same type",
                         );
                         ok = false;
@@ -1687,7 +1677,7 @@ impl<'r> Analyzer<'r> {
             // Preserve the untyped-literal diagnostic when no argument
             // supplies a type.
             for arg in args {
-                self.analyze_na_literal(arg.value.span(), None);
+                self.analyze_na_literal(arg.span(), None);
             }
             return self.error_expr(span);
         };
@@ -1720,8 +1710,7 @@ impl<'r> Analyzer<'r> {
         };
         let mut final_args = Vec::with_capacity(checked.len());
         for (hir, arg) in checked.into_iter().zip(args) {
-            let hir =
-                hir.unwrap_or_else(|| self.analyze_expr_expecting(&arg.value, Some(&elem_ty)));
+            let hir = hir.unwrap_or_else(|| self.analyze_expr_expecting(arg, Some(&elem_ty)));
             if hir.ty.is_error() {
                 return self.error_expr(span);
             }
