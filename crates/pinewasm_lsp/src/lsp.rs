@@ -1475,16 +1475,21 @@ mod tests {
     use super::*;
     use crate::query::{did_you_mean, valid_identifier};
     use lsp_server::RequestId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_workspace(label: &str) -> (PathBuf, PathBuf) {
+        // Tests that run side by side can read the same time from the clock, so
+        // a counter keeps their directories apart.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock must follow the Unix epoch")
             .as_nanos();
         let sandbox = std::env::temp_dir().join(format!(
-            "pinewasm-lsp-{label}-{}-{nonce}",
+            "pinewasm-lsp-{label}-{}-{nonce}-{number}",
             std::process::id()
         ));
         let root = sandbox.join("workspace");
