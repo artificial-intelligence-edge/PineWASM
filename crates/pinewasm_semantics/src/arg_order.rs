@@ -390,7 +390,7 @@ impl<'r> Analyzer<'r> {
                 args,
                 type_args,
                 ..
-            } if self.call_orders_its_arguments(callee, type_args) => {
+            } if self.call_orders_its_arguments(callee, args, type_args) => {
                 self.frame_over(args.iter().map(|arg| &arg.value), child_depth)
             }
             // The receiver is bound to a hidden variable before the arguments.
@@ -444,7 +444,12 @@ impl<'r> Analyzer<'r> {
     /// (`ta.*` too: `ta.sma(array.pop(a), f())` pops before `f` runs).
     /// A user function or method stores each argument into its parameter
     /// temp as it is analyzed, so its arguments are already in order.
-    fn call_orders_its_arguments(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_orders_its_arguments(
+        &self,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        type_args: &[ast::Ident],
+    ) -> bool {
         if !type_args.is_empty() {
             return true;
         }
@@ -482,7 +487,7 @@ impl<'r> Analyzer<'r> {
         let Some((prefix, method)) = name.rsplit_once('.') else {
             return false;
         };
-        if self.type_called_by(prefix, method).is_some() {
+        if self.type_called_by(prefix, method, args).is_some() {
             return matches!(method, "new" | "copy");
         }
         // Like an explicit MethodCall, a dotted field receiver is bound
@@ -547,8 +552,8 @@ impl<'r> Analyzer<'r> {
                 type_args,
                 ..
             } => {
-                let args: Vec<&ast::Expr> = args.iter().map(|arg| &arg.value).collect();
-                any(&args) | self.call_may_hoist(callee, type_args)
+                let operands: Vec<&ast::Expr> = args.iter().map(|arg| &arg.value).collect();
+                any(&operands) | self.call_may_hoist(callee, args, type_args)
             }
             ast::Expr::FieldAccess { receiver, .. } => any(&[receiver]),
             ast::Expr::History { target, offset, .. } => any(&[target, offset]),
@@ -563,7 +568,12 @@ impl<'r> Analyzer<'r> {
         hoists
     }
 
-    fn call_may_hoist(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_may_hoist(
+        &self,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        type_args: &[ast::Ident],
+    ) -> bool {
         if !type_args.is_empty() {
             return false;
         }
@@ -588,7 +598,7 @@ impl<'r> Analyzer<'r> {
             // A user function, or a method called as a function.
             return true;
         };
-        if self.type_called_by(prefix, method).is_some() {
+        if self.type_called_by(prefix, method, args).is_some() {
             return false;
         }
         if self.resolve_alias(prefix).is_some() {

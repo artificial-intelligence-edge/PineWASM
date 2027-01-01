@@ -88,11 +88,18 @@ impl<'r> Analyzer<'r> {
 
     /// The type whose own function `prefix.member(...)` calls, if `prefix` names an
     /// object type. A variable with the name of a user-defined type takes every
-    /// member but `new` and `copy`: `foo.run()` is then a method call on `foo`. Under
-    /// the name of a built-in namespace (`type math`), `math.max()` would be unclear.
-    pub(crate) fn type_called_by(&self, prefix: &str, member: &str) -> Option<String> {
+    /// member but `new` and `copy(obj)`: `foo.run()` and `foo.copy()` are then method
+    /// calls on `foo`. Under the name of a built-in namespace (`type math`),
+    /// `math.max()` would be unclear.
+    pub(crate) fn type_called_by(
+        &self,
+        prefix: &str,
+        member: &str,
+        args: &[ast::CallArg],
+    ) -> Option<String> {
         let type_name = self.object_type_name(prefix)?;
-        let on_variable = !matches!(member, "new" | "copy")
+        let on_variable = member != "new"
+            && (member != "copy" || args.is_empty())
             && self.lookup_variable(prefix).is_some()
             && self.is_declared_type(&type_name)
             && !self.registry.is_builtin_type_or_namespace(prefix);

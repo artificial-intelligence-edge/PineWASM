@@ -370,7 +370,9 @@ impl<'r> Analyzer<'r> {
                 let type_name = type_name.as_str();
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
-                    "copy" => return self.analyze_object_copy(type_name, args, span),
+                    "copy" if !args.is_empty() => {
+                        return self.analyze_object_copy(type_name, args, span);
+                    }
                     _ => return self.analyze_type_member_call(type_name, callee, args, span),
                 }
             }
@@ -571,8 +573,8 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Analyze `Type.member(...)` with a member other than `new` and `copy`: a
-    /// method call on a variable with the name of the type, or an error. Not part
+    /// Analyze `Type.member(...)` with a member other than `new` and `copy(obj)`:
+    /// a method call on a variable with the name of the type, or an error. Not part
     /// of `analyze_call_expr`, whose frame is on the stack once per nested call.
     #[inline(never)]
     fn analyze_type_member_call(
@@ -583,17 +585,30 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         let (prefix, member) = callee.name.rsplit_once('.').unwrap_or_default();
-        if self.type_called_by(prefix, member).is_none() {
+        if self.type_called_by(prefix, member, args).is_none() {
             if let Some(result) = self.try_method_call(callee, args, span) {
                 return result;
             }
         }
-        self.error(
+        if member == "copy" {
+            return self.analyze_object_copy(type_name, args, span);
+        }
+        let mut diag = Diagnostic::error(
             codes::E0237,
             format!("type `{type_name}` has no method `{member}`"),
+        )
+        .with_label(
             callee.span,
             "a user-defined type supports `.new(...)` and `.copy(obj)`",
         );
+        if self.lookup_variable(prefix).is_some()
+            && self.registry.is_builtin_type_or_namespace(prefix)
+        {
+            diag = diag.with_note(format!(
+                "`{prefix}` is also the name of a built-in namespace; rename the variable to call its methods"
+            ));
+        }
+        self.diagnostics.push(diag);
         for arg in args {
             let _ = self.analyze_expr(&arg.value);
         }

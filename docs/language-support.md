@@ -1379,7 +1379,10 @@ variable:
 - This persistent summary is bounded. Unsupported closed guards retain the
   previous early qualifier and series-on-write treatment, and helper/loop
   handling is not a general interprocedural solver. Some Boolean recurrence
-  diagnostics remain conservatively `series`. Exact source cases
+  diagnostics remain conservatively `series`. The summary does not know the types
+  of variables. A guard that reads a built-in constant behind a variable with the
+  name of its namespace (`label.style_none` after `label = label.new(...)`) is
+  therefore a series guard here. Exact source cases
   and runtime offset cases are covered in
   [persistent write regressions](../crates/pinewasm_compiler/tests/persistent_write_qualifiers.rs).
 - When a complete summary proves a potentially carried read before a later write
@@ -1785,8 +1788,8 @@ Other rules:
   `last_bar_time`, `time_tradingday`, `timenow`, `bid` and `ask`. `high()` then
   calls the function. `high` without parentheses stays the built-in variable, also
   inside the function, and there is no warning (*assumed*). The name of a built-in
-  function (`time`, `year`, `nz`, `plot`) or of a cast or type (`int`, `color`,
-  `label`) is `E0211`.
+  function (`time`, `year`, `nz`, `plot`) or of a cast (`int`, `color`, `label`)
+  is `E0211`.
 - **Definitions are top-level only** (`E0224` inside a block); a **duplicate
   parameter name**, or a second definition with the **same name and
   signature** (parameter count and declared types), is `E0224`.
@@ -1997,11 +2000,12 @@ a `matrix<T>` field has no test, so no claim is made for it (see
 - **A variable with the name of its type.** After `var foo = foo.new()`,
   `foo.run()` calls the method `run` on the variable, and a list named `foo` has
   its built-in methods (`foo.push(foo.new())`). `foo.new(...)` and `foo.copy(obj)`
-  always stay the functions of the type, so `foo.copy()` on such a variable is an
-  error. Without a variable of that name in scope, `foo.run()` is `E0237`. This
-  holds for types that a script or library declares, unless the type has the name
-  of a built-in namespace (`type math`). With a variable named like a
-  built-in type (`label`, `footprint`), `label.m()` still means the namespace.
+  always stay the functions of the type; `foo.copy()` without an argument copies
+  the variable. Without a variable of that name in scope, `foo.run()` is `E0237`.
+  This holds for types that a script or library declares, unless the type has the
+  name of a built-in namespace (`type math`). With a variable named like a
+  drawing type, `footprint` or `volume_row`, `label.m()` still means the
+  namespace.
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
   Both chain through nested objects (`outer.child.x`, `node.next.next.val`). A
   field write coerces `value` to the field type (an `int` widens to a `float`
@@ -2069,8 +2073,9 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   receiver. Dotted values such as `math.pi` and `ta.vwap` also work.
   A registered namespace function or import alias keeps its meaning.
   The drawing registry arrays such as `line.all` still require a local
-  variable or a parenthesized receiver, unless a drawing variable has the name
-  of the namespace: after `var line = line.new(...)`, `line.all.size()` works.
+  variable or a parenthesized receiver, unless a variable has the name of the
+  namespace: after `var line = line.new(...)`, `line.all.size()` works. A
+  variable of a user-defined type hides the array instead.
 - **Chaining.** A method can operate on a call result, for example
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the
@@ -3659,7 +3664,7 @@ assignment.
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value; computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets truncate toward zero |
-| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a user function with the name of a built-in function or type |
+| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a user function with the name of a built-in function or a cast |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
 | E0214 | error | A script-global declaration/configuration call (`indicator(...)` or `max_bars_back(...)`) appears in local scope |

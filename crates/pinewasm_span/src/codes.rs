@@ -73,7 +73,7 @@ pub const E0209: &str = "E0209";
 pub const E0210: &str = "E0210";
 /// Duplicate declaration in the same scope, shadowing a built-in variable the
 /// script also uses, or a user function with the name of a built-in function or
-/// type.
+/// a cast.
 pub const E0211: &str = "E0211";
 /// Void misuse: assigning a void value, or an effect call inside an
 /// expression.
