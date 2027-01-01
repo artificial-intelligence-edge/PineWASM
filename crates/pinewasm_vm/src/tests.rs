@@ -10589,6 +10589,38 @@ fn strategy_with_realtime_ticks_executes_against_the_appended_feed() {
     assert_eq!(strategy.open_profit, 1.0);
 }
 
+/// Two historical bars, then one live bar with four ticks. The order of the
+/// last historical bar fills on the first live tick in every case.
+#[test]
+fn calc_on_every_tick_runs_a_strategy_on_every_live_tick() {
+    for (setting, runs) in [
+        ("", [1.0, 2.0, 3.0]),
+        (", calc_on_every_tick=false", [1.0, 2.0, 3.0]),
+        (", calc_on_every_tick=true", [1.0, 2.0, 6.0]),
+    ] {
+        let program = compile(&format!(
+            "//@version=6\nstrategy(\"S\"{setting})\nvarip int runs = 0\nruns += 1\nif bar_index == 1\n    strategy.entry(\"L\", strategy.long)\nplot(runs)\n"
+        ));
+        let options = RunOptions {
+            realtime: Some(RealtimeSim {
+                ticks: [12.0, 13.0, 14.0, 15.0]
+                    .map(|price| tick(2, price, price == 15.0))
+                    .to_vec(),
+            }),
+            ..RunOptions::default()
+        };
+        let outcome = run(&program, &data_from_close(&[10.0, 11.0]), &options);
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(
+            floats(&outcome.plots[0].values),
+            runs.map(Some).to_vec(),
+            "{setting}"
+        );
+        let strategy = outcome.strategy.expect("strategy outcome");
+        assert_eq!(strategy.position.avg_price, 12.0, "{setting}");
+    }
+}
+
 #[test]
 fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
     // Regression: request.security memoizes the back-mapped
@@ -19543,6 +19575,41 @@ fn opening_margin_affordability_is_directional_and_honors_disabled_sides() {
         vec![Some(0.0), Some(0.0)],
         "the enabled short margin must still enforce available funds"
     );
+}
+
+/// A capital of 100 covers one unit at 100. At 150 the short has lost 50, so
+/// equity of 50 no longer covers a margin of 150.
+#[test]
+fn margin_defaults_to_100_and_zero_turns_it_off() {
+    let prices = |p: [f64; 4]| p.map(|price| (price, price, price, price));
+    let strategy = |setting: &str, side: &str, qty: u32, bars: [f64; 4]| {
+        run_strategy(
+            &format!(
+                "//@version=6\nstrategy(\"S\", initial_capital=100{setting})\nif bar_index == 0\n    strategy.entry(\"E\", strategy.{side}, qty={qty})\nplot(close)\n"
+            ),
+            &prices(bars),
+        )
+    };
+    let rising = [100.0, 100.0, 150.0, 150.0];
+    for setting in ["", ", margin_short=100"] {
+        let called = strategy(setting, "short", 1, rising);
+        assert_eq!((called.margin_calls, called.position.size), (1, 0.0));
+        assert_eq!(called.trades[0].exit_price, 150.0);
+    }
+    let open = strategy(", margin_short=0", "short", 1, rising);
+    assert_eq!((open.margin_calls, open.position.size), (0, -1.0));
+
+    let falling = [100.0, 100.0, 40.0, 1.0];
+    let long = strategy("", "long", 1, falling);
+    assert_eq!((long.margin_calls, long.position.size), (0, 1.0));
+    assert_eq!(strategy("", "long", 2, falling).position.size, 0.0);
+    let unlimited = strategy(", margin_long=0", "long", 2, falling);
+    assert_eq!((unlimited.margin_calls, unlimited.position.size), (0, 2.0));
+
+    // At 11, equity is 90 and the margin 110. The shortfall of 20 takes one
+    // whole unit to cover, so the margin call closes four.
+    let partly = strategy("", "short", 10, [10.0, 10.0, 11.0, 11.0]);
+    assert_eq!((partly.margin_calls, partly.position.size), (1, -6.0));
 }
 
 #[test]

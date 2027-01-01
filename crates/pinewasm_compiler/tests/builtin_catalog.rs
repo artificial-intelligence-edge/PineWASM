@@ -1,6 +1,8 @@
 //! The builtin catalog reports each builtin table completely and in a stable
 //! order.
-use pinewasm_compiler::{builtin_catalog, BuiltinSeries, COMPILER_VERSION};
+use pinewasm_compiler::{
+    builtin_catalog, compile, BuiltinSeries, CompileOptions, COMPILER_VERSION,
+};
 use pinewasm_hir::drawing::drawing_function_surface;
 use pinewasm_semantics::BuiltinRegistry;
 use serde_json::Value;
@@ -332,6 +334,25 @@ fn ta_parameter_qualifiers_are_the_ones_the_checker_accepts() {
     }
     assert!(checked > 60, "only {checked} parameters were probed");
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Both can change between bars, so a `series string` compiles for each.
+#[test]
+fn security_rows_report_a_series_symbol_and_timeframe() {
+    let catalog = builtin_catalog();
+    let rows = &entry(&catalog, "functions", "request.security")["tables"]["registry"];
+    for (row, name, arguments) in [
+        (0, "symbol", "text, \"1W\""),
+        (1, "timeframe", "syminfo.tickerid, text"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"t\")\ntext = close > open ? \"1D\" : \"1W\"\nplot(request.security({arguments}, close))\n"
+        );
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{name}: {:?}", result.diagnostics);
+        assert_eq!(rows[row]["name"], name);
+        assert_eq!(rows[row]["maxQualifier"], "series", "{name}");
+    }
 }
 
 #[test]

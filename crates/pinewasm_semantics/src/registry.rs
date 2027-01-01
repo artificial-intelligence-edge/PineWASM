@@ -1991,8 +1991,8 @@ fn order_params(kind: OrderKind) -> Vec<ParamSpec> {
 
 fn security_params() -> Vec<ParamSpec> {
     vec![
-        declared_param("symbol", Type::String, Qualifier::Simple, true),
-        declared_param("timeframe", Type::String, Qualifier::Const, true),
+        declared_param("symbol", Type::String, Qualifier::Series, true),
+        declared_param("timeframe", Type::String, Qualifier::Series, true),
         numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
         declared_param("gaps", Type::String, Qualifier::Const, false),
         declared_param("lookahead", Type::String, Qualifier::Const, false),
@@ -4072,8 +4072,8 @@ mod registry_cache_tests {
             .lookup_function("request.security")
             .expect("request.security metadata");
         assert_eq!(security.params[0].ty, Type::String);
-        assert_eq!(security.params[0].max_qualifier, Qualifier::Simple);
-        assert_eq!(security.params[1].max_qualifier, Qualifier::Const);
+        assert_eq!(security.params[0].max_qualifier, Qualifier::Series);
+        assert_eq!(security.params[1].max_qualifier, Qualifier::Series);
         assert_eq!(security.params[2].type_rule, ParamTypeRule::NumericOrBool);
 
         let risk = registry

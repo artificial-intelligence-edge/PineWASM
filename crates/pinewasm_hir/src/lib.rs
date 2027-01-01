@@ -1758,10 +1758,10 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (lower-timeframe bar magnifier data,
-/// synthetic-chart standard OHLC, and realtime tick scheduling) remain
-/// explicit metadata rather than being silently discarded; the runtime
-/// capability report documents whether the supplied feed can realize them.
+/// that require chart-host facilities (lower-timeframe bar magnifier data
+/// and synthetic-chart standard OHLC) remain explicit metadata rather than
+/// being silently discarded; the runtime capability report documents whether
+/// the supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -1834,9 +1834,9 @@ pub struct StrategyInfo {
     /// Exit allocation rule: `FIFO` (default) or `ANY`.
     #[serde(default = "default_strategy_close_entries_rule")]
     pub close_entries_rule: String,
-    /// `calc_on_every_tick` — recalculate on each supplied realtime update.
-    /// **Honored** by the emulator when realtime updates are present in the
-    /// execution input. Defaults to `false`.
+    /// `calc_on_every_tick` — recalculate on each supplied realtime update,
+    /// not only on the closing tick. **Honored** when realtime updates are
+    /// present in the execution input. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_tick: bool,
     /// `calc_on_order_fills` — recalculate after broker fills in addition to
@@ -1844,14 +1844,17 @@ pub struct StrategyInfo {
     /// `false`.
     #[serde(default)]
     pub calc_on_order_fills: bool,
-    /// `currency` — account currency token (metadata only). Defaults to
-    /// `"NONE"`.
+    /// `currency` — account currency token. **Honored**: amounts convert from
+    /// the symbol currency with the host's rates, and 1 to 1 without them.
+    /// Defaults to `"NONE"`, which converts nothing.
     #[serde(default = "default_strategy_currency")]
     pub currency: String,
-    /// `margin_long` — long margin percent. Defaults to `100.0`.
+    /// `margin_long` — percentage of a long position's value that equity must
+    /// cover. **Honored**: limits new orders and causes margin calls. `0`
+    /// turns both off. Defaults to `100.0`.
     #[serde(default = "default_strategy_margin")]
     pub margin_long: f64,
-    /// `margin_short` — short margin percent. Defaults to `100.0`.
+    /// `margin_short` — the same for short positions. Defaults to `100.0`.
     #[serde(default = "default_strategy_margin")]
     pub margin_short: f64,
     /// Respect explicit plot call order when rendering visuals.

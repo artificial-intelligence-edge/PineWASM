@@ -1495,13 +1495,39 @@ The defaults in this table are PineWASM's own choices.
 | `commission_type`         | `"percent"` | honored — assumed enum `{percent, cash_per_contract, cash_per_order}`                                                  |
 | `commission_value`        | `0.0`       | honored                                                                                                                |
 | `slippage`                | `0`         | honored (ticks of adverse fill)                                                                                        |
-| `pyramiding`              | `0`         | honored (concurrent-entry cap)                                                                                         |
+| `pyramiding`              | `1`         | honored (concurrent-entry cap; `0` also allows one entry)                                                              |
 | `process_orders_on_close` | `false`     | honored (same-bar-close fills)                                                                                         |
-| `calc_on_every_tick`      | `false`     | metadata — the tick-vs-close behavior maps onto the `RunOptions.realtime` tick model (see the indicator section above) |
+| `calc_on_every_tick`      | `false`     | honored on live ticks — `true` runs the strategy on every tick of a live bar, `false` only on its closing tick         |
 | `calc_on_order_fills`     | `false`     | reruns the strategy after a tick fills one or more orders (interpreter only)                                            |
-| `currency`                | `"NONE"`    | metadata only                                                                                                          |
-| `margin_long`             | `0.0`       | metadata only                                                                                                          |
-| `margin_short`            | `0.0`       | metadata only                                                                                                          |
+| `currency`                | `"NONE"`    | honored with host rates — the account currency; amounts convert at 1 to 1 without a rate                               |
+| `margin_long`             | `100.0`     | honored — percentage of a long position's value that equity must cover; `0` turns the check off                        |
+| `margin_short`            | `100.0`     | honored — the same for short positions                                                                                 |
+
+**Margin is on by default.** With the default of 100, equity must cover the
+whole value of a position. This changes trades in two ways:
+
+- An order that opens or adds to a position does not fill if equity cannot
+  cover the margin of the whole position. See
+  [Market-entry funding](#market-entry-funding).
+- If the price moves against an open position and equity no longer covers its
+  margin, a margin call closes part or all of it. The quantity that would cover
+  the shortfall is rounded down to whole `syminfo.mincontract` steps. The call
+  closes four times that quantity, or one unit if it is zero, but never more
+  than the position. A historical bar is checked at its high and low, a live bar
+  at each tick.
+
+For example, a strategy with a capital of 100 sells one unit short at 100. When
+the price reaches 150, equity is 50 and the margin is 150, so the margin call
+closes the trade at 150. With `margin_short = 0` the trade stays open. At 100, a
+falling price alone does not cause a margin call on a long position, because its
+margin falls by the same amount as equity. Fees can still cause one. A value of
+`0` removes both rules for that direction (**verified**:
+`margin_defaults_to_100_and_zero_turns_it_off`).
+
+`calc_on_every_tick` has no effect on historical bars. Orders can still fill on
+every live tick when it is `false`. Only the script waits for the closing tick,
+unless `calc_on_order_fills` runs it after a fill (**verified**:
+`calc_on_every_tick_runs_a_strategy_on_every_live_tick`).
 
 With `calc_on_order_fills = true`, multiple fills on one tick trigger a
 single extra calculation. The broker keeps the fills. The script rolls back
