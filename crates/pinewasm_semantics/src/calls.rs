@@ -3879,9 +3879,9 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Message and label for a date whose year is not exactly four digits.
+    /// Message and label for a date whose year has a sign or the wrong length.
     const DATE_STRING_YEAR: (&'static str, &'static str) = (
-        "`timestamp` date string needs a year with exactly four digits and no sign",
+        "`timestamp` date string needs a four-digit year without a sign",
         "write the year in full, as in \"1 Jan 2025\"",
     );
 

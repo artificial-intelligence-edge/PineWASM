@@ -848,9 +848,11 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
-  The year needs exactly four digits and no sign in every form. `1 Jan 24` and
-  `1 Jan +2024` are refused, because the Pine reference shows the year only as
-  `YYYY` (assumed). The year 24 itself is `0024`.
+  The year needs four digits and no sign. After a month name, two digits are
+  enough: RFC 2822, which the Pine reference names, reads 00 to 49 as 2000 to
+  2049 and 50 to 99 as 1950 to 1999, so `1 Jan 24` is in 2024. Other lengths,
+  such as `1 Jan 024` or `24-01-01`, and a sign are refused (assumed). The year
+  24 itself is `0024`.
   Fractional seconds are not supported.
   Invalid calendar dates and other spellings of the year in text known to the
   compiler produce `E0204`. A missing string gives `na`. A string declared as

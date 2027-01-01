@@ -354,24 +354,19 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
 }
 
 /// Dates that are valid except for the year, in each accepted format.
-const REFUSED_YEARS: [&str; 24] = [
-    "1 Jan 24",
-    "01 Jan 24 00:00 +0000",
-    "1 January 24 09:30 America/New_York",
-    "Jan 1 24",
-    "Jan 1, 24",
-    "24 Jan 01",
-    "1 Jan 99",
+const REFUSED_YEARS: [&str; 19] = [
     "1 Jan 4",
+    "Jan 1, 4",
     "1 Jan 024",
     "1 Jan 02024",
     "1 Jan 12024",
+    "1 Jan +24",
     "1 Jan +024",
     "1 Jan -100",
     "1 Jan +2024",
     "Jan 1, +2024",
     "1 Jan -2024",
-    "Mon, 1 Jan 24 00:00 +0000",
+    "Mon, 1 Jan 024 00:00 +0000",
     "24-01-01",
     "24-01-01 09:30",
     "24-01-01T09:30:00Z",
@@ -400,11 +395,37 @@ fn a_constant_date_needs_a_year_with_four_digits() {
                 (first.code.as_deref(), first.message.as_str()),
                 (
                     Some("E0204"),
-                    "`timestamp` date string needs a year with exactly four digits and no sign"
+                    "`timestamp` date string needs a four-digit year without a sign"
                 ),
                 "{body}"
             );
         }
+    }
+}
+
+#[test]
+fn a_two_digit_year_after_a_month_name_follows_the_mail_standard() {
+    for (date, expected) in [
+        // Days from 1970-01-01 to the date in 2000 to 2049 or 1950 to 1999.
+        ("1 Jan 24", 19_723 * DAY_MS),
+        ("01 Jan 24 00:00 +0000", 19_723 * DAY_MS),
+        (
+            "1 January 24 09:30 America/New_York",
+            19_723 * DAY_MS + 52_200_000,
+        ),
+        ("Mon, 1 Jan 24 00:00 +0000", 19_723 * DAY_MS),
+        ("Jan 1 24", 19_723 * DAY_MS),
+        ("Jan 1, 24", 19_723 * DAY_MS),
+        ("29 Feb 24", 19_782 * DAY_MS),
+        ("05 Jan 15 00:00 +0000", 16_440 * DAY_MS),
+        ("Jan 01 23", 19_358 * DAY_MS),
+        ("24 Jan 01", 11_346 * DAY_MS),
+        ("1 Jan 00", 10_957 * DAY_MS),
+        ("1 Jan 49", 28_855 * DAY_MS),
+        ("1 Jan 50", -7_305 * DAY_MS),
+        ("1 Jan 99", 10_592 * DAY_MS),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
     }
 }
 
@@ -428,6 +449,8 @@ fn four_digit_years_keep_their_value() {
 fn other_mistakes_do_not_blame_the_year() {
     for date in [
         "29 Feb 2023",
+        "29 Feb 23",
+        "Tue, 1 Jan 24 00:00 +0000",
         "1 Jan",
         "1 Jan 09:30",
         "01-02-2024",

@@ -298,14 +298,14 @@ fn a_runtime_date_needs_a_year_with_four_digits() {
     let p =
         program("s=input.string('1970-01-02')\nplot(timestamp(bar_index<2 ? '1970-01-01' : s))");
     for text in [
-        "1 Jan 24",
-        "01 Jan 24 00:00 +0000",
-        "Jan 1, 24",
+        "1 Jan 4",
+        "01 Jan 024 00:00 +0000",
+        "Jan 1, 024",
         "1 Jan 12024",
         "1 Jan -100",
         "1 Jan +2024",
         "Jan 1, +2024",
-        "Mon, 1 Jan 24 00:00 +0000",
+        "Mon, 1 Jan 024 00:00 +0000",
         "24-01-01",
         "24-01-01 09:30",
         "24-01-01T09:30:00Z",
@@ -320,16 +320,24 @@ fn a_runtime_date_needs_a_year_with_four_digits() {
         assert_eq!(err.kind, RuntimeErrorKind::Unsupported, "{text}");
         assert_eq!(err.bar_index, Some(2), "{text}");
         assert_eq!(
-            err.message, "timestamp date string needs a year with exactly four digits and no sign",
+            err.message, "timestamp date string needs a four-digit year without a sign",
             "{text}"
         );
     }
     // Constant text that only the run computes follows the same rule.
-    let p = program("plot(timestamp(str.replace('1 Jan_24', '_', ' ')))");
+    let p = program("plot(timestamp(str.replace('1 Jan_024', '_', ' ')))");
     let out = run(&p, &RunOptions::default());
     assert_eq!(
         out.runtime_errors[0].message,
-        "timestamp date string needs a year with exactly four digits and no sign"
+        "timestamp date string needs a four-digit year without a sign"
+    );
+    // After a month name, two digits follow RFC 2822.
+    let p = program("plot(timestamp(input.string('1 Jan 24')))");
+    let out = run(&p, &RunOptions::default());
+    assert!(out.runtime_errors.is_empty(), "{:?}", out.runtime_errors);
+    assert_eq!(
+        out.plots[0].values,
+        vec![Value::Float(19_723. * 86_400_000.); 4]
     );
     // A leading zero makes the year 24 explicit.
     let p = program("plot(timestamp(input.string('1 Jan 0024')))");

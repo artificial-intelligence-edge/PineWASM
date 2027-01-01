@@ -4,7 +4,7 @@ use crate::{days_from_civil, days_in_month, parse_fixed, resolve, TimeZone};
 /// Why a date string has no timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateStringError {
-    /// The year is not written as exactly four digits without a sign.
+    /// The year has a sign, or a number of digits that the form does not accept.
     Year,
     /// The text is not a valid date in a supported form.
     Unrecognized,
@@ -14,11 +14,18 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// Parse a supported Pine date string to UTC milliseconds. A missing clock
 /// means midnight and a missing zone means UTC, even on a non-UTC chart.
-/// The year needs exactly four digits and no sign. The Pine reference shows only
-/// `YYYY` and gives no meaning for a shorter year.
+/// The year needs four digits and no sign. After a month name, two digits are
+/// enough ([`named_year`]).
 pub fn parse_date_string(text: &str) -> Result<i64, DateStringError> {
     parse(text).ok_or_else(|| {
-        if year_field(text).is_some_and(|year| digits(year, 4).is_none()) {
+        let wrong_year = |(year, named): (&str, bool)| {
+            if named {
+                named_year(year).is_none()
+            } else {
+                digits(year, 4).is_none()
+            }
+        };
+        if year_field(text).is_some_and(wrong_year) {
             DateStringError::Year
         } else {
             DateStringError::Unrecognized
@@ -26,9 +33,9 @@ pub fn parse_date_string(text: &str) -> Result<i64, DateStringError> {
     })
 }
 
-/// The number in the year position of text that is laid out like a date. Only
-/// the message for a refused date depends on it.
-fn year_field(text: &str) -> Option<&str> {
+/// The number in the year position of text that is laid out like a date, and
+/// whether the month is a name. Only the message for a refused date depends on it.
+fn year_field(text: &str) -> Option<(&str, bool)> {
     let day = |s: &str| digits(s, 1).or_else(|| digits(s, 2)).is_some();
     let number = |s: &str| {
         let s = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -43,15 +50,15 @@ fn year_field(text: &str) -> Option<&str> {
     if let (Some(year), Some(month), Some(date), None) =
         (iso.next(), iso.next(), iso.next(), iso.next())
     {
-        return (number(year) && day(month) && day(date)).then_some(year);
+        return (number(year) && day(month) && day(date)).then_some((year, false));
     }
     let (second, third) = (parts.next()?, parts.next()?);
     let named = (day(first) && month_number(second).is_some())
         || (month_number(first).is_some() && day(second));
     if named {
-        Some(third).filter(|year| number(year))
+        number(third).then_some((third, true))
     } else {
-        (number(first) && day(second) && day(third)).then_some(first)
+        (number(first) && day(second) && day(third)).then_some((first, false))
     }
 }
 
@@ -83,7 +90,7 @@ fn with_weekday(rest: &str, weekday: usize) -> Option<i64> {
         || day.len() > 2
         || !day.bytes().all(|b| b.is_ascii_digit())
         || month.len() != 3
-        || digits(year, 4)? < 1900
+        || named_year(year)? < 1900
         || zone.len() != 5
         || !zone.starts_with(['+', '-'])
         || digits(&zone[1..], 4).is_none()
@@ -108,7 +115,7 @@ fn english(text: &str) -> Option<i64> {
     let mut parts = text
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty());
-    let (a, b, year) = (parts.next()?, parts.next()?, digits(parts.next()?, 4)?);
+    let (a, b, year) = (parts.next()?, parts.next()?, named_year(parts.next()?)?);
     let (month, day) = if let Some(month) = month_number(b) {
         (month, a.parse().ok()?)
     } else {
@@ -123,6 +130,15 @@ fn english(text: &str) -> Option<i64> {
         return None;
     }
     instant([year, month, day], time, resolve(zone)?)
+}
+
+/// The year of a date with a month name. The Pine reference names RFC 2822, whose
+/// section 4.3 reads two digits as 2000 to 2049 and 1950 to 1999.
+fn named_year(text: &str) -> Option<i64> {
+    digits(text, 4).or_else(|| {
+        let short = digits(text, 2)?;
+        Some(short + if short < 50 { 2000 } else { 1900 })
+    })
 }
 
 fn month_number(text: &str) -> Option<i64> {
