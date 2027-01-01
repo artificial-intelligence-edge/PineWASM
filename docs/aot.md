@@ -95,7 +95,7 @@ The reviewed runtime checksums for this source revision are:
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
 | `pinewasm_aot_runtime_standalone_wasm.wasm` | `155638698a13967300cd14674f9dedaa400993e7f6ed8f7c01c48c7281c5a344` |
-| `pinewasm_aot_runtime_broker.wasm` | `ee32609a545f5bf6e2fe07a1e812f2dc86bc4823cff066def6091a414c4ae1e3` |
+| `pinewasm_aot_runtime_broker.wasm` | `5cf86867456c47a072e78c5284d118be7d07fa5ce4280570b92e841f89ea2957` |
 | `pinewasm_aot_runtime_ta.wasm` | `dd707367641b2e971bd8bef9d82f4f0767cecba0c6a9fcf8552dca3c481f6e48` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the

@@ -1796,7 +1796,10 @@ of the bar (after the prior bar's fills), so history
 (`strategy.position_size[1]`) reads the prior bar's snapshot. Counts and
 `closedtrades.first_index` push **int**, numeric account/position metrics push
 **float**, and `position_entry_name` pushes **string**. Empty or inapplicable
-numeric/string metrics surface as `na`. The getters are compile-gated to
+numeric/string metrics surface as `na`. A position size, profit, percentage,
+commission or excursion of zero never has a minus sign, here, in the
+`strategy` section and in the per-trade accessors (**verified**:
+`strategy_values_of_zero_have_no_minus_sign`). The getters are compile-gated to
 `strategy()` scripts (`E0241`). The strategy getter surface is covered by
 `complete_strategy_surface_compiles_to_validated_csil`; the established
 position/PnL getters are also value-asserted by

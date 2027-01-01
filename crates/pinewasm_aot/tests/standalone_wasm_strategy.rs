@@ -3911,7 +3911,8 @@ const PINNED_CLOSE_PASS: &str = concat!(
 /// account drawdown sums every open lot's adverse move, a `strategy.close` or
 /// `close_all` exit carries its order name (`exitOrderName`), and a closed
 /// quantity is a whole number of steps without the rounding of a sum (21.521,
-/// not 21.520999999999997).
+/// not 21.520999999999997). A run that ends flat reports its position size,
+/// open profit and open entry commission as `0.0`, not `-0.0`.
 const PINNED_OUTPUTS: [(&str, &str); 12] = [
     (
         "brackets/signals",
@@ -3919,15 +3920,15 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "brackets/full",
-        "7dc4e035cbd1262342252cac92cfc5676db88114f96eb5946767ce56acdb94ac",
+        "690851b6171c57e95272f0e2019293898b7257bc4e78ae26f30b877c4a263908",
     ),
     (
         "brackets/binary",
-        "0ba3c484ea136ae32eb32a2f7f1af6d94a00d91d423548146d06c3d020a13758",
+        "dbc52225b4cb3cd84cd1c371300939309b554c56649c4e9fd8c376e7a8ee8da5",
     ),
     (
         "brackets/objectives",
-        "5160357a593d8f85f3b462caeb59f5cabd61fdb283493af565d5d3ba1637edb1",
+        "eaad988b6167ec3625483edbe87a6ddef4eec13897bd09f33ca3a8987ec33de6",
     ),
     (
         "close-pass/signals",
@@ -3935,15 +3936,15 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "close-pass/full",
-        "a84e9dbbfe8dab81d82269f5dc0680ed52eab413bf45f9a2167a83c161a68ed5",
+        "b9705ab4f07954a6b78b14e288ea58b32490de85d65a19f666dc27503471522f",
     ),
     (
         "close-pass/binary",
-        "8b302ba4082e9f857c918fc04f359432599e7c93d79d9102a433732236d92f32",
+        "52116f77f4bb4f3db10d62b384c6627206c8d21f056c08e2b616623ef311988a",
     ),
     (
         "close-pass/objectives",
-        "b2a339befa98d0037e72c780a8af374da77c2989c19fede95735ab5cbab5ce10",
+        "2e987ed1aadb28eb56c41e41c2ff4e2204ea8224c705e0c5c8d5ec04756241bb",
     ),
     (
         "idle/signals",
@@ -3951,15 +3952,15 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "idle/full",
-        "26058a78a6d43853a0316fe2e396fd531809693ea275b1bb776bd9dd01dc61fe",
+        "848422cf1d26e1b31b72d45032472044ebae2507f234ef1584a11369326b89e3",
     ),
     (
         "idle/binary",
-        "fb57e491fbc88524ce6d491ce53b86b1a2df08fcfc5cdf727462040a3ac1f91d",
+        "f4b24344fee4ce34ef39267d0dccc52afe01f2cf17f8cb3301e4463608428a25",
     ),
     (
         "idle/objectives",
-        "223cca0c44930eb94cc1b9a579a62305b3d8f6f50edb7560b1e8a7350f4770dd",
+        "a21fc58b60d6c001acd0b6e8ebd1575acef2f06c72aced701c80c66438e12d77",
     ),
 ];
 
@@ -5471,9 +5472,9 @@ fn commission_paid_matches_the_interpreter_with_lots_open_and_partly_closed() {
 
 #[test]
 fn a_break_even_short_reports_zero_without_a_sign() {
-    // `(10 - 10) * 1 * -1` is negative zero, and with no commission so is the
-    // P&L the broker stores. The document writes `0.0`: a JSON reader need
-    // not keep a zero's sign, so none is put on the wire.
+    // `(10 - 10) * 1 * -1` is negative zero. The broker stores a plain zero,
+    // and the document writes `0.0`: a JSON reader need not keep a zero's
+    // sign, so none is put on the wire.
     let source = concat!(
         "//@version=6\n",
         "strategy(\"Break even\", initial_capital=1000, process_orders_on_close=true)\n",
@@ -5491,7 +5492,7 @@ fn a_break_even_short_reports_zero_without_a_sign() {
     let program = compile_csil(source);
     let reference = run(&program, &market_data(&bars), &RunOptions::default());
     let trade = &reference.strategy.as_ref().unwrap().trades[0];
-    assert!(trade.pnl == 0.0 && trade.pnl.is_sign_negative());
+    assert_eq!(trade.pnl.to_bits(), 0.0f64.to_bits());
 
     let text = String::from_utf8(trade_document(source, &bars, "")).unwrap();
     assert!(!text.contains("-0"), "{text}");

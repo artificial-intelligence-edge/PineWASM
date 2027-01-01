@@ -340,12 +340,12 @@ fn golden_demo_strategy_orders_and_getters() {
         strat.open_profit
     );
     // The strategy.* getter plots read that same state back: eight plots, and
-    // the position-size series is flat on bar 0 (`-0.0`: signed-zero flat) then
+    // the position-size series is zero without a sign on the flat bar 0, then
     // 1.0 from bar 1 on, once the entry has filled at that bar's open.
     assert_eq!(run.plots.len(), 8);
     assert_eq!(
         serde_json::to_string(&run.plots[0].values).unwrap(),
-        "[-0.0,1.0,1.0,1.0]",
+        "[0.0,1.0,1.0,1.0]",
         "position_size: flat on bar 0, long from the bar-1 fill onward"
     );
     // The section serializes on the wire.
