@@ -5494,7 +5494,7 @@ fn indicator_values_that_do_not_fold_are_errors_and_are_not_dropped() {
                 let source = format!("{before}indicator({arguments})\nplot(close)\n");
                 assert_eq!(
                     error_codes_and_messages(&source),
-                    [expected.clone()],
+                    std::slice::from_ref(&expected),
                     "{source}"
                 );
                 // `strategy()` gives the same answer.
