@@ -550,6 +550,13 @@ pub(crate) fn is_known_function(name: &str) -> bool {
         "runtime.",
         "syminfo.",
     ];
+    // `line.all.size()` calls a method of an array, not a function of `line`.
+    if name
+        .split_once(".all.")
+        .is_some_and(|(kind, _)| variable(&format!("{kind}.all")).is_some())
+    {
+        return false;
+    }
     NAMESPACES.iter().any(|ns| name.starts_with(ns))
         || matches!(
             name,

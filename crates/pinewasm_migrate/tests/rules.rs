@@ -289,6 +289,25 @@ fn d1_numbers_used_as_conditions_in_functions_loops_and_switches() {
 }
 
 #[test]
+fn d1_methods_on_built_in_values() {
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"D1 lists\", overlay = true)\n",
+            "method twice(float x) => x * 2\n",
+            "if line.all.size()\n    line.all.first().delete()\n",
+            "plot(close.twice() and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"D1 lists\", overlay = true)\n",
+            "method twice(float x) => x * 2\n",
+            "if bool(line.all.size())\n    line.all.first().delete()\n",
+            "plot(bool(close.twice()) and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        Compile::Yes,
+    );
+}
+
+#[test]
 fn d1_boolean_conditions_are_untouched() {
     untouched(
         "//@version=5\nindicator(\"D1 none\")\nup = close > open\nif up and not (volume > 0)\n    log.info(\"x\")\nplot(up ? 1 : 0)\n",
@@ -703,6 +722,28 @@ fn e1_ternary_branch_inside_a_library_method() {
             "//@version=6\n// @description Swing helpers.\nlibrary(\"SwingHelpers\")\n",
             "export type Swing\n    float price\n",
             "export method holds(Swing self) =>\n    bool __v6_1 = if na(self)\n        false\n    else\n        __v6_2 = ta.cross(close, self.price)\n        close[1] >= self.price or __v6_2\n    __v6_1\n",
+        ),
+        Compile::Yes,
+    );
+}
+
+#[test]
+fn e1_methods_on_a_drawing_list() {
+    // `seen` counts its calls, so v6 must still call it on every bar. The
+    // built-in `size` has no state and stays inside the condition.
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"E1 lists\", overlay = true)\n",
+            "method seen(array<label> self) =>\n    var n = 0\n    n := n + array.size(self)\n    n\n",
+            "plot(close > open and label.all.seen() > 1 ? 1 : 0)\n",
+            "plot(close > open and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"E1 lists\", overlay = true)\n",
+            "method seen(array<label> self) =>\n    var n = 0\n    n := n + array.size(self)\n    n\n",
+            "__v6_1 = label.all.seen() > 1\n",
+            "plot(close > open and __v6_1 ? 1 : 0)\n",
+            "plot(close > open and label.all.size() > 1 ? 1 : 0)\n",
         ),
         Compile::Yes,
     );

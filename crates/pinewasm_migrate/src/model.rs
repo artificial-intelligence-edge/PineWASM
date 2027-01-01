@@ -504,8 +504,9 @@ impl<'p> Model<'p> {
         }
     }
 
-    /// Type of a dotted name used as a value (variable field chains only),
-    /// looked up in the final global scope; used outside the analysis walk.
+    /// Type of a dotted name used as a value (variable field chains and
+    /// built-in values), looked up in the final global scope; used outside
+    /// the analysis walk.
     fn dotted_value_type(&self, name: &str) -> Ty {
         let mut segments = name.split('.');
         let Some(head) = segments.next() else {
@@ -522,7 +523,7 @@ impl<'p> Model<'p> {
             .filter(|d| d.name == head)
             .flat_map(|d| d.tys.iter());
         let Some(first) = candidates.next() else {
-            return Ty::Unknown;
+            return builtins::variable(name).map_or(Ty::Unknown, |(ty, _)| ty);
         };
         if candidates.any(|ty| ty != first) {
             return Ty::Unknown;
@@ -1489,9 +1490,9 @@ impl<'p> Model<'p> {
                 self.args(args);
                 return (Ty::Unknown, Qual::Series);
             }
-            // `receiver.method(...)` where the receiver is a variable or a
-            // field chain.
-            if self.lookup(root).is_some() {
+            // `receiver.method(...)` where the receiver is a variable, a
+            // field chain or a built-in value such as `line.all`.
+            if self.lookup(root).is_some() || builtins::variable(head).is_some() {
                 let (rty, _) = self.ident(&ast::Ident {
                     name: head.to_string(),
                     span: callee.span,

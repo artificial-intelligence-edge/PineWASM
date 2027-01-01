@@ -2043,8 +2043,12 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `close.twice()` and `(close).twice()` pass the current close as the
   receiver. Dotted values such as `math.pi` and `ta.vwap` also work.
   A registered namespace function or import alias keeps its meaning.
-  The drawing registry arrays such as `line.all` still require a local
-  variable or a parenthesized receiver.
+- **Lists of drawings.** Built-in array methods and your own methods can be
+  called directly on `line.all`, `label.all`, `box.all`, `linefill.all`,
+  `polyline.all` and `table.all`. Examples are `line.all.size()`,
+  `box.all.last()` and `label.all.first().delete()`. The list is read once,
+  before the arguments run. If your variable `line` holds an object of your own
+  type, `line.all` is a field of that object.
 - **Chaining.** A method can operate on a call result, for example
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the

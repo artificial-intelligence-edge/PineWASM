@@ -2,6 +2,7 @@
 //! resolution, user-function and library-call inlining, and the cast /
 //! pure-builtin / `timestamp` call families.
 
+use crate::drawings::names_drawing_list;
 use crate::*;
 use pinewasm_hir::TickerFunc;
 
@@ -66,7 +67,9 @@ impl<'r> Analyzer<'r> {
         // A field chain on a value, or an enum member (`Side.up.label()`), is
         // an expression receiver, not a namespace.
         if prefix.contains('.') {
-            if binding.is_none() {
+            // A drawing list (`line.all.size()`) is a receiver too. An import
+            // named `line` changes nothing: `line.all` still reads the list.
+            if binding.is_none() && !names_drawing_list(prefix) {
                 // The receiver is an enum member: everything before its last
                 // segment names the enum, possibly through an import alias
                 // (`lib.Trend.up.sign()`).

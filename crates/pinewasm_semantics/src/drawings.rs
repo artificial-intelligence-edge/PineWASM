@@ -5,6 +5,14 @@
 use crate::inputs::ConstValue;
 use crate::*;
 
+/// Whether `name` is one of the lists of drawings: `line.all`, `label.all`,
+/// `box.all`, `linefill.all`, `polyline.all` or `table.all`.
+pub(crate) fn names_drawing_list(name: &str) -> bool {
+    name.strip_suffix(".all")
+        .and_then(DrawKind::from_tag)
+        .is_some_and(DrawKind::is_registered)
+}
+
 impl<'r> Analyzer<'r> {
     /// Analyze an object field read: read object variable `head_id`, then follow the
     /// dot-separated `path` (e.g. `child.x`) as a chain of field accesses. A
