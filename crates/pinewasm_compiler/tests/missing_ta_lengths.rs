@@ -1,5 +1,6 @@
-//! A window length or a pivot width that is `na` on a bar gives `na` on that
-//! bar. The run goes on, and the source of the bar stays in the window.
+//! A window length that is `na` on a bar gives `na` on that bar. A pivot width
+//! that is `na` counts as 0. The run goes on, and the source of the bar stays
+//! in the window.
 //!
 //! The expected values come from the definitions of the functions, worked out
 //! here over plain lists of observations.
@@ -73,7 +74,12 @@ fn mean(values: &[f64]) -> f64 {
 }
 
 /// What `call` gives on every bar. With `guarded`, it runs on some bars only.
-fn expected(call: &str, data: &MarketData, guarded: bool) -> Vec<Option<f64>> {
+fn expected(
+    call: &str,
+    data: &MarketData,
+    guarded: bool,
+    length: impl Fn(usize) -> Option<usize>,
+) -> Vec<Option<f64>> {
     // One entry for each bar the call ran on: the bar, the source, the volume.
     let mut ran: Vec<(usize, Option<f64>, f64)> = Vec::new();
     (0..BARS)
@@ -87,7 +93,11 @@ fn expected(call: &str, data: &MarketData, guarded: bool) -> Vec<Option<f64>> {
                 _ => (bar % 9 != 4).then_some(data.close[bar]),
             };
             ran.push((bar, lane, data.volume[bar]));
-            let n = length(bar)?;
+            let n = if call.contains("pivot") {
+                length(bar).unwrap_or(0)
+            } else {
+                length(bar)?
+            };
             let (left, right) = match call {
                 "ta.pivothigh(x, n, 1)" => (n, 1),
                 "ta.pivotlow(x, 1, n)" => (1, n),
@@ -234,12 +244,80 @@ fn a_missing_length_gives_na_and_keeps_the_source_in_the_window() {
                 format!("plot({call})\n")
             };
             let source = format!("//@version=6\nindicator(\"T\")\n{SOURCE}{LENGTH}{body}");
-            let want = expected(call, &data, guarded);
+            let want = expected(call, &data, guarded, length);
             let found = want.iter().flatten().count();
             assert!(found >= 5, "{call}: {found} values test too little");
             let got = numbers(&completed(&source, &data).plots[0].values);
             assert_close(&got, &want, &source);
         }
+    }
+}
+
+/// Widths and sources written out, with the pivots worked out by hand.
+#[test]
+fn a_missing_pivot_width_counts_as_zero() {
+    let price = [4.0, 2.0, 5.0, 9.0, 6.0, 3.0, 7.0, 8.0, 7.5, 1.0, 2.0, 3.0];
+    let data = MarketData {
+        open: price.to_vec(),
+        high: price.to_vec(),
+        low: price.to_vec(),
+        close: price.to_vec(),
+        volume: vec![1.0; price.len()],
+        time: (0..price.len() as i64).map(|i| i * 300_000).collect(),
+        timeframe: "5".into(),
+        ..MarketData::default()
+    };
+    let at = |found: &[(usize, f64)]| {
+        let mut values = vec![None; price.len()];
+        for (bar, value) in found {
+            values[*bar] = Some(*value);
+        }
+        values
+    };
+    for (widths, call, want) in [
+        // Both are missing on the first four bars, then both are 3. The pivot
+        // on bar 3 needs the sources of the bars without a width.
+        (
+            "int n = bar_index < 4 ? na : 3",
+            "ta.pivothigh(n, n)",
+            at(&[(0, 4.0), (1, 2.0), (2, 5.0), (3, 9.0), (6, 9.0), (10, 8.0)]),
+        ),
+        // Only the newer side: a bar above the next two bars.
+        (
+            "int n = bar_index < 99 ? na : 3",
+            "ta.pivothigh(close, n, 2)",
+            at(&[(5, 9.0), (9, 8.0), (10, 7.5)]),
+        ),
+        // Only the older side: the bar is the lowest of the last three.
+        (
+            "int n = bar_index < 99 ? na : 3",
+            "ta.pivotlow(close, 2, n)",
+            at(&[(5, 3.0), (9, 1.0)]),
+        ),
+        // A missing source is still missing.
+        (
+            "int n = na",
+            "ta.pivotlow(bar_index == 1 ? na : close, n, n)",
+            (0..price.len())
+                .map(|bar| (bar != 1).then_some(price[bar]))
+                .collect(),
+        ),
+        // The guard that the docs name for a bar without a pivot.
+        (
+            "int n = bar_index < 2 ? na : 1",
+            "na(n) ? na : ta.pivothigh(n, n)",
+            at(&[(4, 9.0), (8, 8.0)]),
+        ),
+        // A calculation that overflows is missing too.
+        (
+            "int n = (bar_index + 2) * 9223372036854775807",
+            "ta.pivothigh(n, n)",
+            price.iter().copied().map(Some).collect(),
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"T\")\n{widths}\nplot({call})\n");
+        let got = numbers(&completed(&source, &data).plots[0].values);
+        assert_eq!(got, want, "{source}");
     }
 }
 
@@ -284,7 +362,7 @@ fn a_missing_length_is_read_the_same_way_everywhere() {
             let got = numbers(&result.plots[0].values);
             assert_close(
                 &got,
-                &expected(call, &data, false),
+                &expected(call, &data, false, length),
                 &format!("{call}\n{source}"),
             );
         }
@@ -405,8 +483,17 @@ fn live_ticks_replace_a_bar_without_a_length() {
             for (index, call) in CALLS.iter().enumerate() {
                 let value = live.plots[index].values.last().unwrap();
                 if volume == 77.0 {
-                    assert_eq!(*value, Value::Na, "{call} on bar {bar}");
-                } else if is_bar_close {
+                    // Both widths count as 0, so the bar is its own pivot.
+                    let missing = match *call {
+                        "ta.pivothigh(n, n)" => Some(Value::Float(data.high[bar] + add)),
+                        "ta.pivotlow(n, n)" => Some(Value::Float(data.low[bar] + add)),
+                        _ => (!call.contains("pivot")).then_some(Value::Na),
+                    };
+                    if let Some(missing) = missing {
+                        assert_eq!(*value, missing, "{call} on bar {bar}");
+                    }
+                }
+                if is_bar_close {
                     assert_eq!(
                         *value, whole.plots[index].values[bar],
                         "{call} on bar {bar}"
@@ -418,10 +505,11 @@ fn live_ticks_replace_a_bar_without_a_length() {
 }
 
 /// A `simple` value can be missing for the whole run. The functions that take
-/// a length of each bar give `na` on every bar. `ta.ema` needs one length for
+/// a length of each bar give `na` on every bar, and the widths of a pivot count
+/// as 0 on every bar. `ta.ema` needs one length for
 /// the run, so it stops, as for 0.
 #[test]
-fn a_simple_length_that_is_missing_gives_no_value() {
+fn a_simple_length_can_be_missing_for_the_whole_run() {
     let data = market();
     for call in CALLS {
         let source = format!(
@@ -429,7 +517,7 @@ fn a_simple_length_that_is_missing_gives_no_value() {
              simple int n = timeframe.isdaily ? 5 : na\nplot({call})\n"
         );
         let values = numbers(&completed(&source, &data).plots[0].values);
-        assert_eq!(values, vec![None; BARS], "{call}");
+        assert_close(&values, &expected(call, &data, false, |_| None), call);
     }
     let source = "//@version=6\nindicator(\"T\")\n\
                   simple int n = timeframe.isdaily ? 5 : na\nplot(ta.ema(close, n))\n";
@@ -502,15 +590,14 @@ fn a_pivot_width_can_follow_an_average_that_warms_up() {
     assert!(widths[0].is_none() && widths[20].is_some());
     let mut found = 0;
     for bar in 0..BARS {
-        let want = widths[bar].and_then(|width| {
-            let width = width as usize;
-            let first = bar.checked_sub(2 * width)?;
+        let width = widths[bar].unwrap_or(0.0) as usize;
+        let want = bar.checked_sub(2 * width).and_then(|first| {
             let middle = data.high[bar - width];
             let older = data.high[first..bar - width].iter().all(|x| *x <= middle);
             let newer = data.high[bar - width + 1..=bar].iter().all(|x| *x < middle);
             (older && newer).then_some(middle)
         });
-        found += usize::from(want.is_some());
+        found += usize::from(want.is_some() && widths[bar].is_some());
         assert_eq!(pivots[bar], want, "bar {bar}");
     }
     assert!(found >= 5, "{found} pivots");
@@ -539,6 +626,20 @@ fn a_selected_input_without_a_length_still_stops_the_run() {
             assert_eq!(values, vec![None; BARS], "{body}");
         }
     }
+    // Two fixed pivot widths keep the check. Beside a width of each bar, a
+    // width from an input is read on each bar too, and counts as 0.
+    let pivot = |right: &str| {
+        format!(
+            "//@version=6\nindicator(\"T\")\nm = input.int(3)\n\
+             plot(ta.pivothigh(5 % m, {right}))\n"
+        )
+    };
+    let error = &run(&pivot("0"), &data, &selected).runtime_errors[0];
+    assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength);
+    let result = run(&pivot("bar_index < 0 ? 1 : 0"), &data, &selected);
+    assert!(result.runtime_errors.is_empty());
+    let highs: Vec<_> = data.high.iter().copied().map(Some).collect();
+    assert_eq!(numbers(&result.plots[0].values), highs);
 }
 
 /// The smallest budget for each bar that completes a run with this length.
@@ -562,20 +663,16 @@ fn least_budget(call: &str, length: &str, data: &MarketData) -> u64 {
 }
 
 /// A window without a length costs one instruction: as much as a window of
-/// length 1. The smallest pivot, with both widths 0, costs three.
+/// length 1. A pivot without widths costs what one with both widths 0 does.
 #[test]
-fn a_missing_length_costs_one_instruction() {
+fn a_missing_length_costs_as_much_as_the_smallest_one() {
     let data = market();
     for call in CALLS {
-        let (length, more) = if call.contains("pivot") {
-            ("0", 2)
-        } else {
-            ("1", 0)
-        };
+        let length = if call.contains("pivot") { "0" } else { "1" };
         let call = call.replace("x, 1, n", "x, n, n").replace("n, 1)", "n, n)");
         let call = call.replace("(x,", "(close,");
         assert_eq!(
-            least_budget(&call, "na", &data) + more,
+            least_budget(&call, "na", &data),
             least_budget(&call, length, &data),
             "{call}"
         );

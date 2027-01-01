@@ -16197,7 +16197,6 @@ impl Vm {
                 let right = self.pop(pc)?;
                 let left = self.pop(pc)?;
                 let name = if *high { "ta.pivothigh" } else { "ta.pivotlow" };
-                let missing = is_missing_length(&left) || is_missing_length(&right);
                 let mut lengths = [0u32; 2];
                 for ((length, value), parameter) in lengths
                     .iter_mut()
@@ -16210,7 +16209,7 @@ impl Vm {
                         {
                             value as u32
                         }
-                        // The other width is still checked.
+                        // Unlike a length, a missing width asks for no bars.
                         value if is_missing_length(&value) => 0,
                         Value::Int(value) => {
                             return Err(self.fail(
@@ -16232,17 +16231,7 @@ impl Vm {
                         }
                     };
                 }
-                if missing {
-                    self.exec_missing_length(*slot, TaFunc::PivotHigh, pc)?;
-                } else {
-                    self.exec_window_pivot_dynamic(
-                        *slot,
-                        (lengths[0], lengths[1]),
-                        *high,
-                        pc,
-                        budget,
-                    )?;
-                }
+                self.exec_window_pivot_dynamic(*slot, (lengths[0], lengths[1]), *high, pc, budget)?;
             }
             CsilInstr::EmaSimpleDynamic { slot } => {
                 let length_value = self.pop(pc)?;

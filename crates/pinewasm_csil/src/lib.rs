@@ -945,7 +945,7 @@ pub enum CsilInstr {
     /// present cells. The [`MAX_WINDOW_LENGTH`] maximum is checked on each
     /// execution, and the site's observation ring holds any legal length.
     /// With a length of `na`, this and the run-time windows below record the
-    /// source, push `na` and cost one unit.
+    /// source, push `na` and cost one unit. Only a pivot reads `na` as 0.
     WindowMeanDynamic {
         slot: u32,
     },

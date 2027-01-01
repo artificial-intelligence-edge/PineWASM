@@ -283,8 +283,8 @@ fn live_ticks_give_the_values_of_one_run() {
 }
 
 /// A length outside 0 to 100,000 stops the run on the bar the call runs;
-/// 100,000 itself is accepted, `na` gives `na`, and a call that a bar skips
-/// reads no length on that bar.
+/// 100,000 itself is accepted, and a call that a bar skips reads no length on
+/// that bar.
 #[test]
 fn lengths_outside_the_range_stop_the_run() {
     let data = data_from_close(&closes(12));

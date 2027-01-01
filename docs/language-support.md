@@ -2602,24 +2602,16 @@ Shared rules:
   missing values. See the [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
 - <a id="a-length-that-is-missing-on-a-bar"></a>**A length that is missing on a
   bar.** `ta.sma`, `ta.wma`, `ta.vwma`, `ta.highest`, `ta.lowest`, `ta.median`,
-  `ta.mode`, `ta.range`, `ta.change`, `ta.mom`, `ta.roc` and both widths of
-  `ta.pivothigh` and `ta.pivotlow` can read their length on each bar. If the
-  length, or one of the two widths, is `na` on a bar, the result of that bar is
-  `na`, or `false` for a `ta.change` of a bool. The run goes on, and the source
-  of that bar still enters the window. A width worked out from an average is
-  therefore `na` until the average has its first value:
-
-  ```pine
-  w = math.round(ta.atr(14) / ta.sma(ta.tr, 50) * 5)
-  width = math.max(3, math.min(10, w))
-  plot(ta.pivothigh(width, width))
-  ```
+  `ta.mode`, `ta.range`, `ta.change`, `ta.mom` and `ta.roc` can read their
+  length on each bar. If it is `na` on a bar, the result of that bar is `na`,
+  or `false` for a `ta.change` of a bool. The run goes on, and the source of
+  that bar still enters the window.
 
   The reference does not say what a missing length does, so this rule is
   *assumed*. An int calculation that overflows on a bar is `na` too. A number
-  out of range still stops the run, and so does one beside a missing width. A
-  literal `na` as the argument is `E0220`. `ta.ema` needs one length for the
-  whole run: a `simple` length that is `na` stops it with `InvalidTaLength`.
+  out of range still stops the run. A literal `na` as the argument is `E0220`.
+  `ta.ema` needs one length for the whole run: a `simple` length that is `na`
+  stops it with `InvalidTaLength`.
 
   A length that the run calculates from int inputs with only `+`, `-`, `*` and
   `%`, as described above, keeps its own check. A selected value that leaves it
@@ -2630,6 +2622,30 @@ Shared rules:
 
   See the [missing length
   tests](../crates/pinewasm_compiler/tests/missing_ta_lengths.rs).
+- <a id="a-pivot-width-that-is-missing-on-a-bar"></a>**A pivot width that is
+  missing on a bar.** A width of `ta.pivothigh` or `ta.pivotlow` that is `na`
+  on a bar counts as 0: that side needs no bars. With both widths missing, the
+  result is the source value of the bar. With one missing, the other side keeps
+  its width and its check. An int calculation that overflows on a bar is `na`
+  too, so it counts as 0. A width worked out from an average is missing until
+  the average has its first value, so this call gives `high` on those bars:
+
+  ```pine
+  w = math.round(ta.atr(14) / ta.sma(ta.tr, 50) * 5)
+  width = math.max(3, math.min(10, w))
+  plot(ta.pivothigh(width, width))
+  ```
+
+  This differs from the rule for lengths. A width of 0 is allowed, and a length
+  of 0 is not, so only a width has a number that stands for "no bars". The
+  reference does not say what a missing width does, so this rule is *assumed*.
+  To find no pivot on such a bar, test the width:
+  `na(width) ? na : ta.pivothigh(width, width)`. That call is skipped on those
+  bars, so their sources do not enter its window.
+
+  Two [widths that are fixed for the run](#calculated-fixed-arguments) keep
+  their own check. For `ta.pivothigh(5 % m, 1)` with `m = input.int(3)`, the
+  selection 0 still stops the run.
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
   call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
   each length of `ta.macd`) is checked when execution reaches the call, not
@@ -2790,7 +2806,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.rci(source, length)` | float | Rank correlation index in [−100, 100]: Spearman's rank correlation between the source and the bar index over the window; tied prices share average ranks (*assumed*). A flat window (zero rank variance) is `na`. |
 | `ta.bbw(source, length, mult)` | float | Bollinger Bands width in percent units: `((basis + dev) − (basis − dev)) / basis · 100` with `basis = sma(source, length)`, `dev = mult · stdev(source, length)` (population). The window counts the last `length` non-`na` observations as `ta.bb` does. A zero basis is `na`. The finite [BBW unit test](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs) keeps the factor 100; KCW uses ratio units instead. |
 | `ta.kcw(source, length, mult, useTrueRange = true)` | float | Keltner Channels width as a ratio: `2·mult·r / basis`, with `basis = ema(source, length)` and `r = ema(span, length)`, where `span` is the true range (the `handle_na = false` form — `na` on bar 0) or `high − low` when `useTrueRange` is `false`. A zero basis is `na`; the result is not multiplied by 100. Existing smoothing and warm-up policies are unchanged. |
-| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Calculated fixed arguments](#calculated-fixed-arguments)). A float width drops its fraction, so 2.7 is 2. A width outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar, and a width that is `na` gives [`na` on that bar](#a-length-that-is-missing-on-a-bar). A constant outside that range is refused (`E0219`). |
+| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Calculated fixed arguments](#calculated-fixed-arguments)). A float width drops its fraction, so 2.7 is 2. A width outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar, and a width that is `na` [counts as 0](#a-pivot-width-that-is-missing-on-a-bar). A constant outside that range is refused (`E0219`). |
 
 #### Calculated fixed arguments
 
@@ -2930,8 +2946,8 @@ The literal `na` as the argument is `E0220`, because it has no type there. A
 variable, a parameter or a cast that gives `na` is read where the call runs, so a
 width can be optional: with
 `f(int len = na) => na(len) ? ta.pivothigh(close, 5, 5) : ta.pivothigh(close, len, len)`,
-the call `f()` finds the pivots of 5 bars on each side. A call that runs with `na`
-gives [`na` on that bar](#a-length-that-is-missing-on-a-bar).
+the call `f()` finds the pivots of 5 bars on each side. In a call that runs with
+`na`, the width [counts as 0](#a-pivot-width-that-is-missing-on-a-bar).
 
 Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta_calculated_fixed_arguments.rs),
 [`calculated_fixed_arguments`](../crates/pinewasm_semantics/src/tests.rs),
