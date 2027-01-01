@@ -277,8 +277,8 @@ metadata; it is not derivable from the header alone.
 
 The consumer resolves each source selector to a concrete series and writes
 the complete lane. The standard native loader supports open, high, low,
-close, hl2, hlc3, ohlc4, and hlcc4. A cross-script external source is outside
-the native contract and requires the interpreter.
+close, hl2, hlc3, ohlc4, hlcc4, and volume. A cross-script external source is
+outside the native contract and requires the interpreter.
 
 ### 5.4 User-slot rings and written flags
 

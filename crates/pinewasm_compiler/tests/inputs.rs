@@ -868,7 +868,7 @@ fn source_input_default_and_override_select_series() {
 }
 
 #[test]
-fn source_input_supports_exactly_the_eight_documented_price_series() {
+fn source_input_supports_exactly_the_nine_documented_series() {
     use pinewasm_hir::BuiltinSeries;
 
     let cases = [
@@ -880,19 +880,28 @@ fn source_input_supports_exactly_the_eight_documented_price_series() {
         ("hlc3", BuiltinSeries::Hlc3),
         ("ohlc4", BuiltinSeries::Ohlc4),
         ("hlcc4", BuiltinSeries::Hlcc4),
+        ("volume", BuiltinSeries::Volume),
     ];
     for (name, expected) in cases {
-        let source = format!("indicator(\"t\")\nsrc = input.source({name})\nplot(src)\n");
-        let program = compile_ok(&source);
-        assert_eq!(
-            program.inputs[0].defval,
-            InputValue::Source(expected),
-            "{name} must retain its first-class BuiltinSeries identity"
-        );
+        for call in [
+            format!("input.source({name}, \"S\")"),
+            format!("input.source(title = \"S\", defval = {name})"),
+            format!("input({name}, \"S\")"),
+            format!("input(title = \"S\", defval = {name})"),
+        ] {
+            let program = compile_ok(&format!("indicator(\"t\")\nsrc = {call}\nplot(src)\n"));
+            assert_eq!(program.inputs[0].kind, InputKind::Source, "{call}");
+            assert_eq!(
+                program.inputs[0].defval,
+                InputValue::Source(expected),
+                "{call} must retain its first-class BuiltinSeries identity"
+            );
+        }
     }
 
     for invalid in [
-        "volume",
+        "ask",
+        "ta.obv",
         "time",
         "bar_index",
         "barstate.isfirst",
@@ -932,13 +941,105 @@ fn source_input_derived_defaults_and_overrides_use_exact_ohlc_formulas() {
     );
 }
 
+/// The volume of [`data`], as the `volume` source must read it.
+const VOLUMES: [f64; 4] = [1000.0, 1500.0, 800.0, 1200.0];
+
+fn floats_of(values: &[f64]) -> Vec<Value> {
+    values.iter().copied().map(Value::Float).collect()
+}
+
+fn with_source(input: u32, series: pinewasm_hir::BuiltinSeries) -> RunOptions {
+    RunOptions {
+        inputs: HashMap::from([(input, InputValue::Source(series))]),
+        ..RunOptions::default()
+    }
+}
+
+#[test]
+fn volume_is_a_source_default_and_a_host_selection() {
+    use pinewasm_hir::BuiltinSeries;
+
+    for call in ["input.source(volume)", "input(volume)"] {
+        let source = format!("indicator(\"t\")\nsrc = {call}\nplot(src)\n");
+        assert_eq!(
+            run_with(&source, &RunOptions::default()),
+            floats_of(&VOLUMES),
+            "{call}"
+        );
+        assert_eq!(
+            run_with(&source, &with_source(0, BuiltinSeries::Close)),
+            floats_of(&data().close),
+            "{call} set to close"
+        );
+    }
+    let close = "indicator(\"t\")\nsrc = input.source(close)\nplot(src)\n";
+    assert_eq!(
+        run_with(close, &with_source(0, BuiltinSeries::Volume)),
+        floats_of(&VOLUMES)
+    );
+}
+
+#[test]
+fn a_volume_source_feeds_history_ta_functions_and_user_functions() {
+    for (expression, expected) in [
+        // The change from the previous bar.
+        ("nz(src - src[1])", [0.0, 500.0, -700.0, 400.0]),
+        // Means of two bars. The first bar has no full window.
+        ("nz(ta.sma(src, 2))", [0.0, 1250.0, 1150.0, 1000.0]),
+        ("ta.cum(src)", [1000.0, 2500.0, 3300.0, 4500.0]),
+        ("nz(ta.highest(src, 2))", [0.0, 1500.0, 1500.0, 1200.0]),
+        ("change(src)", [0.0, 500.0, -700.0, 400.0]),
+    ] {
+        let source = format!(
+            "indicator(\"t\")\nchange(s) => nz(s - s[1])\nsrc = input.source(volume)\nplot({expression})\n"
+        );
+        assert_eq!(
+            run_with(&source, &RunOptions::default()),
+            floats_of(&expected),
+            "{expression}"
+        );
+    }
+}
+
+/// A feed without volume reads `na`, like `volume` itself.
+#[test]
+fn a_volume_source_is_na_where_the_feed_has_no_volume() {
+    let mut data = data();
+    data.volume[1] = f64::NAN;
+    let run = compile_and_run(
+        "indicator(\"t\")\nsrc = input.source(volume)\nplot(src)\n",
+        &data,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(
+        run.plots[0].values,
+        [
+            Value::Float(1000.0),
+            Value::Na,
+            Value::Float(800.0),
+            Value::Float(1200.0)
+        ]
+    );
+}
+
+/// A variable named `volume` hides the built-in, so it is no source.
+#[test]
+fn a_script_variable_named_volume_is_not_a_source() {
+    expect_error_code(
+        "indicator(\"t\")\nfloat volume = close\nsrc = input.source(volume)\nplot(src)\n",
+        "E0230",
+    );
+}
+
 #[test]
 fn invalid_source_host_override_falls_back_to_the_declared_default() {
     use pinewasm_hir::BuiltinSeries;
 
     let source = "indicator(\"t\")\nsrc = input.source(close)\nplot(src)\n";
     let mut inputs = HashMap::new();
-    inputs.insert(0, InputValue::Source(BuiltinSeries::Volume));
+    inputs.insert(0, InputValue::Source(BuiltinSeries::Time));
     let values = run_with(
         source,
         &RunOptions {

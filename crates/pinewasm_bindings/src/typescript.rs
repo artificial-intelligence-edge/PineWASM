@@ -126,7 +126,7 @@ export type InputWidget =
 
 export type InputDisplay = "all" | "none" | "data_window" | "status_line";
 
-/** The eight builtin series Pine permits as `input.source` selections. */
+/** The nine builtin series Pine permits as `input.source` selections. */
 export type InputSource =
   | "Open"
   | "High"
@@ -135,7 +135,8 @@ export type InputSource =
   | "Hl2"
   | "Hlc3"
   | "Ohlc4"
-  | "Hlcc4";
+  | "Hlcc4"
+  | "Volume";
 
 /** A plot of another compiled script, identified by the host's id for that script, its plot slot and its plot label. */
 export interface ExternalSourceRef {
@@ -2266,7 +2267,7 @@ mod rendering_contract_tests {
         );
         assert!(check_input_value_declarations(&external_as_source, &contract).is_err());
         // An InputSource member Serde accepts, dropped.
-        let sourceless = replace_once("  | \"Hlcc4\";\n", ";\n");
+        let sourceless = replace_once("  | \"Volume\";\n", ";\n");
         assert!(check_input_value_declarations(&sourceless, &contract).is_err());
         // Compiler metadata widened back to a number Int it never emits.
         let numeric_int = replace_once(

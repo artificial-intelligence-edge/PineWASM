@@ -55,6 +55,7 @@ const taggedValues = [
   { String: 'value' },
   { Color: { r: 255, g: 0, b: 64, t: 25 } },
   { Source: 'Close' },
+  { Source: 'Volume' },
   { ExternalSource: { scriptId: 'upstream', plotSlot: 0, plotLabel: 'Signal' } },
   { Enum: { name: 'Mode', index: 0, member: 'Fast', title: null } },
 ] satisfies ReadonlyArray<InputValue>;

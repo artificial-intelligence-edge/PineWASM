@@ -4518,6 +4518,32 @@ fn a_long_run_leaves_little_garbage_below_what_it_keeps() {
     assert!(memory < 24_000_000, "{memory} bytes");
 }
 
+/// A standalone module reads a source input from the lane of its default. The
+/// volume has such a lane, on the chart's bars and on requested ones.
+#[test]
+fn a_volume_source_input_matches_the_volume_series() {
+    const HOUR: i64 = 3_600_000;
+    let bars = spaced_walk(360, HOUR, true);
+    for value in [
+        "src",
+        "ta.sma(src, 3)",
+        "request.security(syminfo.tickerid, \"240\", src)",
+        "request.security(syminfo.tickerid, \"240\", ta.ema(src, 3))",
+    ] {
+        let source = |declared: &str| {
+            format!(
+                "indicator(\"V\")\nsrc = {declared}\nv = {value}\nplot(na(v) ? 0 : v > v[1] ? 1 : -1, \"Signal\")\n"
+            )
+        };
+        let wasm = compile_standalone_wasm_sliced(&source("input.source(volume)"), 0, true)
+            .unwrap_or_else(|e| panic!("{value}: {e:?}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let expected = vm_posture(&source("volume"), 0, &bars, "60");
+        assert!(expected.len() > 10, "{value}: {}", expected.len());
+        assert_same_signals(&posture_on(&wasm, &bars, "60"), &expected, value);
+    }
+}
+
 #[test]
 fn a_same_symbol_request_security_matches_the_reference_interpreter() {
     const MINUTE: i64 = 60_000;

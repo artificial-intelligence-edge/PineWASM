@@ -2568,11 +2568,13 @@ fn validator_reconstructs_compiler_input_constraint_invariants() {
 }
 
 #[test]
-fn validator_rejects_non_price_input_source_default() {
+fn validator_accepts_only_source_series_as_an_input_source_default() {
     let program = compile_to_csil("indicator(\"I\")\nsrc = input.source(close)\nplot(src)\n");
     let mut bad = program.clone();
     bad.inputs[0].defval = crate::InputValue::Source(pinewasm_hir::BuiltinSeries::Volume);
-    let errors = validate(&bad).expect_err("volume is not a valid input.source choice");
+    validate(&bad).expect("volume is an input.source choice");
+    bad.inputs[0].defval = crate::InputValue::Source(pinewasm_hir::BuiltinSeries::Time);
+    let errors = validate(&bad).expect_err("time is not a valid input.source choice");
     assert!(
         errors
             .iter()

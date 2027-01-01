@@ -469,13 +469,15 @@ inline, group, confirm, display, active, defval, constraints }` in `inputs`
 lowers its every read to `READ_INPUT id`. The VM resolves the value from the
 host override map (`RunOptions.inputs`, keyed by id) or the declared default;
 `input.source` reads the selected builtin series' current-bar sample. Its
-validated domain is exactly open/high/low/close/hl2/hlc3/ohlc4/hlcc4; the four
-derived averages retain their first-class `BuiltinSeries` identities through
+validated domain is exactly open/high/low/close/hl2/hlc3/ohlc4/hlcc4/volume; the
+four derived averages retain their first-class `BuiltinSeries` identities through
 HIR, CSIL validation, interpreter execution, and native AOT source lanes. A host
 may provide a matching external plot lane in `RunOptions.external_sources`;
 that is runtime data, never an `InputDecl` default or constraint. Native AOT
-uses its own source lanes for the eight declared defaults and reroutes a
-selected external lane to the interpreter. The
+uses its own source lanes for the nine possible defaults and reroutes a
+selected external lane to the interpreter. `volume` joined the domain in
+compiler 55.4.0, without a new ABI number: the validator of an older runtime
+rejects a program with a `volume` default. The
 `input.time`/`input.price`/`input.enum` kinds and the generic
 `input(defval, ...)` overload reuse the **same** `READ_INPUT` opcode and
 `InputDecl` shape — no new opcode. `input.enum` records `InputKind::Enum` with

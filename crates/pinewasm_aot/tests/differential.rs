@@ -1212,9 +1212,10 @@ fn run_aot_with_host(
                 .iter()
                 .find(|d| d.id == input_id)
                 .expect("source input decl");
-            let series = match &decl.defval {
-                InputValue::Source(series) => *series,
-                other => panic!("source input default {other:?}"),
+            let series = match (options.inputs.get(&input_id), &decl.defval) {
+                (Some(InputValue::Source(series)), _) if series.is_input_source() => *series,
+                (_, InputValue::Source(series)) => *series,
+                (_, other) => panic!("source input default {other:?}"),
             };
             let lane = source_series_values(data, series, bars);
             let base = builtin_base + (6 + j) * 8 * bars;
@@ -5480,6 +5481,41 @@ fn inputs_resolve_defaults_like_interpreter() {
         "indicator(\"IN\")\nlen = input.int(14, \"Length\")\nsrc = input.source(close, \"Source\")\nmult = input.float(2.0, \"Mult\")\nuse_high = input.bool(false, \"High?\")\nbase = use_high ? high : src\nplot(ta.sma(base, len) * mult)\n",
         &synthetic_data(512),
     );
+}
+
+/// A source lane that holds the volume, as the default of the input or as the
+/// choice of the host.
+#[test]
+fn a_volume_source_matches_the_interpreter_natively() {
+    let mut data = synthetic_data(80);
+    data.volume[30] = f64::NAN;
+    for default in ["volume", "close"] {
+        let source = format!(
+            "indicator(\"V\")\nsrc = input.source({default})\nplot(src)\nplot(src[2])\nplot(ta.ema(src, 5))\nplot(ta.sma(src, 4))\n"
+        );
+        let program = compile_csil(&source);
+        let aot = compile_program_to_wasm(&program).expect("a source input compiles to Wasm");
+        assert!(!aot.layout.imports_interpreter, "{default}");
+        for chosen in [
+            pinewasm_hir::BuiltinSeries::Volume,
+            pinewasm_hir::BuiltinSeries::Hl2,
+        ] {
+            let options = RunOptions {
+                inputs: std::collections::HashMap::from([(0, InputValue::Source(chosen))]),
+                ..RunOptions::default()
+            };
+            let context = format!("{default} set to {chosen:?}");
+            // The same script without an input.
+            let plain = source.replace(&format!("input.source({default})"), chosen.name());
+            let expected = run(&compile_csil(&plain), &data, &RunOptions::default());
+            let vm = run(&program, &data, &options);
+            let native = run_aot(&aot, &program, &data, &options);
+            assert_eq!(native.status, status::OK, "{context}");
+            assert_outcomes_match(&expected, &native, data.bars(), &context);
+            assert_outcomes_match(&vm, &native, data.bars(), &context);
+        }
+        differential(&source, &data);
+    }
 }
 
 #[test]

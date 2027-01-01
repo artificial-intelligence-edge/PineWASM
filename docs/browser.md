@@ -331,7 +331,11 @@ and `index`) and may give an `Int` as a number, a `bigint` or a decimal
 string. Every `DeclaredInputValue` is also a valid
 `InputValue`, so a host can pass a declared default back as an override.
 
-`input.source` may select a builtin lane or an external source. External source
+`input.source` may select a builtin lane or an external source. The builtin
+choices are `Open`, `High`, `Low`, `Close`, `Hl2`, `Hlc3`, `Ohlc4`, `Hlcc4` and
+`Volume` (the type `InputSource`), whatever the default of the input is. For
+example, `inputs: new Map([[0, { Source: "Volume" }]])` makes input 0 read the
+volume. Any other builtin series keeps the default. External source
 identity is supplied through `inputs[id]`; its numeric series is supplied
 separately through `externalSources[id]`. This separation prevents stale data
 from being reused after the selected source changes. The package deliberately

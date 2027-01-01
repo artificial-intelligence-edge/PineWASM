@@ -6,8 +6,8 @@
 //! the script reads the request on.
 
 use pinewasm_compiler::{
-    compile, run_program, CompileOptions, IncrementalSession, MarketData, Program, RunOptions,
-    RunResult, RuntimeErrorKind, Tick, Value,
+    compile, run_program, BuiltinSeries, CompileOptions, IncrementalSession, InputValue,
+    MarketData, Program, RunOptions, RunResult, RuntimeErrorKind, Tick, Value,
 };
 
 const FIVE_MINUTES: i64 = 300_000;
@@ -778,4 +778,46 @@ fn a_live_error_names_the_requested_bar() {
     // Chart bar 42 opens requested bar 14.
     let message = "`request.security` on timeframe `15`, bar 14: fourteen".to_owned();
     assert_eq!(stopped, Some((42, false, message)));
+}
+
+/// A source input that is `volume`, by its default or by the choice of the host,
+/// follows the volume of the open bar on each tick, on the chart and on the
+/// requested bars.
+#[test]
+fn a_volume_source_follows_live_ticks() {
+    const HISTORY: usize = 8;
+    let data = chart(14);
+    let ticks = ticks(&data, HISTORY..14);
+    let chosen = RunOptions {
+        inputs: [(0, InputValue::Source(BuiltinSeries::Volume))].into(),
+        ..RunOptions::default()
+    };
+    for (default, options) in [("volume", RunOptions::default()), ("close", chosen)] {
+        let program = program(&format!(
+            "//@version=6\nindicator(\"t\")\nsrc = input.source({default})\nplot(src)\nplot(src - src[1])\nplot(ta.cum(src))\nplot(request.security(syminfo.tickerid, \"10\", src, lookahead = barmerge.lookahead_on))\n"
+        ));
+        let mut session = IncrementalSession::new(&program, &truncated(&data, HISTORY), &options)
+            .expect("a session");
+        for tick in &ticks {
+            let bar = tick.bar_index;
+            let before: f64 = data.volume[..bar].iter().sum();
+            // Two chart bars make a requested bar.
+            let first_half = if bar % 2 == 1 {
+                data.volume[bar - 1]
+            } else {
+                0.0
+            };
+            let live = session.advance(std::slice::from_ref(tick));
+            assert_eq!(
+                last_values(&live),
+                [
+                    Some(tick.volume),
+                    Some(tick.volume - data.volume[bar - 1]),
+                    Some(before + tick.volume),
+                    Some(first_half + tick.volume),
+                ],
+                "{default}: {tick:?}"
+            );
+        }
+    }
 }

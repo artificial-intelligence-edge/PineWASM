@@ -287,6 +287,11 @@ fn the_code_before_the_call_runs_on_the_requested_bars() {
             "n = input.int(4)\nsrc = input.source(hl2)",
             "ta.stdev(src, n)",
         ),
+        ("src = input.source(volume)", "src + src[1]"),
+        (
+            "n = input.int(4)\nsrc = input.source(volume)",
+            "ta.stdev(src, n)",
+        ),
         ("float s = 0.0\nfor i = 0 to 3\n    s += nz(close[i])", "s"),
         (
             "float s = 0.0\nfor i = 0 to 9\n    if i == 1\n        continue\n    if i > 3\n        break\n    s += nz(close[i])",

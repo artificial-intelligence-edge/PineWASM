@@ -171,6 +171,8 @@ fn series_and_constants_carry_their_types_and_qualifiers() {
     assert_eq!(close["type"], "float");
     assert_eq!(close["qualifier"], "series");
     assert_eq!(close["inputSource"], true);
+    assert_eq!(entry(&catalog, "series", "volume")["inputSource"], true);
+    assert_eq!(entry(&catalog, "series", "time")["inputSource"], false);
     let tickerid = entry(&catalog, "series", "syminfo.tickerid");
     assert_eq!(tickerid["type"], "string");
     assert_eq!(tickerid["qualifier"], "simple");
