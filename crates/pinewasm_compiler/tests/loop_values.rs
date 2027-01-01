@@ -348,7 +348,6 @@ fn a_body_without_a_value_is_refused() {
         "x = for i = 0 to 5\n    i\n    break",
         "x = for i = 0 to 5\n    _ = i",
         "x = for i = 0 to 5\n    once\n        int z = 1",
-        "x = for i = 0 to 5\n    [a, b] = [i, i]",
         "q = array.new_int()\nx = for i = 0 to 5\n    q.push(i)",
         "q = array.new_int()\n[x, y] = for i = 0 to 5\n    [q.push(i), i]",
         "i = 0\nx = while i < 5\n    i += 1\n    if i > 3\n        break\n    else\n        i",
