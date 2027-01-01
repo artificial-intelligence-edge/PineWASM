@@ -5436,7 +5436,8 @@ fn declaration_format_that_does_not_fold_is_an_error_and_is_not_dropped() {
 }
 
 /// A chosen and a rejected value for each `indicator()` argument that the
-/// compiler reads and that is not an int. The chosen one is not the default.
+/// compiler reads, except the ints and `title`, `scale` and `format`, which have
+/// checks of their own. The chosen value is not the default.
 const READ_ARGUMENTS: [(&str, &str, &str); 5] = [
     ("shorttitle", "\"S\"", "\"T\""),
     ("overlay", "true", "false"),
@@ -5574,6 +5575,53 @@ fn a_missing_indicator_shorttitle_is_no_short_title() {
         let source = format!("indicator(\"I\", shorttitle={value})\nplot(close)\n");
         let info = analyze_ok(&source).hir.indicator.expect("the declaration");
         assert_eq!(info.shorttitle, None, "{value}");
+    }
+    // The result of a `switch` without a chosen branch is `na` too.
+    let source = "F = switch\n    false => \"a\"\nindicator(\"I\", shorttitle=F)\nplot(close)\n";
+    let info = analyze_ok(source).hir.indicator.expect("the declaration");
+    assert_eq!(info.shorttitle, None);
+    // An `na` that has the type string is an empty text.
+    for value in ["F", "string(na)", "true ? F : \"a\""] {
+        let source = format!("string F = na\nindicator(\"I\", shorttitle={value})\nplot(close)\n");
+        let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+        assert_eq!(info.shorttitle.as_deref(), Some(""), "{value}");
+    }
+}
+
+#[test]
+fn scale_none_is_not_reported_with_an_overlay_that_is_refused() {
+    for declaration in ["indicator", "strategy"] {
+        for (before, value, code) in [
+            ("F = if true\n    true\nelse\n    false\n", "F", "E0219"),
+            ("", "bool(na)", "E0219"),
+            ("", "\"yes\"", "E0205"),
+            ("", "input.bool(true)", "E0206"),
+            ("", "close > open", "E0206"),
+        ] {
+            let errors = error_codes_and_messages(&format!(
+                "{before}{declaration}(\"I\", overlay={value}, scale=scale.none)\nplot(close)\n"
+            ));
+            assert!(
+                matches!(errors.as_slice(), [(found, message)]
+                    if found == code && message.contains("`overlay`")),
+                "{declaration} {value}: {errors:?}"
+            );
+        }
+        // Without an overlay, and with one that is known to be false.
+        for overlay in ["", "overlay=false, ", "overlay=1 > 2, "] {
+            assert_eq!(
+                error_codes_and_messages(&format!(
+                    "{declaration}(\"I\", {overlay}scale=scale.none)\nplot(close)\n"
+                )),
+                [(
+                    "E0219".to_string(),
+                    format!(
+                        "invalid `{declaration}` argument `scale`: scale.none is only valid when overlay is true"
+                    )
+                )],
+                "{declaration} {overlay}"
+            );
+        }
     }
 }
 

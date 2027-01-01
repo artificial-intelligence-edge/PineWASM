@@ -293,15 +293,15 @@ impl<'r> Analyzer<'r> {
         let calc_on_every_tick = false;
         // `overlay` — draw on the price pane (`true`) vs a separate pane
         // (`false`, the default). Fold the boolean literal for the host;
-        // a wrong-typed value is still reported by the general type-check
-        // below as `E0205`, so this only reads the value and never diagnoses.
+        // the general check below reports a value of another type (`E0205`), one
+        // that is not const (`E0206`) and one that does not fold (`E0219`).
+        // `None` stands for such a value.
         let overlay = idx("overlay")
             .and_then(|i| bound.get(i).copied().flatten())
-            .and_then(|arg| match self.eval_const_input_expr(arg) {
+            .map_or(Some(false), |arg| match self.eval_const_input_expr(arg) {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
-            })
-            .unwrap_or(false);
+            });
         // `scale.*` values are const-string tokens, not numeric enum values.
         // Keep raw strings invalid so misspelled tokens cannot be accepted as
         // display metadata that a host later interprets differently.
@@ -347,7 +347,7 @@ impl<'r> Analyzer<'r> {
                     }
                 }
             });
-        if scale.as_deref() == Some("scale.none") && !overlay {
+        if scale.as_deref() == Some("scale.none") && overlay == Some(false) {
             self.e0219(
                 "indicator",
                 "scale",
@@ -473,7 +473,7 @@ impl<'r> Analyzer<'r> {
             max_boxes_count,
             max_polylines_count,
             calc_on_every_tick,
-            overlay,
+            overlay: overlay.unwrap_or(false),
             span: decl.span,
         });
     }
@@ -550,9 +550,9 @@ impl<'r> Analyzer<'r> {
         let shorttitle = arg("shorttitle")
             .and_then(|e| self.declaration_const_string("strategy", "shorttitle", e))
             .unwrap_or_else(|| title.clone());
-        let overlay = arg("overlay")
-            .and_then(|e| self.strategy_const_bool("overlay", e))
-            .unwrap_or(false);
+        // `None` stands for a value that was refused.
+        let overlay =
+            arg("overlay").map_or(Some(false), |e| self.strategy_const_bool("overlay", e));
         let format = arg("format")
             .and_then(|e| {
                 self.declaration_const_token("strategy", "format", e, &DECLARATION_FORMATS)
@@ -579,7 +579,7 @@ impl<'r> Analyzer<'r> {
                 )
             }
         });
-        if scale.as_deref() == Some("scale.none") && !overlay {
+        if scale.as_deref() == Some("scale.none") && overlay == Some(false) {
             self.e0219(
                 "strategy",
                 "scale",
@@ -749,7 +749,7 @@ impl<'r> Analyzer<'r> {
         self.strategy = Some(StrategyInfo {
             title,
             shorttitle,
-            overlay,
+            overlay: overlay.unwrap_or(false),
             format,
             precision,
             scale,

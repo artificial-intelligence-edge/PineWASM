@@ -1389,7 +1389,10 @@ tuple, and a call such as `str.replace()`. The other arguments of
 a string is `E0205`, and such a bool or number is `E0219`. The default does not
 take its place. The exceptions are `timeframe` and `timeframe_gaps` in
 `indicator(...)` and `overlay` in `library(...)`: they have no effect, so only
-their type and qualifier are checked. `dynamic_requests = false` keeps
+their type and qualifier are checked. A `shorttitle` of `indicator(...)` that is
+known to be the plain value `na`, as in `true ? na : "a"`, means no short title
+(assumed). An `na` of type `string`, such as `string(na)`, is an empty text.
+`dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and
 timeframes, as it does for `strategy(...)` and `library(...)`. An input or
 chart property can cause `and` or `or` to skip the right operand. A request
