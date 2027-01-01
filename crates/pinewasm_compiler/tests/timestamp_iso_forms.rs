@@ -354,7 +354,7 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
 }
 
 /// Dates that are valid except for the year, in each accepted format.
-const SHORT_YEARS: [&str; 19] = [
+const REFUSED_YEARS: [&str; 24] = [
     "1 Jan 24",
     "01 Jan 24 00:00 +0000",
     "1 January 24 09:30 America/New_York",
@@ -368,17 +368,22 @@ const SHORT_YEARS: [&str; 19] = [
     "1 Jan 12024",
     "1 Jan +024",
     "1 Jan -100",
+    "1 Jan +2024",
+    "Jan 1, +2024",
+    "1 Jan -2024",
     "Mon, 1 Jan 24 00:00 +0000",
     "24-01-01",
     "24-01-01 09:30",
     "24-01-01T09:30:00Z",
     "24 01 01",
     "+024 01 01",
+    "+2024 01 01",
+    "+2024-01-01",
 ];
 
 #[test]
 fn a_constant_date_needs_a_year_with_four_digits() {
-    for date in SHORT_YEARS {
+    for date in REFUSED_YEARS {
         for body in [
             format!("plot(timestamp(\"{date}\"))"),
             format!("start = input.time(timestamp(dateString = \"{date}\"))\nplot(start)"),
@@ -395,7 +400,7 @@ fn a_constant_date_needs_a_year_with_four_digits() {
                 (first.code.as_deref(), first.message.as_str()),
                 (
                     Some("E0204"),
-                    "`timestamp` date string needs a year with four digits"
+                    "`timestamp` date string needs a year with exactly four digits and no sign"
                 ),
                 "{body}"
             );

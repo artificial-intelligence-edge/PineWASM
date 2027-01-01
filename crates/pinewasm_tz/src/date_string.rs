@@ -4,7 +4,7 @@ use crate::{days_from_civil, days_in_month, parse_fixed, resolve, TimeZone};
 /// Why a date string has no timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateStringError {
-    /// The date has a year that is not written with four digits.
+    /// The year is not written as exactly four digits without a sign.
     Year,
     /// The text is not a valid date in a supported form.
     Unrecognized,
@@ -14,7 +14,8 @@ const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// Parse a supported Pine date string to UTC milliseconds. A missing clock
 /// means midnight and a missing zone means UTC, even on a non-UTC chart.
-/// The year needs four digits: `24` could mean 24, 1924 or 2024.
+/// The year needs exactly four digits and no sign. The Pine reference shows only
+/// `YYYY` and gives no meaning for a shorter year.
 pub fn parse_date_string(text: &str) -> Result<i64, DateStringError> {
     parse(text).ok_or_else(|| {
         if year_field(text).is_some_and(|year| digits(year, 4).is_none()) {

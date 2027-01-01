@@ -848,11 +848,12 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
-  The year needs four digits in every form. `1 Jan 24` is refused, because it
-  could mean 1924 or 2024 (assumed). The year 24 itself is `0024`.
+  The year needs exactly four digits and no sign in every form. `1 Jan 24` and
+  `1 Jan +2024` are refused, because the Pine reference shows the year only as
+  `YYYY` (assumed). The year 24 itself is `0024`.
   Fractional seconds are not supported.
-  Invalid calendar dates and other year lengths in text known to the compiler
-  produce `E0204`. A missing string gives `na`. A string declared as
+  Invalid calendar dates and other spellings of the year in text known to the
+  compiler produce `E0204`. A missing string gives `na`. A string declared as
   `string s = na` is empty text, which is not a date. An unrecognized runtime
   date, year or zone stops execution with `Unsupported` at the call site.
 - **`ticker.*`** — the nine interface functions (`new`/`modify`/

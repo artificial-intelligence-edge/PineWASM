@@ -303,12 +303,15 @@ fn a_runtime_date_needs_a_year_with_four_digits() {
         "Jan 1, 24",
         "1 Jan 12024",
         "1 Jan -100",
+        "1 Jan +2024",
+        "Jan 1, +2024",
         "Mon, 1 Jan 24 00:00 +0000",
         "24-01-01",
         "24-01-01 09:30",
         "24-01-01T09:30:00Z",
         "24 01 01",
         "+024 01 01",
+        "+2024 01 01",
     ] {
         let mut opts = RunOptions::default();
         opts.inputs.insert(0, InputValue::String(text.into()));
@@ -317,7 +320,7 @@ fn a_runtime_date_needs_a_year_with_four_digits() {
         assert_eq!(err.kind, RuntimeErrorKind::Unsupported, "{text}");
         assert_eq!(err.bar_index, Some(2), "{text}");
         assert_eq!(
-            err.message, "timestamp date string needs a year with four digits",
+            err.message, "timestamp date string needs a year with exactly four digits and no sign",
             "{text}"
         );
     }
@@ -326,7 +329,7 @@ fn a_runtime_date_needs_a_year_with_four_digits() {
     let out = run(&p, &RunOptions::default());
     assert_eq!(
         out.runtime_errors[0].message,
-        "timestamp date string needs a year with four digits"
+        "timestamp date string needs a year with exactly four digits and no sign"
     );
     // A leading zero makes the year 24 explicit.
     let p = program("plot(timestamp(input.string('1 Jan 0024')))");

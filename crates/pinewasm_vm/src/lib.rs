@@ -14455,7 +14455,7 @@ impl Vm {
                     Value::Int(pinewasm_tz::parse_date_string(text).map_err(|error| {
                         let message = match error {
                             pinewasm_tz::DateStringError::Year => {
-                                "timestamp date string needs a year with four digits"
+                                "timestamp date string needs a year with exactly four digits and no sign"
                             }
                             pinewasm_tz::DateStringError::Unrecognized => {
                                 "timestamp date string is not a recognized calendar date or timezone"
