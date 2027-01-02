@@ -587,6 +587,9 @@ struct Analyzer<'r> {
     /// Arguments that already carry a `W0010`. An inlined helper is analyzed
     /// once per call, and each call would repeat the same warning.
     input_default_warnings: ReportedOnce,
+    /// The `W0016` warnings given so far. Each call of a helper in a loop would
+    /// repeat the one about a request in the helper.
+    looped_argument_warnings: ReportedOnce,
     /// Input-display verdict (`input_display_bits`) of the initializer of a
     /// const `plot_display` alias. The folded set alone cannot tell
     /// `display.all - display.data_window - display.status_line` (valid for
@@ -648,9 +651,9 @@ struct Analyzer<'r> {
     /// as `str.tostring(input.int(...))`) out of the general host-active ABI.
     /// An entry is written only where it differs from `input_active_origins`.
     request_input_expr_origins: HashMap<SymbolId, HostDescription>,
-    /// The request symbols and timeframes that the run works out, of the loops
-    /// that are being analyzed. Each loop checks them when its body is known
-    /// ([`Self::refuse_looped_arguments`]).
+    /// The fixed request symbols and timeframes of the loops that are being
+    /// analyzed. Each loop checks them when its body is known
+    /// ([`Self::check_looped_arguments`]).
     looped_arguments: Vec<request_selector::LoopedArgument>,
     /// Numeric expressions assigned once outside conditional control flow.
     /// Requests re-evaluate these expressions in their own timeframe rather
@@ -1677,6 +1680,7 @@ impl<'r> Analyzer<'r> {
             loops_around: Vec::new(),
             for_ends: Vec::new(),
             input_default_warnings: ReportedOnce::default(),
+            looped_argument_warnings: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),
             display_set_ops: HashMap::new(),

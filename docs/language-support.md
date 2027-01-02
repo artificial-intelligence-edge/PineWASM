@@ -4342,6 +4342,7 @@ assignment.
 | W0013 | warning | The script has no version line, and is treated as version 6. A script for an earlier version can give other results then. Add `//@version=6`, or state the earlier version and [migrate](migration.md) the script. Not reported for an imported library, nor when the script does not parse |
 | W0014 | warning | `request.quandl` refers to a retired data feed. Evaluating the call stops the script unless `ignore_invalid_symbol` is true. |
 | W0015 | warning | A constant title of an output other than `plot`, or the `shorttitle` of `indicator`, whose text the compiler does not know, such as `string(5)`, `"a" + na`, the result of an `if` or `switch`, or a variable that `:=` changes. The output has the name that it has without a title |
+| W0016 | warning | A loop changes a variable that the fixed symbol or timeframe of a `request.security(...)` call in it comes from, after the request. Every pass requests the value from before the loop, so the new value is not requested. Copy the value to a variable before the loop to keep it, or write a request for each value (see [requests in loops](runtime.md#requests-in-loops)). Reported once for each request and variable |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

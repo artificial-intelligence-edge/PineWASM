@@ -254,3 +254,6 @@ pub const W0014: &str = "W0014";
 /// The compiler does not know the text of a constant title, so the output
 /// keeps the name it has without one.
 pub const W0015: &str = "W0015";
+/// A loop changes what the fixed symbol or timeframe of a request in it comes
+/// from, after the request. Every pass requests the value from before the loop.
+pub const W0016: &str = "W0016";

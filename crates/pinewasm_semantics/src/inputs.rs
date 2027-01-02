@@ -236,8 +236,19 @@ impl DescriptionSize {
         self.add(described.nodes)
     }
 
+    /// The size of a description that may not get larger than a small one.
+    pub(crate) fn small() -> Self {
+        Self {
+            nodes: 0,
+            limit: SMALL_DESCRIPTION,
+            too_large: false,
+            active_only: false,
+            arm_statements: false,
+        }
+    }
+
     /// The result of building `expression` with this size.
-    fn describe(&self, expression: Option<InputActiveExpr>) -> HostDescription {
+    pub(crate) fn describe(&self, expression: Option<InputActiveExpr>) -> HostDescription {
         match expression {
             None => HostDescription::Unsupported,
             // `active =` refuses what is too large, but only warns about what

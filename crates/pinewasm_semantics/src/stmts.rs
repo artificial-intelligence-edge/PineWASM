@@ -6,6 +6,7 @@
 use crate::exprs::{declared_below_note, head_segment};
 use crate::loop_value::LoopValue;
 use crate::outputs::repeatable;
+use crate::request_selector::LoopFacts;
 use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
@@ -3905,6 +3906,7 @@ impl<'r> Analyzer<'r> {
         // Separate their statements so that the end's can run at each test.
         let names = self.names_found();
         let around = self.loop_around(for_stmt.span, &for_stmt.end, &for_stmt.body);
+        let before = self.values_before_loop(&around.changed);
         // What a request in the loop is worked out from is checked below. The start and
         // the step are not in the loop, but a request in them is noted only inside another
         // loop, and that one changes whatever this one does.
@@ -3922,7 +3924,9 @@ impl<'r> Analyzer<'r> {
             this.repeated_operand_depth -= 1;
             this.for_ends.pop().expect("analyzing this loop's end");
             let refused = this.refuse_in_end_bound(noted, for_stmt.end.span());
-            this.looped_arguments.truncate(worked_out);
+            if refused {
+                this.looped_arguments.truncate(worked_out);
+            }
             let step_at = this.pending_stmts.len() - hoisted;
             let step = for_stmt.step.as_ref().map(|s| this.analyze_expr(s));
             (start, end, step, end_at, step_at, refused)
@@ -4052,7 +4056,11 @@ impl<'r> Analyzer<'r> {
         self.loop_depth -= 1;
         self.scopes.pop();
         let mut bounds = self.pending_stmts.split_off(hoisted);
-        self.refuse_looped_arguments(looped, symbols, &[&body, &bounds]);
+        let facts = LoopFacts {
+            before,
+            single_pass: self.allows_one_pass(&start, &end, &step),
+        };
+        self.check_looped_arguments(looped, symbols, &[&body, &bounds], &facts);
         let before_step = bounds.split_off(step_at);
         let before_end = bounds.split_off(end_at);
         self.pending_stmts.extend(bounds);
@@ -4724,6 +4732,10 @@ impl<'r> Analyzer<'r> {
         self.loop_depth += 1;
         self.branch_depth += 1;
         let around = self.loop_around(span, &while_stmt.cond, &while_stmt.body);
+        let facts = LoopFacts {
+            before: self.values_before_loop(&around.changed),
+            single_pass: false,
+        };
         self.loops_around.push(around);
         let mut body = self.analyze_loop_body(&while_stmt.body, span, wanted);
         self.branch_depth -= 1;
@@ -4735,7 +4747,7 @@ impl<'r> Analyzer<'r> {
         self.repeated_operand_depth -= 1;
         self.end_loop_around(&body);
         let hoisted = std::mem::replace(&mut self.pending_stmts, saved_pending);
-        self.refuse_looped_arguments(looped, symbols, &[&body, &hoisted]);
+        self.check_looped_arguments(looped, symbols, &[&body, &hoisted], &facts);
         if !cond.ty.is_error() && cond.ty != Type::Bool {
             self.error(
                 codes::E0208,

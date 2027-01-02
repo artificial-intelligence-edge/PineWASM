@@ -265,6 +265,7 @@ struct RequestCheckpoint {
     fixed_uses: usize,
     history_offsets: usize,
     input_default_warnings: usize,
+    looped_argument_warnings: usize,
     folded_widths: usize,
     lib_global_stmts: usize,
     lib_units: Vec<usize>,
@@ -547,6 +548,16 @@ impl<'r> Analyzer<'r> {
         let mut size = self.new_description();
         let expression = self.build_request_expr(expr, &mut size);
         self.finish_description(size, expression)
+    }
+
+    /// The description of a value for a request, or `None` when it has none or is
+    /// not small. Unlike [`Self::describe_request_expr`], this takes nothing from
+    /// what the script has left for large descriptions.
+    pub(crate) fn describe_small_request_expr(&self, expr: &HirExpr) -> Option<HostDescription> {
+        let mut size = DescriptionSize::small();
+        let expression = self.build_request_expr(expr, &mut size);
+        let described = size.describe(expression);
+        matches!(described, HostDescription::Complete(_)).then_some(described)
     }
 
     /// The request form of a value to keep beside its general description, or
@@ -1262,6 +1273,15 @@ impl<'r> Analyzer<'r> {
             ok = false;
         }
 
+        if dynamic {
+            // Both strings are read again on every pass of a loop, so one that
+            // could also be worked out before the run may change there.
+            self.looped_arguments.truncate(looped);
+        } else if ok {
+            self.note_fixed_string(looped, "symbol", &symbol_hir, symbol_arg.span());
+            self.note_fixed_string(looped, "timeframe", &tf_hir, timeframe_arg.span());
+        }
+
         // For a per-execution call, the *other* selector can change too.
         // Its initializer may have looked like an explicit chart alias, an
         // empty string or a literal symbol. Keep the read of its current value
@@ -1274,11 +1294,6 @@ impl<'r> Analyzer<'r> {
         };
         if dynamic && self.loop_changes_value(&tf_hir) {
             chart_tf = false;
-        }
-        if dynamic {
-            // Both strings are read again on every pass of a loop, so one that
-            // could also be worked out before the run may change there.
-            self.looped_arguments.truncate(looped);
         }
 
         // --- expression: a plain price series OR a compound HTF sub-program --
@@ -2103,6 +2118,7 @@ impl<'r> Analyzer<'r> {
             fixed_uses: self.temporal_fixedness.borrow().fixed_uses(),
             history_offsets: self.max_bars_back_offsets.len(),
             input_default_warnings: self.input_default_warnings.len(),
+            looped_argument_warnings: self.looped_argument_warnings.len(),
             folded_widths: self.folded_widths.len(),
             lib_global_stmts: self.lib_global_stmts.len(),
             lib_units: self.lib_globals.keys().copied().collect(),
@@ -2137,6 +2153,8 @@ impl<'r> Analyzer<'r> {
         self.max_bars_back_offsets.truncate(before.history_offsets);
         self.input_default_warnings
             .truncate(before.input_default_warnings);
+        self.looped_argument_warnings
+            .truncate(before.looped_argument_warnings);
         // A pivot width of code that is gone reads variables without a store.
         self.folded_widths.truncate(before.folded_widths);
         // The globals of a library that the expression was the first to use.

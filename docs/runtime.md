@@ -3851,6 +3851,31 @@ for i = 1 to 3
   the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
+
+  The compiler warns (`W0016`) where a later pass could start with another value: the loop
+  assigns to a variable that the string comes from, directly or through variables of the
+  loop, operators, a choice or the parameter of a function that it calls
+  (`a_loop_that_changes_a_fixed_string_after_the_request_is_warned_about`). It does not warn
+  where constants and the order of the statements show that no pass starts with another
+  value: the write cannot run, a `break` follows it, the bounds are constants that allow one
+  pass, or the variable gets its first value back
+  (`a_loop_that_leaves_a_fixed_string_alone_is_not_warned_about`). Other conditions are not
+  worked out, so it can also warn about a write that never runs, or about a number that
+  changes without changing the choice.
+
+  ```pine
+  string tf = "1W"
+  float total = 0
+  for i = 1 to 2
+      total += nz(request.security(syminfo.tickerid, tf, close)) // W0016: weekly twice
+      tf := "1D"
+  ```
+
+  To keep the first value, copy it to a variable before the loop and request the copy. To
+  request several, write a request for each, or read a price in a loop over an array of
+  them, such as `for tf in array.from("1W", "1D")`, which [reads the string each time the
+  call runs](#prices-selected-on-each-execution)
+  (`the_advice_about_a_changed_fixed_string_works`).
 - **The Pine manual.** It does not allow a requested expression that depends on the
   variables of a loop. It does not say what happens with a variable from outside the loop
   that the loop changes, or with a symbol or a timeframe that the loop changes below the
