@@ -1502,6 +1502,7 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::StrSplit
             | F::ArrayCopy
             | F::ArrayAbs
+            | F::ArrayAbsInt
             | F::ArrayStandardize
             | F::ArraySortIndices
             | F::MapNew
@@ -1551,6 +1552,7 @@ pub(super) fn only_reads(func: CollectionFunc) -> bool {
                 | F::ArrayMedian
                 | F::ArrayRange
                 | F::ArrayMode
+                | F::IntAggregate(_)
                 | F::ArrayVariance
                 | F::ArrayStdev
                 | F::ArrayCovariance

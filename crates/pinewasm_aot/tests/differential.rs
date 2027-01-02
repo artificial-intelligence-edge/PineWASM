@@ -7940,6 +7940,51 @@ fn integer_heap_arrays_run_natively_behind_the_minimum_guard() {
 }
 
 #[test]
+fn native_heap_full_width_array_aggregates() {
+    let source = r#"//@version=6
+indicator("exact")
+b=9007199254740992
+hi=9223372036854775807
+a=array.from(b+3, b+1, int(na), b+2)
+plot(a.min()-b)
+plot(a.max()-b)
+plot(a.sum()-3*b)
+plot(array.sum(array.from(b, 1, -b)))
+plot(array.sum(array.from(hi, 1)))
+plot(array.sum(array.from(-hi, -2)))
+plot(array.sum(array.from(hi, hi, -hi))-hi)
+plot(array.new_int(0).sum())
+plot(array.new_int(2).max())
+plot(array.from(5, -7, int(na), 2).min())
+plot(array.from(-5, -7, int(na)).max())
+"#;
+    native_heap_differential(source, &synthetic_data(3), "exact array reductions");
+}
+
+#[test]
+fn native_heap_full_width_array_sum_stops_on_a_present_minimum() {
+    let program =
+        compile_csil("indicator(\"sum\")\nplot(array.sum(array.from(-9223372036854775807,-1)))\n");
+    let aot = guarded_native(&program, "array sum");
+    assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
+    let run = assert_present_min_stops(
+        &aot,
+        &program,
+        &synthetic_data(1),
+        &RunOptions::default(),
+        0,
+        "array sum",
+    );
+    assert!(matches!(
+        program.main().code[run.err_pc as usize],
+        pinewasm_csil::CsilInstr::CallCollection {
+            func: pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn native_heap_growth_and_aggregates() {
     // Push far past the initial capacity so the buffer doubles repeatedly,
     // with na elements exercising the aggregate skip rules.
@@ -8052,6 +8097,57 @@ fn native_heap_variance_and_stdev() {
         &synthetic_data(160),
         "variance_and_stdev",
     );
+}
+
+#[test]
+fn native_heap_mixes_float_statistics_with_integer_reductions() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Mixed statistics")
+xs = array.from(0, 3, int(na))
+plot(xs.variance())
+plot(xs.stdev(false) * xs.stdev(false))
+plot(xs.avg())
+plot(xs.sum())
+plot(xs.max())
+"#,
+    );
+    let aot = compile_program(&program).expect("native mixed statistics");
+    assert!(aot.layout.native_heap && !aot.layout.vm_heap_residual);
+    let out = differential_program(&program, &synthetic_data(1), "mixed statistics");
+    for (plot, expected) in out.plots.iter().zip([2.25, 4.5, 1.5, 3.0, 3.0]) {
+        let Value::Float(actual) = plot.values[0] else {
+            panic!("{:?}", plot.values);
+        };
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+}
+
+#[test]
+fn integer_selections_use_the_checked_host_heap() {
+    let source = r#"//@version=6
+indicator("Integer selection")
+b = 9007199254740992
+a = array.from(b+1, b, b+1, int(na), b+2)
+m = matrix.new<int>(1, 3, b+1)
+m.set(0, 1, b+3)
+plot(a.mode() - b)
+plot(a.percentile_nearest_rank(50) - b)
+plot(m.min() - b)
+plot(matrix.max(m) - b)
+plot(matrix.mode(m) - b)
+plot(array.abs(array.from(-b-1, -b)).get(0)-b)
+plot(array.range(a))
+plot(matrix.trace(m) - b)
+"#;
+    let program = compile_csil(source);
+    assert!(compile_program(&program).unwrap().layout.vm_heap_residual);
+    let result = differential_program(&program, &synthetic_data(3), "integer selections");
+    let expected = [1., 1., 1., 3., 1., 1., 2., 1.];
+    assert_eq!(result.plots.len(), expected.len());
+    for (plot, expected) in result.plots.iter().zip(expected) {
+        assert_eq!(plot.values, vec![Value::Float(expected); 3]);
+    }
 }
 
 #[test]

@@ -1949,6 +1949,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         "array.median"
     );
+    // The typed selector has the same unsupported surface as its float sibling.
+    assert_eq!(
+        feature_of(&gated("xs = array.from(2, 3, 2)\nx = array.mode(xs)\n")),
+        "array.mode"
+    );
+    assert_eq!(
+        feature_of(&gated("xs = array.from(-2, 3)\nx = array.abs(xs).get(0)\n")),
+        "array.abs"
+    );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(
         feature_of(&gated(

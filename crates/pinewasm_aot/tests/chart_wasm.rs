@@ -495,6 +495,54 @@ plot(request.security("", "", syminfo.session == session.extended ? 1 : 0))
 }
 
 #[test]
+fn integer_selections_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Integer selection")
+b = 9007199254740992
+a = array.from(b+1, b, b+1, int(na), b+2)
+m = matrix.new<int>(1, 3, b+1)
+m.set(0, 1, b+3)
+plot(a.mode() - b)
+plot(a.percentile_nearest_rank(50) - b)
+plot(m.min() - b)
+plot(matrix.max(m) - b)
+plot(matrix.mode(m) - b)
+plot(array.abs(array.from(-b-1, -b)).get(0)-b)
+plot(array.range(a))
+plot(matrix.trace(m) - b)
+plot(a.min(2) - b)
+plot(a.max() - b)
+plot(array.sum(array.from(b, 1, -b)))
+plot(array.sum(array.from(-9223372036854775807, -2)))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 8]);
+}
+
+#[test]
+fn full_width_array_sum_preserves_the_linked_host_sentinel_guard() {
+    // The mode keeps the array on the checked host heap. A present
+    // minimum cannot cross the result lane, so the loader must rerun it.
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Integer sum guard")
+a = array.from(-9223372036854775807, -1)
+plot(a.mode())
+plot(a.sum() + 9223372036854775807)
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let options = RunOptions::default();
+    let data = synthetic_data(1);
+    let reference = run(&program, &data, &options);
+    assert!(reference.errors.is_empty());
+    assert_eq!(reference.plots[1].values[0], Value::Float(-1.0));
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!(chart.status, status::ABI_MISMATCH);
+    assert_eq!(chart.err_bar, 0);
+    assert!(chart.mismatch.to_string().contains("valid i64::MIN"));
+}
+
+#[test]
 fn calendar_offsets_in_linked_charts_match_the_interpreter() {
     const DAY: i64 = 86_400_000;
     const MINUTE: i64 = 60_000;

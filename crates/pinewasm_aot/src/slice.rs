@@ -429,6 +429,11 @@ fn mutates_heap(instr: &CsilInstr) -> bool {
                 | CollectionFunc::ArrayAvg
                 | CollectionFunc::ArrayMin
                 | CollectionFunc::ArrayMax
+                | CollectionFunc::IntAggregate(
+                    pinewasm_hir::IntAggregate::ArraySum
+                        | pinewasm_hir::IntAggregate::ArrayMin
+                        | pinewasm_hir::IntAggregate::ArrayMax
+                )
         ),
         CsilInstr::SetField { .. }
         | CsilInstr::RegisterDrawing { .. }

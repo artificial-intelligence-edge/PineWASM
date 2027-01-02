@@ -6174,6 +6174,42 @@ fn array_result_types_are_correct() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn exact_integer_aggregates_follow_the_static_receiver() {
+    for (kind, op) in [
+        ("array", "min()"),
+        ("array", "max()"),
+        ("array", "max(1)"),
+        ("array", "sum()"),
+        ("array", "range()"),
+        ("array", "mode()"),
+        ("array", "percentile_nearest_rank(50)"),
+        ("matrix", "min()"),
+        ("matrix", "max()"),
+        ("matrix", "mode()"),
+        ("matrix", "trace()"),
+    ] {
+        for (ty, expected) in [
+            ("int", None),
+            ("float", Some("E0226")),
+            (
+                "string",
+                Some(if kind == "array" { "E0235" } else { "E0234" }),
+            ),
+        ] {
+            let size = if kind == "array" { "3" } else { "1, 3" };
+            let (_, diagnostics) = check(&format!(
+                "//@version=6\nindicator(\"T\")\na = {kind}.new<{ty}>({size})\nint n = a.{op}\nplot(close)\n"
+            ));
+            assert_eq!(
+                error_codes(&diagnostics),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{kind}<{ty}>.{op}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn array_aggregates_check_clean_and_return_float() {
     let (dump, diagnostics) = check(
         "indicator(\"C\")\na = array.from(1.0, 2.0, 3.0)\ns = array.sum(a)\nplot(s + array.avg(a) + array.stdev(a))\n",
@@ -6202,13 +6238,66 @@ fn array_aggregate_on_string_array_is_e0235() {
 }
 
 #[test]
-fn array_abs_returns_float_array() {
-    // array.abs on an int array yields array<float>; get is float.
-    let (dump, diagnostics) = check(
-        "indicator(\"C\")\na = array.from(-1, 2, -3)\nb = array.abs(a)\nplot(array.get(b, 0))\n",
-    );
-    assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
-    assert!(dump.contains("array<float>"), "dump: {dump}");
+fn array_abs_preserves_the_element_type() {
+    for (a, ty, wrong) in [
+        ("array.from(-1, 2, -3)", "int", "float"),
+        ("array.from(-1.0, 2.0, -3.0)", "float", "int"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{ty}> b = array.abs(a)\nplot(b.get(0))\n"
+        ));
+        assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{wrong}> b = a.abs()\nplot(close)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), vec!["E0226"]);
+    }
+}
+
+#[test]
+fn other_statistics_of_integers_return_float() {
+    for (kind, op) in [
+        ("array", "median()"),
+        ("array", "avg()"),
+        ("array", "stdev()"),
+        ("array", "variance()"),
+        ("array", "percentrank(0)"),
+        ("array", "percentile_linear_interpolation(50)"),
+        ("matrix", "median()"),
+        ("matrix", "avg()"),
+        ("matrix", "det()"),
+    ] {
+        let size = if kind == "array" { "3" } else { "1, 3" };
+        for (ty, expected) in [("float", vec![]), ("int", vec!["E0226"])] {
+            let (_, diagnostics) = check(&format!(
+                "//@version=6\nindicator(\"T\")\na = {kind}.new<int>({size})\n{ty} n = a.{op}\nplot(close)\n"
+            ));
+            assert_eq!(error_codes(&diagnostics), expected, "{ty} {kind}.{op}");
+        }
+    }
+    for (ty, expected) in [("float", vec![]), ("int", vec!["E0226"])] {
+        let (_, diagnostics) = check(&format!(
+            "//@version=6\nindicator(\"T\")\narray<{ty}> z = array.standardize(array.from(1, 2))\nplot(close)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), expected);
+    }
+}
+
+#[test]
+fn a_variable_inferred_from_an_integer_aggregate_rejects_a_fraction() {
+    for (declaration, expected) in [
+        ("x = array.from(1, 2).range()", vec!["E0218"]),
+        ("float x = array.from(1, 2).range()", vec![]),
+        ("x = array.from(1.0, 2.0).range()", vec![]),
+        ("x = array.from(1, 2).median()", vec![]),
+        ("x = matrix.new<int>(2, 2, 1).max()", vec!["E0218"]),
+        ("float x = matrix.new<int>(2, 2, 1).max()", vec![]),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "//@version=6\nindicator(\"T\")\n{declaration}\nx := 0.5\nplot(x)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), expected, "{declaration}");
+    }
 }
 
 #[test]

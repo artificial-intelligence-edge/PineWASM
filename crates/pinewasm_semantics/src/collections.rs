@@ -3,6 +3,27 @@
 //! collection argument helpers.
 
 use crate::*;
+use pinewasm_hir::IntAggregate;
+
+fn integer_aggregate(func: CollectionFunc, elem: &Type) -> Option<CollectionFunc> {
+    if *elem != Type::Int {
+        return None;
+    }
+    let kind = match func {
+        CollectionFunc::ArrayMode => IntAggregate::ArrayMode,
+        CollectionFunc::ArrayPercentileNearestRank => IntAggregate::ArrayPercentileNearestRank,
+        CollectionFunc::MatrixMin => IntAggregate::MatrixMin,
+        CollectionFunc::MatrixMax => IntAggregate::MatrixMax,
+        CollectionFunc::MatrixMode => IntAggregate::MatrixMode,
+        CollectionFunc::ArrayRange => IntAggregate::ArrayRange,
+        CollectionFunc::MatrixTrace => IntAggregate::MatrixTrace,
+        CollectionFunc::ArrayMin => IntAggregate::ArrayMin,
+        CollectionFunc::ArrayMax => IntAggregate::ArrayMax,
+        CollectionFunc::ArraySum => IntAggregate::ArraySum,
+        _ => return None,
+    };
+    Some(CollectionFunc::IntAggregate(kind))
+}
 
 impl<'r> Analyzer<'r> {
     /// Check an `array.*` collection call. Collection functions have
@@ -979,6 +1000,11 @@ impl<'r> Analyzer<'r> {
             _ => unreachable!("non-matrix function routed to analyze_matrix_operation"),
         }
 
+        let (selected, result) = match integer_aggregate(func, &elem_ty) {
+            Some(overload) => (overload, Type::Int),
+            None => (selected, result),
+        };
+
         let qualifier = final_args
             .iter()
             .fold(Qualifier::Const, |q, a| q.join(a.qualifier))
@@ -1880,7 +1906,15 @@ impl<'r> Analyzer<'r> {
             .iter()
             .fold(Qualifier::Const, |q, a| q.join(a.qualifier))
             .join(Qualifier::Series);
-        let result = HirExpr {
+        let (func, ty) = match integer_aggregate(func, &elem_ty) {
+            Some(overload) => (overload, Type::Int),
+            None if func == CollectionFunc::ArrayAbs && elem_ty == Type::Int => (
+                CollectionFunc::ArrayAbsInt,
+                Type::Array(Box::new(Type::Int)),
+            ),
+            None => (func, ty),
+        };
+        HirExpr {
             kind: HirExprKind::CallCollection {
                 func,
                 args: final_args,
@@ -1888,26 +1922,6 @@ impl<'r> Analyzer<'r> {
             ty,
             qualifier,
             span,
-        };
-        // The runtime aggregate uses a numeric lane, so an integer min, max
-        // or sum is cast back to int to keep its int result.
-        if elem_ty == Type::Int
-            && matches!(
-                func,
-                CollectionFunc::ArrayMin | CollectionFunc::ArrayMax | CollectionFunc::ArraySum
-            )
-        {
-            HirExpr {
-                kind: HirExprKind::CallPure {
-                    func: PureFunc::CastInt,
-                    args: vec![result],
-                },
-                ty: Type::Int,
-                qualifier,
-                span,
-            }
-        } else {
-            result
         }
     }
 

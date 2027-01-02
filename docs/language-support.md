@@ -3904,12 +3904,15 @@ non-array receiver is `E0235`.
 **Aggregates, transforms, and ordering:** the numeric
 aggregates `sum`, `avg`, `min`, `max`, `median`, `range`, `mode`, `variance`,
 `stdev` reduce a numeric (`int`/`float`) array to one value, skipping `na`
-elements. `sum`, `min` and `max` of an int array return an `int`; every other
-result is a `float`. An aggregate of an empty (or all-`na`) array is `na`.
-`variance`/`stdev` use
+elements; all of them give `na` for an empty (or all-`na`) array. On an
+`array<int>`, `sum`, `min`, `max`, `range` and `mode` return an exact `int`,
+which is `na` if it does not fit in 64 bits. `avg`, `median`, `variance` and
+`stdev` can have a fraction, so they always return `float`, as does every
+aggregate of an `array<float>`. `variance`/`stdev` use
 the population form (denominator `n`); `mode` breaks ties toward the smallest
 equally-frequent value (assumed). The transforms `abs` and `standardize` build a
-new `array<float>`. For `standardize`, an empty or all-`na` input yields
+new array: `abs` keeps the element type, and `standardize` always gives
+`array<float>`. For `standardize`, an empty or all-`na` input yields
 an empty array. Otherwise `na` elements keep their position and numeric
 elements use `(x - mean) / stdev`. `sort(id, order = order.ascending)` sorts in place (void)
 and `sort_indices(id, order)` returns a new `array<int>` sorting permutation;
@@ -3919,6 +3922,26 @@ A non-numeric receiver for any of these is
 `E0235`, except that the two sorts also take a string array and an array of a
 user-defined type (below).
 
+A variable takes its type from the first value, so one that starts from an
+integer result rejects a `float` later (`E0218`). Declare it `float` to
+allow both:
+
+```pine
+float width = array.from(1, 4).range()
+width := 0.5
+```
+
+The same applies to the integer results of `array.percentile_nearest_rank` and
+of `matrix.min`, `max`, `mode` and `trace` below. The `array<int>` that
+`array.abs` returns for an `array<int>` accepts only `int` elements and cannot
+be assigned to an `array<float>` variable.
+
+Later calls also see an `int`. Half of an odd integer result is still a
+fraction, but an integer array stores the whole part of it, so
+`array.from(array.from(1, 4).range() / 2)` holds `1`. `ta.median` of an integer
+result is an `int`, and a method with an `int` and a `float` overload uses the
+`int` one. Convert the result with `float(...)` first to keep the fraction.
+
 **Statistics, percentiles, and binary search.** These receiver-first operations
 complete the numeric `array.*` surface:
 
@@ -3926,7 +3949,7 @@ complete the numeric `array.*` surface:
 |---|---|---|
 | `array.covariance(id1, id2, biased = true)` | `float` | Covariance of two equal-length numeric arrays, pairing elements by index (a pair with an `na` on either side is skipped). `biased = true` divides by `n` (population); `false` by `n − 1` (sample). `cov(x, x)` equals `array.variance(x)`. Both arrays must be numeric. |
 | `array.percentrank(id, index)` | `float` | Percentile rank of the element at `index`: `100 ·` (fraction of the *other* non-`na` elements that are `≤` it). Out-of-range `index` is a structured error; a lone non-`na` element → `na`. (Denominator assumed.) |
-| `array.percentile_nearest_rank(id, percentage)` | `float` | The value at the given `percentage` (0–100) using the nearest-rank method: sort ascending, take ordinal rank `ceil(percentage/100 · n)`. `0` → min, `100` → max. |
+| `array.percentile_nearest_rank(id, percentage)` | `int` for `array<int>`, otherwise `float` | The value at the given `percentage` (0–100) using the nearest-rank method: sort ascending, take ordinal rank `ceil(percentage/100 · n)`. `0` → min, `100` → max. |
 | `array.percentile_linear_interpolation(id, percentage)` | `float` | The value at `percentage` (0–100), linearly interpolating between the two nearest ranks at position `percentage/100 · (n − 1)`. (Position assumed.) |
 | `array.binary_search(id, val[, sort_field])` | `int` | Index of `val` in the **ascending-sorted** receiver, or `-1` if absent (never a negative index — the not-found convention). |
 | `array.binary_search_leftmost(id, val[, sort_field])` | `int` | Leftmost matching index, or (if absent) the index just left of the insertion point, clamped to `0` (see the array search tests). Always valid for a non-empty array. |
@@ -4113,13 +4136,15 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
 | `matrix.mult(id1, id2)` with a numeric matrix and vector | `array<int>` or `array<float>` | A fresh array of row dot products. The vector length must match the column count. Two integer inputs preserve integer precision. Either floating-point operand selects a floating-point result. |
-| `matrix.det(id)` / `matrix.trace(id)` | `float` | Determinant (LU, partial pivoting) / diagonal sum. |
+| `matrix.det(id)` | `float` | Determinant (LU, partial pivoting). |
+| `matrix.trace(id)` | `int` for `matrix<int>`, otherwise `float` | Diagonal sum. An integer sum that does not fit in 64 bits is `na`. |
 | `matrix.rank(id)` | `int` | Numerical rank via Gaussian elimination with partial pivoting. A pivot smaller than `1e-12` in magnitude counts as zero. From that limit up, a matrix with the same value in every cell has rank 1, and a zero matrix has rank 0. The [Pine manual](https://www.tradingview.com/pine-script-docs/language/matrices/) gives 0 for both; PineWASM returns the mathematical rank. |
 | `matrix.row(id, row)` / `matrix.col(id, column)` | `array<T>` | Extract a row / column as a fresh shallow array; supported scalar cells keep their exact representation. Reference cells keep the same handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but handle identity through this call is tested only at VM level. Out-of-range index → error. |
 | `matrix.inv(id)` | `matrix<float>` | Inverse (Gauss-Jordan, partial pivoting); `inv(A)·A ≈ I` within `1e-3`; singular → error. |
 | `matrix.pow(id, power)` | `matrix<float>` | Integer matrix power (square only). |
 | `matrix.kron(id1, id2)` | `matrix<float>` | Kronecker product. |
-| `matrix.avg/min/max/median/mode(id)` | `float` | Aggregate over the non-`na` cells (skip-`na`; `mode` tie-break = smallest, assumed). |
+| `matrix.min/max/mode(id)` | `int` for `matrix<int>`, otherwise `float` | Aggregate over the non-`na` cells (skip-`na`; `mode` tie-break = smallest, assumed). |
+| `matrix.avg/median(id)` | `float` | Aggregate over the non-`na` cells (skip-`na`). |
 | `matrix.is_square/is_identity/is_diagonal/is_antidiagonal/is_symmetric/is_antisymmetric/is_triangular/is_stochastic/is_binary/is_zero(id)` | `bool` | Shape/structure predicates (`1e-9` tolerance). |
 | `matrix.eigenvalues(id)` | `array<float>` | Real eigenvalues of a finite square matrix in descending order. |
 | `matrix.eigenvectors(id)` | `matrix<float>` | Real right eigenvectors as unit columns, matched to the eigenvalue order; `A·v ≈ λ·v`. |

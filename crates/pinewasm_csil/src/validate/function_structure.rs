@@ -1118,6 +1118,19 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixEigenvectors,
             pinewasm_hir::CollectionFunc::MatrixPinv,
             pinewasm_hir::CollectionFunc::MatrixSort,
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode),
+            pinewasm_hir::CollectionFunc::IntAggregate(
+                pinewasm_hir::IntAggregate::ArrayPercentileNearestRank,
+            ),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            pinewasm_hir::CollectionFunc::ArrayAbsInt,
         ];
         for argc in [0, 1, 127, u8::MAX] {
             for (min, max) in [(0, 0), (0, u8::MAX), (u8::MAX, u8::MAX), (u8::MAX, 0)] {

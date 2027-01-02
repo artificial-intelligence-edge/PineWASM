@@ -378,11 +378,12 @@ fn unused_work_that_can_fail_still_stops_the_script() {
     );
 }
 
+/// The buffer of a historical run grows to 5,000 bars, and no further.
 #[test]
 fn an_unused_history_read_past_the_limit_still_stops_the_script() {
     let program = program_of(
         "indicator(\"Unused\", max_bars_back = 2)",
-        "x = close + 1\ny = x[bar_index]\nplot(close)",
+        "x = close + 1\ny = x[bar_index == 3 ? 5001 : 0]\nplot(close)",
     );
     let result = run_program(&program, &feed(), &RunOptions::default());
     let [error] = result.runtime_errors.as_slice() else {

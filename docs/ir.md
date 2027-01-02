@@ -583,9 +583,14 @@ duplicate the array cost their element count
 aggregate, transform, and sort functions `sum`/`avg`/`min`/`max`/`median`/`range`/`mode`/
 `variance`/`stdev`/`abs`/`standardize`/`sort`/`sort_indices`, each charged the
 receiver's element count). The numeric aggregates skip `na` elements
-and return `float` regardless of element type. For `sum`, `min` and `max` of an
-`array<int>` the compiler casts the result back to int. An aggregate of an empty
-(or all-`na`) array is `na`. The `mode` tie-break chooses the smallest of the equally-frequent values.
+and give `na` for an empty (or all-`na`) array. The plain functions return
+`float` for either element type. For a receiver declared with `int` elements,
+the compiler instead emits `IntAggregate(..)` for `array.sum`, `min`, `max`,
+`range`, `mode` and `percentile_nearest_rank` and for `matrix.min`, `max`,
+`mode` and `trace`. These return an exact `int`, or `na` if the result
+does not fit in 64 bits, and reject a receiver whose elements are not `int`.
+`ArrayAbsInt` likewise builds an `array<int>`. A stored program that holds the
+plain function over an integer array keeps its float result. The `mode` tie-break chooses the smallest of the equally-frequent values.
 `variance`/`stdev` use the population
 form (denominator `n`); `sort`/`sort_indices` take an `order.ascending` (0) /
 `order.descending` (1) argument and order `na` elements last when ascending and
@@ -685,7 +690,8 @@ dot products. Two integer inputs select checked integer arithmetic. A floating
 input selects a floating-point result.
 A missing term or arithmetic overflow makes the affected row `na`.
 The numeric `sum`/`diff`/`inv`/`pow`/`kron` operations and the matrix and
-scalar forms of `mult` allocate a **fresh float matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
+scalar forms of `mult` allocate a **fresh float matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`, or to an
+`int` in the `IntAggregate` forms above; the `is_*`
 predicates push a `bool`. **Metering:** every
 `matrix.*` op is in the linear-cost class, charged the receiver's cell count
 (`matrix.new` charges `rows * columns`; `matrix.concat`/`matrix.kron` additionally
