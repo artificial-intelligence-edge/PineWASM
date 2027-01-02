@@ -1027,3 +1027,76 @@ fn a_rerun_that_evicts_closed_trades_and_adds_fill_alerts_matches_appending() {
         assert_same_outcome(&incremental, &expected, "incremental");
     }
 }
+
+/// The first `bars` of four hourly bars for a long that enters at 100 on
+/// bar 1. The best price is 110 on bar 2 and 120 on bar 3.
+fn trail_history(bars: usize) -> MarketData {
+    MarketData {
+        open: [100.0, 100.0, 102.0, 108.5][..bars].to_vec(),
+        high: [100.0, 101.0, 110.0, 120.0][..bars].to_vec(),
+        low: [100.0, 99.5, 102.0, 107.8][..bars].to_vec(),
+        close: [100.0, 100.5, 109.0, 118.0][..bars].to_vec(),
+        ..hourly(bars, true)
+    }
+}
+
+fn trail_source(props: &str) -> String {
+    format!(
+        "//@version=6\n\
+        strategy(\"T\", default_qty_value = 1{props})\n\
+        if bar_index == 0\n    \
+            strategy.entry(\"L\", strategy.long)\n\
+        strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n\
+        plot(strategy.position_size)\n"
+    )
+}
+
+fn exit_fills(outcome: &RunOutcome) -> Vec<(u32, f64)> {
+    let strategy = outcome.strategy.as_ref().expect("strategy");
+    let trades = strategy.trades.iter();
+    trades.map(|t| (t.exit_bar, t.exit_price)).collect()
+}
+
+/// The best price of a trailing stop goes back with the bar. The committed
+/// run of bar 3 moved it to 120, so a stop of 117 would close the trade on the
+/// first tick of the re-run. The re-run starts from 110, and the stop of 107
+/// is reached on bar 4.
+#[test]
+fn a_rerun_starts_from_the_best_price_before_the_bar() {
+    let ticks = [
+        tick(3, 108.5, false),
+        tick(3, 107.8, false),
+        tick(3, 108.0, true),
+        tick(4, 107.9, false),
+        tick(4, 107.0, true),
+    ];
+    let data = trail_history(4);
+    let before = trail_history(3);
+    for props in ["", ", calc_on_every_tick = true"] {
+        let source = trail_source(props);
+        let appended = rerun_outcomes(&source, &before, &ticks);
+        for outcome in &appended {
+            assert_eq!(exit_fills(outcome), [(4, 107.0)], "appended{props}");
+        }
+        for outcome in rerun_outcomes(&source, &data, &ticks) {
+            assert_same_outcome(&outcome, &appended[0], props);
+        }
+    }
+}
+
+/// Every tick of a live bar can call `strategy.exit` again, and the trail
+/// keeps the best tick of the bar.
+#[test]
+fn exit_calls_on_each_live_tick_keep_the_best_price() {
+    let data = trail_history(2);
+    let ticks = [
+        tick(2, 102.0, false),
+        tick(2, 110.0, false),
+        tick(2, 108.0, false),
+        tick(2, 107.0, true),
+    ];
+    let source = trail_source(", calc_on_every_tick = true");
+    for outcome in rerun_outcomes(&source, &data, &ticks) {
+        assert_eq!(exit_fills(&outcome), [(2, 107.0)]);
+    }
+}

@@ -1131,3 +1131,58 @@ fn exits_in_ticks_fill_on_an_exact_touch_of_a_lower_bar() {
         }
     }
 }
+
+/// The trail reaches 110 on the first day. On the second day the lower bars
+/// rise to 113 before they fall, so the stop is 110. The chart bar falls first
+/// and stops at 107. A call on every calculation changes neither.
+#[test]
+fn a_repeated_trailing_exit_follows_the_lower_bars() {
+    let exit = "strategy.exit(\"x\", \"a\", trail_points=100, trail_offset=300)";
+    let mut data = daily(&[
+        FLAT,
+        (100.0, 110.0, 100.0, 108.0),
+        (108.0, 113.0, 104.0, 105.0),
+        FLAT,
+    ]);
+    let mut lower = hours(
+        1,
+        &[(100.0, 104.0, 100.0, 103.0), (103.0, 110.0, 103.0, 108.0)],
+    );
+    let second = hours(
+        2,
+        &[
+            (108.0, 108.0, 107.5, 107.8),
+            (107.8, 113.0, 107.8, 113.0),
+            (113.0, 113.0, 104.0, 105.0),
+        ],
+    );
+    lower.time.extend(second.time);
+    lower.time_close.extend(second.time_close);
+    lower.open.extend(second.open);
+    lower.high.extend(second.high);
+    lower.low.extend(second.low);
+    lower.close.extend(second.close);
+    lower.volume.extend(second.volume);
+    data.request_bars.insert("60".into(), lower);
+    for (setting, expected) in [(ON, 110.0), ("", 107.0)] {
+        for calculation in [
+            "",
+            ", calc_on_order_fills=true",
+            ", calc_on_every_history_tick=true",
+            ", process_orders_on_close=true",
+        ] {
+            let arguments = format!("{setting}{calculation}");
+            let once = script(&arguments, &[LONG, exit]);
+            let repeated = script(&arguments, &[LONG]) + exit + "\n";
+            for source in [once, repeated] {
+                let result = outcome(&source, &data);
+                if setting == ON {
+                    assert_eq!(counts(&result), (2, 2, 0));
+                }
+                let trades = &result.strategy.as_ref().unwrap().trades;
+                let exits: Vec<_> = trades.iter().map(|t| (t.exit_bar, t.exit_price)).collect();
+                assert_eq!(exits, [(2, expected)], "{source}");
+            }
+        }
+    }
+}

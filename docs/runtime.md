@@ -2312,13 +2312,57 @@ reaches it, unless `backtest_fill_limits_assumption` asks for more ticks.
   stop-limit order: crossing the stop activates a limit that can fill later on
   the same bar or a subsequent bar (**verified**:
   `stop_limit_activates_before_limit_and_persists_across_bars`).
+  When a repeated call changes a waiting order, an activated order stays
+  activated while its stop and its limit are the same. With another stop or
+  limit, the stop must be reached again. Of several calls in one calculation, the last
+  one decides. So the order starts again when a calculation leaves it with
+  other prices. `strategy.cancel` and a call
+  in the other direction always start it again (**assumed**; tests:
+  `a_repeated_stop_limit_order_stays_activated`,
+  `a_changed_limit_must_reach_the_stop_again`,
+  `a_changed_or_new_stop_limit_order_must_reach_its_stop`).
+- `strategy.order` with the id of a waiting order changes that order.
+  `strategy.entry` does the same while the open and waiting entries in its
+  direction have reached the pyramiding limit. Below the limit, a call in a
+  later calculation places another order with the same id, and the earlier
+  order keeps its own prices. With `pyramiding=2`, a script that repeats a
+  stop-limit entry on every bar can therefore fill two entries (**verified**:
+  `pyramiding_three_same_id_generations_coexist_and_cancel_removes_all`,
+  `stop_limit_entries_below_the_pyramiding_limit_are_separate_orders`).
 - `strategy.exit` supports trailing exits using `trail_price` or `trail_points`
   for activation plus `trail_offset` for the ratcheting stop. For their levels, see
   [Order prices and the tick grid](#order-prices-and-the-tick-grid) (**verified**:
   `strategy_exit_uses_profit_loss_and_trailing_comments_and_alerts`,
   `strategy_short_trailing_exit_ratchets_across_bars`). An open that jumps in
-  the direction of the position moves the stop too, before the price moves on
-  (**verified**: `a_favorable_gap_moves_a_trailing_stop`).
+  the direction of the position moves the stop too, before the rest of the bar
+  counts (**verified**: `a_favorable_gap_moves_a_trailing_stop`,
+  `an_open_beyond_the_best_price_moves_the_trail`).
+- A repeated `strategy.exit` call with the same id changes the waiting exit, so
+  a script can make the call on every bar. A trail that is active stays active
+  and keeps its best price if `trail_price` and
+  `trail_points` are the same. Each trade has its own trail (**verified**:
+  `a_repeated_trailing_exit_keeps_its_best_price`,
+  `each_trade_keeps_its_own_trail`). The
+  [Pine reference](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy.exit)
+  says that such a call modifies the order. It does not describe these cases,
+  so they are **assumed**:
+  - A new `trail_offset` counts from the best price so far
+    (`a_new_offset_keeps_the_best_price`).
+  - A new `trail_price` or `trail_points` starts a new trail, also when its
+    level stays the same (`a_new_level_starts_a_new_trail`).
+  - A new trail is active at once if the close of the bar has reached its level.
+    Its best price is then that close.
+  - The trail ends when a calculation of the script leaves the exit without
+    one, for example with an `na` offset. A later call starts a new trail
+    (`a_trail_starts_again_after_a_call_without_one`).
+  - Of several calls with one id in a calculation, the last one decides. If it
+    reaches the trade and has a trail, the best price is kept, whatever the
+    earlier calls said. If it names another entry, it removes the exit from
+    this trade (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
+
+  `strategy.cancel`, `strategy.cancel_all` and a fill also end the trail, and
+  another exit id has its own (`a_cancelled_trail_starts_again`,
+  `a_filled_partial_exit_does_not_pass_its_trail_on`).
 - Strategies run through the realtime rollback model while the broker's orders,
   fills, and position persist across ticks. Both one-shot runs and incremental
   sessions execute against appended realtime bars (**verified**:

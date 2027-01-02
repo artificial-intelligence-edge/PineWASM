@@ -11338,6 +11338,8 @@ mod request_runs;
 mod request_selectors;
 #[path = "tests/run_sized_buffers.rs"]
 mod run_sized_buffers;
+#[path = "tests/strategy_replaced_orders.rs"]
+mod strategy_replaced_orders;
 #[path = "tests/time_htf_realtime.rs"]
 mod time_htf_realtime;
 mod vm_session_group;
