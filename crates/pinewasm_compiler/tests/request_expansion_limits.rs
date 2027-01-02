@@ -32,8 +32,8 @@ const RUN_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// two.
 const LONGEST_CHAIN: usize = 99;
 
-/// The longest chain that one scope can hold is 1,000 variables.
-const LONGEST_SCOPE: usize = 990;
+/// The longest chain that one scope can hold is 1,200 variables.
+const LONGEST_SCOPE: usize = 1_190;
 
 const TOO_LARGE: &str =
     "`request.security` expression is too large once its variables are replaced by their values";
@@ -206,7 +206,7 @@ fn long_variable_chains_run_as_programs() {
     for links in [LONGEST_CHAIN, LONGEST_CHAIN + 1, 300, LONGEST_SCOPE] {
         for (shape, first, next) in SHAPES {
             // A history chain has its first value after as many bars as links.
-            // At 990 links this checks only that it compiles and runs.
+            // At 1,190 links this checks only that it compiles and runs.
             let bars = if shape == "history" && links <= 300 {
                 links + 4
             } else {

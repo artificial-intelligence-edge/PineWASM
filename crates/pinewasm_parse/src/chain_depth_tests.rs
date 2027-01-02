@@ -138,6 +138,23 @@ fn long_postfix_chains_are_refused() {
 }
 
 #[test]
+fn grouped_and_alternating_history_keep_the_depth_guard() {
+    // Both shapes are legal at a modest depth. Exercise the cap even
+    // when there is no repeated ungrouped history operator to diagnose.
+    for (count, deep) in [(8, false), (MAX_EXPR_DEPTH as usize, true)] {
+        let grouped = format!("{}a{}", "(".repeat(count), ")[1]".repeat(count));
+        let methods = format!("a{}", "[1].b()".repeat(count));
+        for expr in [grouped, methods] {
+            if deep {
+                assert_too_deep(&expr, "independent history suffixes");
+            } else {
+                assert_bounded(&expr, "independent history suffixes");
+            }
+        }
+    }
+}
+
+#[test]
 fn long_right_nested_chains_are_refused() {
     assert_too_deep(&format!("{}a", "a ? a : ".repeat(LONG)), "ternary chain");
     assert_too_deep(&format!("{}a", "- ".repeat(LONG)), "prefix chain");
