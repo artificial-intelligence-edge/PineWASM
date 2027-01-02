@@ -286,9 +286,9 @@ plot(value == Choice.first ? 1 : 0)
     },
 ];
 
-// Expected values for the standard chart context.
-// There is no compiler option to change chart type; theme options change only
-// colors. In the default chart context, chart.is_standard is true and the other predicates are false.
+// Expected values for the default chart type, which is the standard chart:
+// chart.is_standard is true and the other predicates are false. `chart_type.rs`
+// covers the other chart types. Theme options change only colors.
 const PREDICATES: &[(&str, bool)] = &[
     ("chart.is_standard", true),
     ("chart.is_heikinashi", false),
@@ -570,18 +570,18 @@ fn themed_chart_colors_keep_their_current_values_and_direct_history_rejection() 
 }
 
 #[test]
-fn positive_and_dynamic_context_history_keep_the_loop_guard() {
+fn positive_and_dynamic_context_history_warn_in_a_loop() {
     for offset in ["1", "lag"] {
         let text = source(&format!(
             "lag = input.int(1)\nfor i = 0 to 1\n    value = chart.is_standard[{offset}]\nplot(1)"
         ));
         let result = compile(&text, CompileOptions::default());
-        assert!(!result.success);
+        assert!(result.success, "{:?}", result.diagnostics);
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code.as_deref() == Some("E0222")),
+                .any(|d| d.code.as_deref() == Some("W0004")),
             "{:?}",
             result.diagnostics
         );
@@ -675,6 +675,15 @@ fn context_history_keeps_literal_ceilings_and_dynamic_buffer_errors() {
     options
         .inputs
         .insert(program.inputs[0].id, InputValue::Int(2));
+    let result = run_program(&program, &market(), &options);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "a built-in value needs no buffer: {:?}",
+        result.runtime_errors
+    );
+    options
+        .inputs
+        .insert(program.inputs[0].id, InputValue::Int(5001));
     let result = run_program(&program, &market(), &options);
     assert_eq!(result.bars_executed, 0);
     assert_eq!(result.runtime_errors.len(), 1);

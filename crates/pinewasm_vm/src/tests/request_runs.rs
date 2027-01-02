@@ -33,6 +33,7 @@ fn kept_request_programs_never_push_a_session_past_its_memory_limit() {
         volume: 1.0,
         time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
     };
     // Room for the script, both engines and a few entries.
@@ -82,6 +83,7 @@ fn kept_request_programs_share_the_elements_of_the_script() {
                 volume: 1.0,
                 time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: false,
             }]);
             assert!(live.errors.is_empty(), "{limit}: {:?}", live.errors);
@@ -299,6 +301,7 @@ fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: data.time_at(0) + bar as i64 * crate::MS_PER_DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
@@ -556,6 +559,7 @@ fn a_tick_without_a_trade_runs_only_a_program_that_reads_the_clock() {
                 volume: 0.0,
                 time: data.time_at(39) + (bar as i64 - 39) * crate::MS_PER_DAY,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: true,
             }]);
             assert!(live.errors.is_empty(), "{value}: {:?}", live.errors);
@@ -596,6 +600,7 @@ fn a_kept_run_goes_on_only_while_the_bars_before_its_last_are_the_same() {
             volume: 1.0,
             time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
             trading_day: None,
+            time_now: None,
             is_bar_close: false,
         }]);
         assert!(live.errors.is_empty(), "{:?}", live.errors);

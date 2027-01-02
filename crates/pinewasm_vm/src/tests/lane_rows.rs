@@ -46,7 +46,7 @@ fn tag_of(vm: &Vm, value: &Value) -> Tag {
         Value::Float(_) => Tag::Is(Lane::F64),
         Value::String(_) => Tag::Is(Lane::Str),
         Value::Color { .. } => Tag::Is(Lane::Color),
-        Value::Ref(handle) => match vm.heap.get(*handle) {
+        Value::Ref(handle) | Value::HistoricalRef(handle) => match vm.heap.get(*handle) {
             Some(HeapObj::Object { type_id, .. }) => Tag::Is(Lane::Obj(*type_id)),
             _ => Tag::Is(Lane::Ref),
         },
@@ -63,7 +63,7 @@ fn fits(vm: &Vm, value: &Value, tag: Tag) -> bool {
         (Value::Float(_), Tag::Is(lane)) => lane == Lane::F64,
         (Value::String(_), Tag::Is(lane)) => lane == Lane::Str,
         (Value::Color { .. }, Tag::Is(lane)) => lane == Lane::Color,
-        (Value::Ref(handle), Tag::Is(lane)) => match lane {
+        (Value::Ref(handle) | Value::HistoricalRef(handle), Tag::Is(lane)) => match lane {
             Lane::Ref => true,
             Lane::Obj(declared) => matches!(
                 vm.heap.get(*handle),
@@ -82,7 +82,7 @@ fn kind(value: &Value) -> &'static str {
         Value::Float(_) => "float",
         Value::String(_) => "string",
         Value::Color { .. } => "color",
-        Value::Ref(_) => "ref",
+        Value::Ref(_) | Value::HistoricalRef(_) => "ref",
     }
 }
 
@@ -242,7 +242,9 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::Calendar(_)) => PureFunc::Ticker(TickerFunc::New),
         Some(PureFunc::Ticker(_)) => PureFunc::SyminfoPrefix,
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
-        Some(PureFunc::SyminfoTicker) => PureFunc::StructuredTicker(TickerFunc::New),
+        Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
+        Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
+        Some(PureFunc::TimestampString) => PureFunc::StructuredTicker(TickerFunc::New),
         Some(PureFunc::StructuredTicker(_)) => PureFunc::TickerPrefix,
         Some(PureFunc::TickerPrefix) => PureFunc::TickerSymbol,
         Some(PureFunc::TickerSymbol) => return None,
@@ -445,6 +447,15 @@ fn witnesses(func: PureFunc, argc: u8) -> Vec<Vec<Value>> {
             }
             tuples
         }
+        (PureFunc::Timestamp | PureFunc::TimestampExchange, 6) => vec![vec![
+            Value::Int(2024),
+            Value::Int(3),
+            Value::Int(9),
+            Value::Int(12),
+            Value::Int(30),
+            Value::Int(0),
+        ]],
+        (PureFunc::TimestampString, 1) => vec![vec![text("1970-01-01")]],
         (PureFunc::TimestampTz, 7) => vec![vec![
             text("UTC"),
             Value::Int(2024),
@@ -465,7 +476,7 @@ fn every_pure_row_holds_in_the_vm() {
     let mut rng = Rng(0x1A9E5);
     let funcs = pure_funcs();
     // Four float-returning color accessors supplement the rows listed above.
-    assert_eq!(funcs.len(), 76 - 5 + 7 + 9 + 9 + 18 + 18);
+    assert_eq!(funcs.len(), 78 - 5 + 7 + 9 + 9 + 18 + 18);
     // Function -> the cell kinds it returned.
     let mut seen: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut calls = 0u64;
@@ -813,7 +824,45 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => return None,
+        Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::MatrixMultVectorInt,
+        Some(CollectionFunc::MatrixMultVectorInt) => CollectionFunc::MatrixMultVectorFloat,
+        Some(CollectionFunc::MatrixMultVectorFloat) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank)
+        }
+        Some(CollectionFunc::IntAggregate(
+            pinewasm_hir::IntAggregate::ArrayPercentileNearestRank,
+        )) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => {
+            CollectionFunc::ArrayAbsInt
+        }
+        Some(CollectionFunc::ArrayAbsInt) => {
+            CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
+        }
+        Some(CollectionFunc::ArrayFromTyped(_)) => return None,
     })
 }
 
@@ -903,7 +952,8 @@ fn every_collection_row_holds_in_the_vm() {
     let mut produced: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut calls = 0u64;
     // Calls a drawn tuple will not hit: a fresh invertible 2x2 float matrix
-    // and the operations that need one.
+    // and the operations that need one, and the integer extrema, which need
+    // an integer array beside a rank inside it.
     {
         let float_tag = Value::Int(pinewasm_mir::ElemType::Float.to_tag());
         let int = Value::Int;
@@ -934,6 +984,28 @@ fn every_collection_row_holds_in_the_vm() {
                 vec![matrix.clone(), int(row), int(col), Value::Float(value)],
             );
         }
+        let vector = witness(
+            &mut vm,
+            CollectionFunc::ArrayNewFloat,
+            vec![int(2), Value::Float(1.0)],
+        );
+        witness(
+            &mut vm,
+            CollectionFunc::MatrixMultVectorFloat,
+            vec![matrix.clone(), vector],
+        );
+        let m = witness(
+            &mut vm,
+            CollectionFunc::MatrixNew,
+            vec![
+                int(1),
+                int(1),
+                int(3),
+                int(pinewasm_mir::ElemType::Int.to_tag()),
+            ],
+        );
+        let v = witness(&mut vm, CollectionFunc::ArrayNewInt, vec![int(1), int(2)]);
+        witness(&mut vm, CollectionFunc::MatrixMultVectorInt, vec![m, v]);
         witness(&mut vm, CollectionFunc::MatrixInv, vec![matrix.clone()]);
         witness(
             &mut vm,
@@ -945,6 +1017,21 @@ fn every_collection_row_holds_in_the_vm() {
             CollectionFunc::MatrixSubmatrix,
             vec![matrix, int(0), int(1), int(0), int(1)],
         );
+        let integers = witness(
+            &mut vm,
+            CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int),
+            vec![int(3), int(5)],
+        );
+        for extremum in [
+            pinewasm_hir::IntAggregate::ArrayMin,
+            pinewasm_hir::IntAggregate::ArrayMax,
+        ] {
+            witness(
+                &mut vm,
+                CollectionFunc::IntAggregate(extremum),
+                vec![integers.clone(), int(1)],
+            );
+        }
     }
     // Three passes: the first builds handles out of scalars, the later ones
     // draw operands from scalars and live handles alike.

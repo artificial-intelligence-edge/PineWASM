@@ -350,7 +350,7 @@ fn ta_length_rows_report_the_run_time_routes() {
             .clone()
     };
     assert_eq!(registry_length("ta.sma"), "series");
-    assert_eq!(registry_length("ta.change"), "input");
+    assert_eq!(registry_length("ta.change"), "series");
     assert_eq!(engine_length("ta.ema"), "simple");
     for name in [
         "ta.wma",
@@ -360,10 +360,14 @@ fn ta_length_rows_report_the_run_time_routes() {
         "ta.median",
         "ta.mode",
         "ta.range",
+        "ta.mom",
+        "ta.roc",
     ] {
         assert_eq!(engine_length(name), "series", "{name}");
     }
-    assert_eq!(engine_length("ta.rma"), "input");
+    for name in ["ta.rma", "ta.highestbars", "math.sum"] {
+        assert_eq!(engine_length(name), "simple", "{name}");
+    }
     let stdev = &entry(&catalog, "functions", "ta.stdev")["tables"]["taEngine"];
     assert_eq!(stdev[2]["name"], "biased");
     assert_eq!(stdev[2]["maxQualifier"], "const");

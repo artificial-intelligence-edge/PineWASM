@@ -3,7 +3,7 @@
 //! conditional-jump tests, the operand decoders behind `pop_float`/`pop_bool`,
 //! the dynamic user-slot read, and the operand check of string `+`; and the
 //! pure parts of the source-read arms: the market-feed builtin series
-//! ([`feed_series_read`]), the `max_bars_back` check of `ReadBuiltinDynamic`
+//! ([`feed_series_read`]), the limit check of `ReadBuiltinDynamic`
 //! ([`dynamic_offset_limit`]), the scalar input values
 //! ([`input_scalar_value`]) and `Pop` ([`discard`]).
 //!
@@ -102,8 +102,8 @@ pub(crate) mod vm_f64_ops {
         4.0
     }
     /// A fractional history offset (integer division can produce one):
-    /// truncate toward zero (`-0.5` → `0`); `None` for a non-finite value,
-    /// a negative truncation, or one not below `u64::MAX as f64`.
+    /// round down (`1.5` → `1`, `-0.5` → `-1`); `None` for a non-finite
+    /// value, a negative result, or one not below `u64::MAX as f64`.
     #[inline(always)]
     #[allow(
         clippy::cast_possible_truncation,
@@ -112,9 +112,9 @@ pub(crate) mod vm_f64_ops {
     )]
     pub(crate) fn history_offset(v: f64) -> Option<u64> {
         if v.is_finite() {
-            let truncated = v.trunc();
-            if truncated >= 0.0 && truncated < u64::MAX as f64 {
-                Some(truncated as u64)
+            let whole = v.floor();
+            if whole >= 0.0 && whole < u64::MAX as f64 {
+                Some(whole as u64)
             } else {
                 None
             }
@@ -194,7 +194,7 @@ pub(crate) fn bool_operand(v: Value) -> Result<Option<bool>, Value> {
 }
 
 /// A runtime history offset (`Vm::runtime_history_offset`): a
-/// non-negative int, or a finite float truncated toward zero; `None` (the
+/// non-negative int, or a finite float rounded down; `None` (the
 /// read is `na`) for anything else.
 #[inline(always)]
 pub(crate) fn history_offset(v: &Value) -> Option<u64> {
@@ -446,7 +446,9 @@ pub(crate) fn cmp_eq(negate: bool, lhs: &Value, rhs: &Value) -> Result<Value, Op
                 ..
             },
         ) => *lr == *rr && *lg == *rg && *lb == *rb && *lt == *rt,
-        (Value::Ref(l), Value::Ref(r)) => l.0 == r.0,
+        (Value::Ref(l) | Value::HistoricalRef(l), Value::Ref(r) | Value::HistoricalRef(r)) => {
+            l.0 == r.0
+        }
         _ => return Err(OpMismatch),
     };
     Ok(Value::Bool(if negate { !eq } else { eq }))
@@ -513,7 +515,7 @@ pub(crate) fn jump_if_exact_taken(cond: Option<bool>, on: bool) -> bool {
 
 /// `ReadUserSlotDynamic` after the offset pop: decode the offset
 /// ([`history_offset`]), enforce
-/// `limit` (`max_bars_back`; `Err(offset)` is the structured error), and
+/// `limit` (the history buffer; `Err(offset)` when it is too small), and
 /// read the ring cell (`None`, i.e. `na`, before bar 0, for a non-integer or
 /// negative offset, and for a slot or cell out of range).
 #[inline(always)]
@@ -690,7 +692,7 @@ pub(crate) fn feed_series_value(
     }
 }
 
-/// `ReadBuiltinDynamic`'s `max_bars_back` check on a decoded offset
+/// `ReadBuiltinDynamic`'s limit check on a decoded offset
 /// ([`history_offset`]): `Some(offset)` (the arm reads the series that many
 /// bars back) when it is at most `limit`, `None` (the structured error)
 /// otherwise.
@@ -1040,7 +1042,7 @@ pub(crate) fn timeframe_series_value(
 
 /// The predicates that depend on the referenced bar's position only: the
 /// `session.*` series (this VM models one continuous regular session) and
-/// `timeframe.isticks` (no tick timeframes).
+/// `timeframe.isticks` (always false here, the VM recognizes tick charts itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarFlag {
     /// `session.isfirstbar` and `session.isfirstbar_regular`.

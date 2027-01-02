@@ -358,6 +358,8 @@ pub fn pure_row(func: PureFunc, argc: u8) -> PureRow {
         | PureFunc::TimeOpen
         | PureFunc::TimeClose
         | PureFunc::Timestamp
+        | PureFunc::TimestampExchange
+        | PureFunc::TimestampString
         | PureFunc::TimestampTz
         | PureFunc::WeekOfYear
         | PureFunc::Calendar(_) => Fixed(Lane::I64),
@@ -520,8 +522,10 @@ pub fn lane_pushes(
             vec![tag.copied().unwrap_or(Tag::Top(Why::Host))]
         }
         CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
+        | CsilInstr::BuildFootprintRequest
         | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::ReadDrawingsAll { .. } => vec![Tag::Is(Lane::Ref)],
         CsilInstr::ReadTimeTf { .. } => vec![Tag::Is(Lane::I64)],
@@ -561,6 +565,15 @@ pub fn lane_pushes(
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowPivotDynamic { .. }
         | CsilInstr::EmaSimpleDynamic { .. } => vec![Tag::Is(Lane::F64)],
+        // The tag of the cell it reads, as for a history read.
+        CsilInstr::WindowStatisticDynamic { slot, func } if crate::reads_past_cell(*func) => {
+            let index = *slot as usize;
+            vec![if index < env.slots.len() {
+                place_read(env.slots[index])
+            } else {
+                Tag::Top(Why::Host)
+            }]
+        }
         CsilInstr::WindowStatisticDynamic { func, .. } => vec![match func.engine_result() {
             TaResult::Int => Tag::Top(Why::Host),
             _ => Tag::Is(Lane::F64),

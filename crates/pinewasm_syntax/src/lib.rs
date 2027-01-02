@@ -4,6 +4,11 @@
 //! produce these values live in `pinewasm_parse`. Every token and AST
 //! node carries a [`pinewasm_span::Span`].
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 
 pub mod ast;
 pub mod token;
