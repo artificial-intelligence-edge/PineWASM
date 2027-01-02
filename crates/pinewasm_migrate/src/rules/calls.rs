@@ -221,6 +221,10 @@ impl Cx<'_, '_> {
             self.lock(s_start, s_end);
             return true;
         }
+        // The `if` takes the whole line, so nothing else may share it.
+        if !self.own_line(site.spot, true) {
+            return true;
+        }
         let indent = self.indent_of(s_start);
         let mut lines = String::new();
         let mut hoisted_cond = None;
