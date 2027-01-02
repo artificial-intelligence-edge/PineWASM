@@ -940,7 +940,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
 /// Whether `name` is one of the functions of the footprint namespaces, which
 /// the registry does not hold.
-fn is_footprint_function(name: &str) -> bool {
+pub(crate) fn is_footprint_function(name: &str) -> bool {
     match name.split_once('.') {
         Some(("request", "footprint")) => true,
         Some((footprint::FOOTPRINT_TYPE, member)) => {

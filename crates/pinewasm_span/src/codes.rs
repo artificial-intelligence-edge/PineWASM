@@ -72,8 +72,9 @@ pub const E0209: &str = "E0209";
 /// History offset is not an `int`.
 pub const E0210: &str = "E0210";
 /// Duplicate declaration in the same scope, shadowing a built-in variable the
-/// script also uses, or a user function with the name of a built-in function or
-/// a cast.
+/// script also uses, a user function with the name of a built-in function or a
+/// cast, or using a built-in member through a UDT variable with the name of its
+/// namespace.
 pub const E0211: &str = "E0211";
 /// Void misuse: assigning a void value, or an effect call inside an
 /// expression.

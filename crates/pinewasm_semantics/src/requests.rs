@@ -273,6 +273,7 @@ struct RequestCheckpoint {
     input_default_warnings: usize,
     looped_argument_warnings: usize,
     unused_request_warnings: usize,
+    hidden_member_errors: usize,
     folded_widths: usize,
     lib_global_stmts: usize,
     bar_variables: usize,
@@ -2334,6 +2335,7 @@ impl<'r> Analyzer<'r> {
             input_default_warnings: self.input_default_warnings.len(),
             looped_argument_warnings: self.looped_argument_warnings.len(),
             unused_request_warnings: self.unused_request_warnings.len(),
+            hidden_member_errors: self.hidden_member_errors.len(),
             folded_widths: self.folded_widths.len(),
             lib_global_stmts: self.lib_global_stmts.len(),
             bar_variables: self.bar_variables.len(),
@@ -2373,6 +2375,8 @@ impl<'r> Analyzer<'r> {
             .truncate(before.looped_argument_warnings);
         self.unused_request_warnings
             .truncate(before.unused_request_warnings);
+        self.hidden_member_errors
+            .truncate(before.hidden_member_errors);
         // A pivot width of code that is gone reads variables without a store.
         self.folded_widths.truncate(before.folded_widths);
         // The globals of a library that the expression was the first to use.

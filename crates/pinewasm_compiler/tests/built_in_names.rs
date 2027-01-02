@@ -361,7 +361,7 @@ fn other_members_of_the_variable_are_still_errors() {
         // A variable of a user-defined type hides the namespace.
         (
             "type P\n    float a = 1\nsyminfo = P.new()\nplot(syminfo.mintick)",
-            "E0237",
+            "E0211",
         ),
     ] {
         let result = compiled(body);
@@ -480,6 +480,15 @@ fn methods_that_the_variable_does_not_have_are_errors() {
     let result = library(&source(
         "type math\n    float a = 1\nmethod max(math self, array<int> log) =>\n    log.push(1)\n    \
          log.size()\nmath = math.new()\nlog = array.new<int>()\nplot(log.size() * 10 + math.max(log))",
+    ));
+    assert_eq!(codes(&result), ["E0211"], "{result:?}");
+    assert_eq!(
+        result.diagnostics[0].message,
+        "cannot use the built-in `math.max`: the object variable `math` hides it"
+    );
+    // A list with such a name.
+    let result = library(&source(
+        "type math\n    float a = 1\nmath = array.new<math>()\nplot(math.size())",
     ));
     assert_eq!(codes(&result), ["E0237"], "{result:?}");
     assert_eq!(

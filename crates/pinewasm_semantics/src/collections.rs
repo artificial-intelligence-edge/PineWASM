@@ -2466,7 +2466,7 @@ impl<'r> Analyzer<'r> {
 
     /// Whether `elem_ty` is a type that the script or a library declares, and
     /// not a drawing, `chart.point`, `footprint` or `volume_row`.
-    fn is_declared_object(&self, elem_ty: &Type) -> bool {
+    pub(crate) fn is_declared_object(&self, elem_ty: &Type) -> bool {
         matches!(elem_ty, Type::Object(name)
             if self.types.get(name).is_some_and(|info| info.name_span != Span::dummy()))
     }

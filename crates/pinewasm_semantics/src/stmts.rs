@@ -3,10 +3,12 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::drawings::drawing_list;
 use crate::exprs::{declared_below_note, head_segment};
 use crate::loop_value::LoopValue;
 use crate::outputs::repeatable;
 use crate::request_selector::LoopFacts;
+use crate::uncalled_functions::is_footprint_function;
 use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
@@ -1892,6 +1894,7 @@ impl<'r> Analyzer<'r> {
 
     pub(crate) fn analyze_stmt(&mut self, stmt: &ast::Stmt) -> Option<HirStmt> {
         let is_block_tail = std::mem::take(&mut self.block_tail);
+        self.reject_hidden_namespace_members(|visit| stmt.for_each_outer_name(visit));
         // A compound statement recurses into its blocks; a simple one only
         // into its expressions, which are charged where they are analyzed.
         if std::mem::take(&mut self.else_if_link) {
@@ -2467,6 +2470,7 @@ impl<'r> Analyzer<'r> {
             }
             _ => Vec::new(),
         };
+        self.note_namespace_object(name, &declared_ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {
@@ -3223,6 +3227,96 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Note whether a variable of a script-declared object type takes the name of a
+    /// built-in namespace. Drawing and order-flow objects also use `Type::Object`, but
+    /// their synthetic types have no source declaration.
+    fn note_namespace_object(&mut self, name: &ast::Ident, ty: &Type) {
+        self.namespace_objects |=
+            self.is_declared_object(ty) && self.registry.is_builtin_namespace(&name.name);
+    }
+
+    /// Whether the dotted `name` starts with an object variable that has the name of a
+    /// built-in namespace. A function parameter does not count.
+    pub(crate) fn starts_with_namespace_object(&self, name: &str) -> bool {
+        self.namespace_objects
+            && name.split_once('.').is_some_and(|(head, _)| {
+                self.find_variable(head).is_some_and(|id| {
+                    !self.function_parameters.contains(&id)
+                        && self.is_declared_object(&self.symbols[id.0 as usize].ty)
+                        && self.registry.is_builtin_namespace(head)
+                })
+            })
+    }
+
+    /// Report a read or call through an object variable of a name that the built-in
+    /// namespace has too (`E0211`), once for each place. True if `name` is one.
+    pub(crate) fn reject_hidden_namespace_member(&mut self, name: &ast::Ident) -> bool {
+        if !self.starts_with_namespace_object(&name.name) {
+            return false;
+        }
+        // `ta.tr.x` reads `ta.tr` first.
+        let ends = name.name.match_indices('.').map(|(at, _)| at).skip(1);
+        let Some(member) = ends
+            .chain([name.name.len()])
+            .map(|end| &name.name[..end])
+            .find(|path| self.is_builtin_member(path))
+        else {
+            return false;
+        };
+        if self.is_record_constructor(member) {
+            return false;
+        }
+        let head = head_segment(member);
+        let message =
+            format!("cannot use the built-in `{member}`: the object variable `{head}` hides it");
+        if self
+            .hidden_member_errors
+            .insert((name.span, message.clone()))
+        {
+            self.error(
+                codes::E0211,
+                message,
+                name.span,
+                format!("rename the variable `{head}` to use the built-in namespace, or rename the field"),
+            );
+        }
+        true
+    }
+
+    /// Whether `name` is the `new` or `copy` of a record that the script declares, which
+    /// can have the name of a namespace too.
+    pub(crate) fn is_record_constructor(&self, name: &str) -> bool {
+        matches!(name.split_once('.'), Some((head, "new" | "copy")) if self.declared_type(head).is_some())
+    }
+
+    /// Whether the full `name` is a built-in variable, constant or function.
+    fn is_builtin_member(&self, name: &str) -> bool {
+        self.registry.lookup_series(name).is_some()
+            || self.registry.lookup_constant(name).is_some()
+            || self.registry.lookup_function(name).is_some()
+            || pinewasm_hir::drawing::drawing_function_spec(name).is_some()
+            || drawing_list(name).is_some()
+            || DrawKind::from_array_constructor_name(name).is_some()
+            || is_footprint_function(name)
+            || matches!(name, "array.new" | "matrix.new" | "map.new")
+    }
+
+    /// [`Self::reject_hidden_namespace_member`] for each name that `walk` finds to be
+    /// read. This includes arguments that are not analyzed as values, such as
+    /// `display.none`.
+    pub(crate) fn reject_hidden_namespace_members<'a>(
+        &mut self,
+        walk: impl FnOnce(&mut dyn FnMut(&'a ast::Ident, ast::NameUse)),
+    ) {
+        if self.namespace_objects {
+            walk(&mut |name, usage| {
+                if usage == ast::NameUse::Read {
+                    self.reject_hidden_namespace_member(name);
+                }
+            });
+        }
+    }
+
     /// Declare one destructuring target as a fresh variable of the given type
     /// and qualifier (the same rules as `=`: `E0211` on a redeclaration or a
     /// built-in collision, after which a placeholder symbol is still returned
@@ -3254,6 +3348,7 @@ impl<'r> Analyzer<'r> {
                 .with_note("to change an existing variable, reassign with `:=`"),
             );
         }
+        self.note_namespace_object(name, &ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {

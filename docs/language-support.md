@@ -1435,7 +1435,7 @@ flow skips the statement the variable's cell for that bar stays `na`.
   with that whole name (`label.style_label_left`, `label.all`). The type and the
   namespace may differ (*assumed*): `line = label.new(...)` leaves
   `line.style_dashed` readable. A variable of a user-defined type does hide the
-  namespace, so `syminfo.mintick` is `E0237` after `syminfo = MyType.new()`.
+  namespace, so `syminfo.mintick` is `E0211` after `syminfo = MyType.new()`.
 - Assigning a genuinely `void` call (for example, `x = array.clear(a)`) is
   `E0212`; `plot` and `hline` instead return compile-time handles that may be
   bound and passed to `fill`.
@@ -2403,6 +2403,14 @@ type Point
     array<float> samples
 ```
 
+A **variable** holding a user-defined object may have the name of a built-in
+namespace. After `Point ta = Point.new()`, `ta.x` is the field of the object.
+Reading or calling a built-in member of that namespace through the name, such as
+`ta.sma(close, 9)` or `ta.tr`, is `E0211` as long as the variable is in scope, even
+if the object has a field or method of that name. This rule does not apply to
+function parameters, and a scalar variable named `barstate` can coexist with
+`barstate.isfirst`.
+
 Each field declares a type, a name, and an optional `= default` value. Field
 types may be a scalar (`int`/`float`/`bool`/`string`), `color`, `array<T>`, or a
 bare name referring to another declared type or enum — **including the owning
@@ -2450,8 +2458,9 @@ a `matrix<T>` field has no test, so no claim is made for it (see
   always stay the functions of the type, so write `foo.copy(foo)` to copy the
   variable: `foo.copy()` is an error. Without a variable of that name in scope,
   `foo.run()` is `E0237`.
-  This holds for types that a script or library declares, unless the type has the
-  name of a built-in namespace (`type math`). With a variable named like a
+  This holds for types that a script or library declares. If the type has the
+  name of a built-in namespace (`type math`), only a variable that holds such an
+  object has its methods, not a parameter or a list. With a variable named like a
   drawing type, `footprint` or `volume_row`, `label.m()` still means the
   namespace.
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
@@ -4576,7 +4585,7 @@ assignment.
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `barmerge_gaps`, `barmerge_lookahead`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`;  computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
-| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a user function with the name of a built-in function or a cast |
+| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, a user function with the name of a built-in function or a cast, or using a built-in member such as `ta.sma` through a UDT variable with the name of its namespace |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
 | E0214 | error | An `indicator(...)` declaration appears in local scope |

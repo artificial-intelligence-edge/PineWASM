@@ -353,6 +353,16 @@ impl<'r> Analyzer<'r> {
         if self.library_call(&callee.name, generic).is_some() {
             return self.analyze_library_call(callee, args, span);
         }
+        // A method of an object named like a namespace, unless the namespace has a
+        // member of that name.
+        if !self.reject_hidden_namespace_member(callee)
+            && self.starts_with_namespace_object(&callee.name)
+            && !self.is_record_constructor(&callee.name)
+        {
+            if let Some(result) = self.try_method_call(callee, args, span) {
+                return result;
+            }
+        }
         if matches!(
             self.registry.lookup_function(&callee.name).map(|f| f.kind),
             Some(BuiltinFunctionKind::Ta(_))
@@ -654,12 +664,14 @@ impl<'r> Analyzer<'r> {
         }
         let in_namespace = self.lookup_variable(prefix).is_some()
             && self.registry.is_builtin_type_or_namespace(prefix);
-        self.report_unknown_type_member(
-            type_name,
-            member,
-            callee.span,
-            in_namespace.then_some(prefix),
-        );
+        if !self.reject_hidden_namespace_member(callee) {
+            self.report_unknown_type_member(
+                type_name,
+                member,
+                callee.span,
+                in_namespace.then_some(prefix),
+            );
+        }
         for arg in args {
             let _ = self.analyze_expr(&arg.value);
         }

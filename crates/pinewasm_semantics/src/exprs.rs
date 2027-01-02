@@ -431,6 +431,9 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
+        if self.reject_hidden_namespace_member(ident) {
+            return self.error_expr(ident.span);
+        }
         // Object field read `obj.field` (and chained `obj.child.field`): the head
         // segment names an object-typed variable; each following segment is a
         // field access. Detected before the series/constant lookups, so a field

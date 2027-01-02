@@ -602,6 +602,10 @@ struct Analyzer<'r> {
     looped_argument_warnings: ReportedOnce,
     /// The `W0017` warnings given so far, which each call of a helper would repeat too.
     unused_request_warnings: ReportedOnce,
+    /// Whether an object variable has the name of a built-in namespace.
+    namespace_objects: bool,
+    /// The built-in names that the script reads through such a variable.
+    hidden_member_errors: ReportedOnce,
     /// Input-display verdict (`input_display_bits`) of the initializer of a
     /// const `plot_display` alias. The folded set alone cannot tell
     /// `display.all - display.data_window - display.status_line` (valid for
@@ -1721,6 +1725,8 @@ impl<'r> Analyzer<'r> {
             input_default_warnings: ReportedOnce::default(),
             looped_argument_warnings: ReportedOnce::default(),
             unused_request_warnings: ReportedOnce::default(),
+            namespace_objects: false,
+            hidden_member_errors: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),
             display_set_ops: HashMap::new(),
@@ -2546,7 +2552,11 @@ impl<'r> Analyzer<'r> {
                 ast::Item::Import(_) => {}
                 // Function definitions are templates, not executable code:
                 // they were collected above and are expanded at call sites.
-                ast::Item::FuncDef(_) => {}
+                // The globals above a definition are known here, also to a
+                // function that no call reaches.
+                ast::Item::FuncDef(def) => {
+                    self.reject_hidden_namespace_members(|visit| def.for_each_outer_name(visit));
+                }
                 // Enum declarations are type definitions, not executable code:
                 // they were collected above and referenced by member accesses.
                 ast::Item::EnumDef(_) => {}
