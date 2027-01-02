@@ -10,11 +10,12 @@ use pinewasm_compiler::{
 const UNKNOWN: &str = "title must be a constant string expression";
 
 /// A call on the text `SRC`, that text, and the result.
-const TEXTS: [(&str, &str, &str); 26] = [
+const TEXTS: [(&str, &str, &str); 28] = [
     ("str.upper(SRC)", "ab", "AB"),
     ("str.upper(SRC)", "éa", "éA"),
     ("str.lower(SRC)", "AbC", "abc"),
     ("str.trim(SRC)", " \\t a b \\n", "a b"),
+    ("str.trim(SRC)", "\u{1}a b\u{7f}", "a b"),
     ("str.repeat(SRC, 5)", "=", "====="),
     ("str.repeat(SRC, 3, \"-\")", "ab", "ab-ab-ab"),
     ("str.repeat(SRC, 5 / 2, \"-\")", "ab", "ab-ab"),
@@ -24,7 +25,8 @@ const TEXTS: [(&str, &str, &str); 26] = [
     ("str.replace(SRC, \"X\", \"-\", 1)", "aXbXc", "aXb-c"),
     ("str.replace(SRC, \"X\", \"-\", 2)", "aXbXc", "aXbXc"),
     ("str.replace(SRC, \"X\", \"-\", -1)", "aXbXc", "aXbXc"),
-    ("str.replace(SRC, \"\", \"-\")", "abc", "abc"),
+    ("str.replace(SRC, \"\", \"-\")", "abc", "-abc"),
+    ("str.replace(SRC, \"\", \"-\", 3)", "abc", "abc-"),
     (
         "str.replace(occurrence=1, replacement=\"-\", target=\"X\", source=SRC)",
         "aXbXc",
@@ -224,10 +226,7 @@ fn a_name_a_function_and_an_enum_title_carry_the_text() {
             "const string s = str.repeat(\"ab\", 2)\nhline(1, title=s)",
             "abab",
         ),
-        (
-            "f(string x) => str.upper(x)\nplot(close, title=f(\"a\"))",
-            "A",
-        ),
+        ("f(x) => str.upper(x)\nplot(close, title=f(\"a\"))", "A"),
         (
             "f(x) =>\n    y = str.repeat(x, 2)\n    y\nplotchar(true, title=f(\"a\") + f(\"b\"))",
             "aabb",
@@ -254,10 +253,10 @@ fn a_name_a_function_and_an_enum_title_carry_the_text() {
 #[test]
 fn a_library_title_and_an_imported_function_take_the_text() {
     let library =
-        "//@version=6\nlibrary(str.upper(\"text\"))\nexport shout(string x) => str.upper(x)\n";
+        "//@version=6\nlibrary(str.upper(\"text\"))\nexport shout(string x) => str.upper(x)\nexport shouted() => str.upper(\"a\")\n";
     let result = compiled(library);
     assert!(result.success, "{:?}", result.diagnostics);
-    let script = "//@version=6\nindicator(\"t\")\nimport me/Text/1 as text\nplotshape(true, title=text.shout(\"a\"))\n";
+    let script = "//@version=6\nindicator(\"t\")\nimport me/Text/1 as text\nplotshape(true, title=text.shouted())\n";
     let libraries = [("me/Text/1".to_owned(), library.to_owned())];
     let result = compile_with_libraries(script, &libraries, CompileOptions::default());
     assert!(result.success, "{:?}", result.diagnostics);
@@ -275,7 +274,7 @@ fn numbers_and_conditions_from_texts_are_input_defaults() {
         ("input.int(math.min(3, -4, 2))", InputValue::Int(-4)),
         ("input.float(math.min(3, 2.5))", InputValue::Float(2.5)),
         (
-            "input.float(str.tonumber(\" -1.5 \"))",
+            "input.float(str.tonumber(str.trim(\" -1.5 \")))",
             InputValue::Float(-1.5),
         ),
         (
@@ -316,6 +315,7 @@ fn numbers_and_conditions_from_texts_are_input_defaults() {
     for body in [
         "plot(input.int(str.pos(\"abc\", \"z\")))",
         "plot(input.float(str.tonumber(\"1e3\")))",
+        "plot(input.float(str.tonumber(\" -1.5 \")))",
         "plot(input.int(math.min(3, close)))",
     ] {
         let found = errors(&indicator(body));
@@ -464,35 +464,63 @@ fn an_unknown_name_in_a_title_is_one_error() {
     }
 }
 
-/// A title without a known value was dropped: the output had its default name.
+/// The result of an `if` or `switch` is a constant text that the compiler does not
+/// know. Each output but `plot` keeps its default name, and a warning says so.
 #[test]
-fn a_title_without_a_known_text_is_one_error() {
+fn a_title_from_an_if_or_switch_is_a_warning() {
     let outputs = OUTPUTS.iter().copied().chain([
         FILL,
         "plotcandle(open, high, low, close, title=T)",
         "plotbar(open, high, low, close, title=T)",
     ]);
+    let block = "s = if true\n    \"a\"\nelse\n    \"b\"\n";
     for output in outputs {
-        let body = format!(
-            "s = \"a\"\ns := \"b\"\n{}",
-            output.replace("title=T", "title=s")
-        );
+        let body = format!("{block}{}", output.replace("title=T", "title=s"));
         let source = indicator(&body);
         let result = compiled(&source);
-        let [error] = &result.diagnostics[..] else {
+        let [found] = &result.diagnostics[..] else {
             panic!("{body}: {:?}", result.diagnostics);
         };
         let name = output
             .lines()
             .last()
-            .and_then(|line| line.split('(').next());
-        assert_eq!(error.code.as_deref(), Some("E0205"), "{body}");
-        assert_eq!(error.message, format!("`{}` {UNKNOWN}", name.unwrap()));
+            .and_then(|line| line.split('(').next())
+            .unwrap();
+        let (code, message) = if name == "plot" {
+            ("E0205", format!("`plot` {UNKNOWN}"))
+        } else {
+            let message = format!("`{name}` title cannot be worked out before the run");
+            ("W0015", message)
+        };
+        assert_eq!(found.code.as_deref(), Some(code), "{body}");
+        assert_eq!(found.message, message);
         let at = source.rfind("title=s").expect("the title") + "title=".len();
-        assert_eq!(error.labels[0].span.start as usize, at, "{body}");
-        assert_eq!(error.labels[0].span.end as usize, at + 1, "{body}");
+        assert_eq!(found.labels[0].span.start as usize, at, "{body}");
+        assert_eq!(found.labels[0].span.end as usize, at + 1, "{body}");
+        if name != "plot" {
+            let without = format!("{block}{}", output.replace(", title=T", ""));
+            assert_eq!(
+                titles(&result.program.expect("a program")),
+                titles(&program(&indicator(&without))),
+                "{body}"
+            );
+        }
     }
+    let short = "//@version=6\ns = if true\n    \"a\"\nelse\n    \"b\"\nindicator(\"t\", shorttitle=s)\nplot(close)\n";
+    let result = compiled(short);
+    let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.clone()).collect();
+    assert_eq!(codes, [Some("W0015".to_owned())]);
+}
+
+/// A constant title without a known text keeps the script running: the output has its
+/// default name, and a warning says so. `plot` always refused such a title.
+#[test]
+fn a_title_without_a_known_text_is_a_warning() {
     for (before, title) in [
+        ("s = switch true\n    true => \"a\"\n    => \"b\"\n", "s"),
+        ("s = if true\n    \"a\"\nelse\n    \"b\"\nt = s\n", "t"),
+        ("f(b) => if b\n    \"a\"\nelse\n    \"b\"\n", "f(true)"),
+        ("s = \"a\"\ns := \"b\"\n", "s"),
         ("varip s = \"a\"\n", "s"),
         ("", "string(5)"),
         ("", "string(true)"),
@@ -500,23 +528,44 @@ fn a_title_without_a_known_text_is_one_error() {
         ("", "str.substring(\"abc\", 2, 1)"),
         ("", "\"a\" + na"),
         ("", "str.upper(na)"),
-        ("string s = na\n", "str.repeat(s, 2)"),
         ("string s = na\ns := \"b\"\n", "s"),
         ("string s = na\ns := \"b\"\n", "str.trim(s)"),
         ("string s = na\nif true\n    s := \"b\"\n", "s"),
-        ("s = switch true\n    true => \"a\"\n    => \"b\"\n", "s"),
-        ("s = if true\n    \"a\"\nelse\n    \"b\"\n", "s"),
         ("f() => [\"a\", \"b\"]\n[s, u] = f()\n", "s"),
+        ("f(s) => s + \"x\"\n", "true ? f(\"a\") : \"b\""),
     ] {
-        let found = errors(&indicator(&format!(
-            "{before}plotshape(true, title={title})"
-        )));
-        let expected = ("E0205".to_owned(), format!("`plotshape` {UNKNOWN}"));
+        for (output, name) in [
+            ("hline(1, title=T)", "hline"),
+            ("plotshape(true, title=T)", "plotshape"),
+            ("bgcolor(color.red, title=T)", "bgcolor"),
+        ] {
+            let shown = output.replace("title=T", &format!("title={title}"));
+            let result = compiled(&indicator(&format!("{before}{shown}")));
+            let [warning] = &result.diagnostics[..] else {
+                panic!("{before}{shown}: {:?}", result.diagnostics);
+            };
+            assert_eq!(warning.code.as_deref(), Some("W0015"), "{before}{shown}");
+            assert_eq!(
+                warning.message,
+                format!("`{name}` title cannot be worked out before the run")
+            );
+            let without = format!("{before}{}", output.replace(", title=T", ""));
+            assert_eq!(
+                titles(&result.program.expect("a program")),
+                titles(&program(&indicator(&without))),
+                "{before}{shown}"
+            );
+        }
+        let found = errors(&indicator(&format!("{before}plot(close, title={title})")));
+        let expected = ("E0205".to_owned(), format!("`plot` {UNKNOWN}"));
         assert_eq!(found, [expected], "{before}{title}");
     }
     let short = "//@version=6\nindicator(\"t\", shorttitle=string(5))\nplot(close)\n";
-    let expected = "`indicator` shorttitle must be a constant string";
-    assert_eq!(errors(short), [("E0205".to_owned(), expected.to_owned())]);
+    let result = compiled(short);
+    let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.clone()).collect();
+    assert_eq!(codes, [Some("W0015".to_owned())]);
+    let shown = result.program.expect("a program").metadata.indicator;
+    assert_eq!(shown.expect("the declaration").shorttitle, None);
 }
 
 #[test]
@@ -527,11 +576,7 @@ fn a_missing_title_is_no_title() {
         "plotbar(open, high, low, close, title=T)",
     ]);
     for output in outputs {
-        for (before, title) in [
-            ("", "na"),
-            ("string s = na\n", "s"),
-            ("", "true ? na : \"a\""),
-        ] {
+        for (before, title) in [("", "na"), ("", "true ? na : \"a\"")] {
             let with = format!(
                 "{before}{}",
                 output.replace("title=T", &format!("title={title}"))
@@ -544,11 +589,20 @@ fn a_missing_title_is_no_title() {
             );
         }
     }
-    for (before, title) in [("string n = na\n", "n"), ("", "true ? na : \"a\"")] {
+    // A string declaration turns `na` into an empty text.
+    for output in ["hline(1, title=s)", "plotshape(true, title=s)"] {
+        let shown = program(&indicator(&format!("string s = na\n{output}")));
+        assert_eq!(titles(&shown), [Some(String::new())], "{output}");
+    }
+    for (before, title, expected) in [
+        ("string n = na\n", "n", Some("")),
+        ("", "true ? na : \"a\"", None),
+    ] {
         let source =
             format!("//@version=6\n{before}indicator(\"t\", shorttitle={title})\nplot(close)\n");
         let shown = program(&source).metadata.indicator;
-        assert_eq!(shown.expect("the declaration").shorttitle, None, "{title}");
+        let shown = shown.expect("the declaration").shorttitle;
+        assert_eq!(shown.as_deref(), expected, "{title}");
     }
     let found = errors("//@version=6\nindicator(\"t\", shorttitle=na)\nplot(close)\n");
     assert!(found.iter().all(|(code, _)| code == "E0220"), "{found:?}");
@@ -699,7 +753,6 @@ fn a_request_reads_a_text_from_a_call_each_time_it_runs() {
     let pair = |symbol: &str, supplied| vec![(symbol.to_owned(), "1D".to_owned(), supplied)];
     for request in [
         "request.security(str.upper(\"nasdaq:aapl\"), \"1D\", close)",
-        "request.security(string(\"NASDAQ:AAPL\"), \"1D\", close)",
         "request.security(\"NASDAQ:AAPL\", str.upper(\"1d\"), close)",
         "request.security(\"NASDAQ:\" + str.upper(\"aapl\"), \"1D\", close)",
         "request.security(str.contains(\"ab\", \"b\") ? \"NASDAQ:AAPL\" : \"X\", \"1D\", close)",
@@ -720,11 +773,7 @@ fn a_request_reads_a_text_from_a_call_each_time_it_runs() {
     ] {
         assert_eq!(run(body, &supplied), (floats(50.0), pair("NASDAQ:AAPL", true)), "{body}");
     }
-    for symbol in [
-        "str.upper(\"nasdaq:msft\")",
-        "string(\"MSFT\")",
-        "str.trim(\" \")",
-    ] {
+    for symbol in ["str.upper(\"nasdaq:msft\")", "str.trim(\" \")"] {
         let body = format!("plot(request.security({symbol}, \"1D\", close))");
         assert_eq!(run(&body, &data).0, floats(100.0), "{body}");
     }

@@ -792,3 +792,54 @@ plot(close)
         matches!(&owner.attrs["text"], pinewasm_compiler::Value::String(text) if text == "After")
     );
 }
+
+#[test]
+fn wide_linewidths_use_the_exact_integer_binding_on_plots_and_hlines() {
+    use pinewasm_compiler::{BoundStyleScalar, InputActiveExpr, InputValue};
+
+    let source = r#"//@version=6
+indicator("Wide strokes")
+plot(close, linewidth=4294967295)
+hline(0, linewidth=4294967295)
+plot(close, linewidth=4294967296)
+hline(1, linewidth=9007199254740993)
+plot(close, linewidth=9223372036854775807)
+hline(2, linewidth=9223372036854775807)
+"#;
+    let result = run(source);
+    let declared = result.compile.as_ref().unwrap().program.as_ref().unwrap();
+    let encoded = serde_json::to_vec(declared).unwrap();
+    let program: pinewasm_csil::CsilProgram = serde_json::from_slice(&encoded).unwrap();
+    pinewasm_csil::validate(&program).unwrap();
+    assert_eq!(result.plots.len(), 6);
+    assert_eq!(program.plots.len(), 6);
+    for (plot, declared) in result.plots.iter().zip(&program.plots).take(2) {
+        for style in [&declared.style, &plot.style] {
+            assert_eq!(style.line_width, u32::MAX);
+            assert!(style.bound_scalars.is_empty());
+            assert!(style.unsupported.is_empty());
+        }
+    }
+    for ((plot, declared), width) in result.plots[2..].iter().zip(&program.plots[2..]).zip([
+        4_294_967_296_i64,
+        9_007_199_254_740_993,
+        i64::MAX,
+        i64::MAX,
+    ]) {
+        let exact = BoundStyleScalar {
+            field: "linewidth".into(),
+            expression: InputActiveExpr::Value {
+                value: InputValue::Int(width),
+            },
+        };
+        for style in [&declared.style, &plot.style] {
+            assert!(
+                style.unsupported.is_empty(),
+                "{width}: {:?}",
+                style.unsupported
+            );
+            assert_eq!(style.bound_scalars, std::slice::from_ref(&exact));
+            assert!(style.runtime_scalars.is_empty());
+        }
+    }
+}

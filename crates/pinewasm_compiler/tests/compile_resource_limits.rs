@@ -27,7 +27,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(300);
 /// compiler joins at compile time.
 const LONGEST_DOUBLING: usize = 15;
 
-const TOO_LONG: &str = "constant string is longer than the 65536 bytes the compiler can make";
+const TOO_LONG: &str = "constant string is longer than the 40960 characters of a string or the 65536 bytes the compiler can make";
 
 const TOO_MANY_NODES: &str = "the script's `request.security` expressions are too large together: more than 1048576 nodes once expanded";
 
@@ -263,15 +263,17 @@ fn run_over_two_bars(body: &str) -> RunResult {
     )
 }
 
-/// Only the compile-time copy is limited: the run joins the same strings.
+/// The compiler limits the bytes of its own copy. The run joins the same strings
+/// and limits their characters, so a text of three-byte characters can be too
+/// long for the first and short enough for the second.
 #[test]
 fn a_longer_constant_string_is_joined_at_run_time() {
-    let links = LONGEST_DOUBLING + 2;
-    let long = chain("v", "\"ab\"", links, |v| format!("{v} + {v}"));
+    let links = LONGEST_DOUBLING;
+    let long = chain("v", "\"水\"", links, |v| format!("{v} + {v}"));
     let plots = values_over_two_bars(&format!(
         "{long}plot(str.length(v{links}))\nplot(v{links} == \"\" ? 1 : 2, linewidth=v{links} == \"\" ? 1 : 2)"
     ));
-    let length = 2_i64 << links;
+    let length = 1_i64 << links;
     for (plot, expected) in [(0, length), (1, 2)] {
         for value in &plots[plot] {
             assert!(is_number(value, expected), "{value:?}");
@@ -350,7 +352,8 @@ fn all_constant_strings_of_a_script_share_one_limit() {
     assert_eq!(errors(&result), [("E0205", TOO_MUCH_TEXT)]);
 }
 
-/// A text function gives a constant of up to the 65,536 bytes that a join may have.
+/// A text function gives a constant of up to the 40,960 characters of a string and
+/// the 65,536 bytes that a join may have.
 #[test]
 fn a_text_function_makes_a_constant_up_to_the_limit() {
     let title = |call: &str| {
@@ -359,23 +362,26 @@ fn a_text_function_makes_a_constant_up_to_the_limit() {
         let program = result.program.expect("a program");
         program.plots[0].title.clone().expect("a title").len()
     };
-    let longest = "str.repeat(\"a\", 65536)";
-    assert_eq!(title(longest), 65_536);
-    // 32,768 letters and 32,767 separators.
-    assert_eq!(title("str.repeat(\"a\", 32768, \"b\")"), 65_535);
+    let longest = "str.repeat(\"a\", 40960)";
+    assert_eq!(title(longest), 40_960);
+    // 20,480 letters and 20,479 separators.
+    assert_eq!(title("str.repeat(\"a\", 20480, \"b\")"), 40_959);
     assert_eq!(
         title(&format!("str.replace({longest}, \"a\", \"b\")")),
-        65_536
+        40_960
     );
+    // 32,768 characters of two bytes.
+    assert_eq!(title("str.repeat(\"é\", 32768)"), 65_536);
     assert_eq!(title("str.repeat(\"\", 9000000000000000000)"), 0);
 
     for call in [
-        "str.repeat(\"a\", 65537)",
-        "str.repeat(\"a\", 32769, \"b\")",
+        "str.repeat(\"a\", 40961)",
+        "str.repeat(\"a\", 20481, \"b\")",
+        "str.repeat(\"é\", 32769)",
         "str.repeat(\"a\", 9000000000000000000)",
-        "str.upper(str.repeat(\"a\", 65537))",
-        "str.replace(str.repeat(\"a\", 65536), \"a\", \"bb\")",
-        "(str.length(str.repeat(\"a\", 65537)) > 5 ? \"a\" : \"b\")",
+        "str.upper(str.repeat(\"a\", 40961))",
+        "str.replace(str.repeat(\"a\", 40960), \"a\", \"bb\")",
+        "(str.length(str.repeat(\"a\", 40961)) > 5 ? \"a\" : \"b\")",
     ] {
         for use_ in [
             "plot(close, title=CALL)",
@@ -409,10 +415,10 @@ fn a_text_function_makes_a_constant_up_to_the_limit() {
         );
     }
 
-    // The run has a limit of its own.
-    let plots = values_over_two_bars("plot(str.length(str.repeat(\"a\", 65537)))");
+    // The run has no limit on the bytes.
+    let plots = values_over_two_bars("plot(str.length(str.repeat(\"é\", 32769)))");
     for value in &plots[0] {
-        assert!(is_number(value, 65_537), "{value:?}");
+        assert!(is_number(value, 32_769), "{value:?}");
     }
 }
 
@@ -424,11 +430,11 @@ fn all_text_functions_of_a_script_share_one_limit() {
         let lines = (0..600).map(|n| format!("s{n} = {}\n", call.replace('#', &n.to_string())));
         lines.collect::<String>()
     };
-    let made = many("str.repeat(\"a\", 65536)");
-    let read = format!("t = str.repeat(\"a\", 65536)\n{}", many("str.length(t)"));
+    let made = many("str.repeat(\"a\", 40960)");
+    let read = format!("t = str.repeat(\"a\", 40960)\n{}", many("str.length(t)"));
     for (body, length) in [
-        (format!("{made}plot(str.length(s599))"), 65_536),
-        (format!("{read}plot(s599)"), 65_536),
+        (format!("{made}plot(str.length(s599))"), 40_960),
+        (format!("{read}plot(s599)"), 40_960),
     ] {
         for value in &values_over_two_bars(&body)[0] {
             assert!(is_number(value, length), "{value:?}");

@@ -127,9 +127,9 @@ impl Analyzer<'_> {
         };
         let encoded = Self::encode_request_string_expr(prefix, tree).ok_or(Unworkable::TooLarge)?;
         // A string of constants and inputs keeps the value that its variables
-        // have before a loop around the request, as on TradingView. For any
-        // other string, and for a `?:` with statements in an arm, that is not
-        // known, so the loop may not change them.
+        // have before a loop around the request. No rule says so for any other
+        // string, and for a `?:` with statements in an arm, so the loop may
+        // not change them.
         if !from_inputs || described.arm_statements {
             self.newer_calls.push(Newer::WorkedOut(name, span));
             if self.loop_depth > 0 || self.repeated_operand_depth > 0 {

@@ -99,9 +99,13 @@ assert.deepEqual(
 // One run of the module, as a loader makes it: an instance runs once. The
 // instruction budgets go into the header as well as into the request.
 const instructionsPerBar = 1_000_000_000;
-const runLinked = (runOptions) => {
+const runLinked = (
+  runOptions,
+  linked = module,
+  requestText = JSON.stringify({ data, runOptions, bars }),
+) => {
   const { memory, prepare, run, chartAlloc, chartInit, chartCommand } =
-    new WebAssembly.Instance(module, {}).exports;
+    new WebAssembly.Instance(linked, {}).exports;
   assert.equal(prepare(bars), 0);
   const view = new DataView(memory.buffer);
   const builtins = view.getUint32(0x10, true);
@@ -114,7 +118,7 @@ const runLinked = (runOptions) => {
   view.setBigUint64(0x48, 1_000_000n, true); // collection elements
   view.setBigUint64(0x50, 1_000_000n, true); // objects
 
-  const request = new TextEncoder().encode(JSON.stringify({ data, runOptions, bars }));
+  const request = new TextEncoder().encode(requestText);
   const at = chartAlloc(request.length);
   assert.notEqual(at, 0);
   new Uint8Array(memory.buffer, at, request.length).set(request);
@@ -209,6 +213,50 @@ assert.ok(stopped >= 6, `${stopped} budgets stopped the run`);
   } else {
     assert.equal(linked.status, 5);
     assert.deepEqual(linked.command(0), expected.runtimeErrors[0]);
+  }
+}
+// The run seed reaches the VM inside the module, exact beyond 2^53, through
+// the request text that the package writes. The numbers are draws 0 and 1 of
+// each seed, calculated outside of the VM.
+{
+  const { program: random } = api.compileWithLibraries(
+    '//@version=6\nindicator("Random")\nplot(math.random())\n', [],
+  );
+  const linked = new WebAssembly.Module(api.compileChartWasmProgram(random).wasm);
+  for (const [randomSeed, draws] of [
+    [9007199254740993n, [0.02094845469691875, 0.7108737905568498]],
+    [-7, [0.4223342175278125, 0.4786370309856862]],
+    [null, [0.9843323055455528, 0.8873841623658728]],
+  ]) {
+    const runOptions = { randomSeed };
+    const chart = runLinked(runOptions, linked, api.chartRequestJson(data, runOptions, bars));
+    assert.equal(chart.status, 0);
+    const base = new DataView(chart.memory.buffer).getUint32(0x18, true);
+    const values = Array.from(new Float64Array(chart.memory.buffer, base, bars));
+    assert.deepEqual(values.slice(0, 2), draws, `run seed ${randomSeed}`);
+    assert.deepEqual(values, api.runProgram(random, data, runOptions).plots[0].values);
+  }
+}
+// The run's clock reaches the VM inside the module through the request text that the
+// package writes.
+{
+  const { program: clock } = api.compileWithLibraries(
+    '//@version=6\nindicator("Clock")\nplot(timenow)\n', [],
+  );
+  const linked = new WebAssembly.Module(api.compileChartWasmProgram(clock).wasm);
+  const close = data.time[bars - 1] + 86_400_000;
+  for (const [timeNow, value] of [
+    [1_700_000_000_123, 1_700_000_000_123],
+    [1_700_000_000_123n, 1_700_000_000_123],
+    [null, close],
+  ]) {
+    const runOptions = { timeNow };
+    const chart = runLinked(runOptions, linked, api.chartRequestJson(data, runOptions, bars));
+    assert.equal(chart.status, 0);
+    const base = new DataView(chart.memory.buffer).getUint32(0x18, true);
+    const values = Array.from(new Float64Array(chart.memory.buffer, base, bars));
+    assert.deepEqual(values, Array(bars).fill(value), `run clock ${timeNow}`);
+    assert.deepEqual(values, api.runProgram(clock, data, runOptions).plots[0].values);
   }
 }
 console.log(

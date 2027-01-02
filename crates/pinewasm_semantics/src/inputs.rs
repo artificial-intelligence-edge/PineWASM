@@ -2,7 +2,7 @@
 //! constraint validation, and input-kind inference.
 
 use crate::*;
-use pinewasm_hir::text_functions;
+use pinewasm_hir::{exceeds_string_limit, text_functions, MAX_STRING_CHARS};
 
 /// A value that is known at compile time.
 ///
@@ -816,13 +816,14 @@ impl<'r> Analyzer<'r> {
             self.inputs.truncate(input_count);
             return None;
         }
-        if !hir.ty.is_plot_display() || hir.qualifier != Qualifier::Const {
+        let found = self.limited_qualifier(&hir, Qualifier::Const);
+        if !hir.ty.is_plot_display() || found != Qualifier::Const {
             self.inputs.truncate(input_count);
             self.error(
                 codes::E0230,
                 format!("`{callee}` argument `display` must be a const plot display"),
                 arg.span(),
-                format!("found {} {}", hir.qualifier.describe(), hir.ty.describe()),
+                format!("found {} {}", found.describe(), hir.ty.describe()),
             );
             return None;
         }
@@ -915,12 +916,13 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         }
-        if hir.qualifier > Qualifier::Input {
+        let found = self.limited_qualifier(&hir, Qualifier::Input);
+        if found > Qualifier::Input {
             self.error(
                 codes::E0230,
                 format!("`{callee}` argument `active` must be const or input bool"),
                 arg.span(),
-                format!("found {} bool", hir.qualifier.describe()),
+                format!("found {} bool", found.describe()),
             );
             return None;
         }
@@ -1376,6 +1378,17 @@ impl<'r> Analyzer<'r> {
         let value = self.fold_const(expr);
         self.small_text_only.set(before);
         value.ok()
+    }
+
+    /// Warn about a constant title without a known text. The output keeps the name
+    /// that it has without a title, and only the name is lost.
+    pub(crate) fn report_unknown_title(&mut self, callee: &str, parameter: &str, span: Span) {
+        self.warning(
+            codes::W0015,
+            format!("`{callee}` {parameter} cannot be worked out before the run"),
+            span,
+            format!("PineWASM does not know this text, so the {parameter} is left out"),
+        );
     }
 
     /// Whether the value of `expr` depends on a call of a text function, by itself or
@@ -1957,6 +1970,8 @@ impl<'r> Analyzer<'r> {
                     }
                     _ => Some(ActiveScalar::Na),
                 },
+                // A bool without data is false, as in a run.
+                op if op.is_comparison() => Some(ActiveScalar::Bool(false)),
                 _ => Some(ActiveScalar::Na),
             };
         }
@@ -2066,7 +2081,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    fn ungroup_expr(mut expr: &ast::Expr) -> &ast::Expr {
+    pub(super) fn ungroup_expr(mut expr: &ast::Expr) -> &ast::Expr {
         while let ast::Expr::Group { inner, .. } = expr {
             expr = inner;
         }
@@ -2128,12 +2143,17 @@ impl<'r> Analyzer<'r> {
         if hir.ty.is_text_format() || hir.ty.is_plot_display() {
             return (None, hir.ty, hir.qualifier);
         }
-        if hir.qualifier != Qualifier::Const {
+        // Nor may the styles of `plot()` and `hline()`.
+        if hir.ty.is_output_style() {
+            return (None, hir.ty, hir.qualifier);
+        }
+        let found = self.limited_qualifier(&hir, Qualifier::Const);
+        if found != Qualifier::Const {
             // A nested input declaration is not a const expression. The outer
             // declaration will fail, so do not leave an unreachable manifest
             // entry behind.
             self.inputs.truncate(input_count);
-            return (None, hir.ty, hir.qualifier);
+            return (None, hir.ty, found);
         }
         if hir.ty == Type::Color {
             if let Some(t) = self.const_color_transparency(&hir) {
@@ -2190,7 +2210,7 @@ impl<'r> Analyzer<'r> {
         } else if long {
             self.error(
                 codes::E0205,
-                format!("constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can make"),
+                format!("constant string is longer than the {MAX_STRING_CHARS} characters of a string or the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can make"),
                 span,
                 "this value must be known at compile time; use a shorter string",
             );
@@ -2508,18 +2528,29 @@ impl<'r> Analyzer<'r> {
             };
         }
         // Count the work before anything is read or made.
-        let bytes = if func == PureFunc::StrRepeat {
-            let separator = if values.len() > 2 { text(2)? } else { "" };
-            text_functions::repeated_len(text(0)?, number(1)?, separator)
-        } else {
-            let texts = values.iter().map(|value| match value {
+        let read: usize = values
+            .iter()
+            .map(|value| match value {
                 ConstValue::String(text) => text.as_str().len(),
                 _ => 0,
-            });
-            texts.sum()
+            })
+            .sum();
+        let bytes = if func == PureFunc::StrRepeat {
+            let separator = if values.len() > 2 { text(2)? } else { "" };
+            let made = text_functions::repeated_len(text(0)?, number(1)?, separator);
+            if made > MAX_INPUT_ACTIVE_STRING_BYTES {
+                return Err(LongString);
+            }
+            made.max(read)
+        } else {
+            read
         };
-        let too_long = func == PureFunc::StrRepeat && bytes > MAX_INPUT_ACTIVE_STRING_BYTES;
-        if too_long || !self.take_call_text(bytes) {
+        // The run stops where a text has more characters than a string can hold.
+        let too_long = |value: &ConstValue| match value {
+            ConstValue::String(text) => exceeds_string_limit(text.as_str()),
+            _ => false,
+        };
+        if !self.take_call_text(bytes) || values.iter().any(too_long) {
             return Err(LongString);
         }
         let made = match func {
@@ -2554,7 +2585,7 @@ impl<'r> Analyzer<'r> {
             }
             _ => return Err(Other),
         };
-        if made.len() > MAX_INPUT_ACTIVE_STRING_BYTES {
+        if made.len() > MAX_INPUT_ACTIVE_STRING_BYTES || exceeds_string_limit(&made) {
             return Err(LongString);
         }
         Ok(ConstValue::String(made.into()))
@@ -2749,6 +2780,7 @@ impl<'r> Analyzer<'r> {
                 })
             }
             PureFunc::Timestamp => Self::const_timestamp(values, 0),
+            PureFunc::TimestampExchange => None,
             PureFunc::TimestampTz => {
                 let ConstValue::String(timezone) = values.first()? else {
                     return None;
@@ -2878,59 +2910,12 @@ impl<'r> Analyzer<'r> {
         seconds.checked_mul(1_000)
     }
 
-    /// The epoch-millisecond instant of the wall-clock reading `fields`
-    /// (`year, month, day, hour, minute, second`) in `timezone`, as the
-    /// interpreter's `timestamp(timezone, ...)` reads it, or `None` when the
-    /// fields overflow or PineWASM does not know the timezone.
-    pub(crate) fn epoch_ms_in_timezone(fields: [i64; 6], timezone: &str) -> Option<i64> {
-        let local = Self::epoch_ms_from_civil(fields, 0)?;
-        // As the interpreter: `na` (not folded) where converting could
-        // leave i64.
-        const MARGIN: i64 = 2 * 86_400_000;
-        if local <= i64::MIN + MARGIN || local >= i64::MAX - MARGIN {
-            return None;
-        }
-        let zone = pinewasm_tz::resolve(timezone)?;
-        Some(Self::utc_from_local_ms(&zone, local))
-    }
-
     /// `pinewasm_vm`'s `utc_from_local_ms`: the instant of an
     /// epoch-millisecond wall-clock reading of `zone`.
     pub(crate) fn utc_from_local_ms(zone: &pinewasm_tz::TimeZone<'_>, local: i64) -> i64 {
         zone.utc_from_local(local.div_euclid(1000))
             .saturating_mul(1000)
             .saturating_add(local.rem_euclid(1000))
-    }
-
-    /// The offset of a timezone already checked to be `±hh:mm` in range.
-    pub(crate) fn fixed_timezone_offset_seconds(timezone: &str) -> i64 {
-        let timezone = timezone.trim();
-        let rest = timezone
-            .strip_prefix("UTC")
-            .or_else(|| timezone.strip_prefix("GMT"))
-            .unwrap_or(timezone);
-        if rest.is_empty() {
-            return 0;
-        }
-        let (sign, digits) = match rest.as_bytes().first() {
-            Some(b'+') => (1, &rest[1..]),
-            Some(b'-') => (-1, &rest[1..]),
-            _ => return 0,
-        };
-        let (hours, minutes) = match digits.split_once(':') {
-            Some((hours, minutes)) => (hours, minutes),
-            None if digits.len() <= 2 => (digits, "0"),
-            None if digits.len() == 4 && digits.is_char_boundary(2) => (&digits[..2], &digits[2..]),
-            None => return 0,
-        };
-        match (hours.parse::<i64>(), minutes.parse::<i64>()) {
-            (Ok(hours), Ok(minutes))
-                if (0..=14).contains(&hours) && (0..=59).contains(&minutes) =>
-            {
-                sign * (hours * 3_600 + minutes * 60)
-            }
-            _ => 0,
-        }
     }
 
     /// Evaluate one input argument as a compile-time constant of the kind's

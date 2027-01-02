@@ -5,11 +5,10 @@
 //! the same text, so there is only this one copy of each rule. Neither metering
 //! nor `na` arguments are handled here: the callers do that first.
 
-/// Defensive upper bound (in bytes) on any string a single VM operation will
-/// build. This cap is generous for ordinary scripts while ensuring
-/// string-growing ops (`str.repeat`, `+`/`StrConcat`,
-/// `str.replace[_all]`, …) can never allocate unboundedly — e.g. a doubling
-/// loop like `s := s + s` yields `na` instead of exhausting memory.
+/// Defensive upper bound (in bytes) on what a single VM operation will build
+/// before the character limit of a string ([`crate::MAX_STRING_CHARS`]) is
+/// checked. A function here returns `None` past it. The VM turns that into
+/// `StringLimitExceeded`, as for any string over the character limit.
 pub const MAX_STRING_LEN: usize = 1_000_000;
 
 /// `str.upper`: only ASCII letters change.
@@ -22,9 +21,10 @@ pub fn lower(source: &str) -> String {
     source.to_ascii_lowercase()
 }
 
-/// `str.trim`: strip spaces, tabs, and newlines from both ends.
+/// `str.trim`: remove ASCII space and controls at either edge. Unicode
+/// whitespace and interior characters are preserved.
 pub fn trim(source: &str) -> &str {
-    source.trim_matches([' ', '\t', '\n', '\r'])
+    source.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
 }
 
 /// `str.length`: Unicode code points, not bytes.
@@ -38,13 +38,12 @@ pub fn position(source: &str, target: &str) -> Option<i64> {
 }
 
 /// `str.tonumber` grammar: an optional sign, decimal digits with a single
-/// optional `.`. `None` is `na`. Leading/trailing spaces are tolerated.
+/// optional `.`. `None` is `na`. Only an explicit `str.trim` removes padding.
 pub fn parse_number(source: &str) -> Option<f64> {
-    let t = source.trim();
     // Reject exponents and other forms the Rust parser accepts but this
     // grammar does not: only
     // [+-]?digits(.digits)? with at most one dot.
-    let mut chars = t.chars().peekable();
+    let mut chars = source.chars().peekable();
     if matches!(chars.peek(), Some('+' | '-')) {
         chars.next();
     }
@@ -60,7 +59,7 @@ pub fn parse_number(source: &str) -> Option<f64> {
     if !saw_digit {
         return None;
     }
-    t.parse().ok()
+    source.parse().ok()
 }
 
 /// `str.substring(source, begin[, end])` over Unicode code points. `begin`
@@ -85,51 +84,35 @@ pub fn substring(source: &str, begin: f64, end: Option<f64>) -> Result<String, S
 }
 
 /// `str.replace`: replace the `occurrence`-th (0-based) non-overlapping
-/// occurrence of `target`. A missing occurrence or empty target returns the
-/// source unchanged. A single replacement grows the string by at most
-/// `replacement.len() - target.len()`; a result past [`MAX_STRING_LEN`]
-/// is `None` (`na`), so a `var` string cannot grow without bound across bars.
+/// occurrence of `target`. An empty target matches each boundary between
+/// characters, and both ends. A missing occurrence returns the source
+/// unchanged. A result past [`MAX_STRING_LEN`] is `None`.
 pub fn replace_nth(
     source: &str,
     target: &str,
     replacement: &str,
     occurrence: f64,
 ) -> Option<String> {
-    if target.is_empty() || occurrence < 0.0 {
-        return Some(source.to_string());
+    if occurrence < 0.0 {
+        return Some(source.to_owned());
     }
-    let occ = occurrence as usize;
-    let mut count = 0;
-    let mut search_from = 0;
-    while let Some(rel) = source[search_from..].find(target) {
-        let at = search_from + rel;
-        if count == occ {
-            // Only cap once a match is actually found: a missing occurrence
-            // returns the source unchanged (no growth), so the cap must not
-            // pre-empt that case with `na`.
-            if replacement.len() > target.len()
-                && source
-                    .len()
-                    .saturating_add(replacement.len() - target.len())
-                    > MAX_STRING_LEN
-            {
-                return None;
-            }
-            let mut out = String::with_capacity(source.len());
-            out.push_str(&source[..at]);
-            out.push_str(replacement);
-            out.push_str(&source[at + target.len()..]);
-            return Some(out);
-        }
-        count += 1;
-        search_from = at + target.len();
+    let Some((at, _)) = source.match_indices(target).nth(occurrence as usize) else {
+        return Some(source.to_owned());
+    };
+    let bytes = (source.len() - target.len()).saturating_add(replacement.len());
+    if bytes > MAX_STRING_LEN && bytes > source.len() {
+        return None;
     }
-    Some(source.to_string())
+    let mut out = String::with_capacity(bytes);
+    out.push_str(&source[..at]);
+    out.push_str(replacement);
+    out.push_str(&source[at + target.len()..]);
+    Some(out)
 }
 
 /// `str.repeat(source, count[, separator])`. `count = 0` → empty string;
 /// negative counts are treated as 0. A large count that would exceed
-/// [`MAX_STRING_LEN`] is `None` (`na`) rather than allocating unboundedly.
+/// [`MAX_STRING_LEN`] is `None` rather than allocating unboundedly.
 ///
 /// The loop below runs `count` times, so `count` must be bounded by the size
 /// cap before it starts. The cap bounds it only when a repeat contributes at
@@ -215,6 +198,7 @@ mod tests {
         assert_eq!(upper("éa"), "éA");
         assert_eq!(lower("ÉA"), "Éa");
         assert_eq!(trim(" \t\r\na b\n "), "a b");
+        assert_eq!(trim("\u{1}a\u{1}b\u{7f}"), "a\u{1}b");
         assert_eq!(trim("\u{a0}a"), "\u{a0}a");
     }
 
@@ -225,7 +209,10 @@ mod tests {
             ("X", 1.9, "aXb-c"),
             ("X", 2.0, "aXbXc"),
             ("X", -1.0, "aXbXc"),
-            ("", 0.0, "aXbXc"),
+            ("", 0.0, "-aXbXc"),
+            ("", 1.0, "a-XbXc"),
+            ("", 5.0, "aXbXc-"),
+            ("", 6.0, "aXbXc"),
         ] {
             let text = replace_nth("aXbXc", target, "-", occurrence);
             assert_eq!(text.as_deref(), Some(expected), "{target} {occurrence}");
@@ -235,9 +222,9 @@ mod tests {
 
     #[test]
     fn numbers_have_no_exponent() {
-        assert_eq!(parse_number(" -1.5 "), Some(-1.5));
+        assert_eq!(parse_number("-1.5"), Some(-1.5));
         assert_eq!(parse_number("+2"), Some(2.0));
-        for text in ["", "+", ".", "1e3", "1.2.3", "inf"] {
+        for text in ["", "+", ".", "1e3", "1.2.3", "inf", " -1.5 ", "1\n"] {
             assert_eq!(parse_number(text), None, "{text}");
         }
     }
