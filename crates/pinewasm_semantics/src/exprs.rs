@@ -206,10 +206,11 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Analyze a tuple expression `[e0, e1, ...]`. Legal only when
-    /// `allow_tuple` (a destructuring RHS or a function-body tail); anywhere
-    /// else is `E0225`. Elements are analyzed as ordinary scalar expressions,
-    /// and none may be a tuple itself: a method or library call that returns
-    /// one is `E0225` here. An element may be a call that returns nothing
+    /// `allow_tuple` (the last statement of a function or value block, a
+    /// statement in a local block or a request expression); anywhere else is
+    /// `E0225`. Elements are analyzed as ordinary scalar expressions, and none
+    /// may be a tuple itself: a method or library call that returns one is
+    /// `E0225` here. An element may be a call that returns nothing
     /// (`[array.push(a, x), x]`); it runs in its place, and reading the target
     /// it is destructured into is an error. The node's `ty` is
     /// `Void` — a tuple has no scalar type — and its qualifier is the join of
@@ -224,8 +225,9 @@ impl<'r> Analyzer<'r> {
             self.diagnostics.push(
                 Diagnostic::error(
                     codes::E0225,
-                    "a tuple `[...]` is only allowed as the right-hand side of a \
-                     destructuring declaration or the last statement of a function body",
+                    "a tuple `[...]` is only allowed as the last statement of a function or \
+                     a value block, as a statement in a local block, or in a supported \
+                     `request` expression",
                 )
                 .with_label(span, "tuple not allowed here"),
             );
@@ -1981,7 +1983,8 @@ impl<'r> Analyzer<'r> {
     /// Analyze one branch/arm **value block**: the block's leading statements
     /// (executed for effect, in a fresh scope) plus a trailing expression or
     /// assignment that supplies the branch's value. A final variable
-    /// declaration or reassignment supplies its assigned value, and a final
+    /// declaration or reassignment supplies its assigned value, a final tuple
+    /// declaration the tuple of its values, and a final
     /// loop the value of its latest iteration that has one. Returns the
     /// block's HIR statements and the analyzed value expression. The value
     /// expression's `na` literal (if any) adopts `expected`. Returns `None`
@@ -2031,6 +2034,7 @@ impl<'r> Analyzer<'r> {
         // `switch` or loop written in statement position. An assignment must execute
         // before its target is read, including declarations local to the block.
         let assignment_tail = matches!(last, ast::Stmt::Assign { .. } | ast::Stmt::Reassign { .. });
+        let mut declared_tuple = None;
         let value_expr: ast::Expr = match last {
             ast::Stmt::Expr { expr, .. } => expr.clone(),
             // `_` is never read, so a discard has no value to give.
@@ -2049,6 +2053,26 @@ impl<'r> Analyzer<'r> {
             }
             ast::Stmt::Assign { name, .. } | ast::Stmt::Reassign { name, .. } => {
                 ast::Expr::Ident(name.clone())
+            }
+            ast::Stmt::Destructure {
+                targets,
+                value,
+                span,
+            } => {
+                declared_tuple = Some((targets, value, *span));
+                // `_` cannot be read by name, but its value is part of the
+                // tuple. No script can write the name that stands for it here.
+                let read = |(index, target): (usize, &ast::Ident)| {
+                    let mut target = target.clone();
+                    if target.name == DISCARD_NAME {
+                        target.name = unnamed_element(index);
+                    }
+                    ast::Expr::Ident(target)
+                };
+                ast::Expr::Tuple {
+                    elements: targets.iter().enumerate().map(read).collect(),
+                    span: *span,
+                }
             }
             ast::Stmt::If(if_stmt) => ast::Expr::If(Box::new(ast::IfExpr {
                 cond: if_stmt.cond.clone(),
@@ -2082,6 +2106,18 @@ impl<'r> Analyzer<'r> {
         }
         if assignment_tail {
             self.analyze_stmt_into(last, &mut block);
+        }
+        if let Some((targets, value, span)) = declared_tuple {
+            self.analyze_into(&mut block, |this| {
+                let (statement, declared) = this.analyze_destructure(targets, value, span);
+                for (index, (target, id)) in targets.iter().zip(declared).enumerate() {
+                    if target.name == DISCARD_NAME {
+                        let scope = this.scopes.last_mut().expect("the scope of the block");
+                        scope.insert(unnamed_element(index), id);
+                    }
+                }
+                statement
+            });
         }
         // The value expression may itself desugar nested if/switch-expressions;
         // capture their pending statements into this block, ahead of the read.
@@ -3552,4 +3588,10 @@ pub(crate) fn declared_below_note(name: &str) -> String {
     format!(
         "the global `{name}` is declared below this function; a function can read only the globals declared above its definition"
     )
+}
+
+/// The name under which a block that ends in a tuple declaration reads the
+/// value of its target number `index`, which the script calls `_`.
+fn unnamed_element(index: usize) -> String {
+    format!("{DISCARD_NAME} {index}")
 }

@@ -1724,7 +1724,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// [`Self::analyze_stmt_into`] for the statement that `analyze` makes.
-    fn analyze_into(
+    pub(crate) fn analyze_into(
         &mut self,
         out: &mut Vec<HirStmt>,
         analyze: impl FnOnce(&mut Self) -> Option<HirStmt>,
@@ -1798,7 +1798,19 @@ impl<'r> Analyzer<'r> {
                 targets,
                 value,
                 span,
-            } => self.analyze_destructure(targets, value, *span),
+            } => {
+                let (statement, declared) = self.analyze_destructure(targets, value, *span);
+                if self.discarded_tails.contains(span) {
+                    let types = declared.iter().map(|id| &self.symbols[id.0 as usize].ty);
+                    let tuple = if types.clone().any(Type::is_error) {
+                        DiscardedTuple::Failed
+                    } else {
+                        DiscardedTuple::Declared(types.cloned().collect())
+                    };
+                    self.discarded_tuples.insert(*span, tuple);
+                }
+                statement
+            }
             ast::Stmt::Expr { expr, span } => self.analyze_expr_stmt(expr, *span, is_block_tail),
             ast::Stmt::If(if_stmt) => self.analyze_if(if_stmt),
             ast::Stmt::Once(once) => self.analyze_once(once),
@@ -2781,12 +2793,14 @@ impl<'r> Analyzer<'r> {
     /// - A user tuple function's result is N independent element expressions
     ///   (bound to the call site's result slots), so each target becomes an
     ///   ordinary [`HirStmt::Assign`] declaration — no multi-push needed.
+    ///
+    /// Also returns the declared variables, one for each target.
     pub(crate) fn analyze_destructure(
         &mut self,
         targets: &[ast::Ident],
         value: &ast::Expr,
         span: Span,
-    ) -> Option<HirStmt> {
+    ) -> (Option<HirStmt>, Vec<SymbolId>) {
         let names = self.names_found();
         // Resolve the RHS to a tuple. A direct call to a tuple `ta.*` function
         // becomes a multi-push CallTaState; a user-function call is expanded
@@ -2805,13 +2819,14 @@ impl<'r> Analyzer<'r> {
                     .map(|t| self.declare_target(t, elem_ty.clone(), Qualifier::Series, names))
                     .collect();
                 if !self.check_tuple_arity(targets, arity, value.span()) {
-                    return None;
+                    return (None, target_ids);
                 }
-                Some(HirStmt::Destructure {
-                    targets: target_ids,
+                let statement = HirStmt::Destructure {
+                    targets: target_ids.clone(),
                     value: call,
                     span,
-                })
+                };
+                (Some(statement), target_ids)
             }
             TupleRhs::Elements(elements) => {
                 // Declare each target with its matching element's type (or
@@ -2830,7 +2845,7 @@ impl<'r> Analyzer<'r> {
                     })
                     .collect();
                 if !self.check_tuple_arity(targets, elements.len() as u32, value.span()) {
-                    return None;
+                    return (None, target_ids);
                 }
                 // Retain the source tuple origin for OHLC presentation metadata.
                 // The actual element expressions, qualifiers, symbols and stores
@@ -2840,7 +2855,7 @@ impl<'r> Analyzer<'r> {
                 // Each element is an independent value: emit an ordinary
                 // declaration store per target. The pending block (the expanded
                 // function body) already ran before this statement.
-                for (id, element) in target_ids.into_iter().zip(elements) {
+                for (&id, element) in target_ids.iter().zip(elements) {
                     self.parameter_source(id, &element);
                     self.pending_stmts.push(HirStmt::Assign {
                         symbol: id,
@@ -2852,15 +2867,13 @@ impl<'r> Analyzer<'r> {
                 // The declarations were pushed as pending statements (so they
                 // run in order after the function body); there is no single
                 // trailing HIR statement.
-                None
+                (None, target_ids)
             }
             TupleRhs::Error => {
                 // The RHS failed; still declare the targets as error
                 // placeholders so later references do not cascade.
-                for t in targets {
-                    let _ = self.declare_target(t, Type::Error, Qualifier::Series, names);
-                }
-                None
+                let declare = |t| self.declare_target(t, Type::Error, Qualifier::Series, names);
+                (None, targets.iter().map(declare).collect())
             }
         }
     }
@@ -3238,9 +3251,14 @@ impl<'r> Analyzer<'r> {
         // that is called so.
         // There the other branches can still give an `na` element its type.
         let discarded_tail = self.discarded_tails.contains(&expr.span());
+        // Elsewhere in a local block nothing reads a tuple literal either. It
+        // runs and is dropped, so an `na` in it needs no type.
+        let literal = matches!(expr, ast::Expr::Tuple { .. });
+        let unread_tuple = literal && !discarded_tail && self.in_local_scope();
         self.allow_tuple_expr =
-            discarded_call.is_some() || (matches!(expr, ast::Expr::Tuple { .. }) && discarded_tail);
-        let saved_defer = std::mem::replace(&mut self.defer_tuple_na, discarded_tail);
+            discarded_call.is_some() || unread_tuple || (literal && discarded_tail);
+        let saved_defer =
+            std::mem::replace(&mut self.defer_tuple_na, discarded_tail || unread_tuple);
         self.statement_body_tuple = None;
         let mut expr_hir = self.analyze_expr(expr);
         self.defer_tuple_na = saved_defer;
@@ -3324,7 +3342,7 @@ impl<'r> Analyzer<'r> {
                     "the request still runs, but nothing reads its value",
                 );
             }
-        } else if has_result && !is_block_tail {
+        } else if (has_result && !is_block_tail) || (unread_tuple && !expr_hir.ty.is_error()) {
             self.warning(
                 codes::W0002,
                 "expression result is discarded",

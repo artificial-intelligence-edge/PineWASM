@@ -178,12 +178,13 @@ primary          ::= NUMBER | STRING | "true" | "false" | "na"
                    | switch-form      (* switch used as a value *)
                    | for-statement    (* loop used as a value *)
                    | while-statement  (* loop used as a value *)
-                   | tuple            (* only legal as the last statement of a
-                                         function body, of an if or switch
-                                         branch used as a value or of a loop
-                                         used as a value, or as the expression
-                                         of request.security or
-                                         request.security_lower_tf *)
+                  | tuple            (* only legal as the last statement of a
+                                        function body, of an if or switch
+                                        branch used as a value or of a loop
+                                        used as a value, as a statement in a
+                                        local block, or as the expression of
+                                        request.security or
+                                        request.security_lower_tf *)
 tuple            ::= "[" expr { "," expr } "]"
 name             ::= IDENT { "." IDENT }
 generic-ctor     ::= ctor-base "<" generic-type { "," generic-type } ">"
@@ -669,10 +670,11 @@ Notes on the grammar:
   namespaced or non-identifier target is a parse error), and it uses `=`, not
   `:=` (an `E0110` parse error otherwise). A tuple expression is only
   *semantically* legal as the last statement of a function body, of an `if` or
-  `switch` branch used as a value or of a loop used as a value, or as the
-  expression of a supported `request.security` or `request.security_lower_tf`
-  call (`E0225` elsewhere, also for `[a, b] = [1, 2]`), but it always parses so
-  those positions can consume it. See [Tuples](#tuples) under Semantics.
+  `switch` branch used as a value or of a loop used as a value, as a statement in
+  a local block, where its values are dropped, or as the expression of a
+  supported `request.security` or `request.security_lower_tf` call (`E0225`
+  elsewhere, also for `[a, b] = [1, 2]`), but it always parses so those positions
+  can consume it. See [Tuples](#tuples) under Semantics.
 - **Function definitions.** A `name(p1, p2) => …` header at the top level is a
   user-defined function definition (the `=>` after the balanced parameter list
   is what distinguishes it from a call: `f(x)` is a call, `f(x) => …` is a
@@ -1208,7 +1210,9 @@ sign = switch          // subjectless: arms are bool conditions
 - **Branch values.** Each branch is an indented block whose **last statement**
   supplies the value (leading statements run for effect first). A nested
   `if`/`switch` written in statement position as that last statement is
-  treated as a nested value form. A branch that is empty or does not end in a
+  treated as a nested value form. A last declaration or reassignment supplies
+  the value that it stores, and a last tuple declaration `[a, b] = f()` the
+  [tuple](#tuples) of its values. A branch that is empty or does not end in a
   value is `E0227`.
 - **Type unification.** Branch/arm values unify exactly like the ternary:
   identical types stand; a mixed int/float pair widens the int side to float;
@@ -1430,7 +1434,8 @@ flow skips the statement the variable's cell for that bar stays `na`.
   initializer still runs, but the variable never enters a scope, so reading
   it is `E0201` and reassigning it is `E0217`. A helper called as a statement
   may end with a `_` declaration; where a value is needed, such a tail is
-  `E0227`.
+  `E0227`. An item called `_` in a last [tuple declaration](#tuples) does keep
+  its value in the result.
 - A helper called as a statement may end in a void effect call
   (`strategy.*`, `log.*`, `alert`, `runtime.error`), in `max_bars_back` or in a
   call to a user function, method or library function, which is then also
@@ -1667,7 +1672,9 @@ creation and `array.pop`/`array.shift`/`array.remove` — may stand alone withou
 the warning. A call that returns a tuple may stand alone too, without a warning
 (see [Tuples](#tuples)): it runs, and nothing reads its values. The last expression of an `if`, `switch`,
 `for` or `while` block is that block's value, not a discarded one, and never
-gives `W0002`.
+gives `W0002`. A tuple `[a, b]` is the exception: it warns at the end of such a block
+too when nothing uses the value of the block. Only the last tuple of a function
+that is called as a statement does not warn.
 
 **Unused requests** — a `request.*` call runs also when nothing reads its
 result, and the compiler warns with `W0017` in place of `W0002`. It looks at a
@@ -1797,8 +1804,8 @@ gives the rules:
 - When no iteration ran it, the value is `na`, also for a string, or `false`
   for a `bool`
   ([`without_a_finished_value_the_result_is_missing`](../crates/pinewasm_compiler/tests/loop_values.rs)).
-- The last statement can be an expression, a tuple, a declaration, a
-  reassignment, an `if`, a `switch` or another loop. Each iteration evaluates
+- The last statement can be an expression, a tuple, a declaration, a tuple
+  declaration, a reassignment, an `if`, a `switch` or another loop. Each iteration evaluates
   it once. If it has no value, a loop used as a value is `E0227`
   ([`a_body_without_a_value_is_refused`](../crates/pinewasm_compiler/tests/loop_values.rs)).
   The same body is allowed where nothing uses the value.
@@ -1817,9 +1824,8 @@ The manual does not settle these points, so they are **assumed**:
   initializes a `var`. A loop inside the body of that loop, or inside an `if` or
   `switch` that initializes the variable, runs all its iterations.
 - A trailing `if` or `switch` with a branch that ends in `break` or `continue`
-  has no value (`E0227`), as in any other value position. So does a trailing
-  tuple declaration such as `[a, b] = f()`, and a tuple with an element that is
-  a call without a value.
+  has no value (`E0227`), as in any other value position. So does a tuple with
+  an element that is a call without a value.
 - A loop cannot return a plot or hline ID, a `text.format_*` value, a
   `display.*` value, a style of `plot()` or `hline()`, a `backadjustment.*` or
   `settlement_as_close.*` option, or a `barmerge.*` setting (`E0220`). It may run
@@ -2584,8 +2590,12 @@ no tuple type. Supported tuple producers include:
   (`... => [hi, lo]`) or a call to another tuple-returning user function or
   `ta.*` function, optionally parenthesized (`outer(x) => inner(x)` forwards
   `inner`'s tuple), including an `if`/`switch` value tail;
+- a **user function whose body's last statement is a tuple declaration**: after
+  `f(x) =>` and `[a, b] = g(x)`, the result of `f` is `[a, b]`
+  ([`a_function_gives_the_tuple_that_it_declares_last`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs));
 - an **`if` or `switch` value structure** whose local blocks end in tuple
-  expressions or in such calls;
+  expressions, in such calls or in tuple declarations
+  ([`branches_and_arms_mix_with_plain_tuples`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs));
 - a tuple from **`request.security`**, of floats, ints and bools on the chart's own
   symbol and of floats for another one, including a direct `ta.macd(...)` request
   expression (see `runtime.md`).
@@ -2606,10 +2616,11 @@ Rules:
   `series float`.
 - **Tuple expressions are position-restricted.** A tuple `[e0, e1, ...]` is
   legal as the final value of a function, of a conditional local block or of a
-  [loop body](#loop-values), or inside a supported `request.security`
-  expression. A direct literal declaration
+  [loop body](#loop-values), inside a supported `request.security`
+  expression, or as a statement in a local block. A direct literal declaration
   `[a, b] = [1, 2]` is rejected; use a tuple-returning function or structure.
-  Anywhere else — a bare `plot([a, b])`, a nested operand `[a, b] + 1`, a
+  Anywhere else — a tuple statement in the global scope, a bare
+  `plot([a, b])`, a nested operand `[a, b] + 1`, a
   scalar declaration `x = [a, b]` — is **`E0225`**. A tuple-returning `ta.*`
   call used as a scalar value, and a tuple-bodied user function used as a scalar
   value, are likewise `E0225`: they must be destructured. A forwarding function
@@ -2623,7 +2634,29 @@ Rules:
   of a function's last `if` or `switch` still have to return tuples of one size
   (`E0225`) with elements of matching types (`E0207`). A branch that ends in a
   loop can end it in a tuple too, but is not compared in such a statement, because nothing uses the
-  [value of the loop](#loop-values).
+  [value of the loop](#loop-values). A branch that ends in a tuple declaration
+  beside a branch that ends in such a call or a loop is not compared either, but
+  it gives an `na` of the other branches its type
+  ([`a_declaration_gives_an_na_of_another_branch_its_type`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
+- **A tuple declaration as the last statement.** In a function, a branch, a
+  `switch` arm or a loop that gives a value, `[a, b] = f()` gives the tuple
+  `[a, b]`, as `x = f()` gives `x`. The manual says that a call returns the
+  [result of the final statement](https://www.tradingview.com/pine-script-docs/language/user-defined-functions/),
+  but for tuples it describes only a list of expressions, so this is **assumed**.
+  The number and the types of the items are checked as for a plain tuple. An item
+  called `_` gives its value too (**assumed**,
+  [`an_unnamed_item_keeps_its_value`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
+  An `if`, `switch` or loop that gives a tuple, declared or plain, cannot
+  initialize a single variable (`E0212`).
+- **A tuple that nothing reads.** A tuple `[a, b]` can end a local block whose
+  value is not used, such as an `if` before the real result of a function. It can
+  also stand before the last statement of a block (**assumed**). Its items run
+  once, from left to right, and are dropped with the warning `W0002`. The
+  branches need not agree, and an `na` needs no type
+  ([`an_unread_tuple_in_a_block_is_dropped_with_a_warning`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
+  The last tuple of a function that is called as a statement is different. It
+  does not warn, and its branches have to agree as described above
+  ([`the_last_tuple_of_a_helper_called_as_a_statement_stays_silent`](../crates/pinewasm_compiler/tests/tuple_declaration_results.rs)).
 - **An element without a value.** An element may be a call that returns
   nothing, such as `array.push` or a setter: `f(x) => [array.push(a, x), x]`.
   It runs in its place, before the elements to its right. The target it is
@@ -4447,7 +4480,7 @@ assignment.
 | E0255 | error | An indicator has no output, or a strategy has neither an output nor an order placement command. |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
-| W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017` |
+| W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017`. A tuple `[a, b]` that [nothing reads](#tuples) warns also at the end of a block, but not as the last tuple of a function that is called as a statement |
 | W0003 | warning | `//@version=` value above 6 (treated as 6), in the script or in a library it imports |
 | W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |

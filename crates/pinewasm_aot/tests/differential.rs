@@ -10663,6 +10663,14 @@ fn a_compiled_hull_average_rounds_its_last_window_down() {
 fn tuple_calls_without_a_reader_match_the_interpreter() {
     for (context, body) in [
         (
+            "a tuple declaration at the end of a helper, a branch and a loop",
+            "f(x) =>\n    if x > open\n        [_, b, _] = ta.macd(x, 3, 5, 2)\n    else\n        [x, x, 1]\n[m, s, h] = f(close)\ng(x) => [x, x * 2]\n[p, q] = for i = 0 to 2\n    [a, _] = g(i + close)\nplot(m)\nplot(s)\nplot(h)\nplot(p)\nplot(q)\n",
+        ),
+        (
+            "a dropped tuple and an item without a value",
+            "var a = array.new_float()\nadd(x) => [a.push(x), x]\nf(x) =>\n    if x > open\n        [a.pop(), na]\n    [_, b] = add(x)\na.push(1)\n[_, v] = f(close)\nplot(v)\nplot(a.size())\nplot(a.sum())\n",
+        ),
+        (
             "each element runs once",
             "var a = array.new_int()\ng() =>\n    array.push(a, 1)\n    1\nf() => [g(), g()]\nf()\nif close > open\n    f()\nfor i = 0 to 1\n    f()\nplot(array.size(a))\n",
         ),
