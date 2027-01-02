@@ -95,7 +95,7 @@ The reviewed runtime checksums for this source revision are:
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `0760e06840e0e734301c3ce010079232a46c80db00b6c3ecad8bca31168744b9` |
 | `pinewasm_aot_runtime_standalone_wasm.wasm` | `e37c83cf6adade0a024a363781b92fe79d936e31bb0ee3579731174a5b20ac6f` |
-| `pinewasm_aot_runtime_broker.wasm` | `320012e8cb98cb40ab9d953c8073f742703480f822e0880e678b588876e5ddeb` |
+| `pinewasm_aot_runtime_broker.wasm` | `53e6a451604e25303974e8bfd290244bd126ce337960542daa4e888946fd7adb` |
 | `pinewasm_aot_runtime_ta.wasm` | `06152fbeb547142f6263c7023d7395b1d5eee586ac49f4f1a6304af742a0671f` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -1316,9 +1316,9 @@ to four billion regardless of bar count. The standalone budget is lower below
 the two routes can give the interpreter the same budget as the module. The
 interpreter also charges an order call for the
 [order book it goes through](runtime.md#resource-limits-and-runtime-errors),
-one unit for each part, and an exit for each open trade after the first
-that it can close. A standalone module does not: it limits waiting orders,
-stored exits and open trades to 10,000 each instead.
+and an exit for each open trade after the first that it can close. A
+standalone module does not: it limits waiting orders, stored exits and open
+trades to 10,000 each instead.
 
 **Naming a refusal.** `StandaloneWasmNotStandalone` says only that `host.vm`
 would be imported. The refusal `standalone_eligibility` returns names the Pine

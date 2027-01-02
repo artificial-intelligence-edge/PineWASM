@@ -1807,7 +1807,7 @@ impl Broker {
         // The scan is slow in a large book, so only a small one is checked.
         #[cfg(debug_assertions)]
         if self.order_scan_len() <= 64 {
-            assert_eq!(bytes, self.scan_order_memory(growth, text, trade_text));
+            let () = assert_eq!(bytes, self.scan_order_memory(growth, text, trade_text));
         }
         bytes
     }
@@ -2364,7 +2364,7 @@ impl Broker {
     /// accessors.
     pub fn trade_view(&self, index: usize, open: bool) -> Option<TradeView<'_>> {
         if open {
-            let lot = self.lots.get(index)?;
+            let lot = self.lots.as_slice().get(index)?;
             let dir = lot.qty.signum();
             Some(TradeView {
                 entry_price: lot.entry_price,
@@ -3204,7 +3204,11 @@ impl Broker {
             .iter()
             .zip(reserved)
             .filter_map(|(lot_id, reserved)| {
-                let index = self.lots.binary_search_by_key(lot_id, |lot| lot.id).ok()?;
+                let index = self
+                    .lots
+                    .as_slice()
+                    .binary_search_by_key(lot_id, |lot| lot.id)
+                    .ok()?;
                 let open = self.lots[index].qty.abs();
                 Some((index, self.whole_steps(open - reserved.total()).max(0.0)))
             })

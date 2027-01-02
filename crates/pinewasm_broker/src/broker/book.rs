@@ -4,7 +4,7 @@
 use super::EXIT_TARGET_BYTES;
 use super::{text_len, DeferredNamedExit, LaterExits, Lot, PendingOrder, PersistentExit};
 use alloc::vec::Vec;
-use core::ops::Deref;
+use core::ops::Index;
 
 /// What the parts of a list count, without the fixed size of each part.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -183,6 +183,25 @@ impl<T> Default for Book<T> {
     }
 }
 
+// Plain methods instead of `Deref`, so that the list shows only what it offers.
+impl<T> Book<T> {
+    pub fn as_slice(&self) -> &[T] {
+        &self.parts
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.parts.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+}
+
 impl<T: Part> Book<T> {
     pub fn total(&self) -> Total {
         self.total
@@ -240,13 +259,6 @@ impl<T: Part> Book<T> {
         });
     }
 
-    #[cfg(test)]
-    pub fn truncate(&mut self, len: usize) {
-        while self.parts.len() > len {
-            self.remove(self.parts.len() - 1);
-        }
-    }
-
     /// Empty the list. Its room stays.
     pub fn clear(&mut self) {
         self.parts.clear();
@@ -291,11 +303,11 @@ impl<T: Part> FromIterator<T> for Book<T> {
     }
 }
 
-impl<T> Deref for Book<T> {
-    type Target = [T];
+impl<T> Index<usize> for Book<T> {
+    type Output = T;
 
-    fn deref(&self) -> &[T] {
-        &self.parts
+    fn index(&self, index: usize) -> &T {
+        &self.parts[index]
     }
 }
 

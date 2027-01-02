@@ -566,7 +566,9 @@ fn many_waiting_exits_are_gone_through_only_a_few_times() {
     let fill: &dyn Fn(&mut Broker) = &|broker| {
         let (lot, placement) = (broker.lots[0].id, broker.pending[7].opening_placement_id);
         // Each exit looks through the waiting orders, so leave only a few.
-        broker.pending.truncate(8);
+        while broker.pending.len() > 8 {
+            broker.pending.remove(broker.pending.len() - 1);
+        }
         broker.attach_waiting_exits_to_lot(lot, placement);
     };
     let size: &dyn Fn(&mut Broker) = &|broker| {
