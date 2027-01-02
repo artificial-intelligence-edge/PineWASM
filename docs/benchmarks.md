@@ -270,12 +270,12 @@ counts sites in the compiled module. `vm_hits_at_host_sites` counts the
 corresponding interpreter instructions in a separate run. Neither metric
 measures wall time spent in the host.
 
-The default sizes place orders only on crosses. Every order instruction reserves
-memory from `max_vm_bytes_per_run`, and order growth reserves conservative
-cumulative bytes before effects (see the `max_vm_bytes_per_run` row in
-[runtime limits](runtime.md#resource-limits-and-runtime-errors)). A strategy
-that orders on every bar therefore stops with `VmMemoryLimitExceeded` on a
-long enough history, whatever the route's speed.
+The default sizes place orders only on crosses. Orders reserve memory from
+`max_vm_bytes_per_run` by what the broker holds (see
+[memory of orders](runtime.md#memory-of-orders)). A strategy that only
+modifies its waiting orders on every bar does not reserve more on a longer
+history. Waiting orders, open trades, closed trades and alerts that keep adding
+up can stop a run with `VmMemoryLimitExceeded`, whatever the route's speed.
 
 ### What the tests hold
 
@@ -296,7 +296,7 @@ long enough history, whatever the route's speed.
   index. They pass with no signed-zero exception: a flat final position is
   `0.0` on both routes.
 - [`order_reservation_bound.rs`](../crates/pinewasm_aot/tests/order_reservation_bound.rs)
-  pins the per-order reservation through the public API.
+  pins what waiting and replaced orders reserve through the public API.
 
 ### Profile counts
 

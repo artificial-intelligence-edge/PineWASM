@@ -695,14 +695,13 @@ fn a_rerun_that_ends_on_a_forming_tick_marks_open_profit_at_that_tick() {
     assert_ne!(batch.open_profit, strategy.open_profit);
 }
 
-/// The cumulative byte and string reservations are never returned, and a
-/// re-run is no exception: restoring the bar's start does not give back what
-/// the replaced run reserved. A re-run whose bar re-places an order with an
-/// alert message reserves what appending the bar with the same ticks
-/// reserves, less the append's feed and output growth, and a second re-run
-/// reserves it again.
+/// A re-run charges the strings of its order calls again: restoring the bar's
+/// start does not give back what the replaced run charged. It reserves no
+/// order memory, because the restored broker released that run's state and the
+/// order takes the same room. Appending the bar with the same ticks, and no
+/// earlier run of it, reserves that room.
 #[test]
-fn a_rerun_charges_the_cumulative_reservations_again() {
+fn a_rerun_charges_strings_again_and_order_memory_only_above_its_peak() {
     let source = "//@version=6\n\
         strategy(\"S\", initial_capital = 10000, default_qty_value = 1)\n\
         if bar_index == 11\n    \
@@ -737,7 +736,7 @@ fn a_rerun_charges_the_cumulative_reservations_again() {
         let (after_bytes, after_strings) = counters(&session);
         assert_eq!(
             (after_bytes - bytes, after_strings - strings),
-            appended,
+            (0, appended.1),
             "re-run {rerun}"
         );
     }

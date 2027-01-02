@@ -1758,10 +1758,6 @@ pub struct PlotTickSample {
     pub values: Vec<Value>,
 }
 
-/// Conservative per-order reservation covering broker book entries, lots,
-/// closed-trade/report rows, and order-fill alert metadata that one order
-/// instruction can cause over its lifetime.
-const STRATEGY_ORDER_RESERVATION_BYTES: usize = 4 * 1024;
 /// Per historical bar reservation for broker equity/drawdown/session/report
 /// samples that grow independently of explicit order instructions.
 const STRATEGY_BAR_RESERVATION_BYTES: usize = 1024;
@@ -1893,14 +1889,15 @@ pub struct RunOptions {
     pub max_string_bytes_per_run: usize,
     /// Deterministic logical bytes reserved for metered VM-owned slot rings,
     /// TA state, output lanes/outcome snapshots, stacks, profiling, cloned
-    /// feed/program payloads, and cumulative dynamic table/event growth. The
-    /// VM checks predictable state with overflow-safe arithmetic before its
-    /// first large allocation. This is not a process-RSS or allocator-capacity
-    /// ceiling. Realtime rollback snapshot allocations, including the bar
-    /// start kept for a re-run of the last committed bar and its broker
-    /// checkpoint, are outside this byte counter; other collection, string,
-    /// object, and drawing limits constrain portions of their source state,
-    /// but the duplicate can raise peak memory above this value.
+    /// feed/program payloads, cumulative dynamic table/event growth, and the
+    /// largest order state of a strategy. The VM checks predictable state with
+    /// overflow-safe arithmetic before its first large allocation. This is not
+    /// a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot
+    /// allocations, including the bar start kept for a re-run of the last
+    /// committed bar and its broker checkpoint, are outside this byte counter;
+    /// other collection, string, object, and drawing limits constrain portions
+    /// of their source state, but the duplicate can raise peak memory above
+    /// this value.
     #[serde(default = "default_max_vm_bytes_per_run")]
     pub max_vm_bytes_per_run: usize,
     /// Operand stack depth limit. Defaults to [`DEFAULT_MAX_STACK_DEPTH`].
@@ -3313,6 +3310,10 @@ struct PivotPointState {
 /// variadic tails) spill to the heap scratch vector.
 const INLINE_CALL_ARGS: usize = 4;
 
+/// What a `strategy.exit` call costs for each open trade that it makes an exit
+/// order for, after the first.
+const INSTRUCTIONS_PER_EXIT_ORDER: usize = 4;
+
 /// Arena size below which the heap is never collected. A script holding a few
 /// `var` collections stays under this for its whole run and pays nothing;
 /// above it, [`GcThresholds`] tracks twice the arena.
@@ -3813,6 +3814,10 @@ struct Vm {
     requesting_chart: Option<request_program::RequestingChart>,
     /// Memory reserved for the three `request.security` memos above.
     request_memo: RequestMemoReservation,
+    /// Bytes of `bytes_reserved` that belong to the broker's order state: the
+    /// largest it could have reached so far (see
+    /// [`Broker::order_memory_bytes`]).
+    order_memory_reserved: usize,
     /// The supplied prices of the history bar whose ticks are being replayed,
     /// while the feed holds the ones reached so far (see
     /// [`Vm::with_complete_feed`]).
@@ -6834,6 +6839,7 @@ impl Vm {
             live_bars: None,
             requesting_chart: None,
             request_memo: RequestMemoReservation::default(),
+            order_memory_reserved: 0,
             replayed_history_bar: None,
             bar_magnifier: strategy_info
                 .as_ref()
@@ -15835,7 +15841,12 @@ impl Vm {
     /// Lend that tail to the broker decoder, then drop only consumed values
     /// and restore the same allocation. No argument vector or reverse copy.
     #[inline(never)]
-    fn exec_order_operands(&mut self, kind: OrderKind, pc: usize) -> Result<(), RuntimeError> {
+    fn exec_order_operands(
+        &mut self,
+        kind: OrderKind,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         let count = kind.operand_count() as usize;
         if self.stack.len() < count {
             // Ordinary top-first pops consumed every available operand before
@@ -15843,12 +15854,100 @@ impl Vm {
             self.stack.clear();
             return Err(self.underflow(pc));
         }
+        // An order call goes through the whole order book, and an exit
+        // creates an order for each open trade. Repeated calls reserve no
+        // memory, so only this bounds their work. To make an exit order takes
+        // much longer than to compare a part of the book.
+        if let Some(broker) = self.broker.as_ref() {
+            let mut extra = broker.order_scan_cost();
+            if kind == OrderKind::Exit {
+                let from_entry = match &self.stack[self.stack.len() - count + 1] {
+                    Value::String(entry) => Some(entry.as_str()),
+                    _ => None,
+                };
+                let trades = broker.exit_trade_count(from_entry);
+                extra += INSTRUCTIONS_PER_EXIT_ORDER * trades.saturating_sub(1);
+            }
+            let extra = extra as u64;
+            self.charge_instructions(budget, extra, pc)?;
+            self.profile_extra(pc, extra);
+        }
         let mut stack = std::mem::take(&mut self.stack);
         let start = stack.len() - count;
         let result = self.place_order(kind, &stack[start..], pc);
         stack.truncate(start);
         self.stack = stack;
         result
+    }
+
+    /// Reserve what the broker's order state can grow to through this call,
+    /// before it changes the book. Only growth beyond the largest state so far
+    /// is charged: a call that replaces or cancels an order adds nothing, and
+    /// the room of a cancelled order serves the next one.
+    fn reserve_order_memory(
+        &mut self,
+        kind: OrderKind,
+        ops: &[Value],
+        text: usize,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        use broker::OrderGrowth;
+        // The longest order name the broker makes up, without the id.
+        const CLOSE_NAME: usize = "Close entry(s) order ".len();
+        let Some(broker) = self.broker.as_ref() else {
+            return Ok(());
+        };
+        let string = |index: usize| match ops.get(index) {
+            Some(Value::String(text)) => Some(text.as_str()),
+            _ => None,
+        };
+        let len = |index: usize| string(index).map_or(0, str::len);
+        // The operand slots are the ones `place_order` decodes.
+        let (growth, text, trade_text) = match kind {
+            // The direction and the OCA type are not stored as texts.
+            OrderKind::Entry | OrderKind::Order => (
+                OrderGrowth::Opening,
+                text - len(1) - len(6),
+                len(0) + len(7),
+            ),
+            // The broker counts the entry that each exit order names.
+            OrderKind::Exit => (
+                OrderGrowth::Exit {
+                    id: string(0).unwrap_or_default(),
+                    from_entry: string(1),
+                },
+                text - len(1),
+                len(0) + (12..=15).map(len).sum::<usize>(),
+            ),
+            // The order keeps the id as its own, as its target and in its name.
+            OrderKind::Close => (
+                OrderGrowth::Closing,
+                text + 2 * len(0) + CLOSE_NAME,
+                2 * len(0) + len(1) + CLOSE_NAME,
+            ),
+            OrderKind::CloseAll => (OrderGrowth::Closing, text + CLOSE_NAME, len(0) + CLOSE_NAME),
+            OrderKind::Cancel => (
+                string(0).map_or(OrderGrowth::None, OrderGrowth::Cancel),
+                0,
+                0,
+            ),
+            OrderKind::CancelAll => (OrderGrowth::None, 0, 0),
+            OrderKind::RiskMaxPositionSize | OrderKind::RiskAllowEntryIn => {
+                (OrderGrowth::Risk, 0, 0)
+            }
+            OrderKind::RiskMaxDrawdown | OrderKind::RiskMaxIntradayLoss => {
+                (OrderGrowth::Risk, len(2), 0)
+            }
+            OrderKind::RiskMaxIntradayFilledOrders | OrderKind::RiskMaxConsLossDays => {
+                (OrderGrowth::Risk, len(1), 0)
+            }
+        };
+        let needed = broker.order_memory_bytes(growth, text, trade_text);
+        if needed > self.order_memory_reserved {
+            self.reserve_vm_bytes(needed - self.order_memory_reserved, pc)?;
+            self.order_memory_reserved = needed;
+        }
+        Ok(())
     }
 
     /// Place an order from a decoded `Order` opcode. `ops` are the
@@ -15863,12 +15962,6 @@ impl Vm {
         ops: &[Value],
         pc: usize,
     ) -> Result<(), RuntimeError> {
-        // One order instruction can populate several broker-owned vectors
-        // over its lifetime (pending/deferred book, lots, closed trades,
-        // report samples, fill-alert metadata). Reserve a conservative unit
-        // before any book effect; cumulative charging also bounds replace /
-        // cancel churn.
-        self.reserve_vm_bytes(STRATEGY_ORDER_RESERVATION_BYTES, pc)?;
         // Order ids, comments, OCA names, and alert text are cloned out of the
         // operand stack into broker-owned books/metadata. Charge that retained
         // UTF-8 before any clone so a large literal cannot multiply through
@@ -15891,6 +15984,7 @@ impl Vm {
                         })?;
             }
         }
+        self.reserve_order_memory(kind, ops, broker_string_bytes, pc)?;
         self.reserve_string_bytes(broker_string_bytes, pc)?;
         let execution_bar = self.bar;
         let execution_price = self.fill_recalculation_price.unwrap_or_else(|| {
@@ -17196,7 +17290,7 @@ impl Vm {
             }
 
             CsilInstr::Order { kind } => {
-                self.exec_order_operands(*kind, pc)?;
+                self.exec_order_operands(*kind, pc, budget)?;
             }
 
             CsilInstr::CallTa { state } => {
@@ -19034,6 +19128,7 @@ pub(crate) struct AotVmState {
     request_limits: request_limit::RequestLimits,
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
+    order_memory_reserved: usize,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
     request_feeds: request_selector::RequestFeeds,
     pivot_hlc_memo: HashMap<i64, PivotHlcSeries>,
@@ -19260,6 +19355,7 @@ impl AotVmState {
             request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
+            order_memory_reserved: 0,
             request_timeframes: HashMap::new(),
             request_feeds: request_selector::RequestFeeds::default(),
             pivot_hlc_memo: HashMap::new(),
@@ -19515,6 +19611,7 @@ impl Vm {
             live_bars: None,
             requesting_chart: None,
             request_memo: st.request_memo,
+            order_memory_reserved: st.order_memory_reserved,
             replayed_history_bar: None,
             // A hosted run has no history loop: [`Vm::aot_strategy_outcome`]
             // makes the report.
@@ -19577,6 +19674,7 @@ impl Vm {
         st.request_limits = std::mem::take(&mut self.request_limits);
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
+        st.order_memory_reserved = self.order_memory_reserved;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);
         st.request_feeds = std::mem::take(&mut self.request_feeds);
         st.pivot_hlc_memo = std::mem::take(&mut self.pivot_hlc_memo);

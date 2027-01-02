@@ -58,12 +58,58 @@ use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+mod book;
+
+use book::{Book, Removed};
+
 /// Closed-trade detail is retained only while both of the trade's boundary
 /// orders remain inside the latest 9,000 successfully executed orders. This is
 /// deliberately an order window, not a closed-trade row cap: one fill can close
 /// several lots, and an old entry can make a newly closed row immediately
 /// ineligible for detail retention.
 const MAX_RETAINED_FILLED_ORDERS: u64 = 9_000;
+
+/// What each part of the order state counts in [`Broker::order_memory_bytes`],
+/// without its texts. Each covers the struct, the spare room of the buffers
+/// that hold it and its copy in the run's result.
+///
+/// Only order calls reserve memory, so a fill must never need more than the
+/// orders and lots it uses up have already counted:
+/// - an order can become a lot and an alert, and a risk rule can then close that
+///   lot at once: `ORDER >= LOT + ALERT` and
+///   `ORDER >= ROW + SAMPLE + 2 * ALERT`;
+/// - a closed lot becomes a row, and a risk rule can add one alert:
+///   `LOT >= ROW + SAMPLE + ALERT`;
+/// - an order that closes part of a lot adds one row and leaves the lot, and a
+///   risk rule can then close the rest: `ORDER >= ROW + SAMPLE + 2 * ALERT`.
+///
+/// The differences also cover the fixed ids of the orders that risk rules place.
+/// `order_memory_never_grows_without_an_order_call` holds this.
+const ORDER_BYTES: u64 = 2560;
+const LOT_BYTES: u64 = 2048;
+const TRADE_ROW_BYTES: u64 = 1536;
+/// The profit sample that every closed trade keeps for the whole run.
+const TRADE_SAMPLE_BYTES: u64 = 128;
+const FILL_ALERT_BYTES: u64 = 256;
+/// A stored `strategy.exit()` recipe or one call site of a risk rule.
+const RULE_BYTES: u64 = 1536;
+/// One waiting entry that a stored exit names.
+const EXIT_TARGET_BYTES: u64 = 16;
+/// The best price of a trail that a call replaced in this script run.
+const REPLACED_TRAIL_BYTES: u64 = 96;
+/// The stop of an activated stop-limit order that a call replaced in this
+/// script run.
+const REPLACED_STOP_BYTES: u64 = 32;
+/// How many parts of the order state a call goes through for one instruction.
+const PARTS_PER_INSTRUCTION: usize = 4;
+
+const _: () = assert!(ORDER_BYTES >= LOT_BYTES + FILL_ALERT_BYTES);
+const _: () = assert!(ORDER_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + 2 * FILL_ALERT_BYTES);
+const _: () = assert!(LOT_BYTES >= TRADE_ROW_BYTES + TRADE_SAMPLE_BYTES + FILL_ALERT_BYTES);
+
+fn text_len(text: Option<&String>) -> u64 {
+    text.map_or(0, |text| text.len() as u64)
+}
 
 /// The ordinal of a closed-trade row's older boundary fill. The row leaves
 /// the retention window as soon as this fill does.
@@ -284,6 +330,40 @@ fn whole_steps(qty: f64, increment: f64) -> f64 {
     }
 }
 
+/// A running sum of filled lots or reservations.
+#[derive(Debug, Clone, Copy)]
+struct QtySum {
+    increment: f64,
+    steps: f64,
+    total: f64,
+}
+
+impl QtySum {
+    // The sum of an empty list is a zero without a minus sign.
+    fn new(increment: f64) -> Self {
+        Self {
+            increment,
+            steps: 0.0,
+            total: 0.0,
+        }
+    }
+
+    fn add(&mut self, qty: f64) {
+        if self.increment != 1.0 {
+            self.steps += libm::rint(qty / self.increment);
+        }
+        self.total += qty;
+    }
+
+    fn total(self) -> f64 {
+        if self.increment != 1.0 && self.steps.abs() < MAX_EXACT_STEPS {
+            self.steps * self.increment
+        } else {
+            self.total
+        }
+    }
+}
+
 /// How far script arithmetic on quantities of up to `scale` can miss the exact
 /// result: a few units in the last place of `scale`. The step cap keeps it
 /// below any real difference between two tradable quantities.
@@ -378,6 +458,9 @@ pub struct PendingOrder {
     /// True when this order only reduces/closes the position (an exit/close);
     /// such orders never flip the position past flat.
     pub reduce_only: bool,
+    /// The exit orders that the [`DeferredNamedExit`]s of this waiting entry can
+    /// create when it fills. Empty for every other order.
+    named_exits: LaterExits,
     /// Entry id whose quantity this close/exit targets. FIFO may still close
     /// older lots first; `close_entries_rule = "ANY"` prioritizes this id.
     pub target_entry: Option<String>,
@@ -401,6 +484,33 @@ pub struct PendingOrder {
     /// (`"Close entry(s) order <id>"`) or `strategy.close_all`
     /// (`"Close position order"`). `None` for every other order.
     exit_order_name: Option<String>,
+}
+
+impl PendingOrder {
+    /// Whether this order waits to open a trade.
+    fn opens_trade(&self) -> bool {
+        self.opening_placement_id.is_some() && !self.reduce_only
+    }
+
+    /// The part of the texts that a closed-trade row can copy.
+    fn trade_text_bytes(&self) -> u64 {
+        self.id.len() as u64
+            + text_len(self.comment.as_ref())
+            + text_len(self.comment_profit.as_ref())
+            + text_len(self.comment_loss.as_ref())
+            + text_len(self.comment_trailing.as_ref())
+            + text_len(self.exit_order_name.as_ref())
+    }
+
+    fn text_bytes(&self) -> u64 {
+        self.trade_text_bytes()
+            + text_len(self.alert_message.as_ref())
+            + text_len(self.alert_profit.as_ref())
+            + text_len(self.alert_loss.as_ref())
+            + text_len(self.alert_trailing.as_ref())
+            + text_len(self.oca_name.as_ref())
+            + text_len(self.target_entry.as_ref())
+    }
 }
 
 /// The three `strategy.oca.*` policies.  The group identity is the pair
@@ -502,6 +612,107 @@ struct PersistentExit {
     trail_points: Option<f64>,
     trail_offset: Option<f64>,
     metadata: ExitMetadata,
+}
+
+impl PersistentExit {
+    /// The part of the texts that a closed-trade row can copy.
+    fn trade_text_bytes(&self) -> u64 {
+        self.id.len() as u64
+            + text_len(self.metadata.comment.as_ref())
+            + text_len(self.metadata.comment_profit.as_ref())
+            + text_len(self.metadata.comment_loss.as_ref())
+            + text_len(self.metadata.comment_trailing.as_ref())
+    }
+
+    fn text_bytes(&self) -> u64 {
+        self.trade_text_bytes()
+            + text_len(self.metadata.alert_message.as_ref())
+            + text_len(self.metadata.alert_profit.as_ref())
+            + text_len(self.metadata.alert_loss.as_ref())
+            + text_len(self.metadata.alert_trailing.as_ref())
+            + text_len(self.metadata.oca_name.as_ref())
+    }
+
+    /// Whether [`Broker::exit_child_for_lot`] can make an order from this
+    /// recipe.
+    fn has_price_leg(&self) -> bool {
+        let level = |value: Option<f64>| value.is_some_and(f64::is_finite);
+        let ticks = |value: Option<f64>| value.is_some_and(|v| v.is_finite() && v >= 0.0);
+        level(self.limit)
+            || level(self.stop)
+            || ticks(self.profit)
+            || ticks(self.loss)
+            || (ticks(self.trail_offset) && (level(self.trail_price) || ticks(self.trail_points)))
+    }
+
+    /// Whether this recipe takes all of a new lot that earlier exits left, so
+    /// that a later recipe finds nothing to reserve.
+    fn takes_the_rest(&self) -> bool {
+        self.qty.is_none()
+            && self
+                .qty_percent
+                .is_none_or(|percent| percent.is_finite() && percent >= 100.0)
+    }
+}
+
+/// What one order call can add to the broker's state (see
+/// [`Broker::order_memory_bytes`]).
+#[derive(Debug, Clone, Copy)]
+pub enum OrderGrowth<'a> {
+    /// Nothing: the state as it is.
+    None,
+    /// `strategy.entry` or `strategy.order`: one waiting order, whose lot can
+    /// receive the exits that wait for it.
+    Opening,
+    /// `strategy.close` or `strategy.close_all`: one waiting order.
+    Closing,
+    /// `strategy.exit`: the orders and the stored recipe of this id are
+    /// replaced.
+    Exit {
+        id: &'a str,
+        from_entry: Option<&'a str>,
+    },
+    /// `strategy.cancel` of this id.
+    Cancel(&'a str),
+    /// A `strategy.risk.*` rule.
+    Risk,
+}
+
+/// The exit orders that the fill of one waiting entry can create.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LaterExits {
+    orders: u64,
+    text: u64,
+    /// One of them takes the rest of the lot, so no later recipe adds one.
+    complete: bool,
+}
+
+impl LaterExits {
+    fn add(&mut self, recipe: &PersistentExit, text: u64) {
+        if !self.complete && recipe.has_price_leg() {
+            self.orders += 1;
+            self.text += text;
+            self.complete = recipe.takes_the_rest();
+        }
+    }
+
+    /// The exits for every entry, then the `named` ones. The first are
+    /// dropped when the position closes, and the named ones then get the whole
+    /// lot, so a complete set does not remove them from the count.
+    fn then(self, named: Self) -> Self {
+        let both = |every: u64, named: u64| {
+            if self.complete {
+                every.max(named)
+            } else {
+                every + named
+            }
+        };
+        Self {
+            orders: both(self.orders, named.orders),
+            text: both(self.text, named.text),
+            complete: self.complete || named.complete,
+        }
+    }
 }
 
 /// A named exit issued after a matching opening order was placed but before it
@@ -675,13 +886,13 @@ pub struct Broker {
     intraday_halt_key: Option<i64>,
 
     /// Orders placed on the current bar, awaiting their eligible bar.
-    pending: Vec<PendingOrder>,
+    pending: Book<PendingOrder>,
     /// Active no-`from_entry` exit recipes. Named exits are intentionally not
     /// retained: they only apply to trades existing on or before the bar of the
     /// call, even when later trades reuse the same id.
-    persistent_exits: Vec<PersistentExit>,
+    persistent_exits: Book<PersistentExit>,
     /// Named exits awaiting opening orders that already existed at the call.
-    deferred_named_exits: Vec<DeferredNamedExit>,
+    deferred_named_exits: Book<DeferredNamedExit>,
     /// Active trails that an exit call of the current script run removed. A
     /// later order of the same id for the same lot continues them, in the same
     /// call or a later one of the run: no price lies between the calls. Sorted
@@ -706,12 +917,16 @@ pub struct Broker {
     /// Explicit `alert_message` events produced by successful order fills,
     /// in fill order, until [`Self::take_order_fill_alerts`] drains them.
     order_fill_alerts: Vec<OrderFillAlert>,
+    /// What [`Self::order_memory_bytes`] counts for the profit sample and the
+    /// texts of every closed trade and for every order-fill alert so far. It
+    /// does not go down when a row leaves the retention window.
+    history_bytes: u64,
     /// Same-tick fills created by `strategy.close*(immediately=true)`.  The VM
     /// drains this counter after an execution to schedule
     /// `calc_on_order_fills` recalculation without exposing broker internals.
     immediate_fill_count: usize,
     /// The open position, oldest lot first (FIFO).
-    lots: Vec<Lot>,
+    lots: Book<Lot>,
     /// Realized profit so far (net of commission), used for equity.
     realized: f64,
     /// Closed trades in close order.
@@ -1070,9 +1285,9 @@ impl Broker {
             session_awaits_price: false,
             last_session_equity: None,
             intraday_halt_key: None,
-            pending: Vec::new(),
-            persistent_exits: Vec::new(),
-            deferred_named_exits: Vec::new(),
+            pending: Book::default(),
+            persistent_exits: Book::default(),
+            deferred_named_exits: Book::default(),
             replaced_trails: Vec::new(),
             replaced_activated_stops: Vec::new(),
             next_opening_placement_id: 1,
@@ -1081,8 +1296,9 @@ impl Broker {
             opening_execution_short_lots: 0,
             next_lot_id: 1,
             order_fill_alerts: Vec::new(),
+            history_bytes: 0,
             immediate_fill_count: 0,
-            lots: Vec::new(),
+            lots: Book::default(),
             realized: 0.0,
             trades: VecDeque::new(),
             trade_retention: TradeRetention::new(),
@@ -1395,6 +1611,430 @@ impl Broker {
         ]
     }
 
+    /// The memory that the broker's orders, exit recipes, risk rules, lots, closed
+    /// trades and order-fill alerts can take after one more order call and
+    /// after every fill that can follow it, in accounted bytes. It is a
+    /// model of the payload with fixed sizes, equal on every platform.
+    ///
+    /// `text` is the number of text bytes the call can store, and
+    /// `trade_text` is the part that a closed-trade row can copy (ids and
+    /// comments).
+    ///
+    /// A call that replaces an order or cancels one gives the smaller
+    /// state's size, so a caller that keeps the largest value it has seen
+    /// reserves once for a state, not once for a call. A replaced entry still
+    /// counts one more order.
+    pub fn order_memory_bytes(
+        &self,
+        growth: OrderGrowth<'_>,
+        text: usize,
+        trade_text: usize,
+    ) -> usize {
+        if self.entries_wait_for_both_kinds_of_exits() {
+            return self.scan_order_memory(growth, text, trade_text);
+        }
+        let bytes = self.total_order_memory(growth, text, trade_text);
+        // The scan is slow in a large book, so only a small one is checked.
+        #[cfg(debug_assertions)]
+        if self.order_scan_len() <= 64 {
+            let () = assert_eq!(bytes, self.scan_order_memory(growth, text, trade_text));
+        }
+        bytes
+    }
+
+    /// Whether waiting entries can receive exits that name them and exits for
+    /// every entry. How many orders the two create together depends on each
+    /// entry, so the running totals do not have it.
+    fn entries_wait_for_both_kinds_of_exits(&self) -> bool {
+        self.pending.total().entries > 0
+            && !self.persistent_exits.is_empty()
+            && !self.deferred_named_exits.is_empty()
+    }
+
+    /// [`Self::order_memory_bytes`] from the running totals of the lists. Only
+    /// what the call removes or names is looked up.
+    fn total_order_memory(&self, growth: OrderGrowth<'_>, text: usize, trade_text: usize) -> usize {
+        let (text, trade_text) = (text as u64, trade_text as u64);
+        let (id, from_entry) = match growth {
+            OrderGrowth::Exit { id, from_entry } => {
+                (Some(id), from_entry.filter(|entry| !entry.is_empty()))
+            }
+            OrderGrowth::Cancel(id) => (Some(id), None),
+            _ => (None, None),
+        };
+        let is_exit = matches!(growth, OrderGrowth::Exit { .. });
+        let removes_recipe = |recipe: &PersistentExit| id == Some(recipe.id.as_str());
+        let removes_order = |order: &PendingOrder| {
+            id == Some(order.id.as_str()) && (!is_exit || order.target_lot.is_some())
+        };
+
+        let mut pending = self.pending.total();
+        let (mut orders_gone, mut stored_gone, mut named_gone) =
+            (Removed::default(), Removed::default(), Removed::default());
+        // The waiting entries that the call names.
+        let mut named_openings = 0u64;
+        if id.is_some() {
+            for recipe in &self.persistent_exits {
+                if removes_recipe(recipe) {
+                    stored_gone.add(recipe);
+                }
+            }
+            let mut entries: Vec<u64> = Vec::new();
+            for deferred in &self.deferred_named_exits {
+                if removes_recipe(&deferred.template) {
+                    named_gone.add(deferred);
+                    entries.extend(&deferred.eligible_opening_placements);
+                }
+            }
+            entries.sort_unstable();
+            let exits = self.named_exits_of(&entries, |recipe| !removes_recipe(recipe));
+            for order in &self.pending {
+                if removes_order(order) {
+                    orders_gone.add(order);
+                } else if order.opens_trade() {
+                    named_openings += u64::from(from_entry == Some(order.id.as_str()));
+                    if let Some(index) = order
+                        .opening_placement_id
+                        .and_then(|placement| entries.binary_search(&placement).ok())
+                    {
+                        pending.set_exits(order.id.len() as u64, order.named_exits, exits[index]);
+                    }
+                }
+            }
+        }
+        pending.subtract(orders_gone.total);
+        let mut orders = self.pending.len() as u64 - orders_gone.parts;
+        let mut openings = pending.entries;
+        let mut rules = self.risk_rule_site_counts().iter().sum::<usize>() as u64
+            + self.persistent_exits.len() as u64
+            - stored_gone.parts
+            + self.deferred_named_exits.len() as u64
+            - named_gone.parts;
+        let mut bytes = self.history_bytes
+            + self.trades.len() as u64 * TRADE_ROW_BYTES
+            + self.persistent_exits.total().bytes
+            - stored_gone.total.bytes
+            + self.deferred_named_exits.total().bytes
+            - named_gone.total.bytes
+            + pending.bytes;
+
+        // The exit orders of a later fill. Only one kind of exits can wait here.
+        let mut for_every_entry = LaterExits::default();
+        if openings > 0 || matches!(growth, OrderGrowth::Opening) {
+            for recipe in &self.persistent_exits {
+                if for_every_entry.complete {
+                    break;
+                }
+                if !removes_recipe(recipe) {
+                    for_every_entry.add(recipe, recipe.text_bytes());
+                }
+            }
+        }
+        orders += pending.exits + openings * for_every_entry.orders;
+        bytes += pending.exit_texts
+            + for_every_entry.orders * pending.entry_ids
+            + openings * for_every_entry.text;
+
+        // What the replaced orders of this script run leave behind.
+        for trail in &self.replaced_trails {
+            if is_exit || id != Some(trail.exit_id.as_str()) {
+                bytes += REPLACED_TRAIL_BYTES + trail.exit_id.len() as u64;
+            }
+        }
+        if let (Some(id), true) = (id, is_exit && orders_gone.parts > 0) {
+            bytes += self.trails_to_replace(id).count() as u64
+                * (REPLACED_TRAIL_BYTES + id.len() as u64);
+        }
+        bytes += self.replaced_activated_stops.len() as u64 * REPLACED_STOP_BYTES;
+
+        let lots = self.lots.len() as u64;
+        bytes += self.lots.total().bytes;
+
+        let row_text = trade_text
+            .max(self.persistent_exits.longest_row_text(stored_gone))
+            .max(self.deferred_named_exits.longest_row_text(named_gone))
+            .max(self.pending.longest_row_text(orders_gone))
+            .max(self.lots.longest_row_text(Removed::default()));
+        let mut risk_message = 0u64;
+        for message in self.risk_messages() {
+            risk_message = risk_message.max(text_len(message));
+            bytes += text_len(message);
+        }
+        if let Some((_, message)) = &self.unpriced_close {
+            risk_message = risk_message.max(text_len(message.as_ref()));
+        }
+
+        match growth {
+            OrderGrowth::None | OrderGrowth::Cancel(_) => {}
+            OrderGrowth::Opening => {
+                orders += 1 + for_every_entry.orders;
+                openings += 1;
+                bytes += text + for_every_entry.orders * text + for_every_entry.text;
+            }
+            OrderGrowth::Closing => {
+                orders += 1;
+                bytes += text;
+            }
+            OrderGrowth::Exit { .. } => {
+                // One exit order for each open trade and waiting entry that the
+                // call reaches, and the stored exit.
+                let (reached, reached_ids, stored) = match from_entry {
+                    None => (
+                        openings + lots,
+                        pending.entry_ids + self.lots.total().entry_ids,
+                        openings + lots > 0,
+                    ),
+                    Some(entry) => {
+                        let reached = named_openings + self.exit_lots(from_entry).count() as u64;
+                        (reached, reached * entry.len() as u64, named_openings > 0)
+                    }
+                };
+                orders += reached;
+                bytes += reached * text + reached_ids;
+                if stored {
+                    rules += 1;
+                    bytes += text + named_openings * EXIT_TARGET_BYTES;
+                }
+            }
+            OrderGrowth::Risk => {
+                rules += 1;
+                bytes += text;
+                risk_message = risk_message.max(text);
+            }
+        }
+        bytes += orders * (ORDER_BYTES + row_text)
+            + lots * (LOT_BYTES + row_text)
+            + rules * RULE_BYTES
+            + (openings + lots) * risk_message;
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The exit orders that the exits naming each of these waiting entries can
+    /// create when it fills, of the exits that `keep` selects. `entries` are
+    /// placements in ascending order.
+    fn named_exits_of(
+        &self,
+        entries: &[u64],
+        keep: impl Fn(&PersistentExit) -> bool,
+    ) -> Vec<LaterExits> {
+        let mut exits = Vec::new();
+        if entries.is_empty() {
+            return exits;
+        }
+        exits.resize(entries.len(), LaterExits::default());
+        for deferred in &self.deferred_named_exits {
+            let recipe = &deferred.template;
+            if !keep(recipe) {
+                continue;
+            }
+            let text = recipe.text_bytes();
+            for placement in &deferred.eligible_opening_placements {
+                if let Ok(index) = entries.binary_search(placement) {
+                    exits[index].add(recipe, text);
+                }
+            }
+        }
+        exits
+    }
+
+    /// [`Self::order_memory_bytes`] from every part of the lists.
+    fn scan_order_memory(&self, growth: OrderGrowth<'_>, text: usize, trade_text: usize) -> usize {
+        let (text, trade_text) = (text as u64, trade_text as u64);
+        let from_entry = match growth {
+            OrderGrowth::Exit { from_entry, .. } => from_entry.filter(|entry| !entry.is_empty()),
+            _ => None,
+        };
+        let is_exit = matches!(growth, OrderGrowth::Exit { .. });
+        // What the call removes before it adds anything.
+        let keeps_recipe = |recipe: &PersistentExit| match growth {
+            OrderGrowth::Exit { id, .. } | OrderGrowth::Cancel(id) => recipe.id != id,
+            _ => true,
+        };
+        let keeps_order = |order: &PendingOrder| match growth {
+            OrderGrowth::Exit { id, .. } => order.id != id || order.target_lot.is_none(),
+            OrderGrowth::Cancel(id) => order.id != id,
+            _ => true,
+        };
+
+        let mut bytes = self.history_bytes + self.trades.len() as u64 * TRADE_ROW_BYTES;
+        // The longest text that a closed-trade row can copy from one order or lot.
+        let mut row_text = trade_text;
+
+        let mut rules = self.risk_rule_site_counts().iter().sum::<usize>() as u64;
+        let mut for_every_entry = LaterExits::default();
+        for recipe in self.persistent_exits.iter().filter(|r| keeps_recipe(r)) {
+            let recipe_text = recipe.text_bytes();
+            rules += 1;
+            bytes += recipe_text;
+            row_text = row_text.max(recipe.trade_text_bytes());
+            for_every_entry.add(recipe, recipe_text);
+        }
+        // The exits that name one waiting entry, sorted by the entry's placement.
+        let mut for_named_entry: Vec<(u64, LaterExits)> = Vec::new();
+        if !self.deferred_named_exits.is_empty() {
+            for_named_entry.extend(
+                self.live_placements()
+                    .into_iter()
+                    .map(|placement| (placement, LaterExits::default())),
+            );
+        }
+        let named_entry = |entries: &[(u64, LaterExits)], placement: u64| {
+            entries
+                .binary_search_by_key(&placement, |(placement, _)| *placement)
+                .ok()
+        };
+        for deferred in &self.deferred_named_exits {
+            let recipe = &deferred.template;
+            if !keeps_recipe(recipe) {
+                continue;
+            }
+            let recipe_text = recipe.text_bytes();
+            rules += 1;
+            bytes +=
+                recipe_text + deferred.eligible_opening_placements.len() as u64 * EXIT_TARGET_BYTES;
+            row_text = row_text.max(recipe.trade_text_bytes());
+            for placement in &deferred.eligible_opening_placements {
+                if let Some(index) = named_entry(&for_named_entry, *placement) {
+                    for_named_entry[index].1.add(recipe, recipe_text);
+                }
+            }
+        }
+
+        // `orders` counts the exit orders of a later fill too, and `openings`
+        // the entries that can become lots.
+        let (mut orders, mut openings, mut named_openings) = (0u64, 0u64, 0u64);
+        for order in self.pending.iter().filter(|order| keeps_order(order)) {
+            orders += 1;
+            bytes += order.text_bytes();
+            row_text = row_text.max(order.trade_text_bytes());
+            let Some(placement) = order.opening_placement_id.filter(|_| !order.reduce_only) else {
+                continue;
+            };
+            openings += 1;
+            let entry_id = order.id.len() as u64;
+            let named = named_entry(&for_named_entry, placement)
+                .map_or_else(LaterExits::default, |index| for_named_entry[index].1);
+            let later = for_every_entry.then(named);
+            orders += later.orders;
+            bytes += later.orders * entry_id + later.text;
+            let names_it = from_entry == Some(order.id.as_str());
+            if is_exit && (from_entry.is_none() || names_it) {
+                orders += 1;
+                bytes += text + entry_id;
+                named_openings += u64::from(names_it);
+            }
+        }
+
+        // What the replaced orders of this script run leave behind. A call that
+        // replaces a stop-limit order counts one more order, which covers its
+        // stop.
+        for trail in &self.replaced_trails {
+            if !matches!(growth, OrderGrowth::Cancel(id) if trail.exit_id == id) {
+                bytes += REPLACED_TRAIL_BYTES + trail.exit_id.len() as u64;
+            }
+        }
+        if let OrderGrowth::Exit { id, .. } = growth {
+            bytes += self.trails_to_replace(id).count() as u64
+                * (REPLACED_TRAIL_BYTES + id.len() as u64);
+        }
+        bytes += self.replaced_activated_stops.len() as u64 * REPLACED_STOP_BYTES;
+
+        let lots = self.lots.len() as u64;
+        let mut exit_lots = 0u64;
+        for lot in &self.lots {
+            let entry_id = lot.entry_id.len() as u64;
+            let entry_text = entry_id + text_len(lot.entry_comment.as_ref());
+            bytes += entry_text;
+            row_text = row_text.max(entry_text);
+            if is_exit && from_entry.is_none_or(|entry| lot.entry_id == entry) {
+                orders += 1;
+                bytes += text + entry_id;
+                exit_lots += 1;
+            }
+        }
+
+        let mut risk_message = 0u64;
+        for message in self.risk_messages() {
+            risk_message = risk_message.max(text_len(message));
+            bytes += text_len(message);
+        }
+        // A rule that tripped without a price holds the message for the close of
+        // the open trades, which count it already. A later call can give the
+        // rule a shorter one.
+        if let Some((_, message)) = &self.unpriced_close {
+            risk_message = risk_message.max(text_len(message.as_ref()));
+        }
+
+        match growth {
+            OrderGrowth::None | OrderGrowth::Cancel(_) => {}
+            OrderGrowth::Opening => {
+                // The entry id is a part of `text`.
+                orders += 1 + for_every_entry.orders;
+                openings += 1;
+                bytes += text + for_every_entry.orders * text + for_every_entry.text;
+            }
+            OrderGrowth::Closing => {
+                orders += 1;
+                bytes += text;
+            }
+            OrderGrowth::Exit { .. } => {
+                let stored = match from_entry {
+                    None => exit_lots + openings > 0,
+                    Some(_) => named_openings > 0,
+                };
+                if stored {
+                    rules += 1;
+                    bytes += text + named_openings * EXIT_TARGET_BYTES;
+                }
+            }
+            OrderGrowth::Risk => {
+                rules += 1;
+                bytes += text;
+                risk_message = risk_message.max(text);
+            }
+        }
+        // A lot ends as a row that copies the texts of the order that closes
+        // it. An order that closes a part of a lot copies the texts of the lot.
+        // A risk rule can close a lot, also a later one, with an alert.
+        bytes += orders * (ORDER_BYTES + row_text)
+            + lots * (LOT_BYTES + row_text)
+            + rules * RULE_BYTES
+            + (openings + lots) * risk_message;
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The number of orders, exit recipes with the entries they name, and lots
+    /// that an order call goes through.
+    pub fn order_scan_len(&self) -> usize {
+        self.pending.len()
+            + self.persistent_exits.len()
+            + self.deferred_named_exits.len()
+            + self.deferred_named_exits.total().entries as usize
+            + self.lots.len()
+    }
+
+    /// The instructions that an order call costs for the parts it goes through.
+    /// Most calls only compare the ids of the parts. An entry that a stored exit
+    /// names takes about twice as long. A call that has to size the exits of
+    /// each waiting entry (see [`Self::order_memory_bytes`]) does much more for
+    /// every part.
+    pub fn order_scan_cost(&self) -> usize {
+        let parts = self.order_scan_len();
+        if self.entries_wait_for_both_kinds_of_exits() {
+            parts
+        } else {
+            let named = self.deferred_named_exits.total().entries as usize;
+            (parts + named) / PARTS_PER_INSTRUCTION
+        }
+    }
+
+    /// The number of open trades that a `strategy.exit` call can create an exit
+    /// order for. An empty `from_entry` names every trade.
+    pub fn exit_trade_count(&self, from_entry: Option<&str>) -> usize {
+        self.exit_lots(from_entry.filter(|entry| !entry.is_empty()))
+            .count()
+    }
+
     /// The position in `replaced_trails` of the trail of exit `exit_id` on a lot.
     fn replaced_trail(&self, lot_id: u64, exit_id: &str) -> Option<usize> {
         self.replaced_trails
@@ -1436,6 +2076,27 @@ impl Broker {
             };
             reached.then_some(price)
         })
+    }
+
+    fn exit_lots<'a>(&'a self, from_entry: Option<&'a str>) -> impl Iterator<Item = &'a Lot> {
+        self.lots
+            .iter()
+            .filter(move |lot| from_entry.is_none_or(|entry| lot.entry_id == entry))
+    }
+
+    /// The alert message of each risk rule that has a place for one.
+    fn risk_messages(&self) -> impl Iterator<Item = Option<&String>> {
+        let amounts = self
+            .risk_max_drawdown_rules
+            .iter()
+            .chain(&self.risk_max_intraday_loss_rules)
+            .map(|rule| rule.config.2.as_ref());
+        let counts = self
+            .risk_max_intraday_filled_orders_rules
+            .iter()
+            .chain(&self.risk_max_cons_loss_days_rules)
+            .map(|rule| rule.config.1.as_ref());
+        amounts.chain(counts)
     }
 
     /// Begin or continue a broker risk session. The VM supplies `session_key`
@@ -1520,7 +2181,7 @@ impl Broker {
     /// accessors.
     pub fn trade_view(&self, index: usize, open: bool) -> Option<TradeView<'_>> {
         if open {
-            let lot = self.lots.get(index)?;
+            let lot = self.lots.as_slice().get(index)?;
             let dir = lot.qty.signum();
             Some(TradeView {
                 entry_price: lot.entry_price,
@@ -1614,6 +2275,12 @@ impl Broker {
         let equity = self.initial_capital + self.realized;
         self.realized_peak = self.realized_peak.max(equity);
         self.realized_trough = self.realized_trough.min(equity);
+        self.history_bytes += TRADE_SAMPLE_BYTES
+            + trade.entry_id.len() as u64
+            + text_len(trade.entry_comment.as_ref())
+            + text_len(trade.exit_id.as_ref())
+            + text_len(trade.exit_order_name.as_ref())
+            + text_len(trade.comment.as_ref());
         self.trade_retention.record(&trade);
         self.trades.push_back(trade);
     }
@@ -1859,20 +2526,9 @@ impl Broker {
     /// large one. Beyond the recoverable range keep the original sum. An
     /// empty list gives a zero without a minus sign.
     fn sum_quantities(&self, quantities: impl Iterator<Item = f64>) -> f64 {
-        if self.mincontract == 1.0 {
-            return unsigned_zero(quantities.sum());
-        }
-        let mut steps = 0.0;
-        let mut total = 0.0;
-        for qty in quantities {
-            steps += libm::rint(qty / self.mincontract);
-            total += qty;
-        }
-        if steps.abs() < MAX_EXACT_STEPS {
-            steps * self.mincontract
-        } else {
-            total
-        }
+        let mut sum = QtySum::new(self.mincontract);
+        quantities.for_each(|qty| sum.add(qty));
+        sum.total()
     }
 
     /// What a request to close `requested` out of `open` takes, where the
@@ -2159,7 +2815,7 @@ impl Broker {
         });
         if let Some(index) = existing_index {
             let replaced_opening = self.pending[index].opening_placement_id;
-            self.pending[index] = order;
+            self.pending.replace(index, order);
             self.discard_deferred_opening_placement(replaced_opening);
         } else {
             self.pending.push(order);
@@ -2256,6 +2912,7 @@ impl Broker {
         }
         if replaced.sign.signum() == order.sign.signum() {
             order.opening_placement_id = replaced_placement;
+            order.named_exits = replaced.named_exits;
             order.stop_limit_activated =
                 self.replaced_activated_stops
                     .iter()
@@ -2268,52 +2925,116 @@ impl Broker {
             self.discard_deferred_opening_placement(replaced_placement);
         }
         order.held_entry_place = self.pending[index].held_entry_place;
-        self.pending[index] = order;
+        self.pending.replace(index, order);
     }
 
     fn discard_deferred_opening_placement(&mut self, placement: Option<u64>) {
         let Some(placement) = placement else {
             return;
         };
-        for deferred in &mut self.deferred_named_exits {
-            deferred
-                .eligible_opening_placements
-                .retain(|candidate| *candidate != placement);
+        for index in 0..self.deferred_named_exits.len() {
+            let placements = &self.deferred_named_exits[index].eligible_opening_placements;
+            if placements.contains(&placement) {
+                self.deferred_named_exits.update(index, |deferred| {
+                    deferred
+                        .eligible_opening_placements
+                        .retain(|candidate| *candidate != placement);
+                });
+            }
         }
         self.deferred_named_exits
             .retain(|deferred| !deferred.eligible_opening_placements.is_empty());
     }
 
-    fn prune_deferred_named_exits(&mut self) {
-        let live: Vec<u64> = self
+    /// Remove the exits with this id that wait for entries.
+    fn remove_named_exits(&mut self, id: &str) {
+        let mut entries: Vec<u64> = Vec::new();
+        self.deferred_named_exits.retain(|deferred| {
+            let keep = deferred.template.id != id;
+            if !keep {
+                entries.extend(&deferred.eligible_opening_placements);
+            }
+            keep
+        });
+        if entries.is_empty() {
+            return;
+        }
+        entries.sort_unstable();
+        let exits = self.named_exits_of(&entries, |_| true);
+        for index in 0..self.pending.len() {
+            if let Some(entry) = self.pending[index]
+                .opening_placement_id
+                .and_then(|placement| entries.binary_search(&placement).ok())
+            {
+                self.pending
+                    .update(index, |order| order.named_exits = exits[entry]);
+            }
+        }
+    }
+
+    /// The placements of all waiting entries, in ascending order.
+    fn live_placements(&self) -> Vec<u64> {
+        let mut live: Vec<u64> = self
             .pending
             .iter()
             .filter_map(|order| order.opening_placement_id)
             .collect();
-        for deferred in &mut self.deferred_named_exits {
-            deferred
-                .eligible_opening_placements
-                .retain(|placement| live.contains(placement));
+        live.sort_unstable();
+        live
+    }
+
+    fn prune_deferred_named_exits(&mut self) {
+        if self.deferred_named_exits.is_empty() {
+            return;
+        }
+        let live = self.live_placements();
+        let lives = |placement: &u64| live.binary_search(placement).is_ok();
+        for index in 0..self.deferred_named_exits.len() {
+            let placements = &self.deferred_named_exits[index].eligible_opening_placements;
+            if !placements.iter().all(lives) {
+                self.deferred_named_exits.update(index, |deferred| {
+                    deferred.eligible_opening_placements.retain(lives);
+                });
+            }
         }
         self.deferred_named_exits
             .retain(|deferred| !deferred.eligible_opening_placements.is_empty());
     }
 
-    /// Quantity in `lot_id` not already claimed by an earlier
-    /// `strategy.exit()` child. Exit reservations are deliberately distinct
-    /// from market closes and risk liquidation orders, which do not reserve a
-    /// portion of a trade while resting.
-    fn unreserved_lot_qty(&self, lot_id: u64) -> f64 {
-        let Some(lot) = self.lots.iter().find(|lot| lot.id == lot_id) else {
-            return 0.0;
-        };
-        let reserved = self.sum_quantities(
-            self.pending
-                .iter()
-                .filter(|order| order.target_lot == Some(lot_id))
-                .filter_map(|order| order.magnitude),
-        );
-        self.whole_steps(lot.qty.abs() - reserved).max(0.0)
+    /// The index in `lots` of each lot in `lot_ids`, with its quantity that no
+    /// earlier `strategy.exit()` child claimed. Exit reservations are
+    /// deliberately distinct from market closes and risk liquidation orders,
+    /// which do not reserve a portion of a trade while resting.
+    ///
+    /// `lot_ids` is in ascending order, like `lots`. One pass over the waiting
+    /// orders serves all of them, so an exit over many trades does not go
+    /// through the whole book for each trade.
+    fn unreserved_lots(&self, lot_ids: &[u64]) -> Vec<(usize, f64)> {
+        let mut reserved: Vec<QtySum> = lot_ids
+            .iter()
+            .map(|_| QtySum::new(self.mincontract))
+            .collect();
+        for order in &self.pending {
+            let (Some(lot_id), Some(qty)) = (order.target_lot, order.magnitude) else {
+                continue;
+            };
+            if let Ok(index) = lot_ids.binary_search(&lot_id) {
+                reserved[index].add(qty);
+            }
+        }
+        lot_ids
+            .iter()
+            .zip(reserved)
+            .filter_map(|(lot_id, reserved)| {
+                let index = self
+                    .lots
+                    .as_slice()
+                    .binary_search_by_key(lot_id, |lot| lot.id)
+                    .ok()?;
+                let open = self.lots[index].qty.abs();
+                Some((index, self.whole_steps(open - reserved.total()).max(0.0)))
+            })
+            .collect()
     }
 
     /// Reconcile live child reservations after another order closes a trade
@@ -2446,6 +3167,7 @@ impl Broker {
             // additionally connect different exit call ids.
             oca_type: OcaType::Reduce,
             reduce_only: true,
+            named_exits: LaterExits::default(),
             target_entry: Some(lot.entry_id.clone()),
             target_lot: Some(lot.id),
             stop_limit_activated: false,
@@ -2468,23 +3190,15 @@ impl Broker {
     /// A call for everything that is still unreserved takes all of it, and any
     /// smaller one rounds down to the quantity step.
     ///
+    /// None of the lots has a child of this exit yet: `place_exit` removed
+    /// them, or the lot has just opened.
+    ///
     /// `price` is the last known one at the call, or `NaN` for a lot that opens
     /// later: its path then starts at its own fill.
-    fn add_exit_children<'a>(
-        &mut self,
-        template: &PersistentExit,
-        lot_ids: impl IntoIterator<Item = &'a u64>,
-        price: f64,
-    ) {
-        let lots: Vec<(u64, f64)> = lot_ids
-            .into_iter()
-            .map(|lot_id| (*lot_id, self.unreserved_lot_qty(*lot_id)))
-            .collect();
-        let initial_qty = self.sum_quantities(
-            lots.iter()
-                .filter_map(|(lot_id, _)| self.lots.iter().find(|lot| lot.id == *lot_id))
-                .map(|lot| lot.initial_qty),
-        );
+    fn add_exit_children(&mut self, template: &PersistentExit, lot_ids: &[u64], price: f64) {
+        let lots = self.unreserved_lots(lot_ids);
+        let initial_qty =
+            self.sum_quantities(lots.iter().map(|(index, _)| self.lots[*index].initial_qty));
         let requested = if let Some(qty) = template.qty {
             if qty.is_finite() && qty > 0.0 {
                 qty
@@ -2510,17 +3224,15 @@ impl Broker {
             remaining_request = f64::INFINITY;
         }
 
-        for (lot_id, available) in lots {
+        for (index, available) in lots {
             let reserved = remaining_request.min(available);
             if reserved <= 0.0 {
                 continue;
             }
-            let Some(lot) = self.lots.iter().find(|lot| lot.id == lot_id) else {
-                continue;
-            };
+            let lot = &self.lots[index];
             if let Some(mut order) = self.exit_child_for_lot(template, lot, reserved) {
-                order.trail_best = self.first_trail_best(lot_id, &order, price);
-                self.upsert_pending(order);
+                order.trail_best = self.first_trail_best(lot.id, &order, price);
+                self.pending.push(order);
                 remaining_request = self.whole_steps(remaining_request - reserved);
             }
         }
@@ -2529,7 +3241,7 @@ impl Broker {
     fn attach_persistent_exits_to_lot(&mut self, lot_id: u64) {
         let templates = self.persistent_exits.clone();
         for template in templates {
-            self.add_exit_children(&template, core::iter::once(&lot_id), f64::NAN);
+            self.add_exit_children(&template, &[lot_id], f64::NAN);
         }
     }
 
@@ -2544,7 +3256,7 @@ impl Broker {
             .map(|deferred| deferred.template.clone())
             .collect();
         for template in templates {
-            self.add_exit_children(&template, core::iter::once(&lot_id), f64::NAN);
+            self.add_exit_children(&template, &[lot_id], f64::NAN);
         }
     }
 
@@ -2576,6 +3288,7 @@ impl Broker {
             return;
         }
         if let Some(message) = Self::alert_for_fill(order, kind) {
+            self.history_bytes += FILL_ALERT_BYTES + message.len() as u64;
             self.order_fill_alerts.push(OrderFillAlert {
                 bar: bar as u32,
                 message,
@@ -2739,6 +3452,7 @@ impl Broker {
                 .filter(|name| !name.is_empty() && metadata.oca_type != OcaType::None),
             oca_type: metadata.oca_type,
             reduce_only: false,
+            named_exits: LaterExits::default(),
             target_entry: None,
             target_lot: None,
             stop_limit_activated: false,
@@ -2838,6 +3552,7 @@ impl Broker {
                 .filter(|name| !name.is_empty() && metadata.oca_type != OcaType::None),
             oca_type: metadata.oca_type,
             reduce_only: false,
+            named_exits: LaterExits::default(),
             target_entry: None,
             target_lot: None,
             stop_limit_activated: false,
@@ -2958,6 +3673,7 @@ impl Broker {
             oca_name: None,
             oca_type: OcaType::None,
             reduce_only: true,
+            named_exits: LaterExits::default(),
             target_entry,
             target_lot: None,
             stop_limit_activated: false,
@@ -3046,27 +3762,22 @@ impl Broker {
             .retain(|order| !(order.id == id && order.target_lot.is_some()));
         self.persistent_exits
             .retain(|persistent| persistent.id != id);
-        self.deferred_named_exits
-            .retain(|deferred| deferred.template.id != id);
+        self.remove_named_exits(&id);
 
-        let eligible_opening_placements: Vec<u64> = from_entry
-            .as_deref()
-            .map(|entry| {
-                self.pending
-                    .iter()
-                    .filter(|order| !order.reduce_only && order.id == entry)
-                    .filter_map(|order| order.opening_placement_id)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut eligible_opening_placements: Vec<u64> = Vec::new();
+        if let Some(entry) = from_entry.as_deref() {
+            let text = template.text_bytes();
+            for index in 0..self.pending.len() {
+                let order = &self.pending[index];
+                if order.opens_trade() && order.id == entry {
+                    eligible_opening_placements.extend(order.opening_placement_id);
+                    self.pending
+                        .update(index, |order| order.named_exits.add(&template, text));
+                }
+            }
+        }
         let lot_ids: Vec<u64> = self
-            .lots
-            .iter()
-            .filter(|lot| {
-                from_entry
-                    .as_deref()
-                    .is_none_or(|entry| lot.entry_id == entry)
-            })
+            .exit_lots(from_entry.as_deref())
             .map(|lot| lot.id)
             .collect();
         if !lot_ids.is_empty() {
@@ -3077,10 +3788,7 @@ impl Broker {
             // can identify a current position lifecycle (an open lot or a
             // pending opening order). A wholly flat/no-order call remains a
             // no-op and does not seed exits indefinitely into the future.
-            let has_pending_open = self
-                .pending
-                .iter()
-                .any(|order| !order.reduce_only && order.opening_placement_id.is_some());
+            let has_pending_open = self.pending.total().entries > 0;
             if !lot_ids.is_empty() || has_pending_open {
                 self.persistent_exits.push(template);
             }
@@ -3095,13 +3803,16 @@ impl Broker {
     /// Cancel pending orders with the given id (`strategy.cancel`). A
     /// cancelled entry frees its place under the pyramiding limit at once.
     pub fn cancel(&mut self, id: &str) {
+        let waiting = self.pending.len();
         self.pending.retain(|o| o.id != id);
+        let removed_orders = self.pending.len() < waiting;
         self.replaced_trails.retain(|trail| trail.exit_id != id);
         self.persistent_exits
             .retain(|persistent| persistent.id != id);
-        self.deferred_named_exits
-            .retain(|deferred| deferred.template.id != id);
-        self.prune_deferred_named_exits();
+        self.remove_named_exits(id);
+        if removed_orders {
+            self.prune_deferred_named_exits();
+        }
     }
 
     /// Cancel every pending order (`strategy.cancel_all`).
@@ -3262,7 +3973,8 @@ impl Broker {
         // executable on the same available tick. `fill_price` also advances
         // stateful stop-limit/trailing orders, so retain each updated order in
         // exactly one of these collections.
-        let orders = core::mem::take(&mut self.pending);
+        let mut book = core::mem::take(&mut self.pending);
+        let orders = book.take_parts();
         let mut executable = Vec::new();
         let mut still_pending = Vec::new();
         for mut order in orders {
@@ -3278,6 +3990,7 @@ impl Broker {
 
         let mut filled_at_end = queued_fills != 0;
         let mut fills = queued_fills;
+        let nothing_fills = executable.is_empty();
         for (order, raw_price, kind) in executable {
             // Existing trades reach the order's actual fill price before a
             // closing/reversal fill removes them. This enforces the closing-bar
@@ -3337,8 +4050,13 @@ impl Broker {
             // `execute_fill` can materialize persistent exit children for a
             // newly opened lot. They are created on this tick and therefore
             // join the resting book for the *next* available tick.
-            still_pending.append(&mut self.pending);
-            self.pending = still_pending;
+            still_pending.extend(self.pending.take_parts());
+            self.pending = if nothing_fills {
+                book.put_back(still_pending);
+                book
+            } else {
+                still_pending.into_iter().collect()
+            };
             self.reconcile_exit_reservations();
             self.prune_deferred_named_exits();
         }
@@ -3966,7 +4684,7 @@ impl Broker {
                     0
                 };
                 Self::mark_lot_prices(
-                    &mut self.lots[lot_index],
+                    self.lots.part_mut(lot_index),
                     fill_price,
                     fill_price,
                     fill_price,
@@ -4064,7 +4782,7 @@ impl Broker {
                     self.lots.remove(lot_index);
                 } else {
                     let remaining_ratio = new_qty / lot_qty;
-                    let lot = &mut self.lots[lot_index];
+                    let lot = self.lots.part_mut(lot_index);
                     lot.qty = new_qty * dir;
                     lot.current_profit *= remaining_ratio;
                     lot.max_runup *= remaining_ratio;
@@ -4217,6 +4935,7 @@ impl Broker {
             oca_name: None,
             oca_type: OcaType::None,
             reduce_only: true,
+            named_exits: LaterExits::default(),
             target_entry: None,
             target_lot: None,
             stop_limit_activated: false,
@@ -4679,6 +5398,7 @@ impl Broker {
             oca_name: None,
             oca_type: OcaType::None,
             reduce_only: true,
+            named_exits: LaterExits::default(),
             target_entry: None,
             target_lot: None,
             stop_limit_activated: false,
@@ -4922,6 +5642,7 @@ impl Broker {
             opening_execution_long_lots: _,
             opening_execution_short_lots: _,
             next_lot_id: _,
+            history_bytes: _,
             immediate_fill_count: _,
             lots: _,
             realized: _,
@@ -5862,6 +6583,9 @@ impl<'a> LedgerTrade<'a> {
         .then_some(row)
     }
 }
+
+#[cfg(test)]
+mod order_memory_tests;
 
 #[cfg(test)]
 mod tests {

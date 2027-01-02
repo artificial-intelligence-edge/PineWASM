@@ -1,13 +1,11 @@
-//! An order on every bar is bounded by the cumulative per-order memory
-//! reservation of `max_vm_bytes_per_run`.
+//! Orders that add up are bounded by `max_vm_bytes_per_run`, and orders that
+//! replace each other are not charged again.
 //!
-//! Each order instruction reserves a fixed number of bytes before its
-//! effects, and reservations are never returned (docs/runtime.md, the
-//! `max_vm_bytes_per_run` row: "reserve conservative cumulative bytes before
-//! effects"; the amount is `STRATEGY_ORDER_RESERVATION_BYTES` in
-//! `crates/pinewasm_vm/src/lib.rs`). This test uses the public API only: it
-//! finds the preallocation and the per-order amount by search instead of
-//! reading private constants, then checks exact bar counts.
+//! An order call reserves the growth of the order state beyond the largest
+//! one so far, before its effects (docs/runtime.md, the `max_vm_bytes_per_run`
+//! row and "Sizing a run for a long chart"). This test uses the public API
+//! only: it finds the preallocation and the size of an order by search instead
+//! of reading private constants, then checks exact bar counts.
 
 #[allow(dead_code)]
 mod support;
@@ -16,8 +14,24 @@ use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_vm::{run, MarketData, RunOptions, RunOutcome, RuntimeErrorKind};
 
 const BARS: usize = 2000;
-const EVERY_BAR: &str =
-    "//@version=6\nstrategy(\"Every bar\")\nstrategy.entry(\"L\", strategy.long)\nplot(close)\n";
+/// A new order on every bar. Its id always has five characters and its limit
+/// is never reached, so each bar adds one waiting order of the same size.
+const NEW_ORDERS: &str = "//@version=6\nstrategy(\"New orders\")\nstrategy.order(\"L\" + str.tostring(bar_index + 1000), strategy.long, limit = 0.001)\nplot(close)\n";
+/// The same order again on every bar.
+const ONE_ORDER: &str = "//@version=6\nstrategy(\"One order\")\nstrategy.order(\"L1000\", strategy.long, limit = 0.001)\nplot(close)\n";
+
+fn compiled(source: &str) -> pinewasm_csil::CsilProgram {
+    let output = compile(source, CompileOptions::all());
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(pinewasm_span::Diagnostic::is_error),
+        "{:?}",
+        output.diagnostics
+    );
+    output.program.expect("program")
+}
 
 fn run_with_limit(
     program: &pinewasm_csil::CsilProgram,
@@ -60,17 +74,8 @@ fn smallest(mut low: usize, mut high: usize, pred: impl Fn(usize) -> bool) -> us
 }
 
 #[test]
-fn a_per_order_reservation_bounds_every_bar_orders() {
-    let compiled = compile(EVERY_BAR, CompileOptions::all());
-    assert!(
-        !compiled
-            .diagnostics
-            .iter()
-            .any(pinewasm_span::Diagnostic::is_error),
-        "{:?}",
-        compiled.diagnostics
-    );
-    let program = compiled.program.expect("program");
+fn waiting_orders_are_bounded_and_replaced_orders_are_not() {
+    let program = compiled(NEW_ORDERS);
     let data = support::synthetic_data(BARS);
     let ceiling = pinewasm_vm::DEFAULT_MAX_VM_BYTES_PER_RUN;
 
@@ -120,4 +125,15 @@ fn a_per_order_reservation_bounds_every_bar_orders() {
             "bars one byte under {k} orders"
         );
     }
+
+    // The first call reserves one order and the second one room for another.
+    // The run then finishes in that room.
+    let program = compiled(ONE_ORDER);
+    let base = smallest(0, ceiling, |limit| {
+        past_preflight(&run_with_limit(&program, &data, limit))
+    });
+    let bars = |limit| run_with_limit(&program, &data, limit).bars_executed as usize;
+    assert_eq!(bars(base + 2 * per_order), BARS);
+    assert_eq!(bars(base + 2 * per_order - 1), 1);
+    assert_eq!(bars(base + per_order - 1), 0);
 }
