@@ -86,12 +86,14 @@ fn a_megabyte_of_mistakes_is_one_short_list_at_every_stage() {
         let result = compiled(&unit.repeat((megabyte - 2) / unit.len()));
         assert!(!result.success, "{unit:?}");
         assert!(result.program.is_none(), "{unit:?}");
-        assert_eq!(result.diagnostics[0].code.as_deref(), Some(first));
+        // A script that parses is first told that it has no version line.
+        let first_error = result.diagnostics.iter().find(|d| d.is_error());
+        assert_eq!(first_error.unwrap().code.as_deref(), Some(first));
         assert_ends_with_too_many_errors(&result.diagnostics);
-        // The errors, the mark, and at most the warning that the script
-        // declares no indicator.
+        // The errors, the mark, and at most the warnings that the script
+        // declares no version and no indicator.
         assert!(
-            result.diagnostics.len() <= MAX_ERRORS + 2,
+            result.diagnostics.len() <= MAX_ERRORS + 3,
             "{unit:?}: {}",
             result.diagnostics.len()
         );

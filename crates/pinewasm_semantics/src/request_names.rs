@@ -154,6 +154,13 @@ impl Analyzer<'_> {
         })
     }
 
+    /// Whether a loop around this code assigns to a variable from before it.
+    pub(crate) fn in_a_loop_with_changes(&self) -> bool {
+        self.loops_around
+            .iter()
+            .any(|around| !around.changed.is_empty())
+    }
+
     /// Where the names of the next value or expression start.
     pub(crate) fn names_found(&self) -> NameMark {
         NameMark {
@@ -357,8 +364,9 @@ impl Analyzer<'_> {
         None
     }
 
-    /// Whether the code of a library's own variables declares `variable`. That code runs
-    /// ahead of the script, wherever the script is the first to use the library.
+    /// Whether the code of a library's own variables declares `variable`, or whether it
+    /// holds a field default. That code runs ahead of the script, wherever the script is
+    /// the first to use the library.
     pub(crate) fn is_library_variable(&self, variable: SymbolId) -> bool {
         let mut libraries = self.library_variables.iter();
         libraries.any(|variables| variables.contains(&variable.0))

@@ -6,12 +6,13 @@
 
 use pinewasm_span::Span;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub version: Option<VersionDirective>,
-    /// The message text from a `//@strategy_alert_message=...` compiler
+    /// The message text from a `//@strategy_alert_message ...` compiler
     /// annotation, if present (the last one wins). Stored as strategy metadata.
     pub strategy_alert_message: Option<String>,
     pub items: Vec<Item>,
@@ -22,6 +23,9 @@ pub struct Program {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionDirective {
     pub version: u32,
+    /// The line starts with exactly `//@version=`. In another spelling it can
+    /// also be a comment about the release of the script itself.
+    pub exact: bool,
     pub span: Span,
 }
 
@@ -740,25 +744,97 @@ pub struct IfExpr {
     pub span: Span,
 }
 
+/// The way a statement refers to a name in the enclosing scope.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NameUse {
+    Read,
+    Declare,
+    Reassign,
+}
+
+enum NameEvent<'a> {
+    Use(&'a Ident, NameUse),
+    /// The name of a call. Its `Use` as a read follows.
+    Call(&'a Ident),
+    Binding(&'a Ident),
+    EnterBlock,
+    LeaveBlock,
+}
+
+fn walk_block<'a>(
+    body: &'a [Stmt],
+    bindings: impl IntoIterator<Item = &'a Ident>,
+    visit: &mut dyn FnMut(NameEvent<'a>),
+) {
+    visit(NameEvent::EnterBlock);
+    for binding in bindings {
+        visit(NameEvent::Binding(binding));
+    }
+    for stmt in body {
+        stmt.walk_names(visit);
+    }
+    visit(NameEvent::LeaveBlock);
+}
+
+/// Initializers run before their declaration shadows an outer name. Local
+/// bindings also hide the root of a dotted reference such as `cfg.value`.
+fn outside_blocks<'a, 'f>(
+    f: &'f mut dyn FnMut(&'a Ident, NameUse),
+) -> impl FnMut(NameEvent<'a>) + 'f
+where
+    'a: 'f,
+{
+    let mut locals = Vec::<HashSet<&str>>::new();
+    move |event| match event {
+        NameEvent::Call(_) => {}
+        NameEvent::EnterBlock => locals.push(HashSet::new()),
+        NameEvent::LeaveBlock => {
+            locals.pop();
+        }
+        NameEvent::Binding(name) | NameEvent::Use(name, NameUse::Declare) => {
+            if let Some(scope) = locals.last_mut() {
+                scope.insert(&name.name);
+            } else {
+                f(name, NameUse::Declare);
+            }
+        }
+        NameEvent::Use(name, usage) => {
+            let root = name.name.split('.').next().unwrap_or(&name.name);
+            if !locals.iter().rev().any(|scope| scope.contains(root)) {
+                f(name, usage);
+            }
+        }
+    }
+}
+
 impl FuncDef {
     /// Named calls in defaults and the body, including nested expressions.
     /// A read of a variable with the same spelling is not a call.
     pub fn for_each_named_call(&self, f: &mut dyn FnMut(&Ident)) {
-        let mut visit = |name: &Ident, callee: bool| {
-            if callee {
+        let mut visit = |event: NameEvent<'_>| {
+            if let NameEvent::Call(name) = event {
                 f(name);
             }
         };
-        for default in self
-            .params
-            .iter()
-            .filter_map(|param| param.default.as_ref())
-        {
-            default.visit_reads(&mut visit);
+        for param in &self.params {
+            if let Some(default) = &param.default {
+                default.walk_names(&mut visit);
+            }
         }
         for statement in &self.body {
-            statement.visit_reads(&mut visit);
+            statement.walk_names(&mut visit);
         }
+    }
+
+    /// Visit the names used outside this function's parameters and locals.
+    pub fn for_each_outer_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident, NameUse)) {
+        let mut visit = outside_blocks(f);
+        for param in &self.params {
+            if let Some(default) = &param.default {
+                default.walk_names(&mut visit);
+            }
+        }
+        walk_block(&self.body, self.params.iter().map(|p| &p.name), &mut visit);
     }
 }
 
@@ -767,10 +843,14 @@ impl Expr {
     /// references and call callees, dotted names unsplit — in source order.
     /// Used for dependency analysis (e.g. pruning unused library globals).
     pub fn for_each_ident(&self, f: &mut dyn FnMut(&Ident)) {
-        self.visit_reads(&mut |ident, _| f(ident));
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Read) = event {
+                f(name);
+            }
+        });
     }
 
-    fn visit_reads(&self, f: &mut dyn FnMut(&Ident, bool)) {
+    fn walk_names<'a>(&'a self, visit: &mut dyn FnMut(NameEvent<'a>)) {
         match self {
             Expr::Int { .. }
             | Expr::Float { .. }
@@ -778,11 +858,11 @@ impl Expr {
             | Expr::Na { .. }
             | Expr::Str { .. }
             | Expr::Color { .. } => {}
-            Expr::Ident(ident) => f(ident, false),
-            Expr::Unary { operand, .. } => operand.visit_reads(f),
+            Expr::Ident(ident) => visit(NameEvent::Use(ident, NameUse::Read)),
+            Expr::Unary { operand, .. } => operand.walk_names(visit),
             Expr::Binary { lhs, rhs, .. } => {
-                lhs.visit_reads(f);
-                rhs.visit_reads(f);
+                lhs.walk_names(visit);
+                rhs.walk_names(visit);
             }
             Expr::Ternary {
                 cond,
@@ -790,54 +870,51 @@ impl Expr {
                 else_e,
                 ..
             } => {
-                cond.visit_reads(f);
-                then_e.visit_reads(f);
-                else_e.visit_reads(f);
+                cond.walk_names(visit);
+                then_e.walk_names(visit);
+                else_e.walk_names(visit);
             }
             Expr::Call { callee, args, .. } => {
-                f(callee, true);
+                visit(NameEvent::Call(callee));
+                visit(NameEvent::Use(callee, NameUse::Read));
                 for arg in args {
-                    arg.value.visit_reads(f);
+                    arg.value.walk_names(visit);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                receiver.visit_reads(f);
+                receiver.walk_names(visit);
                 for arg in args {
-                    arg.value.visit_reads(f);
+                    arg.value.walk_names(visit);
                 }
             }
-            Expr::FieldAccess { receiver, .. } => receiver.visit_reads(f),
+            Expr::FieldAccess { receiver, .. } => receiver.walk_names(visit),
             Expr::History { target, offset, .. } => {
-                target.visit_reads(f);
-                offset.visit_reads(f);
+                target.walk_names(visit);
+                offset.walk_names(visit);
             }
-            Expr::Group { inner, .. } => inner.visit_reads(f),
+            Expr::Group { inner, .. } => inner.walk_names(visit),
             Expr::If(if_expr) => {
-                if_expr.cond.visit_reads(f);
-                for s in &if_expr.then_branch {
-                    s.visit_reads(f);
-                }
-                for s in if_expr.else_branch.iter().flatten() {
-                    s.visit_reads(f);
+                if_expr.cond.walk_names(visit);
+                walk_block(&if_expr.then_branch, [], visit);
+                if let Some(branch) = &if_expr.else_branch {
+                    walk_block(branch, [], visit);
                 }
             }
             Expr::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.visit_reads(f);
+                    subject.walk_names(visit);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.visit_reads(f);
+                        label.walk_names(visit);
                     }
-                    for s in &arm.body {
-                        s.visit_reads(f);
-                    }
+                    walk_block(&arm.body, [], visit);
                 }
             }
-            Expr::Loop(stmt) => stmt.visit_reads(f),
+            Expr::Loop(stmt) => stmt.walk_names(visit),
             Expr::Tuple { elements, .. } => {
                 for e in elements {
-                    e.visit_reads(f);
+                    e.walk_names(visit);
                 }
             }
         }
@@ -849,171 +926,100 @@ impl Stmt {
     /// blocks), in source order. Assignment/loop-binding targets are not
     /// reads and are not visited (see [`Stmt::for_each_assigned_name`]).
     pub fn for_each_read_ident(&self, f: &mut dyn FnMut(&Ident)) {
-        self.visit_reads(&mut |ident, _| f(ident));
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Read) = event {
+                f(name);
+            }
+        });
     }
 
-    fn visit_reads(&self, f: &mut dyn FnMut(&Ident, bool)) {
+    /// Visit declarations in this scope and reads and writes that reach it,
+    /// even inside expressions with their own statement blocks.
+    pub fn for_each_outer_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident, NameUse)) {
+        self.walk_names(&mut outside_blocks(f));
+    }
+
+    /// Visit assignments and reassignments, including those in nested
+    /// blocks. Loop bindings are not assignments.
+    pub fn for_each_assigned_name(&self, f: &mut dyn FnMut(&Ident)) {
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Declare | NameUse::Reassign) = event {
+                f(name);
+            }
+        });
+    }
+
+    /// Walk reassignments, including in expression blocks.
+    pub fn for_each_reassigned_name(&self, f: &mut dyn FnMut(&Ident)) {
+        self.walk_names(&mut |event| {
+            if let NameEvent::Use(name, NameUse::Reassign) = event {
+                f(name);
+            }
+        });
+    }
+
+    fn walk_names<'a>(&'a self, visit: &mut dyn FnMut(NameEvent<'a>)) {
         match self {
-            Stmt::Assign { value, .. } | Stmt::Reassign { value, .. } => value.visit_reads(f),
-            Stmt::Destructure { value, .. } => value.visit_reads(f),
-            Stmt::Expr { expr, .. } => expr.visit_reads(f),
-            Stmt::If(if_stmt) => {
-                if_stmt.cond.visit_reads(f);
-                for s in &if_stmt.then_branch {
-                    s.visit_reads(f);
+            Stmt::Assign { name, value, .. } => {
+                value.walk_names(visit);
+                visit(NameEvent::Use(name, NameUse::Declare));
+            }
+            Stmt::Reassign { name, value, .. } => {
+                visit(NameEvent::Use(name, NameUse::Reassign));
+                value.walk_names(visit);
+            }
+            Stmt::Destructure { targets, value, .. } => {
+                value.walk_names(visit);
+                for target in targets {
+                    visit(NameEvent::Use(target, NameUse::Declare));
                 }
-                for s in if_stmt.else_branch.iter().flatten() {
-                    s.visit_reads(f);
+            }
+            Stmt::Expr { expr, .. } => expr.walk_names(visit),
+            Stmt::If(if_stmt) => {
+                if_stmt.cond.walk_names(visit);
+                walk_block(&if_stmt.then_branch, [], visit);
+                if let Some(branch) = &if_stmt.else_branch {
+                    walk_block(branch, [], visit);
                 }
             }
             Stmt::Once(once) => {
                 if let Some(cond) = &once.cond {
-                    cond.visit_reads(f);
+                    cond.walk_names(visit);
                 }
-                for s in &once.body {
-                    s.visit_reads(f);
-                }
+                walk_block(&once.body, [], visit);
             }
             Stmt::For(for_stmt) => {
-                for_stmt.start.visit_reads(f);
-                for_stmt.end.visit_reads(f);
+                for_stmt.start.walk_names(visit);
+                for_stmt.end.walk_names(visit);
                 if let Some(step) = &for_stmt.step {
-                    step.visit_reads(f);
+                    step.walk_names(visit);
                 }
-                for s in &for_stmt.body {
-                    s.visit_reads(f);
-                }
+                walk_block(&for_stmt.body, [&for_stmt.counter], visit);
             }
             Stmt::ForIn(for_in) => {
-                for_in.iterable.visit_reads(f);
-                for s in &for_in.body {
-                    s.visit_reads(f);
-                }
+                for_in.iterable.walk_names(visit);
+                walk_block(
+                    &for_in.body,
+                    for_in.index.iter().chain([&for_in.element]),
+                    visit,
+                );
             }
             Stmt::While(while_stmt) => {
-                while_stmt.cond.visit_reads(f);
-                for s in &while_stmt.body {
-                    s.visit_reads(f);
-                }
+                while_stmt.cond.walk_names(visit);
+                walk_block(&while_stmt.body, [], visit);
             }
             Stmt::Switch(switch) => {
                 if let Some(subject) = &switch.subject {
-                    subject.visit_reads(f);
+                    subject.walk_names(visit);
                 }
                 for arm in &switch.arms {
                     if let Some(label) = &arm.label {
-                        label.visit_reads(f);
+                        label.walk_names(visit);
                     }
-                    for s in &arm.body {
-                        s.visit_reads(f);
-                    }
+                    walk_block(&arm.body, [], visit);
                 }
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
-        }
-    }
-
-    /// Walk the name of every variable this statement declares or writes —
-    /// `Assign`/`Reassign` targets, destructure targets, and the same inside
-    /// nested blocks. Loop counters and `for..in` bindings are block-local,
-    /// never module-level, so they are not visited.
-    pub fn for_each_assigned_name(&self, f: &mut dyn FnMut(&Ident)) {
-        match self {
-            Stmt::Assign { name, .. } | Stmt::Reassign { name, .. } => f(name),
-            Stmt::Destructure { targets, .. } => {
-                for t in targets {
-                    f(t);
-                }
-            }
-            Stmt::Expr { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
-            Stmt::If(if_stmt) => {
-                for s in if_stmt
-                    .then_branch
-                    .iter()
-                    .chain(if_stmt.else_branch.iter().flatten())
-                {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::Once(once) => {
-                for s in &once.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::For(for_stmt) => {
-                for s in &for_stmt.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::ForIn(for_in) => {
-                for s in &for_in.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::While(while_stmt) => {
-                for s in &while_stmt.body {
-                    s.for_each_assigned_name(f);
-                }
-            }
-            Stmt::Switch(switch) => {
-                for arm in &switch.arms {
-                    for s in &arm.body {
-                        s.for_each_assigned_name(f);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Walk the name of every variable this statement *reassigns* (`x := e`),
-    /// including inside nested blocks. Unlike [`Self::for_each_assigned_name`]
-    /// this skips `=` declarations: inside a function body a `=` binds a fresh
-    /// local, but a `:=` targets an outer/module variable — so this identifies
-    /// the module globals a function writes (library-global pruning).
-    pub fn for_each_reassigned_name(&self, f: &mut dyn FnMut(&Ident)) {
-        match self {
-            Stmt::Reassign { name, .. } => f(name),
-            Stmt::Assign { .. }
-            | Stmt::Destructure { .. }
-            | Stmt::Expr { .. }
-            | Stmt::Break { .. }
-            | Stmt::Continue { .. } => {}
-            Stmt::If(if_stmt) => {
-                for s in if_stmt
-                    .then_branch
-                    .iter()
-                    .chain(if_stmt.else_branch.iter().flatten())
-                {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::Once(once) => {
-                for s in &once.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::For(for_stmt) => {
-                for s in &for_stmt.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::ForIn(for_in) => {
-                for s in &for_in.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::While(while_stmt) => {
-                for s in &while_stmt.body {
-                    s.for_each_reassigned_name(f);
-                }
-            }
-            Stmt::Switch(switch) => {
-                for arm in &switch.arms {
-                    for s in &arm.body {
-                        s.for_each_reassigned_name(f);
-                    }
-                }
-            }
         }
     }
 }
@@ -1584,7 +1590,13 @@ pub fn serialize_transparency<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     if value.is_finite() && (0.0..=100.0).contains(value) && value.fract() == 0.0 {
-        serializer.serialize_u8(*value as u8)
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "The branch requires a finite integral percentage in 0..=100."
+        )]
+        let percent = *value as u8;
+        serializer.serialize_u8(percent)
     } else {
         serializer.serialize_f64(*value)
     }

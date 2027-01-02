@@ -19,6 +19,7 @@ mod expansion_size;
 mod exprs;
 mod for_bound;
 mod inputs;
+mod loop_value;
 mod outputs;
 mod persistent_writes;
 mod registry;
@@ -32,6 +33,7 @@ mod stmts;
 mod suggestions;
 mod ta;
 mod ta_input_rows;
+mod uncalled_functions;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -41,6 +43,7 @@ pub use registry::{
     TIMESTAMP_TZ_PARAM_NAMES, TIMESTAMP_UTC_PARAM_NAMES, TIME_FUNCTION_PARAM_NAMES,
     VWAP_PARAM_NAMES,
 };
+pub use temporal_fixedness::expr_children;
 
 use inputs::{
     ActiveOrigin, ConstValue, DescriptionSize, HostDescription, Unfolded,
@@ -56,8 +59,8 @@ use pinewasm_hir::{
     MarkerSize, ObjectTypeDecl, OhlcField, OrderKind, PlotColorRole, PlotDisplay, PlotInfo,
     PlotLineStyle, PlotSlot, PlotStyleKind, PureFunc, Qualifier, RequestFunc, SeriesSlot,
     StrategyInfo, Symbol, SymbolId, TaFunc, TaStateDecl, Text, Type, UnOp, UnsupportedVisualOption,
-    VisualInfo, VisualSlot, MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS,
-    STR_FORMAT_MAX_ARGS,
+    VisualInfo, VisualSlot, EXTENDED_BARS_BACK_LIMIT, MAX_BARS_BACK_LIMIT,
+    MAX_INPUT_ACTIVE_STRING_BYTES, STRATEGY_DECL_PARAMS, STR_FORMAT_MAX_ARGS,
 };
 use pinewasm_span::{codes, Diagnostic, Diagnostics, Span};
 use pinewasm_syntax as ast;
@@ -67,13 +70,26 @@ use ta_input_rows::TaInputRows;
 mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
+mod library_constants;
 mod ohlc_body_style;
 mod pivots;
+mod qualifier_inference;
 mod rendering_inline_provenance;
 mod temporal_fixedness;
 mod while_condition;
 
+/// Folded in the library's own scope. Its display settings never replace
+/// those of a chart that imports the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryDeclaration {
+    pub title: String,
+    pub overlay: bool,
+    pub dynamic_requests: bool,
+}
+
 pub struct AnalysisResult {
+    /// Declaration of this script, populated for a valid library header.
+    pub library: Option<LibraryDeclaration>,
     pub hir: HirProgram,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -84,6 +100,104 @@ pub fn analyze(program: &ast::Program) -> AnalysisResult {
 
 pub fn analyze_with_registry(program: &ast::Program, registry: &BuiltinRegistry) -> AnalysisResult {
     analyze_with_libraries(program, registry, ImportedLibraries::default())
+}
+
+/// `E0249` for a source that declares a version below 6 and `W0003` for one
+/// above 6. A source without a directive counts as version 6. `library` is the
+/// import path of an imported source, which the message then names. Its label
+/// gives advice about the library instead of the script. Only a line that starts
+/// with exactly `//@version=` states the version of a library: in another
+/// spelling the number can be the release of the library itself.
+///
+/// Compiling an earlier version as version 6 would change what
+/// unchanged-looking code computes, without any error.
+pub fn check_version_directive(
+    program: &ast::Program,
+    library: Option<&str>,
+) -> Option<Diagnostic> {
+    let directive = program.version.as_ref()?;
+    if library.is_some() && !directive.exact {
+        return None;
+    }
+    let version = directive.version;
+    let subject = library.map_or_else(String::new, |path| format!("library `{path}`: "));
+    let kind = if library.is_some() {
+        "library"
+    } else {
+        "script"
+    };
+    let (diagnostic, label) = match version.cmp(&6) {
+        std::cmp::Ordering::Less => (
+            Diagnostic::error(
+                codes::E0249,
+                format!("{subject}`//@version={version}` source must be migrated to version 6 before it can compile"),
+            ),
+            if version == 5 {
+                format!("run `pinewasm migrate FILE` to rewrite this {kind} as version 6")
+            } else {
+                format!("convert the {kind} to version 5, then run `pinewasm migrate FILE`")
+            },
+        ),
+        std::cmp::Ordering::Greater => (
+            Diagnostic::warning(
+                codes::W0003,
+                format!("{subject}`//@version={version}` is not supported; treating as version 6"),
+            ),
+            "only version 6 semantics are implemented".to_owned(),
+        ),
+        std::cmp::Ordering::Equal => return None,
+    };
+    let diagnostic = diagnostic.with_label(directive.span, label);
+    Some(if version < 6 && !directive.exact {
+        diagnostic.with_note("If this number is the release of the script itself, add `//@version=6` on a line of its own.")
+    } else {
+        diagnostic
+    })
+}
+
+/// Validate declarations in the imported source's own namespace. Only the
+/// main script normally goes through the statement analyzer. Running a full
+/// analysis here would include unrelated demo statements in the import.
+pub fn analyze_library_declaration(
+    program: &ast::Program,
+) -> (Option<LibraryDeclaration>, Vec<Diagnostic>) {
+    let mut analyzer = Analyzer::new(
+        BuiltinRegistry::standard_ref(),
+        ImportedLibraries::default(),
+    );
+    analyzer.detect_library_kind(program);
+    let Some(library) = analyzer.library else {
+        return (
+            None,
+            vec![
+                Diagnostic::error(codes::E0243, "imported source must declare a library")
+                    .with_label(program.span, "a library declaration is required here"),
+            ],
+        );
+    };
+    analyzer.check_export_usage(program);
+
+    analyzer.library_constants(program, library);
+    for item in &program.items {
+        let conflicting = match item {
+            ast::Item::Library(decl) => {
+                analyzer.analyze_library_decl(decl);
+                continue;
+            }
+            ast::Item::Indicator(decl) => decl.span,
+            ast::Item::Strategy(decl) => decl.span,
+            _ => continue,
+        };
+        analyzer.error(
+            codes::E0240,
+            "a library cannot also declare an indicator or strategy",
+            conflicting,
+            "keep only the library declaration",
+        );
+    }
+    // The library's own flag decides, also for exports the script never uses.
+    analyzer.check_library_request_exports(program);
+    (analyzer.library_declaration, analyzer.diagnostics.finish())
 }
 
 /// Analyze a main script together with its linked libraries. `libs` is the
@@ -147,6 +261,7 @@ fn analyze_into(
     analyzer.finalize_automatic_colors(&body);
     analyzer.finalize_inline_colors(&body);
     AnalysisResult {
+        library: analyzer.library_declaration,
         hir: HirProgram {
             indicator: analyzer.indicator,
             strategy: analyzer.strategy,
@@ -298,17 +413,17 @@ struct Analyzer<'r> {
     /// default, [`MAX_BARS_BACK_DEFAULT`].
     declared_max_bars_back: Option<u32>,
     /// The deepest history that one series is known to need: the largest
-    /// top-level `max_bars_back(source, n)` call or (settled at the end of
+    /// `max_bars_back(var, n)` call or (settled at the end of
     /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
     /// offset, 0 without either. It raises the ceiling and never lowers it.
     requested_max_bars_back: u32,
     /// Every literal history offset seen during analysis, paired with its
     /// source span, kept until the whole program is analyzed. Each one is a
     /// buffer requirement known at compile time, and a
-    /// `max_bars_back(source, n)` call or the `indicator(max_bars_back=n)`
+    /// `max_bars_back(var, n)` call or the `indicator(max_bars_back=n)`
     /// declaration may appear anywhere in the source, so the ceiling they
     /// settle together is only final once every item has been visited.
-    max_bars_back_offsets: Vec<(u32, Span)>,
+    max_bars_back_offsets: Vec<HistoryOffset>,
     /// The "did you mean" searches of this analysis, and the bound on the
     /// work they may do.
     suggestions: suggestions::Suggestions,
@@ -326,6 +441,9 @@ struct Analyzer<'r> {
     /// Number of chained method-call receivers bound so far; used to mint the
     /// non-colliding `%recvN` synthetic names (method chaining).
     method_recv_counter: u32,
+    /// Stores for computed method arguments run on the first read of
+    /// their generated names in bound parameter order.
+    method_arg_stmts: HashMap<String, Vec<HirStmt>>,
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
@@ -371,6 +489,15 @@ struct Analyzer<'r> {
     long_const_strings: HashSet<SymbolId>,
     /// The bytes of constant text handled so far ([`MAX_CONST_TEXT_PER_SCRIPT`]).
     const_text: std::cell::Cell<usize>,
+    /// The bytes of text that calls of text functions took so far, under a limit
+    /// of the same size. Many such calls are only for the run, so they must not
+    /// use up what the program needs for its copies.
+    call_text: std::cell::Cell<usize>,
+    /// Set while only small texts may be read and made ([`Analyzer::fold_small_text`]).
+    small_text_only: std::cell::Cell<bool>,
+    /// Symbols whose value depends on a call of a text function
+    /// ([`Analyzer::reads_text_call`]).
+    values_from_text_calls: HashSet<SymbolId>,
     /// The nodes of the large descriptions built so far
     /// ([`inputs::MAX_DESCRIBED_NODES_PER_SCRIPT`]).
     described_nodes: std::cell::Cell<usize>,
@@ -389,6 +516,13 @@ struct Analyzer<'r> {
     /// The formula over inputs of each run-time `ta.ema` length above, when
     /// the length has one.
     input_formula_ema_lengths: HashMap<SeriesSlot, Vec<pinewasm_hir::TaFormulaOp>>,
+    /// Of each int that a TA call reads when it runs ([`ta::IntArgument::OnCall`]
+    /// and [`ta::IntArgument::Runtime`]), the value the input defaults give, if
+    /// they give a legal one. A request for another symbol keeps it.
+    input_default_lengths: HashMap<pinewasm_hir::TaInputTarget, i64>,
+    /// Whether the requested expression being analyzed keeps an int argument at
+    /// the value the input defaults give.
+    request_keeps_default: std::cell::Cell<bool>,
     /// TA arguments that a `request.*()` expression lowered with the value
     /// the input defaults give. Lowering can visit one site more than once,
     /// so each is reported once (`W0010`) when analysis ends.
@@ -422,7 +556,8 @@ struct Analyzer<'r> {
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
     /// The variables that the code of a library's own variables declares, for each library
-    /// that is used. It runs ahead of the script ([`Self::is_library_variable`]).
+    /// that is used, and the variables that hold field defaults. That code runs ahead of
+    /// the script ([`Self::is_library_variable`]).
     library_variables: Vec<std::ops::Range<u32>>,
     /// What the statements being analyzed change ahead of the expression being
     /// analyzed ([`Self::note_changes`]).
@@ -530,9 +665,9 @@ struct Analyzer<'r> {
     /// hoisted statements unguarded, so the output renders on every bar.
     initializer_outputs: usize,
     /// Depth of enclosing loop bodies. `break`/`continue` are valid only when
-    /// this is > 0 (`E0223` otherwise), and stateful `ta.*` calls / compound
-    /// history materialization inside a loop body are a compile error
-    /// (`E0222`): per-call-site state assumes once-per-bar execution.
+    /// this is > 0 (`E0223` otherwise). A stateful call inside a loop body is a
+    /// compile error (`E0222`) unless it keeps one value per bar, which a later
+    /// iteration replaces (`note_stateful`).
     loop_depth: u32,
     /// How `E0222` names each stateful construct accepted outside a loop body,
     /// by its span. A `while` condition and the end of a `for` are no loop body
@@ -647,7 +782,8 @@ struct Analyzer<'r> {
     /// Controls already enclosing each variable's declaration do not control
     /// its local writes. This also keeps pure inlined helper locals independent
     /// of the caller's branch while preserving control for captured writes.
-    assignment_declaration_depths: HashMap<SymbolId, usize>,
+    /// Holds the number of `assignment_controls` and the `branch_depth` there.
+    assignment_declaration_depths: HashMap<SymbolId, (usize, u32)>,
     /// Source/scope-resolved persistent mutation floors, computed before
     /// consumer checks so carried reads cannot retain an initializer's const.
     persistent_write_plan: persistent_writes::Summary,
@@ -658,8 +794,12 @@ struct Analyzer<'r> {
     /// The pivot widths that a second analysis of the script may fold; `None`
     /// in the first one.
     kept_widths: Option<HashSet<Site>>,
-    /// Definition-only lexical scans are independent of call-site arguments.
-    temporal_summarized_functions: HashSet<Span>,
+    /// The typed parameters that each variable depends on (`qualifier_inference.rs`).
+    inference: std::cell::RefCell<qualifier_inference::Inference>,
+    /// The definitions of the functions and methods whose bodies a call
+    /// analyzed. A scan that depends on the definition alone runs once for each
+    /// of them, and [`Self::check_uncalled_functions`] checks the others.
+    analyzed_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
     /// the first declaration (shadowing).
     shadowed_builtins: HashMap<String, Span>,
@@ -698,6 +838,9 @@ struct Analyzer<'r> {
     allow_tuple_expr: bool,
     /// Defer bare tuple-component `na` types until conditional siblings unify.
     defer_tuple_na: bool,
+    /// Set only for a loop that initializes a `var` or `varip`, which ends
+    /// after its first iteration.
+    first_iteration_only: bool,
     /// User-defined enums, keyed by name. Collected from top-level `EnumDef`
     /// items before any statement is analyzed, so a member reference or a `na`
     /// type annotation may name an enum defined later in the source. A
@@ -737,6 +880,7 @@ struct Analyzer<'r> {
     /// Mutually exclusive with `indicator`/`strategy` (`E0240`). A library
     /// script is the only kind in which a definition may carry `export`.
     library: Option<Span>,
+    library_declaration: Option<LibraryDeclaration>,
     /// The const `dynamic_requests` argument of an `indicator(...)` or
     /// `library(...)` declaration, when one is given. A strategy keeps its
     /// own in [`StrategyInfo`]; [`Self::dynamic_requests_enabled`] reads both.
@@ -757,10 +901,24 @@ struct Analyzer<'r> {
     /// arena index. A library global is analyzed a single time so its slot is
     /// shared across every call site (library-scoped state).
     lib_globals: HashMap<usize, HashMap<String, SymbolId>>,
-    /// The HIR init statements of every used library's top-level globals, in the
-    /// order the globals were first touched. Prepended to the main body so a
-    /// library global's slot is initialized before any call site reads it.
+    /// The statements that run ahead of the script: those that store a `ta.*`
+    /// variable for a field default ([`Self::store_field_default`]), then the
+    /// HIR init statements of every used library's top-level globals, in the
+    /// order the globals were first touched. Prepended to the main body so that
+    /// each slot is written before any call site reads it.
     lib_global_stmts: Vec<HirStmt>,
+    /// True while the types of a strategy or a library are collected: a field
+    /// default may read a `strategy.*` variable there. A strategy's declaration is
+    /// not analyzed yet, and a library does not know which script uses it, so each
+    /// construction checks the declaration ([`Self::analyze_object_new`]).
+    strategy_field_defaults: bool,
+}
+
+/// Why a function's own history stores can miss bars at its call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionHistoryGuard {
+    Branch,
+    LazyBoolean,
 }
 
 /// One active function boundary on [`Analyzer::function_scope_bases`]: an
@@ -775,6 +933,11 @@ struct FunctionBoundary {
     definition: Span,
     /// The call that is inlined.
     call: Span,
+    /// Capture the guard before entering the function. A branch around a
+    /// read inside its body does not skip the function's parameter stores.
+    history_guard: Option<FunctionHistoryGuard>,
+    /// Multiple local history reads share one warning at the skipped call.
+    warned_history: bool,
 }
 
 /// The calls that inline a place of the source, outermost first, and then the place itself.
@@ -785,6 +948,10 @@ type Site = Vec<Span>;
 /// copied, because every call takes them out of their table, also one that is over
 /// the limit on expanded code.
 type Overloads = Vec<Rc<ast::FuncDef>>;
+
+/// The methods of one name and receiver type in one namespace. The unit is
+/// `Some` for an imported library's.
+type MethodSet = (Overloads, Option<usize>);
 
 /// The functions of one namespace, by name.
 type FunctionTable = HashMap<String, Overloads>;
@@ -810,6 +977,8 @@ struct LibFrame {
 /// importer).
 #[derive(Debug, Clone, Default)]
 pub struct LibUnit {
+    /// Declaration of the imported source, absent during resolution or on error.
+    pub declaration: Option<LibraryDeclaration>,
     /// Every top-level function, keyed by its bare name (private **and**
     /// exported), with a name's overloads in declaration order. A
     /// sibling/private call inside a library body resolves here.
@@ -838,9 +1007,10 @@ pub struct LibUnit {
 /// The full set of libraries linked into one compile, as a flat arena.
 /// `units` is the arena (a library may appear once and be referenced by several
 /// importers); `main_aliases` maps each *main-script* import alias to its unit.
-/// An import whose path was not in the source map has no entry (the analyzer
-/// reports that alias as `E0243`). Built by the compiler's `resolve_imports`
-/// and handed to [`analyze_with_libraries`].
+/// A main-script import whose path was not in the source map has no entry (the
+/// analyzer reports that alias as `E0243`). A library import without a source
+/// stops the compile earlier. Built by the compiler's `resolve_imports` and
+/// handed to [`analyze_with_libraries`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportedLibraries {
     /// The library arena. A unit's index is stable and referenced by
@@ -1123,10 +1293,19 @@ const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
 /// its expression. Only a script that has such an error already can reach it.
 const MAX_REFUSED_EXPRESSIONS: usize = 1 << 18;
 
+/// A literal history offset of the script.
+struct HistoryOffset {
+    offset: u32,
+    span: Span,
+    /// Whether it reads a built-in series that keeps more history than the
+    /// others ([`BuiltinSeries::has_extended_history`]).
+    extended: bool,
+}
+
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
-/// up to [`MAX_BARS_BACK_LIMIT`], with `indicator(max_bars_back=N)`, a
-/// top-level `max_bars_back(source, N)` call, or simply a deeper literal
+/// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
+/// `max_bars_back(var, N)` call, or simply a deeper literal
 /// offset, which states its own requirement.
 ///
 /// Buffers are sized from the history references a script makes, and
@@ -1140,20 +1319,15 @@ const MAX_BARS_BACK_DEFAULT: u32 = 500;
 const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
-const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
-
-/// The hard maximum of the history ceiling is 5000 bars. An
-/// explicit `max_bars_back` request for more is `E0219`; a literal history
-/// offset past it is `E0233`.
-const MAX_BARS_BACK_LIMIT: u32 = 5000;
+const MAX_VARIABLES_PER_SCOPE: usize = 1_200;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
-/// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be
-/// a series value" message would contradict the field's own type; this one
-/// names the actual rule and the way around it.
-const OBJECT_FIELD_HISTORY_MESSAGE: &str = "`[]` cannot be applied directly to an object field";
-const OBJECT_FIELD_HISTORY_LABEL: &str =
-    "a field keeps no per-bar history; assign it to a variable and take that variable's history";
+/// `(arr.get(0).field)[1]`), or for one as the `var` of `max_bars_back`. A
+/// field read is `series`, so the generic "must be a series value" message
+/// would contradict the field's own type; this one names the actual rule and
+/// the way around it.
+const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of its own";
+const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
 /// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
@@ -1276,6 +1450,47 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The type a signature declares, spelled as [`Self::value_type_key`]
+    /// spells a value of it. A script writes an imported type through its
+    /// alias, while a value carries the library-qualified name. The names in a
+    /// library's own signatures are already qualified and stay the same.
+    pub(crate) fn declared_type_key(&self, ty: &ast::FieldType) -> String {
+        let mut ty = ty.clone();
+        self.qualify_library_type(&mut ty);
+        fmt_field_type_key(&ty)
+    }
+
+    /// How well arguments of the given (possibly unknown) `types` match `def`'s
+    /// declared parameter types: 2 for each exact match, 1 for each `int`
+    /// argument to a `float` parameter, nothing when either side's type is
+    /// unknown, and `None` for a known mismatch.
+    pub(crate) fn overload_type_score(
+        &self,
+        def: &ast::FuncDef,
+        args: &[ast::CallArg],
+        types: &[Option<Type>],
+    ) -> Option<u32> {
+        let mut score = 0;
+        for (index, arg) in args.iter().enumerate() {
+            let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
+                continue;
+            };
+            let Some(actual) = &types[index] else {
+                continue;
+            };
+            let declared = self.declared_type_key(declared);
+            let actual = Self::value_type_key(actual);
+            if declared == actual {
+                score += 2;
+            } else if declared == "float" && actual == "int" {
+                score += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(score)
+    }
+
     fn qualify_library_signatures(&mut self) {
         for unit_index in 0..self.libs.units.len() {
             let mut unit = self.libs.units[unit_index].clone();
@@ -1355,6 +1570,7 @@ impl<'r> Analyzer<'r> {
             forin_counter: 0,
             timeframe_change_counter: 0,
             method_recv_counter: 0,
+            method_arg_stmts: HashMap::new(),
             ta_states: Vec::new(),
             ta_input_bindings: TaInputRows::default(),
             ta_input_formulas: TaInputRows::default(),
@@ -1371,12 +1587,17 @@ impl<'r> Analyzer<'r> {
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
             const_text: std::cell::Cell::new(0),
+            call_text: std::cell::Cell::new(0),
+            small_text_only: std::cell::Cell::new(false),
+            values_from_text_calls: HashSet::new(),
             described_nodes: std::cell::Cell::new(0),
             long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),
             ints_folded_through_calls: HashSet::new(),
             input_default_ema_lengths: HashMap::new(),
             input_formula_ema_lengths: HashMap::new(),
+            input_default_lengths: HashMap::new(),
+            request_keeps_default: std::cell::Cell::new(false),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_lowering: std::cell::Cell::default(),
             request_large_int: std::cell::Cell::default(),
@@ -1449,7 +1670,8 @@ impl<'r> Analyzer<'r> {
             temporal_fixedness: std::cell::RefCell::default(),
             folded_widths: Vec::new(),
             kept_widths: None,
-            temporal_summarized_functions: HashSet::new(),
+            inference: std::cell::RefCell::default(),
+            analyzed_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
@@ -1459,6 +1681,7 @@ impl<'r> Analyzer<'r> {
             conditional_stateful_context: None,
             allow_tuple_expr: false,
             defer_tuple_na: false,
+            first_iteration_only: false,
             enums: HashMap::new(),
             types: HashMap::new(),
             object_types: Vec::new(),
@@ -1466,11 +1689,13 @@ impl<'r> Analyzer<'r> {
             lib_functions: Vec::new(),
             lib_methods: Vec::new(),
             library: None,
+            library_declaration: None,
             declared_dynamic_requests: None,
             libs,
             lib_ctx: Vec::new(),
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
+            strategy_field_defaults: false,
         }
     }
 
@@ -1597,6 +1822,40 @@ impl<'r> Analyzer<'r> {
 
     fn in_local_scope(&self) -> bool {
         self.scopes.len() > 1
+    }
+
+    /// The exception for non-exported helper functions does not apply to
+    /// a request in an exported function or method. Even a constant
+    /// condition or global call site cannot lift that restriction.
+    fn check_library_request_exports(&mut self, program: &ast::Program) {
+        if self.library.is_none() || self.declared_dynamic_requests != Some(false) {
+            return;
+        }
+        for item in &program.items {
+            let ast::Item::FuncDef(def) = item else {
+                continue;
+            };
+            if !def.exported {
+                continue;
+            }
+            def.for_each_named_call(&mut |callee| {
+                // The footprint constructor is dispatched separately.
+                if callee.name == "request.footprint"
+                    || (callee.name.starts_with("request.")
+                        && self.registry.lookup_function(&callee.name).is_some())
+                {
+                    self.error(
+                        codes::E0242,
+                        format!(
+                            "library export `{}` cannot call `{}` when the library sets `dynamic_requests = false`",
+                            def.name.name, callee.name
+                        ),
+                        callee.span,
+                        "move the request outside the export or enable dynamic requests in the library",
+                    );
+                }
+            });
+        }
     }
 
     /// Whether the script's declaration leaves dynamic requests on: the
@@ -1970,13 +2229,16 @@ impl<'r> Analyzer<'r> {
         self.collect_library_functions();
         // After seeding (so built-in object receivers such as `line` resolve)
         // and before the main script's own types are collected.
+        self.strategy_field_defaults = true;
         self.collect_library_types();
+        self.strategy_field_defaults = false;
         self.qualify_library_signatures();
         self.collect_library_functions();
         self.collect_library_methods();
         let mut body = self.analyze_program(program);
         debug_assert!(self.arg_order_hoisting.is_empty());
         self.check_unevaluated_defaults();
+        self.check_uncalled_functions(program);
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
         // the main body or in another library — reads it.
@@ -2014,39 +2276,8 @@ impl<'r> Analyzer<'r> {
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
         self.persistent_write_plan = persistent_writes::summarize(program, self.registry);
-        if let Some(v) = &program.version {
-            match v.version.cmp(&6) {
-                std::cmp::Ordering::Less => {
-                    // Compiling earlier versions as v6 would change what
-                    // unchanged-looking code computes, without any error.
-                    self.error(
-                        codes::E0249,
-                        format!(
-                            "`//@version={}` source must be migrated to version 6 before it can compile",
-                            v.version
-                        ),
-                        v.span,
-                        if v.version == 5 {
-                            "run `pinewasm migrate FILE` to rewrite this script as version 6"
-                        } else {
-                            "convert the script to version 5, then run `pinewasm migrate FILE`"
-                        },
-                    );
-                }
-                std::cmp::Ordering::Greater => {
-                    self.warning(
-                        codes::W0003,
-                        format!(
-                            "`//@version={}` is not supported; treating as version 6",
-                            v.version
-                        ),
-                        v.span,
-                        "only version 6 semantics are implemented",
-                    );
-                }
-                std::cmp::Ordering::Equal => {}
-            }
-        }
+        self.diagnostics
+            .extend(check_version_directive(program, None));
 
         // Collect user-defined functions before analyzing statements, so a
         // call may reference a function defined later in the source. Each
@@ -2068,7 +2299,12 @@ impl<'r> Analyzer<'r> {
         // Collect type declarations after enums (a field may be enum-typed) and
         // before functions/statements, so a construction or a field typed as
         // another UDT may name a type declared anywhere in the source.
+        self.strategy_field_defaults = program
+            .items
+            .iter()
+            .any(|item| matches!(item, ast::Item::Strategy(_) | ast::Item::Library(_)));
         self.collect_types(program);
+        self.strategy_field_defaults = false;
         self.collect_functions(program);
         // Register imported library functions under their `alias.name`
         // keys, so a call `alias.fn(...)` resolves through the ordinary
@@ -2102,7 +2338,9 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // Attach the `//@strategy_alert_message=...` annotation (parsed in the
+        self.check_library_request_exports(program);
+
+        // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
         // only for a strategy script; on an indicator/library it is ignored.
         if let (Some(strategy), Some(msg)) =
@@ -2197,7 +2435,12 @@ impl<'r> Analyzer<'r> {
     /// `max_bars_back` is for the offsets it cannot see. The deepest literal
     /// therefore counts as one more request, and the ceiling rises to it when
     /// it is deeper than the ceiling so far. Only an offset past
-    /// [`MAX_BARS_BACK_LIMIT`] cannot be met by any buffer; that is `E0233`.
+    /// the most history its series keeps cannot be met by any buffer; that is
+    /// `E0233`. The limit is [`EXTENDED_BARS_BACK_LIMIT`] for the few built-in
+    /// series that keep more, and [`MAX_BARS_BACK_LIMIT`] for the rest. The
+    /// ceiling itself never passes the second: a deeper offset raises it to
+    /// there, from where those series answer up to their own limit
+    /// ([`BuiltinSeries::history_limit`]).
     ///
     /// Raising the ceiling, and not merely admitting the offset, keeps what
     /// the stages after this one may rely on: no literal offset in an
@@ -2207,22 +2450,32 @@ impl<'r> Analyzer<'r> {
     fn check_max_bars_back_offsets(&mut self) {
         let offsets = std::mem::take(&mut self.max_bars_back_offsets);
         let mut deepest = 0;
-        for (offset, span) in offsets {
-            if offset > MAX_BARS_BACK_LIMIT {
+        for HistoryOffset {
+            offset,
+            span,
+            extended,
+        } in offsets
+        {
+            let limit = if extended {
+                EXTENDED_BARS_BACK_LIMIT
+            } else {
+                MAX_BARS_BACK_LIMIT
+            };
+            if offset > limit {
                 self.error(
                     codes::E0233,
                     format!(
                         "history offset {offset} exceeds the max_bars_back limit of \
-                         {MAX_BARS_BACK_LIMIT}"
+                         {limit}"
                     ),
                     span,
                     format!(
-                        "the history buffer cannot exceed {MAX_BARS_BACK_LIMIT} bars \
+                        "the history buffer cannot exceed {limit} bars \
                          (the compiler's history ceiling); offset {offset} is unreachable"
                     ),
                 );
             } else {
-                deepest = deepest.max(offset);
+                deepest = deepest.max(offset.min(MAX_BARS_BACK_LIMIT));
             }
         }
         self.raise_max_bars_back(deepest);
@@ -2307,31 +2560,43 @@ impl<'r> Analyzer<'r> {
                 continue;
             };
             if let Some(&first) = seen.get(decl.alias.name.as_str()) {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0243,
-                        format!("import alias `{}` is already used", decl.alias.name),
-                    )
-                    .with_label(decl.span, "reused here")
-                    .with_label(first, "first bound here")
-                    .with_note("each import must bind a distinct alias"),
-                );
+                self.diagnostics.push(repeated_import_alias(decl, first));
                 continue;
             }
             seen.insert(decl.alias.name.as_str(), decl.span);
             if !self.libs.main_aliases.contains_key(&decl.alias.name) {
-                self.error(
-                    codes::E0243,
-                    format!(
-                        "unresolved import `{}/{}/{}`",
-                        decl.publisher.name, decl.library.name, decl.version
-                    ),
-                    decl.span,
-                    "the library is not in the provided source map; imports never reach the network",
-                );
+                self.diagnostics.push(unresolved_import(decl));
             }
         }
     }
+}
+
+/// The error (`E0243`) for an `import` whose path is not in the provided source
+/// map. The analyzer reports it for the main script, the compiler for a library.
+pub fn unresolved_import(decl: &ast::ImportDecl) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!(
+            "unresolved import `{}/{}/{}`",
+            decl.publisher.name, decl.library.name, decl.version
+        ),
+    )
+    .with_label(
+        decl.span,
+        "the library is not in the provided source map; imports never reach the network",
+    )
+}
+
+/// The error (`E0243`) for an `import` whose alias the import at `first` in the
+/// same source already has. Reported like [`unresolved_import`].
+pub fn repeated_import_alias(decl: &ast::ImportDecl, first: Span) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!("import alias `{}` is already used", decl.alias.name),
+    )
+    .with_label(decl.span, "reused here")
+    .with_label(first, "first bound here")
+    .with_note("each import must bind a distinct alias")
 }
 
 /// An exported definition cannot declare library inputs. Check every
@@ -2412,6 +2677,13 @@ pub fn validate_function_parameter_declarations(def: &ast::FuncDef) -> Vec<Diagn
 /// True for the numeric types (`int` and `float`).
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float)
+}
+
+/// Substitutions for `str.format` and the formatted overload of `log.*`.
+/// One array is one argument. Matrices and enums belong to `str.tostring`.
+fn format_substitution(ty: &Type) -> bool {
+    let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String);
+    scalar(ty) || matches!(ty, Type::Array(elem) if scalar(elem))
 }
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
@@ -2845,18 +3117,26 @@ fn style_positive_u32(
     bind: &StyleBinder<'_>,
 ) -> u32 {
     bind_dynamic_style(style, field, supplied, expr, bind);
-    match expr.and_then(const_i64_hir) {
-        Some(value) if value > 0 && u32::try_from(value).is_ok() => value as u32,
-        Some(_) => {
-            push_unsupported(
-                style,
-                field,
-                "value is outside the positive 32-bit display range",
-            );
-            1
-        }
-        None => 1,
+    let Some(width) = expr.and_then(const_i64_hir) else {
+        return 1;
+    };
+    if width <= 0 {
+        push_unsupported(style, field, "line width must be positive");
+        return 1;
     }
+    if let Ok(width) = u32::try_from(width) {
+        return width;
+    }
+    // Preserve a wide literal in the same exact integer binding used by
+    // named constants. The binding overrides the static field on the host.
+    push_bound_scalar(
+        style,
+        field,
+        InputActiveExpr::Value {
+            value: InputValue::Int(width),
+        },
+    );
+    1
 }
 
 fn plotchar_literal_glyph(value: &str) -> String {
@@ -3305,36 +3585,6 @@ mod param_index_for_arg_tests {
             }
         }
     }
-}
-
-/// How well arguments of the given (possibly unknown) `types` match `def`'s
-/// declared parameter types: 2 for each exact match, 1 for each `int`
-/// argument to a `float` parameter, nothing when either side's type is
-/// unknown, and `None` for a known mismatch.
-fn overload_type_score(
-    def: &ast::FuncDef,
-    args: &[ast::CallArg],
-    types: &[Option<Type>],
-) -> Option<u32> {
-    let mut score = 0;
-    for (index, arg) in args.iter().enumerate() {
-        let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
-            continue;
-        };
-        let Some(actual) = &types[index] else {
-            continue;
-        };
-        let declared = fmt_field_type_key(declared);
-        let actual = Analyzer::value_type_key(actual);
-        if declared == actual {
-            score += 2;
-        } else if declared == "float" && actual == "int" {
-            score += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(score)
 }
 
 /// The type of `expr` when it is built from literals alone and is well typed:

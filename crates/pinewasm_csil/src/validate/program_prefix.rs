@@ -47,7 +47,7 @@ impl Emitter<Vec<ValidationError>> for PrefixContext<'_> {
                 "source-language version {} is not supported (expected {LANGUAGE_VERSION})", h.language_version)),
             Issue::RuntimeAbiVersion => ValidationError::Header(format!(
                 "runtime ABI version {} is not supported (expected {RUNTIME_ABI_VERSION} to {})",
-                h.runtime_abi_version, crate::DYNAMIC_SECURITY_ABI_VERSION)),
+                h.runtime_abi_version, crate::TA_RUNTIME_LENGTH_ABI_VERSION)),
             Issue::RenderingContractVersion => ValidationError::Metadata(format!(
                 "rendering contract version {} is not supported (expected 0 or {})",
                 self.program.metadata.rendering_contract_version, crate::RENDERING_CONTRACT_VERSION)),
@@ -192,7 +192,7 @@ mod tests {
             errors.push(ValidationError::Header(format!(
                 "runtime ABI version {} is not supported (expected {RUNTIME_ABI_VERSION} to {})",
                 h.runtime_abi_version,
-                crate::DYNAMIC_SECURITY_ABI_VERSION
+                crate::TA_RUNTIME_LENGTH_ABI_VERSION
             )));
         }
         if program.metadata.rendering_contract_version > 1 {
