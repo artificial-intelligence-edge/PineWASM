@@ -2304,6 +2304,47 @@ fn a_ta_backed_artifact_evaluates_through_the_whole_standalone_wasm_sequence() {
     assert_same_signals(&got, &expected, "ta posture");
 }
 
+/// A `ta.*` field default advances on every bar in a standalone module, also when
+/// `T.new()` runs only on some bars. The expected values are added up here.
+#[test]
+fn a_ta_field_default_advances_on_every_bar_in_a_standalone_module() {
+    let closes = [10.0, 12.0, 11.0, 9.0, 8.0, 9.0, 10.0, 11.0, 12.0, 11.0];
+    let bars: Vec<Bar> = closes
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| bar(1_700_000_000_000 + i as i64 * 60_000, 10.0, close))
+        .collect();
+    let mut volume = 0.0;
+    let mut expected = vec![0.0];
+    for i in 1..closes.len() {
+        volume += if closes[i] > closes[i - 1] {
+            100.0
+        } else {
+            -100.0
+        };
+        expected.push(if i % 2 == 1 { volume } else { 0.0 });
+    }
+    let script = "indicator(\"D\")\ntype T\n    float v = ta.obv\nfloat x = 0\n\
+         if bar_index % 2 == 1\n    x := T.new().v\n";
+    let standalone = compile_standalone_program(&compile_csil(&format!("{script}plot(x)\n")))
+        .expect("standalone");
+    assert_eq!(run_standalone_plot0(&standalone.wasm, &bars), expected);
+
+    let sides: Vec<f64> = expected
+        .iter()
+        .map(|&v| f64::from(i8::from(v > 0.0) - i8::from(v < 0.0)))
+        .collect();
+    let posture = format!("{script}plot(x > 0 ? 1 : x < 0 ? -1 : 0)\n");
+    let mut module = StandaloneWasm::new(&compile_standalone_wasm(&posture));
+    let expected = edge_detect(&sides, &bars);
+    assert!(expected.len() >= 3, "{expected:?}");
+    // The second evaluation starts from fresh state.
+    for run in ["first run", "second run"] {
+        let out = module.evaluate(&wire_v1(&bars)).expect("evaluate succeeds");
+        assert_same_signals(&signals(&out), &expected, run);
+    }
+}
+
 #[test]
 fn a_resident_instance_resets_the_ta_engine_between_evaluations() {
     // The resident-instance statelessness rule, aimed at this state. A TA site
@@ -2440,6 +2481,73 @@ fn ta_length_sweeps_reuse_one_standalone_wasm_instance_and_match_changed_default
             );
         }
     }
+}
+
+/// `close` answers 10,000 bars back in a standalone module and `volume` 5,000.
+#[test]
+fn deep_history_reads_the_right_bar_or_stops() {
+    let bars: Vec<_> = (0..10_004)
+        .map(|i| {
+            let close = 100.0 + f64::from(i);
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let read = |series: &str, offset: u32| format!("{series}[bar_index < 10002 ? 0 : {offset}]");
+    let script = |value: &str| format!("indicator(\"deep\", max_bars_back=5000)\nplot({value})\n");
+    let signal = |series: &str, offset: u32| {
+        let source = script(&format!("{} > 0 ? 1 : -1", read(series, offset)));
+        StandaloneWasm::new(&compile_standalone_wasm(&source)).evaluate(&wire_v1(&bars))
+    };
+    for offset in [5_001, 10_000] {
+        let program = compile_csil(&script(&read("close", offset)));
+        let module = compile_standalone_program(&program).unwrap();
+        let plot = run_standalone_plot0(&module.wasm, &bars);
+        assert_eq!(plot[10_003], 100.0 + f64::from(10_003 - offset));
+        signal("close", offset).expect("within the history of `close`");
+    }
+    for (series, offset) in [("close", 10_001), ("volume", 5_001)] {
+        let error = signal(series, offset).unwrap_err();
+        assert!(error.contains("history buffer limit exceeded"), "{error}");
+    }
+}
+
+/// A standalone module reads a calculated `ta.*` parameter from the parameters
+/// of each evaluation, and fails an evaluation whose value is out of range.
+#[test]
+fn runtime_ta_parameters_follow_each_evaluation() {
+    let script = |x: &str| {
+        format!(
+            "indicator(\"p\")\nx = {x}\n[m, u, l] = ta.bb(close, 5, x / 2)\n\
+             [s, d] = ta.supertrend(close > open ? x : x / 3, 4)\n\
+             a = ta.alma(close, 6, 0.85, x - 1)\nplot(close > u or d < 0 and close > a ? 1 : -1)\n"
+        )
+    };
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(
+                1_700_000_000_000 + i64::from(i) * 60_000,
+                close - f64::from(i % 3) + 1.0,
+                close,
+            )
+        })
+        .collect();
+    let mut resident =
+        StandaloneWasm::new(&compile_standalone_wasm(&script("input.float(2.5, \"X\")")));
+    let mut seen = std::collections::BTreeSet::new();
+    for value in ["2.5", "1.25", "4.0", "2.5"] {
+        let params = format!("\"params\":{{\"x\":{value}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(value)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literal evaluates");
+        assert_eq!(signals(&actual), signals(&expected), "{value}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 3, "the parameter matters");
+    let illegal = resident.evaluate(&wire("\"params\":{\"x\":1.0},", &bars));
+    assert!(illegal.unwrap_err().contains("out of range"));
+    resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
 }
 
 #[test]
@@ -2637,6 +2745,50 @@ fn display_code_outside_the_signal_no_longer_refuses_the_script() {
     );
     assert!(expected.len() > 20, "the fixture must actually trade");
     assert_same_signals(&got, &expected, "display code must not change the signal");
+}
+
+/// Both forms of `request.footprint` need the host. One that only display code reads is
+/// erased with it; one that the signal reads refuses the module.
+#[test]
+fn a_display_only_footprint_does_not_refuse_the_module() {
+    let signal =
+        "fast = ta.ema(close, 3)\nplot(close > fast ? 1 : close < fast ? -1 : 0, \"Signal\")\n";
+    let bars = walk(300);
+    let bare = format!("indicator(\"FOOTPRINT\")\n{signal}");
+    let expected = posture_of(
+        &compile_standalone_wasm_sliced(&bare, 0, true).expect("bare signal"),
+        &bars,
+    );
+    assert!(expected.len() > 20, "the fixture must actually trade");
+    for call in [
+        "request.footprint(\"XYZ\")",
+        "request.footprint(10)",
+        "request.footprint(ticks_per_row = input.int(10), va_percent = 68.5)",
+    ] {
+        let display = format!(
+            "indicator(\"FOOTPRINT\")\nfp = {call}\nplot(footprint.delta(fp), \"Delta\")\n\
+             if barstate.islast\n    label.new(bar_index, high, str.tostring(footprint.total_volume(fp)))\n"
+        );
+        let source = format!("{display}{signal}");
+        let refused = compile_standalone_wasm_sliced(&source, 1, false)
+            .expect_err("the whole program needs a host");
+        assert!(
+            matches!(refused, AotError::StandaloneWasmNotStandalone(_)),
+            "{call}: {refused:?}"
+        );
+        let wasm = compile_standalone_wasm_sliced(&source, 1, true)
+            .unwrap_or_else(|error| panic!("{call}: {error:?}"));
+        audit_standalone_wasm(&wasm).expect("the sliced module is standalone");
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, call);
+
+        let read = format!("{display}plot(footprint.delta(fp) > 0 ? 1 : -1, \"Signal\")\n");
+        let refused = compile_standalone_wasm_sliced(&read, 1, true)
+            .expect_err("the footprint feeds the signal");
+        assert!(
+            matches!(refused, AotError::StandaloneWasmNotStandalone(_)),
+            "{call}: {refused:?}"
+        );
+    }
 }
 
 #[test]
@@ -5194,7 +5346,7 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
     for (option_index, option) in ["120", "240", "D"].into_iter().enumerate() {
         for length in [2_i64, 4, 7] {
             let params = format!(
-                "\"params\":{{\"trend_timeframe\":{option_index},\"trend_length\":{length}}},"
+                "\"timeframe\":\"60\",\"params\":{{\"trend_timeframe\":{option_index},\"trend_length\":{length}}},"
             );
             let got = posture_signals(&module.evaluate(&wire(&params, &bars)).expect("evaluates"));
             let expected = {
@@ -5238,7 +5390,10 @@ fn a_compound_request_reads_its_lengths_and_timeframe_from_inputs() {
         }
     }
     let error = module
-        .evaluate(&wire("\"params\":{\"trend_length\":0},", &bars))
+        .evaluate(&wire(
+            "\"timeframe\":\"60\",\"params\":{\"trend_length\":0},",
+            &bars,
+        ))
         .expect_err("a zero length");
     assert_eq!(error, "Indicator failure: TA input length out of range");
 }
@@ -5583,7 +5738,10 @@ fn timeframe_options_read_like_the_reference_interpreter_at_the_edges() {
     let mut module = StandaloneWasm::new(&wasm);
     let blank = posture_signals(
         &module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":1},", &bars))
+            .evaluate(&wire(
+                "\"timeframe\":\"60\",\"params\":{\"trend_timeframe\":1},",
+                &bars,
+            ))
             .expect("a blank option"),
     );
     assert_same_signals(
@@ -5593,7 +5751,7 @@ fn timeframe_options_read_like_the_reference_interpreter_at_the_edges() {
     );
     assert_eq!(
         module
-            .evaluate(&wire("\"params\":{\"trend_timeframe\":2},", &bars))
+            .evaluate(&wire("\"timeframe\":\"60\",\"params\":{\"trend_timeframe\":2},", &bars))
             .expect_err("beyond the interpreter's ceiling"),
         "Indicator failure: this request.security timeframe is not available in standalone WebAssembly"
     );
@@ -6062,7 +6220,11 @@ fn held_timeframe_drives_same_symbol_request_security() {
         let wasm = compile_held(source, 0, &[(0, value)], true).expect("a servable timeframe");
         audit_standalone_wasm(&wasm).expect("importless");
         let mut module = StandaloneWasm::new(&wasm);
-        let got = posture_signals(&module.evaluate(&wire_v1(&bars)).expect("evaluate"));
+        let got = posture_signals(
+            &module
+                .evaluate(&wire("\"timeframe\":\"60\",", &bars))
+                .expect("evaluate"),
+        );
         assert_same_signals(
             &got,
             &vm_posture_with(source, 0, &bars, "60", &[(0, value)]),
