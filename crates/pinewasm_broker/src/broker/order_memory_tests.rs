@@ -2,10 +2,11 @@
 //! only in order calls has always reserved enough.
 //!
 //! Expected sizes are written out by hand: 2560 for an order, 2048 for a lot,
-//! 1536 for an exit recipe or a risk rule, 16 for an entry that a recipe names,
-//! 1536 for a kept row, 128 for a closed trade, 256 for an alert, plus texts.
-//! Each order and each lot also counts the longest text that a row can copy,
-//! and each lot and waiting entry the longest risk message.
+//! 256 for a filled entry, 96 for an exit that has filled for it, 1536 for an
+//! exit recipe or a risk rule, 1536 for a kept row, 128 for a closed trade, 256
+//! for an alert, plus texts. A waiting entry has its id twice, for its lot and
+//! its filled entry. Each order and each lot also counts the longest text that a
+//! row can copy, and each lot and waiting entry the longest risk message.
 use super::{Broker, ExitMetadata, OcaType, OrderGrowth, OrderMetadata, RiskUnit};
 use crate::BrokerConfig;
 use alloc::format;
@@ -93,8 +94,17 @@ fn exit_growth<'a>(id: &'a str, from_entry: Option<&'a str>) -> OrderGrowth<'a> 
 #[test]
 fn a_waiting_order_counts_once_however_often_it_is_replaced() {
     let mut broker = default_broker();
-    let place = |broker: &Broker| broker.order_memory_bytes(OrderGrowth::Opening, 1, 1);
-    let one = 2560 + 1 + 1;
+    let place = |broker: &Broker| {
+        broker.order_memory_bytes(
+            OrderGrowth::Opening {
+                id: "A",
+                long: true,
+            },
+            1,
+            1,
+        )
+    };
+    let one = 2560 + 2 + 1;
     assert_eq!(now(&broker), 0);
     assert_eq!(place(&broker), one);
     wait(&mut broker, "A");
@@ -124,10 +134,12 @@ fn an_exit_counts_its_orders_and_a_stored_recipe_once() {
     assert_eq!(call(&broker, "X", None), 0);
     assert_eq!(call(&broker, "X", Some("L")), 0);
 
-    // A named exit on one lot: the lot and one order that also names the
-    // entry. No later entry can receive it, so no recipe is stored.
+    // A named exit on one trade: the lot, the filled entry, one order that also
+    // names the entry, and the recipe for a later order of that entry.
     open_lot(&mut broker, 0, "L");
-    let steady = (2048 + 1 + 1) + (2560 + 1 + 1 + 1);
+    let trade = (2048 + 1 + 1) + (256 + 1);
+    let order = 2560 + 1 + 1 + 1;
+    let steady = trade + order + (1536 + 1 + 1);
     for _ in 0..10 {
         assert_eq!(call(&broker, "X", Some("L")), steady);
         stop_exit(&mut broker, "X", Some("L"), None);
@@ -135,7 +147,9 @@ fn an_exit_counts_its_orders_and_a_stored_recipe_once() {
     }
     assert_eq!(call(&broker, "Y", Some("M")), steady, "no such entry");
     // Without `from_entry` the recipe also waits for later entries.
-    let every = steady + 1536 + 1;
+    broker.cancel("X");
+    assert_eq!(now(&broker), trade);
+    let every = trade + order + (1536 + 1);
     for _ in 0..10 {
         assert_eq!(call(&broker, "X", None), every);
         assert_eq!(call(&broker, "X", Some("")), every);
@@ -144,8 +158,15 @@ fn an_exit_counts_its_orders_and_a_stored_recipe_once() {
     }
     // A new entry can receive that exit: one order and one later exit order.
     assert_eq!(
-        broker.order_memory_bytes(OrderGrowth::Opening, 1, 1),
-        every + (2560 + 1 + 1) + (2560 + 1 + 1 + 1)
+        broker.order_memory_bytes(
+            OrderGrowth::Opening {
+                id: "M",
+                long: true
+            },
+            1,
+            1
+        ),
+        every + (2560 + 2 + 1) + order
     );
     // A close and a risk rule open nothing, so they add one part each.
     assert_eq!(
@@ -166,8 +187,8 @@ fn an_exit_that_takes_the_rest_of_an_entry_hides_later_exits() {
     for id in ["X0", "X1", "X2"] {
         stop_exit(&mut broker, id, Some("L"), Some(30.0));
     }
-    let entry = 2560 + 1 + 2;
-    let recipe = 1536 + 2 + 1 + 16;
+    let entry = 2560 + 2 + 2;
+    let recipe = 1536 + 2 + 1;
     let later = 2560 + 2 + 1 + 2;
     let partial = entry + 3 * recipe + 3 * later;
     assert_eq!(now(&broker), partial);
@@ -217,12 +238,12 @@ fn an_exit_that_takes_the_rest_of_an_entry_hides_later_exits() {
 /// counts only its own.
 #[test]
 fn one_exit_id_for_two_entries_counts_twice() {
-    let recipe = 1536 + 1 + 1 + 16;
+    let recipe = 1536 + 1 + 1;
     let later = 2560 + 1 + 1 + 1;
     let mut broker = default_broker();
     wait(&mut broker, "L");
     wait(&mut broker, "S");
-    let entries = 2 * (2560 + 1 + 1);
+    let entries = 2 * (2560 + 2 + 1);
     for _ in 0..3 {
         for from in ["L", "S"] {
             let call = broker.order_memory_bytes(exit_growth("X", Some(from)), 1, 1);
@@ -242,44 +263,51 @@ fn one_exit_id_for_two_entries_counts_twice() {
     trail_exit(&mut broker, "X");
     broker.process_fills(1, 100.0, 100.0, 100.0, 100.0, false);
     broker.begin_script_execution();
-    let steady = 2 * (2048 + 1 + 1) + 2 * (2560 + 1 + 1 + 1) + 1536 + 1;
+    let steady = 2 * (2048 + 1 + 1 + 256 + 1) + 2 * (2560 + 1 + 1 + 1) + 1536 + 1;
     assert_eq!(now(&broker), steady);
     let call = broker.order_memory_bytes(exit_growth("X", Some("L")), 1, 1);
-    assert_eq!(call, steady + 96 + 1);
+    assert_eq!(call, steady + recipe + 96 + 1);
     stop_exit(&mut broker, "X", Some("L"), None);
     assert_eq!(now(&broker), call);
     let trails: Vec<_> = broker.pending.iter().map(|o| o.trail_best).collect();
-    assert_eq!(trails, [Some(100.0), None]);
+    assert_eq!(trails, [None, Some(100.0)]);
 }
 
-/// A waiting entry takes the exits with and without its name in the order of
-/// their calls, and the last call with an id counts. The stored calls without a
-/// name can also end before the entry fills. Each case lists the calls, then
-/// the exit orders of the fill and what the size must cover.
+/// A waiting entry takes the exits that name it first, and then the others, each
+/// kind in the order of the first calls. Of two with one id, the later call
+/// counts. The stored calls without a name can also end before the entry fills.
+/// Each case lists the calls, then the exit orders of the fill and what the size
+/// must cover.
 #[test]
-fn waiting_exits_count_in_the_order_of_their_calls() {
+fn waiting_exits_count_in_the_order_of_their_first_calls() {
     type Calls<'a> = &'a [(&'a str, bool, Option<f64>)];
-    let cases: [(Calls<'_>, usize, usize); 8] = [
-        (&[("A", true, Some(50.0)), ("B", false, None)], 2, 2),
+    let half = Some(50.0);
+    let part = Some(30.0);
+    let cases: [(Calls<'_>, usize, usize); 9] = [
+        (&[("A", true, half), ("B", false, None)], 2, 2),
         (&[("A", false, None), ("B", true, None)], 1, 1),
         (&[("A", true, None), ("B", false, None)], 1, 1),
-        // Without the first two, the entry gets both named exits.
+        // The named ones first, although the other call was earlier. They leave
+        // nothing for it.
         (
-            &[
-                ("A", false, None),
-                ("B", true, Some(50.0)),
-                ("C", true, Some(50.0)),
-            ],
-            1,
+            &[("A", false, None), ("B", true, half), ("C", true, half)],
+            2,
+            3,
+        ),
+        // A repeated call keeps the place of the first one, which now leaves a
+        // part for the next.
+        (
+            &[("A", true, None), ("B", true, None), ("A", true, half)],
+            2,
             2,
         ),
-        // The last call with the id "A" is no exit for the whole trade.
+        // The later call with the id "A" is no exit for the whole trade.
         (
             &[
                 ("A", false, None),
-                ("B", false, Some(30.0)),
-                ("C", false, Some(30.0)),
-                ("A", true, Some(30.0)),
+                ("B", false, part),
+                ("C", false, part),
+                ("A", true, part),
             ],
             3,
             3,
@@ -287,28 +315,20 @@ fn waiting_exits_count_in_the_order_of_their_calls() {
         (
             &[
                 ("A", true, None),
-                ("B", true, Some(30.0)),
-                ("C", true, Some(30.0)),
-                ("A", false, Some(30.0)),
+                ("B", true, part),
+                ("C", true, part),
+                ("A", false, part),
             ],
             3,
             3,
         ),
         (
-            &[
-                ("A", false, Some(30.0)),
-                ("B", true, None),
-                ("A", true, Some(30.0)),
-            ],
+            &[("A", false, part), ("B", true, None), ("A", true, part)],
             1,
             1,
         ),
         (
-            &[
-                ("A", true, Some(30.0)),
-                ("B", true, Some(30.0)),
-                ("A", false, None),
-            ],
+            &[("A", true, part), ("B", true, part), ("A", false, None)],
             2,
             2,
         ),
@@ -323,11 +343,11 @@ fn waiting_exits_count_in_the_order_of_their_calls() {
             stop_exit(&mut broker, id, from, percent);
             assert!(now(&broker) <= reserved, "{calls:?}");
         }
-        let stored: usize = broker.persistent_exits.len() * (1536 + 1)
-            + broker.deferred_named_exits.len() * (1536 + 1 + 1 + 16);
+        let stored: usize =
+            broker.persistent_exits.len() * (1536 + 1) + broker.entry_exits.len() * (1536 + 1 + 1);
         assert_eq!(
             now(&broker),
-            (2560 + 1 + 1) + stored + counted * (2560 + 1 + 1 + 1),
+            (2560 + 2 + 1) + stored + counted * (2560 + 1 + 1 + 1),
             "{calls:?}"
         );
         assert_eq!(broker.process_fills(0, 1.0, 1.0, 1.0, 1.0, false), 1);
@@ -358,7 +378,10 @@ fn a_closed_trade_counts_its_row_sample_texts_and_alert() {
     );
     assert_eq!(
         now(&broker),
-        (2048 + 1 + 1) + (2560 + "X".len() + "hit".len() + "L".len() + 1)
+        (2048 + 1 + 1)
+            + (256 + 1)
+            + (2560 + "X".len() + "hit".len() + "L".len() + 1)
+            + (1536 + "X".len() + "hit".len() + "L".len())
     );
     assert_eq!(broker.process_fills(1, 100.0, 100.0, 80.0, 80.0, false), 1);
     assert_eq!((broker.trades.len(), broker.lots.len()), (1, 0));
@@ -373,7 +396,7 @@ fn a_changed_trail_and_a_reached_stop_count_until_the_next_script_run() {
     let mut broker = default_broker();
     open_lot(&mut broker, 0, "L");
     trail_exit(&mut broker, "XX");
-    let steady = (2048 + 1 + 2) + (2560 + 2 + 1 + 2) + (1536 + 2);
+    let steady = (2048 + 1 + 2) + (256 + 1) + (2560 + 2 + 1 + 2) + (1536 + 2);
     let call = |broker: &Broker| broker.order_memory_bytes(exit_growth("XX", None), 2, 2);
     assert_eq!((now(&broker), call(&broker)), (steady, steady));
     broker.process_fills(1, 100.0, 100.0, 100.0, 100.0, false);
@@ -389,7 +412,7 @@ fn a_changed_trail_and_a_reached_stop_count_until_the_next_script_run() {
         }
     }
     broker.cancel("XX");
-    assert_eq!(now(&broker), 2048 + 1 + 1);
+    assert_eq!(now(&broker), 2048 + 1 + 1 + 256 + 1);
 
     let mut broker = default_broker();
     let stop_limit = |broker: &mut Broker| {
@@ -404,7 +427,7 @@ fn a_changed_trail_and_a_reached_stop_count_until_the_next_script_run() {
         for _ in 0..3 {
             stop_limit(&mut broker);
             assert!(broker.pending[0].stop_limit_activated);
-            assert_eq!(now(&broker), 2560 + 1 + 1 + 32);
+            assert_eq!(now(&broker), 2560 + 2 + 1 + 32);
         }
     }
 }
@@ -419,7 +442,7 @@ fn a_waiting_risk_close_keeps_its_message_counted() {
     broker.begin_session(0, 0, 100.0);
     open_lot(&mut broker, 0, "L");
     broker.set_max_cons_loss_days_at_site(1, 1.0, Some(message.clone()));
-    let held = (2048 + 1 + 1 + 1000) + (1536 + 1000);
+    let held = (2048 + 1 + 1 + 1000) + (256 + 1) + (1536 + 1000);
     assert_eq!(now(&broker), held);
     broker.finish_bar(0, 90.0).unwrap();
     broker.begin_session(1, 1, f64::NAN);
@@ -446,23 +469,28 @@ fn an_order_call_goes_through_a_large_book_only_a_few_times() {
     let book = |parts: u64| {
         let mut broker = default_broker();
         open_lot(&mut broker, 0, "L");
-        let lot = broker.lots[0].clone();
+        let (lot, filled) = (broker.lots[0].clone(), broker.filled_entries[0].clone());
         broker.lots = (0..parts)
             .map(|n| super::Lot {
                 id: lot.id + n,
                 ..lot.clone()
             })
             .collect();
+        broker.filled_entries = (0..parts)
+            .map(|n| super::FilledEntry {
+                id: filled.id + n,
+                ..filled.clone()
+            })
+            .collect();
         wait(&mut broker, "E");
         let entry = broker.pending[0].clone();
-        let first = entry.opening_placement_id.unwrap();
         broker.pending = (0..parts)
             .map(|n| super::PendingOrder {
-                opening_placement_id: Some(first + n),
+                id: format!("E{n}"),
                 ..entry.clone()
             })
             .collect();
-        stop_exit(&mut broker, "N", Some("E"), None);
+        stop_exit(&mut broker, "N", Some("E7"), None);
         broker
     };
     let time = |parts: u64, call: &dyn Fn(&mut Broker)| {
@@ -500,16 +528,10 @@ fn an_order_call_goes_through_a_large_book_only_a_few_times() {
             "{what}: {small:?} for 500 parts, {large:?} for 8,000"
         );
     }
-    // Every trade gets its exit order, and the call still names every entry.
+    // Every trade gets its exit order.
     let mut broker = book(500);
     stop_exit(&mut broker, "X", None, None);
     assert_eq!(broker.pending.len(), 1_000);
-    assert_eq!(
-        broker.deferred_named_exits[0]
-            .eligible_opening_placements
-            .len(),
-        500
-    );
 }
 
 /// The fill of an entry, and the size of the state, go through the stored exits
@@ -527,27 +549,26 @@ fn many_waiting_exits_are_gone_through_only_a_few_times() {
         stop_exit(&mut broker, "N", Some("E"), Some(50.0));
         broker.pending.retain(|order| !order.reduce_only);
         let entry = broker.pending[0].clone();
-        let first = entry.opening_placement_id.unwrap();
         broker.pending = (0..parts)
             .map(|n| super::PendingOrder {
-                opening_placement_id: Some(first + n),
+                id: format!("E{n}"),
                 ..entry.clone()
             })
             .collect();
         let (every, named) = (
             broker.persistent_exits[0].clone(),
-            broker.deferred_named_exits[0].clone(),
+            broker.entry_exits[0].clone(),
         );
-        let recipe = |from: &super::PersistentExit, kind: &str, call: u64| super::PersistentExit {
-            id: format!("{kind}{call}"),
-            call,
-            ..from.clone()
-        };
-        broker.persistent_exits = (0..parts).map(|n| recipe(&every, "X", 2 * n)).collect();
-        broker.deferred_named_exits = (0..parts)
-            .map(|n| super::DeferredNamedExit {
-                template: recipe(&named.template, "N", 2 * n + 1),
-                eligible_opening_placements: [first + n].into(),
+        let recipe =
+            |from: &super::ExitRecipe, id: String| super::ExitRecipe { id, ..from.clone() };
+        // One id is in both lists, so that the size depends on each entry.
+        broker.persistent_exits = (0..parts)
+            .map(|n| recipe(&every, format!("X{n}")))
+            .collect();
+        broker.entry_exits = (0..parts)
+            .map(|n| super::ExitRecipe {
+                from_entry: Some(format!("E{n}")),
+                ..recipe(&named, format!("{}{n}", if n == 0 { "X" } else { "N" }))
             })
             .collect();
         broker
@@ -564,12 +585,12 @@ fn many_waiting_exits_are_gone_through_only_a_few_times() {
             .unwrap()
     };
     let fill: &dyn Fn(&mut Broker) = &|broker| {
-        let (lot, placement) = (broker.lots[0].id, broker.pending[7].opening_placement_id);
+        let lot = broker.lots[0].id;
         // Each exit looks through the waiting orders, so leave only a few.
         while broker.pending.len() > 8 {
             broker.pending.remove(broker.pending.len() - 1);
         }
-        broker.attach_waiting_exits_to_lot(lot, placement);
+        broker.attach_waiting_exits(lot, "E7", 1.0);
     };
     let size: &dyn Fn(&mut Broker) = &|broker| {
         core::hint::black_box(now(broker));
@@ -623,7 +644,18 @@ fn the_running_totals_of_a_large_book_match_a_scan() {
     let check = |broker: &Broker| {
         for growth in [
             OrderGrowth::None,
-            OrderGrowth::Opening,
+            OrderGrowth::Opening {
+                id: "new",
+                long: true,
+            },
+            OrderGrowth::Opening {
+                id: "E7",
+                long: true,
+            },
+            OrderGrowth::Opening {
+                id: "L",
+                long: true,
+            },
             OrderGrowth::Closing,
             OrderGrowth::Risk,
             exit_growth("new", None),
@@ -683,7 +715,7 @@ fn the_running_totals_of_a_large_book_match_a_scan() {
         broker.cancel(&format!("X{n}"));
         broker.cancel(&format!("W{n}"));
     }
-    assert!(broker.deferred_named_exits.is_empty());
+    assert_eq!(broker.entry_exits.len(), 1, "the one of L");
     check(&broker);
     // The entries fill, and each trade gets the exit for every entry.
     broker.process_fills(1, 1.0, 1.0, 1.0, 1.0, false);
@@ -761,7 +793,14 @@ fn random_call(broker: &mut Broker, rng: &Rng, price: f64, bar: usize, seen: &mu
             };
             let row = id.len() + len(metadata.comment.as_ref());
             let text = row + len(metadata.oca_name.as_ref()) + len(metadata.alert_message.as_ref());
-            reserved = broker.order_memory_bytes(OrderGrowth::Opening, text, row);
+            reserved = broker.order_memory_bytes(
+                OrderGrowth::Opening {
+                    id: &id,
+                    long: sign > 0.0,
+                },
+                text,
+                row,
+            );
             if rng.one_in(2) {
                 broker.place_entry(id, sign, qty, limit, stop, metadata);
             } else {

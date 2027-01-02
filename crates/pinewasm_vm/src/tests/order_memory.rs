@@ -74,11 +74,12 @@ fn order_calls_that_replace_or_cancel_do_not_add_up() {
     }
     // On bar 0 the third call finds the waiting entry, two stored exits and
     // the one order they can create, and adds an order and a stored exit. Each
-    // exit order names its entry, and each order counts the longest id again.
-    let entry = 2560 + 1 + 1;
-    let exits = 2 * (1536 + 1 + 1 + 16);
+    // exit order names its entry, an entry has its id twice, and each order
+    // counts the longest id again.
+    let entry = 2560 + 2 + 1;
+    let exits = 2 * (1536 + 1 + 1);
     let later = 2560 + 1 + 1 + 1;
-    let call = later + (1536 + 1 + 1 + 16);
+    let call = later + (1536 + 1 + 1);
     assert_eq!(
         reserved(&source("", THREE_EXITS), 100),
         entry + exits + later + call
@@ -209,8 +210,8 @@ fn a_cancelled_book_leaves_its_room_and_no_more() {
     let data = data_from_close(&[100.0]);
     let mut vm = Vm::new(&program, &data, &RunOptions::default()).unwrap();
     let base = vm.bytes_reserved;
-    // An order with a three-byte id, which a trade row can copy.
-    let order = 2560 + 3 + 3;
+    // An order with a three-byte id, which it has twice and a trade row can copy.
+    let order = 2560 + 2 * 3 + 3;
     for round in 0..3 {
         for n in 100..200 {
             vm.place_order(OrderKind::Order, &entry(&n.to_string()), 0)
@@ -243,8 +244,8 @@ fn a_book_that_grows_past_the_limit_stops_the_run() {
         program.history_ring() as usize,
     )
     .unwrap();
-    // A four-byte id, which a trade row can copy.
-    let bytes = |orders: usize| orders * (2560 + 4 + 4);
+    // A four-byte id, which an order has twice and a trade row can copy.
+    let bytes = |orders: usize| orders * (2560 + 2 * 4 + 4);
     for orders in [1, 10, 100] {
         for (limit, bars) in [
             (base + bytes(orders), orders),
@@ -341,9 +342,8 @@ fn a_grid_of_entries_with_exits_stays_under_the_instruction_limit() {
     }
 }
 
-/// A stored exit counts once, and twice more for each waiting entry it names.
-/// Each open trade counts too, and an exit costs four more units for each trade
-/// after the first that it can close.
+/// Each stored exit, open trade and filled entry counts once, and an exit costs
+/// four more units for each entry after the first that it can close.
 #[test]
 fn an_exit_charges_the_trades_it_can_close() {
     let source = source(
@@ -373,48 +373,48 @@ fn an_exit_charges_the_trades_it_can_close() {
     };
     let name = |entry: &str| Value::String(entry.into());
     let scan = |vm: &Vm| vm.broker.as_ref().unwrap().order_scan_len();
-    assert_eq!(scan(&vm), trades);
+    assert_eq!(scan(&vm), 2 * trades);
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("none"))),
-        60 / 4
+        120 / 4
     );
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("A1"))),
-        60 / 4
+        120 / 4
     );
-    // One exit order for `A1`.
+    // One exit order for `A1`, and the stored exit.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name("B"))),
-        61 / 4 + 19 * 4
+        122 / 4 + 19 * 4
     );
-    // Twenty exit orders for `B`, and the one for `A1`, which that call kept.
+    // Twenty exit orders for `B` and the stored exit. That call kept the order
+    // for `A1`.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", Value::Na)),
-        81 / 4 + 59 * 4
+        143 / 4 + 59 * 4
     );
-    // An exit order for each trade, and the stored exit.
-    assert_eq!(scan(&vm), 2 * trades + 1);
+    // An exit order for each entry, and three stored exits. An entry can have an
+    // exit with and one without `from_entry`, so each part costs one unit.
+    assert_eq!(scan(&vm), 3 * trades + 3);
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", name(""))),
-        121 / 4 + 59 * 4
+        183 + 59 * 4
     );
     // Two orders with new ids wait, and a stored exit names one of them.
     vm.place_order(OrderKind::Order, &entry("C"), 0).unwrap();
     vm.place_order(OrderKind::Order, &entry("D"), 0).unwrap();
-    assert_eq!(scan(&vm), 123);
+    assert_eq!(scan(&vm), 185);
     vm.place_order(OrderKind::Exit, &exit("Y", name("C")), 0)
         .unwrap();
-    assert_eq!(scan(&vm), 125);
-    // `C` waits for that exit and for the one without `from_entry`, so a call
-    // sizes the exits of each entry and costs one unit for each part.
-    assert_eq!(charge(&mut vm, OrderKind::Cancel, vec![name("none")]), 125);
+    assert_eq!(scan(&vm), 186);
+    assert_eq!(charge(&mut vm, OrderKind::Cancel, vec![name("none")]), 186);
     // The charge comes before the effects.
     vm.stack.extend(exit("Z", Value::Na));
     let error = vm
-        .exec_order_operands(OrderKind::Exit, 0, &mut 124)
+        .exec_order_operands(OrderKind::Exit, 0, &mut 185)
         .unwrap_err();
     assert_eq!(error.kind, RuntimeErrorKind::InstructionLimitExceeded);
-    assert_eq!(scan(&vm), 125);
+    assert_eq!(scan(&vm), 186);
 }
 
 /// A margin call places an order of its own without a reservation. The next
@@ -439,7 +439,7 @@ fn a_cancel_all_counts_the_order_state_it_finds() {
             crate::broker::OrderMetadata::default(),
         );
         vm.place_order(kind, &operands, 0).unwrap();
-        assert_eq!(vm.order_memory_reserved, 2560 + 1 + 1, "{kind:?}");
+        assert_eq!(vm.order_memory_reserved, 2560 + 2 + 1, "{kind:?}");
     }
 }
 

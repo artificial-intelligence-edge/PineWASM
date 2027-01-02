@@ -1,21 +1,24 @@
 //! The lists of the order state, each with the running total of what its parts
 //! count in [`Broker::order_memory_bytes`](super::Broker::order_memory_bytes),
 //! so that an order call does not have to go through all of them.
-use super::EXIT_TARGET_BYTES;
-use super::{text_len, DeferredNamedExit, LaterExits, Lot, PendingOrder, PersistentExit};
+use super::DONE_EXIT_BYTES;
+use super::{text_len, ExitRecipe, FilledEntry, Lot, NamedExits, PendingOrder};
 use alloc::vec::Vec;
 use core::ops::Index;
 
 /// What the parts of a list count, without the fixed size of each part.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Total {
-    /// Their texts, and the entries that a stored exit names.
+    /// Their texts, and the exits that have filled for a filled entry. A waiting
+    /// entry has its id twice: its lot and its filled entry both keep it.
     pub bytes: u64,
-    /// The waiting entries, the trades of entries, or the entries that a
-    /// stored exit names.
+    /// The waiting entries.
     pub entries: u64,
-    /// The ids of the waiting entries or trades.
-    pub entry_ids: u64,
+    /// The waiting entries whose named exits leave a part of them to the exits
+    /// for every entry.
+    pub open_entries: u64,
+    /// The ids of those.
+    pub open_entry_ids: u64,
     /// The exit orders that the named exits of the waiting entries can create.
     pub exits: u64,
     /// The texts of those exit orders.
@@ -26,7 +29,8 @@ impl Total {
     pub fn add(&mut self, other: Self) {
         self.bytes += other.bytes;
         self.entries += other.entries;
-        self.entry_ids += other.entry_ids;
+        self.open_entries += other.open_entries;
+        self.open_entry_ids += other.open_entry_ids;
         self.exits += other.exits;
         self.exit_texts += other.exit_texts;
     }
@@ -34,16 +38,28 @@ impl Total {
     pub fn subtract(&mut self, other: Self) {
         self.bytes -= other.bytes;
         self.entries -= other.entries;
-        self.entry_ids -= other.entry_ids;
+        self.open_entries -= other.open_entries;
+        self.open_entry_ids -= other.open_entry_ids;
         self.exits -= other.exits;
         self.exit_texts -= other.exit_texts;
     }
 
     /// Put `exits` in the place of the named exits of one waiting entry.
-    pub fn set_exits(&mut self, entry_id: u64, before: LaterExits, exits: LaterExits) {
-        self.exits = self.exits + exits.orders - before.orders;
-        self.exit_texts = self.exit_texts + exits.orders * entry_id + exits.text
-            - (before.orders * entry_id + before.text);
+    pub fn set_exits(&mut self, entry_id: u64, before: NamedExits, exits: NamedExits) {
+        self.add(Self::of_exits(entry_id, exits));
+        self.subtract(Self::of_exits(entry_id, before));
+    }
+
+    /// What the named exits of one waiting entry add.
+    fn of_exits(entry_id: u64, exits: NamedExits) -> Self {
+        let open = u64::from(!exits.complete);
+        Self {
+            open_entries: open,
+            open_entry_ids: open * entry_id,
+            exits: exits.later.orders,
+            exit_texts: exits.later.orders * entry_id + exits.later.text,
+            ..Self::default()
+        }
     }
 }
 
@@ -61,13 +77,10 @@ impl Part for PendingOrder {
             ..Total::default()
         };
         if self.opens_trade() {
+            let entry_id = self.id.len() as u64;
             total.entries = 1;
-            total.entry_ids = self.id.len() as u64;
-            total.set_exits(
-                total.entry_ids,
-                LaterExits::default(),
-                self.named_exits.later,
-            );
+            total.bytes += entry_id;
+            total.add(Total::of_exits(entry_id, self.named_exits));
         }
         total
     }
@@ -81,8 +94,6 @@ impl Part for Lot {
     fn total(&self) -> Total {
         Total {
             bytes: self.row_text(),
-            entries: 1,
-            entry_ids: self.entry_id.len() as u64,
             ..Total::default()
         }
     }
@@ -92,7 +103,7 @@ impl Part for Lot {
     }
 }
 
-impl Part for PersistentExit {
+impl Part for ExitRecipe {
     fn total(&self) -> Total {
         Total {
             bytes: self.text_bytes() + text_len(self.from_entry.as_ref()),
@@ -105,17 +116,18 @@ impl Part for PersistentExit {
     }
 }
 
-impl Part for DeferredNamedExit {
+impl Part for FilledEntry {
     fn total(&self) -> Total {
-        let entries = self.eligible_opening_placements.len() as u64;
-        let mut total = self.template.total();
-        total.bytes += entries * EXIT_TARGET_BYTES;
-        total.entries = entries;
-        total
+        let done = |id: &alloc::string::String| DONE_EXIT_BYTES + id.len() as u64;
+        Total {
+            bytes: self.entry_id.len() as u64 + self.done_exits.iter().map(done).sum::<u64>(),
+            ..Total::default()
+        }
     }
 
+    /// The row of a closed trade copies its texts from the lot.
     fn row_text(&self) -> u64 {
-        self.template.row_text()
+        0
     }
 }
 

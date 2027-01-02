@@ -181,11 +181,11 @@ fn two_trades_keep_their_own_exit() {
                 "{calls}"
             );
         }
-        // The first trade closes first, whatever exit fills.
+        // Each entry keeps its exit, and the first trade closes first.
         let outcome = run_body(FIFO, &format!("{ENTER_TWO}{calls}"), &TWO_TRADES);
         assert_eq!(
             closed(&outcome),
-            [("A", 3, 101.0), ("B", 4, 101.0)],
+            [("A", 3, 101.0), ("B", 4, 95.0)],
             "FIFO: {calls}"
         );
     }
@@ -246,7 +246,12 @@ fn calls_with_and_without_from_entry_share_an_id() {
         let own = [("B", 3, 101.0), ("A", 4, 95.0)];
         assert_eq!(closed(&outcome), own, "{bar}");
         let outcome = run(format!("{named}{all}"));
-        let shared = [("A", 4, 95.0), ("B", 4, 95.0)];
+        // Both fill at 95, in the order in which the exits were created. On bar
+        // 2 the first call creates the one of B.
+        let mut shared = [("A", 4, 95.0), ("B", 4, 95.0)];
+        if bar == "bar_index == 2" {
+            shared.reverse();
+        }
         assert_eq!(closed(&outcome), shared, "{bar}");
     }
 }
@@ -303,10 +308,10 @@ fn a_named_exit_outlives_a_later_call_that_ends_first() {
 }
 
 /// Each call reserves its part of a trade, and a later call gets what is left.
-/// That holds for calls before the entry fills too, with and without
-/// `from_entry`.
+/// When an entry fills, the exits that name it come first, then the others, each
+/// kind in the order of the first calls.
 #[test]
-fn waiting_exits_reserve_in_the_order_of_their_calls() {
+fn waiting_exits_reserve_by_kind_and_first_call() {
     let bars = [
         (100.0, 100.0, 100.0, 100.0),
         (100.0, 101.0, 99.0, 100.0),
@@ -327,16 +332,32 @@ fn waiting_exits_reserve_in_the_order_of_their_calls() {
         let closed: Vec<_> = trades.map(|t| (t.exit_bar, t.exit_price, t.qty)).collect();
         assert_eq!(closed, fills, "{body}");
     };
-    for (target, stop) in [("", ""), ("", "\"Long\", "), ("\"Long\", ", "")] {
+    let whole = [(3, 95.0, 4.0)];
+    for (named, target, stop) in [
+        (None, "", ""),
+        (Some("stop"), "", "\"Long\", "),
+        (Some("target"), "\"Long\", ", ""),
+    ] {
+        let fills = |first: &str| match named.unwrap_or(first) {
+            "target" => &split[..],
+            _ => &whole[..],
+        };
         let target = format!("strategy.exit(\"TP\", {target}qty_percent=50, limit=105)\n");
         let stop = format!("strategy.exit(\"SL\", {stop}stop=95)\n");
-        for bar in ["bar_index == 1", "bar_index == 0", "true"] {
-            check(bar, &format!("{target}{stop}{other}"), &split);
-            check(bar, &format!("{stop}{other}{target}"), &[(3, 95.0, 4.0)]);
+        let (first, last) = (
+            format!("{target}{stop}{other}"),
+            format!("{stop}{other}{target}"),
+        );
+        // The trade is open, so the first call takes its part first.
+        check("bar_index == 1", &first, &split);
+        check("bar_index == 1", &last, &whole);
+        for bar in ["bar_index == 0", "true"] {
+            check(bar, &first, fills("target"));
+            check(bar, &last, fills("stop"));
         }
-        // While the entry waits, the last call with an id takes the place.
-        let replaced = format!("strategy.exit(\"SL\", stop=80)\n{target}{stop}");
-        check("bar_index == 0", &replaced, &split);
+        // A repeated call keeps the place of the first one.
+        let repeated = format!("strategy.exit(\"SL\", stop=80)\n{target}{stop}");
+        check("bar_index == 0", &repeated, fills("stop"));
     }
 }
 

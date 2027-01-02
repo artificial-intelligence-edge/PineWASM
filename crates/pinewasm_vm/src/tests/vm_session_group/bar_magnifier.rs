@@ -137,22 +137,26 @@ fn the_leg_that_the_lower_bars_reach_first_fills() {
     assert_eq!(profits(&short, bar, &peak_first), (-8.0, 8.0));
 }
 
-/// The high and the low are four ticks from the open. In floats the high looks
-/// farther away, but the path visits it first, as for any two equal distances.
+/// The high and the low are four ticks from the open. In floats the high can
+/// look nearer, but the path visits the low first, as for any two equal distances.
 #[test]
-fn the_high_comes_first_when_both_extremes_are_equally_near() {
-    let (open, high, low) = (25.74, 25.78, 25.7);
-    assert!(high - open > open - low);
-    let bar = (open, high, low, open);
-    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.78, stop=25.7)"];
-    let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
-    assert_eq!(counts(&result), (1, 2, 0));
-    assert_eq!(exit_price(&result), high);
+fn the_low_comes_first_when_both_extremes_are_equally_near() {
+    let (near, far) = ((25.76, 25.8, 25.72), (25.74, 25.78, 25.7));
+    assert!(near.1 - near.0 < near.0 - near.2);
+    assert!(far.1 - far.0 > far.0 - far.2);
+    for (open, high, low) in [near, far] {
+        let bar = (open, high, low, open);
+        let exit = format!("strategy.exit(\"x\", \"a\", limit={high}, stop={low})");
+        let orders = [LONG, exit.as_str()];
+        let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
+        assert_eq!(counts(&result), (1, 2, 0));
+        assert_eq!(exit_price(&result), low);
+    }
     // One tick decides.
-    let bar = (open, 25.79, low, open);
-    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.79, stop=25.7)"];
+    let bar = (25.74, 25.77, 25.7, 25.74);
+    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.77, stop=25.7)"];
     let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
-    assert_eq!(exit_price(&result), low);
+    assert_eq!(exit_price(&result), 25.77);
 }
 
 /// The run option turns the setting on and off, over the declaration.
@@ -490,10 +494,10 @@ fn a_fill_at_every_lower_price_runs_the_script_once_each() {
 /// last price of one the order is judged again at the next open.
 #[test]
 fn a_reached_stop_fills_at_the_next_lower_price() {
-    let lower = [(100.0, 110.0, 90.0, 107.0), (104.0, 106.0, 99.0, 100.0)];
-    let data = magnified((100.0, 110.0, 90.0, 100.0), &lower);
+    let lower = [(100.0, 109.0, 90.0, 107.0), (104.0, 106.0, 99.0, 100.0)];
+    let data = magnified((100.0, 109.0, 90.0, 100.0), &lower);
     for (at, stop, average) in [
-        (110.0, 106.0, 90.0),
+        (109.0, 106.0, 90.0),
         (107.0, 106.0, 106.0),
         (107.0, 104.0, 104.0),
     ] {
@@ -1018,7 +1022,7 @@ enum Exit {
 fn walk(exit: Exit, bars: &[[i64; 4]], up_is: i64) -> Option<(usize, i64)> {
     let mut best: Option<i64> = None;
     for (index, &[open, high, low, close]) in bars.iter().enumerate() {
-        let path = if (high - open).abs() <= (open - low).abs() {
+        let path = if (high - open).abs() < (open - low).abs() {
             [open, high, low, close]
         } else {
             [open, low, high, close]

@@ -345,12 +345,17 @@ Notes on the grammar:
   best price, and an activated stop-limit order with the same prices stays
   activated. A
   `strategy.exit` call with `from_entry` changes only the exits of the entries
-  it names, so a long and a short entry can share one exit id. See
+  it names, so a long and a short entry can share one exit id. An exit fills
+  once for each entry order. With the default `close_entries_rule="FIFO"` a fill
+  closes the oldest trades, while the waiting exits stay with their own entry
+  orders. See
   [`stop_limit_activates_before_limit_and_persists_across_bars`](../crates/pinewasm_vm/src/tests.rs),
   [`strategy_short_trailing_exit_ratchets_across_bars`](../crates/pinewasm_vm/src/tests.rs),
   [`a_repeated_trailing_exit_keeps_its_best_price`](../crates/pinewasm_vm/src/tests/strategy_replaced_orders.rs),
   [`a_repeated_stop_limit_order_stays_activated`](../crates/pinewasm_vm/src/tests/strategy_replaced_orders.rs),
   [`one_exit_id_serves_a_long_and_a_short_entry`](../crates/pinewasm_vm/src/tests/strategy_shared_exit_ids.rs),
+  [`an_exit_that_has_filled_does_not_close_another_part`](../crates/pinewasm_vm/src/tests/strategy_order_rules.rs),
+  [`an_exit_waits_for_its_own_entry_while_the_oldest_trade_closes`](../crates/pinewasm_vm/src/tests/strategy_order_rules.rs),
   [`strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups`](../crates/pinewasm_vm/src/tests.rs),
   [`separately_reserved_partial_exits_survive_each_others_fills`](../crates/pinewasm_vm/src/tests.rs),
   and
