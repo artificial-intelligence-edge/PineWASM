@@ -3265,7 +3265,8 @@ impl<'r> Analyzer<'r> {
         let saved_defer =
             std::mem::replace(&mut self.defer_tuple_na, discarded_tail || unread_tuple);
         self.statement_body_tuple = None;
-        let mut expr_hir = self.analyze_expr(expr);
+        // Nothing reads the value, so a bare `na` may have any type.
+        let mut expr_hir = self.analyze_expr_expecting(expr, Some(&Type::Float));
         self.defer_tuple_na = saved_defer;
         self.discarded_call = saved_discard;
         let from_body = self.statement_body_tuple.take();

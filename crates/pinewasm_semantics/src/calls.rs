@@ -1514,20 +1514,6 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// A bare `na` or a ternary with two `na` arms needs the selected
-    /// parameter's type. Staging it as an untyped assignment loses that
-    /// context. A single missing arm instead takes its sibling's type, so
-    /// the argument can still distinguish overloads.
-    fn method_arg_needs_context(expr: &ast::Expr) -> bool {
-        match Self::ungroup_expr(expr) {
-            ast::Expr::Na { .. } => true,
-            ast::Expr::Ternary { then_e, else_e, .. } => {
-                Self::na_literal_span(then_e).is_some() && Self::na_literal_span(else_e).is_some()
-            }
-            _ => false,
-        }
-    }
-
     /// Resolve an unknown argument once into a typed hidden variable.
     /// Delay its setup until the winning binder reads the variable. This
     /// keeps an earlier inline read ahead of a later call, and lets named
@@ -1539,9 +1525,11 @@ impl<'r> Analyzer<'r> {
         let mark = self.diagnostics.mark();
         let mut ok = true;
         for arg in args {
-            if self.inferred_arg_type(&arg.value).is_some()
-                || Self::method_arg_needs_context(&arg.value)
-            {
+            // A bare `na` or a ternary with only `na` arms needs the selected
+            // parameter's type. Staging it as an untyped assignment loses that
+            // context. A single missing arm instead takes its sibling's type, so
+            // the argument can still distinguish overloads.
+            if self.inferred_arg_type(&arg.value).is_some() || Self::is_only_na(&arg.value) {
                 continue;
             }
             let span = arg.value.span();
@@ -2889,7 +2877,10 @@ impl<'r> Analyzer<'r> {
             ))
         } else {
             self.allow_tuple_expr = true;
-            self.analyze_value_block(&def.body, def.span, None)
+            // Nothing reads the result of a call written as a statement, so a
+            // bare `na` that no other branch gives a type may have any type.
+            let unread = discard_result.then_some(&Type::Float);
+            self.analyze_value_block(&def.body, def.span, unread)
         };
         if imported {
             self.check_exported_globals(def, body_names, span);
