@@ -3,10 +3,12 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::drawings::drawing_list;
 use crate::exprs::{declared_below_note, head_segment};
 use crate::loop_value::LoopValue;
 use crate::outputs::repeatable;
 use crate::request_selector::LoopFacts;
+use crate::uncalled_functions::is_footprint_function;
 use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
@@ -68,7 +70,80 @@ const DECLARATION_FORMATS: [&str; 4] = [
     "format.percent",
 ];
 
+/// Check the finished body so inlined helpers and library calls count, even
+/// in conditional blocks. A declaration or an unused helper has no effect.
+fn first_timeframe_conflict(body: &[HirStmt]) -> Option<(Span, &'static str)> {
+    fn drawing(obj: &HirExpr) -> bool {
+        matches!(&obj.ty, Type::Object(name) if DrawKind::all().iter().any(|kind|
+            kind.is_registered() && kind.type_name() == name))
+    }
+
+    // The finished program may contain long chains of nested branches.
+    // Keep the walk in source order without recursing through statement blocks.
+    let mut pending = vec![body.iter()];
+    while let Some(block) = pending.last_mut() {
+        let Some(stmt) = block.next() else {
+            pending.pop();
+            continue;
+        };
+        if let HirStmt::Alert { span, .. } = stmt {
+            return Some((*span, "`alert()` call"));
+        }
+        if let HirStmt::SetField { obj, span, .. } = stmt {
+            if drawing(obj) {
+                return Some((*span, "drawing update"));
+            }
+        }
+        let mut effect = None;
+        request_program::own_expressions(stmt, &mut |value| {
+            temporal_fixedness::visit_expr(value, &mut |expr| {
+                let draws = match &expr.kind {
+                    HirExprKind::RegisterDrawing { .. }
+                    | HirExprKind::DeleteDrawing { .. }
+                    | HirExprKind::SetCell { .. }
+                    | HirExprKind::ClearCells { .. }
+                    | HirExprKind::MergeCells { .. } => true,
+                    HirExprKind::SetFieldExpr { obj, .. } | HirExprKind::SetFields { obj, .. } => {
+                        drawing(obj)
+                    }
+                    _ => false,
+                };
+                if draws && effect.is_none() {
+                    effect = Some((expr.span, "drawing operation"));
+                }
+            });
+        });
+        if effect.is_some() {
+            return effect;
+        }
+        for child in request_program::blocks(stmt).into_iter().rev() {
+            if !child.is_empty() {
+                pending.push(child.iter());
+            }
+        }
+    }
+    None
+}
+
 impl<'r> Analyzer<'r> {
+    pub(super) fn check_indicator_timeframe(&mut self, body: &[HirStmt]) {
+        let Some(timeframe) = self.indicator_timeframe else {
+            return;
+        };
+        let Some((span, effect)) = first_timeframe_conflict(body) else {
+            return;
+        };
+        self.diagnostics.push(
+            Diagnostic::error(
+                codes::E0204,
+                "`indicator` cannot specify `timeframe` when the script draws objects or calls `alert()`",
+            )
+            .with_label(timeframe, "this argument enables timeframe selection even when empty")
+            .with_label(span, effect)
+            .with_note("remove the `timeframe` and `timeframe_gaps` arguments to keep these outputs on the chart timeframe"),
+        );
+    }
+
     /// Bind and fold a library declaration before any chart imports it.
     pub(crate) fn analyze_library_decl(&mut self, decl: &ast::LibraryDecl) {
         if self.indicator.is_some() || self.strategy.is_some() {
@@ -212,10 +287,11 @@ impl<'r> Analyzer<'r> {
         // skip an interior optional parameter — every parameter except `title`
         // is optional, unlike a typical builtin whose optionals are strictly
         // trailing (mirrors `analyze_strategy_decl`).
-        let (bound, overflow) = match self.bind_call_args("indicator", &param_names, &decl.args) {
-            Some(b) => b,
-            None => return,
-        };
+        let (bound, overflow) =
+            match self.bind_declaration_args("indicator", &param_names, &decl.args) {
+                Some(b) => b,
+                None => return,
+            };
         if !overflow.is_empty() {
             let span = overflow[0].span().to(overflow.last().unwrap().span());
             self.error(
@@ -284,13 +360,21 @@ impl<'r> Analyzer<'r> {
             .filter(|&bars| bars > 0);
         // Lines, labels, and boxes may disable retention with a zero cap.
         // Polylines have their own range of 1..=100.
-        let max_lines_count = const_int_at(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);
-        let max_labels_count = const_int_at(self, "max_labels_count", 0, DRAWING_COUNT_LIMIT);
-        let max_boxes_count = const_int_at(self, "max_boxes_count", 0, DRAWING_COUNT_LIMIT);
-        let max_polylines_count = const_int_at(self, "max_polylines_count", 1, 100);
+        // A count above the limit is held there.
+        let count = |analyzer: &mut Self, name: &str, lo: i64, hi: i64| {
+            idx(name)
+                .and_then(|i| bound.get(i).copied().flatten())
+                .and_then(|arg| analyzer.declaration_drawing_count("indicator", name, arg, lo, hi))
+        };
+        let max_lines_count = count(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);
+        let max_labels_count = count(self, "max_labels_count", 0, DRAWING_COUNT_LIMIT);
+        let max_boxes_count = count(self, "max_boxes_count", 0, DRAWING_COUNT_LIMIT);
+        let max_polylines_count = count(self, "max_polylines_count", 1, POLYLINE_COUNT_LIMIT);
         // The int-valued display params carry their own bounds.
         let precision = const_int_at(self, "precision", 0, 16).map(|value| value as u8);
-        let _ = const_int_at(self, "calc_bars_count", 0, MAX_BARS_BACK_LIMIT as i64);
+        // This limits the dataset independently of the history reference limit.
+        let calc_bars_count = const_int_at(self, "calc_bars_count", 0, i64::from(u32::MAX))
+            .filter(|count| *count > 0);
         // Compatibility field for the wire/API. The host supplies realtime updates.
         let calc_on_every_tick = false;
         // `overlay` — draw on the price pane (`true`) vs a separate pane
@@ -378,8 +462,14 @@ impl<'r> Analyzer<'r> {
         for (i, slot) in bound.iter().enumerate() {
             let Some(arg) = slot else { continue };
             let (pname, pty) = &indicator_params[i.min(indicator_params.len() - 1)];
-            // Skip parameters that are folded and validated on their own.
-            if *pty == Type::Int || matches!(pname.as_str(), "title" | "scale" | "format") {
+            // These arguments have dedicated validation, including the
+            // calculation settings that must fold to executable metadata.
+            if *pty == Type::Int
+                || matches!(
+                    pname.as_str(),
+                    "title" | "scale" | "format" | "timeframe" | "timeframe_gaps"
+                )
+            {
                 continue;
             }
             // One diagnostic per argument: a wrong type (`E0205`) first, else
@@ -455,6 +545,47 @@ impl<'r> Analyzer<'r> {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
             });
+        // A const-qualified call need not have a compile-time evaluator.
+        // Never drop a requested clock or silently substitute the gaps default.
+        let mut setting = |name: &str, expected| {
+            let arg = named(name)?;
+            let diagnostics = self.diagnostics.mark();
+            let value = self.const_declaration_argument("indicator", name, expected, arg);
+            if value.is_none() && !self.diagnostics.errors_since(diagnostics) {
+                self.e0219(
+                    "indicator",
+                    name,
+                    "the compiler cannot evaluate this calculation setting".to_owned(),
+                    arg.span(),
+                );
+            }
+            value
+        };
+        let period = setting("timeframe", ConstArgType::String);
+        let gaps = setting("timeframe_gaps", ConstArgType::Bool);
+        let timeframe = named("timeframe").and_then(|arg| {
+            let Some(InputValue::String(text)) = period else {
+                return None;
+            };
+            if text.is_empty() {
+                return None;
+            }
+            let period = pinewasm_hir::indicator_period(&text);
+            if period.is_none() {
+                self.e0219(
+                    "indicator",
+                    "timeframe",
+                    "invalid calculation timeframe".to_owned(),
+                    arg.span(),
+                );
+            }
+            period
+        });
+        let timeframe_gaps = timeframe
+            .as_ref()
+            .map(|_| !matches!(gaps, Some(InputValue::Bool(false))));
+        // An explicit empty string is a timeframe argument too.
+        self.indicator_timeframe = named("timeframe").map(ast::Expr::span);
         // `timeframe_gaps` is allowed only alongside a `timeframe` argument.
         if let (Some(gaps), None) = (named("timeframe_gaps"), named("timeframe")) {
             self.error(
@@ -472,6 +603,9 @@ impl<'r> Analyzer<'r> {
             scale,
             explicit_plot_zorder,
             behind_chart,
+            calc_bars_count,
+            timeframe,
+            timeframe_gaps,
             max_bars_back,
             max_lines_count,
             max_labels_count,
@@ -513,7 +647,7 @@ impl<'r> Analyzer<'r> {
         // Bind sparsely so a named argument may skip an interior optional
         // parameter (every parameter except `title` is optional here, unlike a
         // typical builtin whose optionals are strictly trailing).
-        let (bound, overflow) = match self.bind_call_args("strategy", params, &decl.args) {
+        let (bound, overflow) = match self.bind_declaration_args("strategy", params, &decl.args) {
             Some(b) => b,
             None => return,
         };
@@ -710,19 +844,16 @@ impl<'r> Analyzer<'r> {
         let explicit_plot_zorder = arg("explicit_plot_zorder")
             .and_then(|e| self.strategy_const_bool("explicit_plot_zorder", e))
             .unwrap_or(false);
-        let count = |analyzer: &mut Self, name: &str| {
+        // A count above the limit is held there.
+        let count = |analyzer: &mut Self, name: &str, lo: i64, hi: i64| {
             arg(name)
-                .and_then(|e| analyzer.strategy_const_int(name, e, 0, DRAWING_COUNT_LIMIT))
-                .map(|v| v as u32)
+                .and_then(|e| analyzer.declaration_drawing_count("strategy", name, e, lo, hi))
                 .or(Some(50))
         };
-        let max_lines_count = count(self, "max_lines_count");
-        let max_labels_count = count(self, "max_labels_count");
-        let max_boxes_count = count(self, "max_boxes_count");
-        let max_polylines_count = arg("max_polylines_count")
-            .and_then(|e| self.strategy_const_int("max_polylines_count", e, 1, 100))
-            .map(|v| v as u32)
-            .or(Some(50));
+        let max_lines_count = count(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);
+        let max_labels_count = count(self, "max_labels_count", 0, DRAWING_COUNT_LIMIT);
+        let max_boxes_count = count(self, "max_boxes_count", 0, DRAWING_COUNT_LIMIT);
+        let max_polylines_count = count(self, "max_polylines_count", 1, POLYLINE_COUNT_LIMIT);
         let calc_bars_count = arg("calc_bars_count")
             .and_then(|e| self.strategy_const_int("calc_bars_count", e, 0, i64::from(u32::MAX)))
             .map_or(0, |v| v as u32);
@@ -906,6 +1037,69 @@ impl<'r> Analyzer<'r> {
         max: i64,
     ) -> Option<i64> {
         self.declaration_const_int("strategy", param, arg, min, max)
+    }
+
+    /// Bind the arguments of `indicator` or `strategy` to `params`. Published
+    /// scripts also pass `linktoseries`, a bool that the Pine reference does not
+    /// list. It is accepted by name only, type-checked, and reported as having no
+    /// effect (`W0019`).
+    fn bind_declaration_args<'a>(
+        &mut self,
+        func: &str,
+        params: &[&str],
+        args: &'a [ast::CallArg],
+    ) -> Option<(Vec<Option<&'a ast::Expr>>, Vec<&'a ast::Expr>)> {
+        const LINK_TO_SERIES: &str = "linktoseries";
+        // No name in a script is close enough to this for a suggestion.
+        const TOO_MANY: &str = "(one positional argument too many)";
+        // The parameter has no position, so it stands behind every positional
+        // argument, also behind those that are too many.
+        let positional = args.iter().filter(|arg| arg.name.is_none()).count();
+        let mut names = params.to_vec();
+        names.resize(params.len().max(positional), TOO_MANY);
+        names.push(LINK_TO_SERIES);
+        let (mut bound, _) = self.bind_call_args(func, &names, args)?;
+        let link = bound.pop().flatten();
+        let overflow = bound.drain(params.len()..).flatten().collect();
+        let Some(link) = link else {
+            return Some((bound, overflow));
+        };
+        // A constant without a known value, such as `bool(na)`, has no effect either.
+        let before = self.diagnostics.mark();
+        self.const_declaration_argument(func, LINK_TO_SERIES, ConstArgType::Bool, link);
+        if !self.diagnostics.errors_since(before) {
+            self.warning(
+                codes::W0019,
+                format!("`{func}` argument `{LINK_TO_SERIES}` has no effect"),
+                link.span(),
+                "PineWASM accepts this undocumented argument and ignores it",
+            );
+        }
+        Some((bound, overflow))
+    }
+
+    /// A `max_*_count` argument of `indicator` or `strategy`. A count above
+    /// `max` is held there with a warning (`W0019`): no more drawings of that
+    /// kind can stay on the chart. Everything else is checked as in
+    /// [`Self::declaration_const_int`].
+    fn declaration_drawing_count(
+        &mut self,
+        func: &str,
+        param: &str,
+        arg: &ast::Expr,
+        min: i64,
+        max: i64,
+    ) -> Option<u32> {
+        let count = self.declaration_const_int(func, param, arg, min, i64::MAX)?;
+        if count > max {
+            self.warning(
+                codes::W0019,
+                format!("`{func}` argument `{param}` is {count}, but the limit is {max}"),
+                arg.span(),
+                format!("the script keeps at most {max}, as with `{param} = {max}`"),
+            );
+        }
+        Some(count.min(max) as u32)
     }
 
     /// A const int declaration argument (`indicator`/`strategy`) within an
@@ -1156,7 +1350,8 @@ impl<'r> Analyzer<'r> {
             }
 
             // A second definition with an identical signature. Different
-            // parameter counts or declared types make an overload instead.
+            // parameter counts, declared types or qualifiers make an overload
+            // instead.
             if let Some(existing) = self
                 .functions
                 .get(&def.name.name)
@@ -1699,7 +1894,10 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Ident(ident) => {
                 self.registry.lookup_series(&ident.name).is_some()
                     || self.registry.lookup_constant(&ident.name).is_some()
-                    || self.registry.is_ta_variable(&ident.name)
+                    || self
+                        .registry
+                        .lookup_function(&ident.name)
+                        .is_some_and(|function| function.variable_ta().is_some())
                     || ident.name.strip_suffix(".all").is_some_and(|name| {
                         DrawKind::from_tag(name).is_some_and(DrawKind::is_registered)
                     })
@@ -1751,6 +1949,7 @@ impl<'r> Analyzer<'r> {
 
     pub(crate) fn analyze_stmt(&mut self, stmt: &ast::Stmt) -> Option<HirStmt> {
         let is_block_tail = std::mem::take(&mut self.block_tail);
+        self.reject_hidden_namespace_members(|visit| stmt.for_each_outer_name(visit));
         // A compound statement recurses into its blocks; a simple one only
         // into its expressions, which are charged where they are analyzed.
         if std::mem::take(&mut self.else_if_link) {
@@ -2148,6 +2347,7 @@ impl<'r> Analyzer<'r> {
             && self.ast_foldable_number(value))
         .then(|| self.ta_known_number(&value_hir))
         .flatten();
+        let const_text = self.is_const_text(&value_hir);
         let mut value_hir = value_hir;
         if let Some(qualifier) = declared_qualifier {
             // `const` on a reference prevents rebinding, but its contents and
@@ -2171,6 +2371,23 @@ impl<'r> Analyzer<'r> {
             }
             if !const_reference {
                 value_hir.qualifier = qualifier;
+            }
+        }
+
+        if is_varip && !value_hir.ty.is_error() {
+            if let Some(drawing) = self.varip_drawing(&declared_ty) {
+                let kind = drawing.type_name();
+                let message = if declared_ty.is_collection() {
+                    format!("a `varip` collection cannot contain `{kind}` IDs")
+                } else {
+                    format!("a `varip` variable cannot hold a `{kind}` ID")
+                };
+                self.error(
+                    codes::E0226,
+                    message,
+                    annotation.map_or(name.span, |a| a.span),
+                    "use `var` to preserve this value across bars",
+                );
             }
         }
 
@@ -2221,7 +2438,8 @@ impl<'r> Analyzer<'r> {
             !is_var && !is_varip && self.current_chart_timeframe_for_expr(&value_hir);
         if let Some(origin) = input_origin {
             if let Some(decl) = self.inputs.get_mut(origin.input as usize) {
-                if decl.title.is_none() {
+                // A hidden variable is not a name that the script gives it.
+                if decl.title.is_none() && !name.name.starts_with('%') {
                     decl.title = Some(name.name.clone());
                 }
             }
@@ -2325,6 +2543,7 @@ impl<'r> Analyzer<'r> {
             }
             _ => Vec::new(),
         };
+        self.note_namespace_object(name, &declared_ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {
@@ -2369,6 +2588,11 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(plot_slot) = plot_handle {
             self.plot_handles.insert(id, plot_slot);
+            if matches!(value_hir.kind, HirExprKind::ReadVar { symbol, .. }
+                if self.cleared_plot_ids.contains(&symbol))
+            {
+                self.cleared_plot_ids.insert(id);
+            }
         }
         if !plot_handle_roots.is_empty() {
             self.plot_handle_roots.insert(id, plot_handle_roots);
@@ -2377,6 +2601,9 @@ impl<'r> Analyzer<'r> {
             self.values_from_text_calls.insert(id);
         }
         self.keep_folded(id, const_value);
+        if const_text && !known_carried_scalar && symbol_qualifier != Qualifier::Const {
+            self.widened_const_texts.insert(id);
+        }
         if let Some(mask) = default_display_mask {
             self.default_display_masks.insert(id, mask);
         }
@@ -2507,7 +2734,20 @@ impl<'r> Analyzer<'r> {
         let expected = self
             .lookup_variable(&name.name)
             .map(|id| self.symbols[id.0 as usize].ty.clone());
-        let value_hir = self.analyze_expr_expecting(value, expected.as_ref());
+        // Only a plain `:=` can take the ID of a plot or hline away.
+        let missing_id = Self::na_literal_span(value)
+            .zip(expected.clone())
+            .filter(|(_, ty)| matches!(ty, Type::Plot | Type::Hline));
+        let clears_id = missing_id.is_some();
+        let value_hir = match missing_id {
+            Some((span, ty)) => HirExpr {
+                kind: HirExprKind::ConstNa,
+                ty,
+                qualifier: Qualifier::Const,
+                span,
+            },
+            None => self.analyze_expr_expecting(value, expected.as_ref()),
+        };
         let rendering_value = self.rendering_inline.last(&value_hir);
 
         // A variable may shadow a built-in series; only an unshadowed
@@ -2690,6 +2930,7 @@ impl<'r> Analyzer<'r> {
         self.ta_int_inputs.remove(&symbol_id);
         self.ta_int_formulas.remove(&symbol_id);
         self.const_input_values.remove(&symbol_id);
+        self.widened_const_texts.remove(&symbol_id);
         self.consts_from_user_functions.remove(&symbol_id);
         self.long_const_strings.remove(&symbol_id);
         self.held_input_display_bits.remove(&symbol_id);
@@ -2703,8 +2944,16 @@ impl<'r> Analyzer<'r> {
         self.htf_expr_origins.remove(&symbol_id);
         self.current_feed_symbols.remove(&symbol_id);
         self.current_chart_timeframes.remove(&symbol_id);
-        self.invalidate_plot_handle(symbol_id);
+        if clears_id {
+            self.cleared_plot_ids.insert(symbol_id);
+        } else {
+            self.invalidate_plot_handle(symbol_id);
+        }
         self.note_sources(symbol_id, names);
+        let declared = self.symbols[symbol_id.0 as usize].decl_span;
+        if self.persistent_write_plan.last_writes.get(&declared) == Some(&name.span) {
+            self.names.end_writes(symbol_id);
+        }
 
         self.temporal_reassignment(symbol_id, &value_hir);
         self.rendering_inline.attach(
@@ -3077,6 +3326,96 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Note whether a variable of a script-declared object type takes the name of a
+    /// built-in namespace. Drawing and order-flow objects also use `Type::Object`, but
+    /// their synthetic types have no source declaration.
+    fn note_namespace_object(&mut self, name: &ast::Ident, ty: &Type) {
+        self.namespace_objects |=
+            self.is_declared_object(ty) && self.registry.is_builtin_namespace(&name.name);
+    }
+
+    /// Whether the dotted `name` starts with an object variable that has the name of a
+    /// built-in namespace. A function parameter does not count.
+    pub(crate) fn starts_with_namespace_object(&self, name: &str) -> bool {
+        self.namespace_objects
+            && name.split_once('.').is_some_and(|(head, _)| {
+                self.find_variable(head).is_some_and(|id| {
+                    !self.function_parameters.contains(&id)
+                        && self.is_declared_object(&self.symbols[id.0 as usize].ty)
+                        && self.registry.is_builtin_namespace(head)
+                })
+            })
+    }
+
+    /// Report a read or call through an object variable of a name that the built-in
+    /// namespace has too (`E0211`), once for each place. True if `name` is one.
+    pub(crate) fn reject_hidden_namespace_member(&mut self, name: &ast::Ident) -> bool {
+        if !self.starts_with_namespace_object(&name.name) {
+            return false;
+        }
+        // `ta.tr.x` reads `ta.tr` first.
+        let ends = name.name.match_indices('.').map(|(at, _)| at).skip(1);
+        let Some(member) = ends
+            .chain([name.name.len()])
+            .map(|end| &name.name[..end])
+            .find(|path| self.is_builtin_member(path))
+        else {
+            return false;
+        };
+        if self.is_record_constructor(member) {
+            return false;
+        }
+        let head = head_segment(member);
+        let message =
+            format!("cannot use the built-in `{member}`: the object variable `{head}` hides it");
+        if self
+            .hidden_member_errors
+            .insert((name.span, message.clone()))
+        {
+            self.error(
+                codes::E0211,
+                message,
+                name.span,
+                format!("rename the variable `{head}` to use the built-in namespace, or rename the field"),
+            );
+        }
+        true
+    }
+
+    /// Whether `name` is the `new` or `copy` of a record that the script declares, which
+    /// can have the name of a namespace too.
+    pub(crate) fn is_record_constructor(&self, name: &str) -> bool {
+        matches!(name.split_once('.'), Some((head, "new" | "copy")) if self.declared_type(head).is_some())
+    }
+
+    /// Whether the full `name` is a built-in variable, constant or function.
+    fn is_builtin_member(&self, name: &str) -> bool {
+        self.registry.lookup_series(name).is_some()
+            || self.registry.lookup_constant(name).is_some()
+            || self.registry.lookup_function(name).is_some()
+            || pinewasm_hir::drawing::drawing_function_spec(name).is_some()
+            || drawing_list(name).is_some()
+            || DrawKind::from_array_constructor_name(name).is_some()
+            || is_footprint_function(name)
+            || matches!(name, "array.new" | "matrix.new" | "map.new")
+    }
+
+    /// [`Self::reject_hidden_namespace_member`] for each name that `walk` finds to be
+    /// read. This includes arguments that are not analyzed as values, such as
+    /// `display.none`.
+    pub(crate) fn reject_hidden_namespace_members<'a>(
+        &mut self,
+        walk: impl FnOnce(&mut dyn FnMut(&'a ast::Ident, ast::NameUse)),
+    ) {
+        if self.namespace_objects {
+            walk(&mut |name, usage| {
+                if usage == ast::NameUse::Read {
+                    self.reject_hidden_namespace_member(name);
+                }
+            });
+        }
+    }
+
     /// Declare one destructuring target as a fresh variable of the given type
     /// and qualifier (the same rules as `=`: `E0211` on a redeclaration or a
     /// built-in collision, after which a placeholder symbol is still returned
@@ -3108,6 +3447,7 @@ impl<'r> Analyzer<'r> {
                 .with_note("to change an existing variable, reassign with `:=`"),
             );
         }
+        self.note_namespace_object(name, &ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {
@@ -3260,7 +3600,8 @@ impl<'r> Analyzer<'r> {
         let saved_defer =
             std::mem::replace(&mut self.defer_tuple_na, discarded_tail || unread_tuple);
         self.statement_body_tuple = None;
-        let mut expr_hir = self.analyze_expr(expr);
+        // Nothing reads the value, so a bare `na` may have any type.
+        let mut expr_hir = self.analyze_expr_expecting(expr, Some(&Type::Float));
         self.defer_tuple_na = saved_defer;
         self.discarded_call = saved_discard;
         let from_body = self.statement_body_tuple.take();
@@ -3327,14 +3668,19 @@ impl<'r> Analyzer<'r> {
         );
         let has_result =
             !expr_hir.ty.is_error() && expr_hir.ty != Type::Void && !ignored_result_is_intentional;
+        let bare_request = (has_result && !is_block_tail)
+            .then(|| self.bare_request(expr))
+            .flatten();
         // A statement at the end of a block gives its value to nothing either. It has no
         // `W0002`, so only the request is reported there.
         let request = (has_result || returns_tuple)
             .then(|| self.unused_request(expr))
             .flatten();
-        if let Some(request) = request {
+        if let Some(request) = bare_request {
+            self.report_bare_request(request, span);
+        } else if let Some(request) = request {
             let message = format!("the result of `{request}` is not used");
-            if self.unused_request_warnings.insert((span, message.clone())) {
+            if self.unused_request_reports.insert((span, message.clone())) {
                 self.warning(
                     codes::W0017,
                     message,
@@ -3537,6 +3883,7 @@ impl<'r> Analyzer<'r> {
         let request_control = self.unresolved_request_control(&cond);
         self.begin_parameter_control();
         self.parameter_control(&cond);
+        let around = self.enter_changing_control(&cond);
         let then_branch =
             self.analyze_block(&if_stmt.then_branch, control_qualifier, request_control);
         let else_branch = match &if_stmt.else_branch {
@@ -3550,6 +3897,7 @@ impl<'r> Analyzer<'r> {
             }
             None => Vec::new(),
         };
+        self.changing_controls = around;
         self.end_parameter_control();
         self.rendering_inline.attach(
             rendering_inline_provenance::Anchor::Condition(if_stmt.span),
@@ -3815,6 +4163,7 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let around = self.changing_controls;
         let mut links = 0;
         self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
@@ -3834,6 +4183,7 @@ impl<'r> Analyzer<'r> {
                 self.parameter_control(condition);
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
+                self.enter_changing_control(condition);
             }
             let body = self.analyze_block(&arm.body, control_qualifier, request_control);
             match cond {
@@ -3853,6 +4203,7 @@ impl<'r> Analyzer<'r> {
         }
         self.end_parameter_control();
         self.leave_nesting(links);
+        self.changing_controls = around;
         if !ok {
             return None;
         }

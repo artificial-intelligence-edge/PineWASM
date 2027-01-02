@@ -264,6 +264,7 @@ fn advance_samples_answers_with_the_forming_bar_rather_than_the_history() {
             trading_day: None,
             time_now: None,
             is_bar_close: false,
+            standard_ohlc: None,
         };
         let samples = session
             .advance_samples(std::slice::from_ref(&forming))
@@ -340,6 +341,7 @@ fn advance_samples_shares_the_session_terminal_failure_contract() {
             trading_day: None,
             time_now: None,
             is_bar_close: false,
+            standard_ohlc: None,
         }])
         .expect_err("a backwards timestamp fails");
     assert_eq!(error.kind, RuntimeErrorKind::MalformedMarketData);
@@ -358,6 +360,7 @@ fn advance_samples_shares_the_session_terminal_failure_contract() {
                 trading_day: None,
                 time_now: None,
                 is_bar_close: false,
+                standard_ohlc: None,
             }])
             .expect_err("the session stays terminal")
             .message,
@@ -398,6 +401,7 @@ fn overflowing_market_timestamps_are_structured_failures() {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     };
 
     for market in [

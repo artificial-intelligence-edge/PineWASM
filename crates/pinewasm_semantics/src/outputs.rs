@@ -2,6 +2,7 @@
 //! `alert`/`alertcondition`, display-argument checking, `runtime.error`, and
 //! the `strategy.*` order/risk statement calls.
 
+use crate::arg_order::Settled;
 use crate::*;
 
 /// A resolved `fill` endpoint slot and the variable it was read through, if any.
@@ -354,21 +355,15 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        if self.in_local_scope() || self.ternary_operand_depth > 0 {
-            if self.in_local_scope() {
-                self.report_global_only_call(&callee.name, span);
-            } else {
-                self.error(
-                    codes::E0254,
-                    format!("Cannot use \"{}\" in a ternary operand", callee.name),
-                    span,
-                    "plot-family calls are only allowed in global scope",
-                );
-            }
+        if self.in_local_scope() {
+            self.report_global_only_call(&callee.name, span);
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
             return self.error_expr(span);
+        }
+        if self.guarded_operand_depth > 0 {
+            return self.lift_plot_call(kind, callee, args, span);
         }
         let stmt = match kind {
             BuiltinFunctionKind::Plot => self.analyze_plot_call(callee, args, span),
@@ -396,6 +391,47 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Const,
             span,
         }
+    }
+
+    /// A `plot` or `hline` call in an operand that runs only on some bars. The output
+    /// has a value on every bar, so the call and its arguments are analyzed as if they
+    /// stood before the operator.
+    fn lift_plot_call(
+        &mut self,
+        kind: BuiltinFunctionKind,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let statements = std::mem::take(&mut self.pending_stmts);
+        let lifted = std::mem::take(&mut self.lifted_outputs);
+        let guarded = std::mem::take(&mut self.guarded_operand_depth);
+        let conditional = std::mem::take(&mut self.conditional_operand_depth);
+        let ternary = std::mem::take(&mut self.ternary_branch_depth);
+        let request = std::mem::take(&mut self.request_branch_depth);
+        let context = self.conditional_stateful_context.take();
+        let id = self.analyze_plot_handle_call(kind, callee, args, span);
+        self.conditional_stateful_context = context;
+        self.request_branch_depth = request;
+        self.ternary_branch_depth = ternary;
+        self.conditional_operand_depth = conditional;
+        self.guarded_operand_depth = guarded;
+        let output = std::mem::replace(&mut self.pending_stmts, statements);
+        self.lifted_outputs = lifted;
+        self.lifted_outputs.extend(output);
+        id
+    }
+
+    /// Run the plots of the operands that were just analyzed, before the operator, if
+    /// this is the outermost one. `decides` is the operand that decides whether the
+    /// others run. It comes first, as written.
+    pub(crate) fn run_lifted_outputs(&mut self, decides: &mut HirExpr) {
+        if self.guarded_operand_depth > 0 || self.lifted_outputs.is_empty() {
+            return;
+        }
+        self.capture_order_sensitive(decides, Settled::Unknown);
+        let outputs = std::mem::take(&mut self.lifted_outputs);
+        self.pending_stmts.extend(outputs);
     }
 
     /// `log.info/warning/error(formatString, arg0, ...)`. The format
@@ -464,7 +500,8 @@ impl<'r> Analyzer<'r> {
         }
         let mut sub_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in &args[1..] {
-            let hir = self.analyze_expr(&a.value);
+            // A bare `na` is a float, as in `str.format`.
+            let hir = self.analyze_expr_expecting(&a.value, Some(&Type::Float));
             if !hir.ty.is_error() && !format_substitution(&hir.ty) {
                 self.error(
                     codes::E0205,
@@ -990,6 +1027,13 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
+        let cleared: Vec<HirExpr> = fill_resolved
+            .into_iter()
+            .flatten()
+            .zip(&checked)
+            .filter(|(end, _)| matches!(end, Some((_, Some(id))) if self.may_be_cleared(*id)))
+            .filter_map(|(_, id)| id.clone())
+            .collect();
         let mut take = |name: &str| {
             param_names
                 .iter()
@@ -1075,6 +1119,11 @@ impl<'r> Analyzer<'r> {
             DisplayKind::Hline => 0,
         };
         self.add_plot_counts(plot_counts, span);
+        let colors = if cleared.is_empty() {
+            colors
+        } else {
+            self.hide_cleared_fill(colors, cleared, span)
+        };
 
         // Build the surfaced data plots. Kinds with no data plot (color/id only)
         // fall through with an empty `data` and produce nothing.
@@ -1204,6 +1253,67 @@ impl<'r> Analyzer<'r> {
         last
     }
 
+    /// Whether a `:= na` can have run on the variable `id` of a plot or hline ID, or on
+    /// the `var` that it is read from. That one can also be below the `fill`: a `:=` to
+    /// another ID there is an error of its own.
+    fn may_be_cleared(&self, id: SymbolId) -> bool {
+        let reassigned = &self.persistent_write_plan.reassigned;
+        self.cleared_plot_ids.contains(&id)
+            || self
+                .plot_handle_persistent_roots(id)
+                .iter()
+                .any(|root| reassigned.contains(&self.symbols[root.0 as usize].decl_span))
+    }
+
+    /// The colors of a `fill` between IDs that may be `na`: each is `na` on the bars
+    /// where one of the `ids` is. Without a color there is none to draw on other bars.
+    fn hide_cleared_fill(
+        &mut self,
+        mut colors: Vec<(PlotColorRole, HirExpr)>,
+        ids: Vec<HirExpr>,
+        span: Span,
+    ) -> Vec<(PlotColorRole, HirExpr)> {
+        let missing = |ty: Type| HirExpr {
+            kind: HirExprKind::ConstNa,
+            ty,
+            qualifier: Qualifier::Const,
+            span,
+        };
+        if colors.is_empty() {
+            return vec![(PlotColorRole::Color, missing(Type::Color))];
+        }
+        for (_, color) in &mut colors {
+            // A color that changes state still runs on every bar.
+            let mut value = std::mem::replace(color, missing(Type::Color));
+            if !repeatable(&value) {
+                value = self.capture_into_slot(value);
+            }
+            for id in &ids {
+                let ty = value.ty.clone();
+                value = HirExpr {
+                    kind: HirExprKind::Ternary {
+                        cond: Box::new(HirExpr {
+                            kind: HirExprKind::CallPure {
+                                func: PureFunc::Na,
+                                args: vec![id.clone()],
+                            },
+                            ty: Type::Bool,
+                            qualifier: Qualifier::Series,
+                            span,
+                        }),
+                        then_e: Box::new(missing(ty.clone())),
+                        else_e: Box::new(value),
+                    },
+                    ty,
+                    qualifier: Qualifier::Series,
+                    span,
+                };
+            }
+            *color = value;
+        }
+        colors
+    }
+
     /// `plotbar`/`plotcandle` surface one call as four OHLC plots, and each
     /// plot statement carries every color argument. Each call argument is
     /// evaluated once per bar, so a color that changes state when it runs
@@ -1289,8 +1399,9 @@ impl<'r> Analyzer<'r> {
                 // and not `0`/`false` (so a conditional such as `cond ? price : na`
                 // draws only where its condition holds). Analyze without a bool
                 // expectation so a numeric data series types naturally; the
-                // lowering derives presence.
-                let hir = self.analyze_expr(arg);
+                // lowering derives presence. A bare `na` is a float, as in
+                // `plot`, and draws nothing.
+                let hir = self.analyze_expr_expecting(arg, Some(&Type::Float));
                 if !hir.ty.is_error() && hir.ty != Type::Bool && !is_numeric(&hir.ty) {
                     self.error(
                         codes::E0205,

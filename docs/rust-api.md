@@ -61,7 +61,7 @@ surface lives at its crate root and is grouped as follows:
 | Execution | `compile_and_run`, `compile_and_run_with_libraries`, `compile_and_run_with_libraries_profiled`, `run_program`, `run_program_profiled`, `RunResult`, and `IncrementalSession` |
 | Artifact and version identity | `Program`, `COMPILER_VERSION`, `VersionInfo`, `version_info`, and `rendering_contract` |
 | Builtin metadata | `builtin_catalog`: the builtin tables the compiler consults (registry signatures, TA engine signatures, collection call surfaces, drawing-call overloads, builtin series, namespaced constants, type casts, `footprint`/`volume_row` accessors, `strategy()` declaration parameters) as one JSON document, each table under its own key. Calls analyzed without a table (`request.footprint`, `library()`, `footprint.get_row_by_price`) are not listed. Its layout is versioned by `formatVersion` and is tooling metadata, not a stable host contract |
-| Host inputs and controls | `MarketData`, `RequestTimeframeBars`, `SymInfo`, `UpcomingEvents`, `HostFootprint`, `HostVolumeRow`, `RunOptions`, `RealtimeSim`, `Tick`, input metadata/override types, external-source types, strategy overrides, and default resource-limit constants |
+| Host inputs and controls | `MarketData`, `RequestTimeframeBars`, `StandardOhlc`, `StandardPrices`, `SymInfo`, `UpcomingEvents`, `HostFootprint`, `HostVolumeRow`, `RunOptions`, `RealtimeSim`, `Tick`, input metadata/override types, external-source types, strategy overrides, and default resource-limit constants |
 | Host outputs and failures | `RequestedFeed`, `RequestedData`, diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
 
 `MarketData::validate` exposes the same lane and metadata checks that the
@@ -76,7 +76,8 @@ pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
 default to empty on deserialization. Rust callers that spell out every field
 in a struct literal must add the new fields. That also holds for
 `RunOptions::time_now` and `Tick::time_now`, the
-[clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
+[clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads). So does
+`Tick::standard_ohlc`, where `None` is a tick without actual prices.
 For [identifiers read on each
 execution](runtime.md#identifiers-read-on-each-execution) and for [requests in a
 currency](runtime.md#currency-of-dividends-earnings-and-financials),
@@ -171,6 +172,8 @@ reexport RuntimeErrorKind = pinewasm_vm::RuntimeErrorKind
 reexport Severity = pinewasm_span::Severity
 reexport SourceId = pinewasm_span::SourceId
 reexport Span = pinewasm_span::Span
+reexport StandardOhlc = pinewasm_vm::StandardOhlc
+reexport StandardPrices = pinewasm_vm::StandardPrices
 reexport StrategyOutcome = pinewasm_vm::StrategyOutcome
 reexport StrategyPosition = pinewasm_broker::StrategyPosition
 reexport StrategyReportAggregates = pinewasm_broker::StrategyReportAggregates
@@ -395,6 +398,7 @@ field MarketData::request_data
 field MarketData::request_feeds
 field MarketData::request_time_close
 field MarketData::security_lower_tf_data
+field MarketData::standard_ohlc
 field MarketData::syminfo
 field MarketData::time
 field MarketData::time_close
@@ -499,6 +503,14 @@ field SourceId::0
 field Span::end
 field Span::source
 field Span::start
+field StandardOhlc::close
+field StandardOhlc::high
+field StandardOhlc::low
+field StandardOhlc::open
+field StandardPrices::close
+field StandardPrices::high
+field StandardPrices::low
+field StandardPrices::open
 field StrategyOutcome::account_currency
 field StrategyOutcome::avg_trade
 field StrategyOutcome::bar_magnifier
@@ -626,6 +638,7 @@ field StrategyTrade::pnl
 field StrategyTrade::qty
 field StrategyTrade::sign
 field SymInfo::basecurrency
+field SymInfo::cftc_code
 field SymInfo::country
 field SymInfo::currency
 field SymInfo::current_contract
@@ -689,6 +702,7 @@ field Tick::high
 field Tick::is_bar_close
 field Tick::low
 field Tick::open
+field Tick::standard_ohlc
 field Tick::time
 field Tick::time_now
 field Tick::trading_day
@@ -892,6 +906,7 @@ variant BuiltinSeries::StrategyPositionEntryName
 variant BuiltinSeries::StrategyPositionSize
 variant BuiltinSeries::StrategyWinTrades
 variant BuiltinSeries::SyminfoBasecurrency
+variant BuiltinSeries::SyminfoCftcCode
 variant BuiltinSeries::SyminfoCountry
 variant BuiltinSeries::SyminfoCurrency
 variant BuiltinSeries::SyminfoCurrentContract

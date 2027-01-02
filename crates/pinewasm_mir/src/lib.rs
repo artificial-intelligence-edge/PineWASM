@@ -436,7 +436,8 @@ pub enum MirInstr {
     },
     /// `Name.copy(obj)` — shallow-copy an object: consumes the source handle
     /// and produces a NEW handle whose field values are copied. An `na` source
-    /// is a structured runtime error.
+    /// gives `na` for a drawing type and is a structured runtime error for any
+    /// other type.
     CopyObject {
         dst: ValueId,
         type_id: u32,
@@ -479,7 +480,7 @@ pub enum MirInstr {
     /// `<ns>.delete(id)` — remove `id` from the kind's live registry. A void
     /// effect; to keep the stack discipline uniform it produces a placeholder
     /// `na` in `dst` (a `Discard` pops it), mirroring the void collection
-    /// mutators. An `na` receiver is a structured runtime error.
+    /// mutators. An `na` receiver is a no-op.
     DeleteDrawing {
         dst: ValueId,
         kind: DrawKind,
@@ -489,8 +490,9 @@ pub enum MirInstr {
     /// `table.cell(...)` / `table.cell_set_<attr>(...)`: write the
     /// attributes in `attrs` (one `ValueId` per attribute, positionally aligned)
     /// of the cell at (`column`, `row`) of table `obj`. A void effect; produces a
-    /// placeholder `na` in `dst`. An `na` receiver or an out-of-range coordinate
-    /// is a structured runtime error. See `docs/ir.md` (table cells).
+    /// placeholder `na` in `dst`. An out-of-range coordinate is a structured
+    /// runtime error, and so is an `na` receiver of `table.cell`. See
+    /// `docs/ir.md` (table cells).
     SetCell {
         dst: ValueId,
         obj: ValueId,
@@ -502,7 +504,8 @@ pub enum MirInstr {
     },
     /// `table.clear(...)`: clear every cell in the inclusive
     /// (`start_column`,`start_row`)..=(`end_column`,`end_row`) range of `obj`.
-    /// Void; placeholder `na` in `dst`. `na` receiver / out-of-range = error.
+    /// Void; placeholder `na` in `dst`. Out-of-range = error; an `na` receiver
+    /// is a no-op.
     ClearCells {
         dst: ValueId,
         obj: ValueId,
@@ -513,7 +516,8 @@ pub enum MirInstr {
         span: Span,
     },
     /// `table.merge_cells(...)`: mark the rectangular span merged.
-    /// Void; placeholder `na` in `dst`. `na` receiver / out-of-range = error.
+    /// Void; placeholder `na` in `dst`. Out-of-range = error; an `na` receiver
+    /// is a no-op.
     MergeCells {
         dst: ValueId,
         obj: ValueId,

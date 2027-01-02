@@ -11,8 +11,13 @@
 //! - extrema and pivots keep present observations and measure warm-up and
 //!   offsets in chart bars;
 //! - sums, weighted averages, medians, modes, ranges, comparisons, money flows, Bollinger
-//!   bands, mean deviations and correlations use the last length present observations,
-//!   retaining the completed window on a missing source;
+//!   bands, deviations, variances and correlations use the last length present
+//!   observations, retaining the completed window on a missing source;
+//! - `ta.cmo` takes the change from the preceding bar and keeps its gains and its losses in
+//!   separate windows. A missing change adds a zero gain and no loss;
+//! - `ta.stoch` and `ta.wpr` count present highs and present lows separately. A missing
+//!   source of `ta.stoch` holds its last result. A missing close of `ta.wpr` gives na on
+//!   its own bar only;
 //! - most other windows require a full window without holes.
 //!   `ta.mom`/`ta.roc` only need the two endpoint values;
 //! - recursive functions seed with the mean of the first `length` non-na
@@ -1140,11 +1145,7 @@ pub(crate) fn stdev_family_arm_generic<F: FloatOps>(
     is_variance: bool,
     biased: bool,
 ) -> F {
-    if is_dev {
-        push_present!(generic_op, push_generic, ring, cells, x);
-    } else {
-        ring.push_generic(cells, x);
-    }
+    push_present!(generic_op, push_generic, ring, cells, x);
     let ring = *ring;
     let cells: &[F] = cells;
     if !ring.window_ready_generic(cells) {
@@ -1707,26 +1708,33 @@ macro_rules! value_return {
     };
 }
 
-/// The `State::Stoch` arm (`ta.stoch(source, high, low, length)`): push the
-/// (high, low) pair; once the window is ready and the source present,
-/// `100 * (source - lowest low) / (highest high - lowest low)`.
-/// `$push`/`$ready`/`$get` are the pair-ring methods the dictionary pairs
-/// with.
+/// The `State::Stoch` arm (`ta.stoch(source, high, low, length)`): push a
+/// present high and a present low, each into its own window; once both are
+/// ready and the source present,
+/// `100 * (source - lowest low) / (highest high - lowest low)`. A missing
+/// source gives the last present result, which `$last` (place) keeps.
+/// `$push`/`$ready`/`$get` are the ring methods the dictionary pairs with.
 macro_rules! stoch_arm {
     (
-        $op:ident, $push:ident, $ready:ident, $get:ident, $ring:expr, $cells:expr,
-        $source:expr, $high:expr, $low:expr
+        $op:ident, $push:ident, $ready:ident, $get:ident, $highs:expr, $lows:expr,
+        $last:expr, $cells:expr, $source:expr, $high:expr, $low:expr
     ) => {{
         let source = $source;
-        $ring.$push($cells, $high, $low);
-        if $op!(present source) && $ring.$ready($cells) {
+        push_present!($op, $push, $highs, $cells, $high);
+        push_present!($op, $push, $lows, $cells, $low);
+        if !$op!(present source) {
+            *$last
+        } else if $highs.$ready($cells) && $lows.$ready($cells) {
             let mut hh = $op!(lowest);
             let mut ll = $op!(highest);
             let mut i = 0u32;
-            while i < $ring.cap() {
-                let (h, l) = $ring.$get($cells, i);
-                hh = $op!(max_raw hh, h);
-                ll = $op!(min_raw ll, l);
+            while i < $highs.cap() {
+                hh = $op!(max_raw hh, $highs.$get($cells, i));
+                i += 1;
+            }
+            i = 0;
+            while i < $lows.cap() {
+                ll = $op!(min_raw ll, $lows.$get($cells, i));
                 i += 1;
             }
             // Window extrema never return `-0.0`: a zero lowest low is
@@ -1734,8 +1742,14 @@ macro_rules! stoch_arm {
             // only enters `hh - ll`, which is `-ll` when `ll` is not zero
             // and a zero, so the quotient is na, when `ll` is zero too.)
             let ll = $op!(canon_zero ll);
-            // A flat window (hh == ll) divides by zero → na.
-            $op!(norm $op!(div $op!(mul $op!(hundred), $op!(sub source, ll)), $op!(sub hh, ll)))
+            // A flat window (hh == ll) divides by zero → na, which is not a
+            // result to hold.
+            let value = $op!(norm
+                $op!(div $op!(mul $op!(hundred), $op!(sub source, ll)), $op!(sub hh, ll)));
+            if $op!(present value) {
+                *$last = value;
+            }
+            value
         } else {
             $op!(nan)
         }
@@ -2053,7 +2067,9 @@ macro_rules! rci_arm {
 /// is `arg(0)`, `high`/`low` the pushed operands `arg(1)`/`arg(2)`).
 #[cfg(feature = "aeneas")]
 pub(crate) fn stoch_arm_generic<F: FloatOps>(
-    ring: &mut PairRing,
+    highs: &mut Ring,
+    lows: &mut Ring,
+    last: &mut F,
     cells: &mut [F],
     source: F,
     high: F,
@@ -2062,9 +2078,11 @@ pub(crate) fn stoch_arm_generic<F: FloatOps>(
     stoch_arm!(
         generic_op,
         push_generic,
-        ready_generic,
+        window_ready_generic,
         get_generic,
-        ring,
+        highs,
+        lows,
+        last,
         cells,
         source,
         high,
@@ -2643,22 +2661,43 @@ macro_rules! cci_arm {
     }};
 }
 
-/// The `ta.cmo` case of `window_value` once the window is ready:
-/// `100·(Σup − Σdown)/(Σup + Σdown)` over the window's bar-to-bar changes;
-/// all-flat (0/0) → na. `$get` is the ring read the dictionary pairs with.
+/// The `State::Cmo` arm (`ta.cmo(source, length)`): split the change from the
+/// preceding call into a gain, `change >= 0 ? change : 0`, and a loss,
+/// `change >= 0 ? 0 : -change`, and push each into its own window. The change
+/// is na when either source is; it fails the comparison, so it pushes a zero
+/// gain, and its loss is na and is not pushed. Once both windows are ready,
+/// `100·(Σgain − Σloss)/(Σgain + Σloss)`; all-flat (0/0) → na. `$prev` is the
+/// previous source (place); `$push`/`$ready`/`$sum` are the ring functions
+/// the dictionary pairs with.
 macro_rules! cmo_arm {
-    ($op:ident, $get:ident, $ring:expr, $cells:expr, $count:expr) => {{
-        // 100 * (sum_up - sum_down) / (sum_up + sum_down) over the
-        // window's `length` bar-to-bar changes; all-flat (0/0) → na.
-        let (mut up, mut down) = ($op!(zero), $op!(zero));
-        let mut i = 1u32;
-        while i < $count {
-            let change = $op!(sub $ring.$get($cells, i), $ring.$get($cells, i - 1));
-            $op!(add_assign up, $op!(max_raw change, $op!(zero)));
-            $op!(add_assign down, $op!(max_raw $op!(neg change), $op!(zero)));
-            i += 1;
+    (
+        $op:ident, $push:ident, $ready:ident, $sum:ident, $prev:expr, $gains:expr,
+        $losses:expr, $cells:expr, $source:expr
+    ) => {{
+        let source = $source;
+        let change = if $op!(present source) && $op!(present *$prev) {
+            $op!(sub source, *$prev)
+        } else {
+            $op!(nan)
+        };
+        *$prev = source;
+        // Infinite sources can also subtract to na.
+        let (gain, loss) = if !$op!(present change) {
+            ($op!(zero), $op!(nan))
+        } else if $op!(ge change, $op!(zero)) {
+            (change, $op!(zero))
+        } else {
+            ($op!(zero), $op!(neg change))
+        };
+        $gains.$push($cells, gain);
+        push_present!($op, $push, $losses, $cells, loss);
+        if $gains.$ready($cells) && $losses.$ready($cells) {
+            let up = $sum(*$gains, $cells);
+            let down = $sum(*$losses, $cells);
+            $op!(norm $op!(div $op!(mul $op!(hundred), $op!(sub up, down)), $op!(add up, down)))
+        } else {
+            $op!(nan)
         }
-        $op!(norm $op!(div $op!(mul $op!(hundred), $op!(sub up, down)), $op!(add up, down)))
     }};
 }
 
@@ -2763,8 +2802,8 @@ macro_rules! correlation_arm {
     }};
 }
 
-/// The `State::Wpr` arm (`ta.wpr(length)`): push the high and low; once both
-/// windows are ready and the close present,
+/// The `State::Wpr` arm (`ta.wpr(length)`): push a present high and a present
+/// low, each into its own window; once both are ready and the close present,
 /// `100·(close − highest)/(highest − lowest)`. `$high`/`$low`/`$close` are
 /// the raw reads (the arm applies `finite`); `$push`/`$ready`/`$get` are the
 /// ring methods the dictionary pairs with.
@@ -2773,8 +2812,8 @@ macro_rules! wpr_arm {
         $op:ident, $push:ident, $ready:ident, $get:ident, $highs:expr, $lows:expr,
         $cells:expr, $high:expr, $low:expr, $close:expr
     ) => {{
-        $highs.$push($cells, $op!(finite $high));
-        $lows.$push($cells, $op!(finite $low));
+        push_present!($op, $push, $highs, $cells, $op!(finite $high));
+        push_present!($op, $push, $lows, $cells, $op!(finite $low));
         let close = $op!(finite $close);
         if $highs.$ready($cells) && $lows.$ready($cells) && $op!(present close) {
             let mut hh = $op!(lowest);
@@ -3087,17 +3126,26 @@ pub(crate) fn cci_arm_generic<F: FloatOps>(ring: &mut Ring, cells: &mut [F], x: 
     )
 }
 
-/// `cmo_arm!` over `generic_op`, with the `State::Window` push and the
-/// readiness check of `window_value` in front: the extracted `ta.cmo` arm.
+/// `cmo_arm!` over `generic_op`: the extracted `ta.cmo` arm (`x` is `arg(0)`).
 #[cfg(feature = "aeneas")]
-pub(crate) fn cmo_arm_generic<F: FloatOps>(ring: &mut Ring, cells: &mut [F], x: F) -> F {
-    ring.push_generic(cells, x);
-    let ring = *ring;
-    let cells: &[F] = cells;
-    if !ring.window_ready_generic(cells) {
-        return F::nan();
-    }
-    cmo_arm!(generic_op, get_generic, ring, cells, ring.cap())
+pub(crate) fn cmo_arm_generic<F: FloatOps>(
+    prev: &mut F,
+    gains: &mut Ring,
+    losses: &mut Ring,
+    cells: &mut [F],
+    x: F,
+) -> F {
+    cmo_arm!(
+        generic_op,
+        push_generic,
+        window_ready_generic,
+        window_sum_generic,
+        prev,
+        gains,
+        losses,
+        cells,
+        x
+    )
 }
 
 /// `percentile_linear_interpolation_arm!` over `generic_op`, with the
@@ -3743,7 +3791,9 @@ fn advance_state<L: Lanes>(
             | TaFunc::MathSum
             | TaFunc::Cog
             | TaFunc::Bbw
-            | TaFunc::Dev => {
+            | TaFunc::Dev
+            | TaFunc::Stdev
+            | TaFunc::Variance => {
                 push_present!(f64_op, push, ring, cells, arg(0));
                 window_value(func, decl, *ring, cells, scratch)
             }
@@ -3860,16 +3910,34 @@ fn advance_state<L: Lanes>(
             correlation_arm!(f64_op, push, ready, get, ring, cells, arg(0), arg(1))
         }
 
-        State::Stoch { ring } => stoch_arm!(
+        State::Stoch { highs, lows, last } => stoch_arm!(
             f64_op,
             push,
-            ready,
+            window_ready,
             get,
-            ring,
+            highs,
+            lows,
+            last,
             cells,
             arg(0),
             arg(1),
             arg(2)
+        ),
+
+        State::Cmo {
+            prev,
+            gains,
+            losses,
+        } => cmo_arm!(
+            f64_op,
+            push,
+            window_ready,
+            window_sum,
+            prev,
+            gains,
+            losses,
+            cells,
+            arg(0)
         ),
 
         State::Mfi { prev, ring } => mfi_arm!(
@@ -4289,7 +4357,6 @@ fn window_value(func: TaFunc, decl: &Decl, ring: Ring, cells: &[f64], scratch: &
             decl.param(1).unwrap_or(0)
         ),
         TaFunc::Cci => cci_arm!(f64_op, get, last, window_sum, ring, cells, count, n),
-        TaFunc::Cmo => cmo_arm!(f64_op, get, ring, cells, count),
         TaFunc::Cog => cog_arm!(f64_op, get, window_sum, ring, cells, count),
         TaFunc::Median | TaFunc::MedianInt => median_select_arm!(
             f64_op,

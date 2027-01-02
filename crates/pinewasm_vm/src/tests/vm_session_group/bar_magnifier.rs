@@ -5,7 +5,7 @@ use super::super::{compile, floats};
 use crate::bar_magnifier::magnifier_timeframe;
 use crate::{
     run, BarMagnifierReport, IncrementalSession, MarketData, RealtimeSim, RequestTimeframeBars,
-    RunOptions, RunOutcome, RuntimeErrorKind, Tick,
+    RunOptions, RunOutcome, RuntimeErrorKind, StandardOhlc, Tick,
 };
 
 const HOUR: i64 = 3_600_000;
@@ -137,22 +137,26 @@ fn the_leg_that_the_lower_bars_reach_first_fills() {
     assert_eq!(profits(&short, bar, &peak_first), (-8.0, 8.0));
 }
 
-/// The high and the low are four ticks from the open. In floats the high looks
-/// farther away, but the path visits it first, as for any two equal distances.
+/// The high and the low are four ticks from the open. In floats the high can
+/// look nearer, but the path visits the low first, as for any two equal distances.
 #[test]
-fn the_high_comes_first_when_both_extremes_are_equally_near() {
-    let (open, high, low) = (25.74, 25.78, 25.7);
-    assert!(high - open > open - low);
-    let bar = (open, high, low, open);
-    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.78, stop=25.7)"];
-    let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
-    assert_eq!(counts(&result), (1, 2, 0));
-    assert_eq!(exit_price(&result), high);
+fn the_low_comes_first_when_both_extremes_are_equally_near() {
+    let (near, far) = ((25.76, 25.8, 25.72), (25.74, 25.78, 25.7));
+    assert!(near.1 - near.0 < near.0 - near.2);
+    assert!(far.1 - far.0 > far.0 - far.2);
+    for (open, high, low) in [near, far] {
+        let bar = (open, high, low, open);
+        let exit = format!("strategy.exit(\"x\", \"a\", limit={high}, stop={low})");
+        let orders = [LONG, exit.as_str()];
+        let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
+        assert_eq!(counts(&result), (1, 2, 0));
+        assert_eq!(exit_price(&result), low);
+    }
     // One tick decides.
-    let bar = (open, 25.79, low, open);
-    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.79, stop=25.7)"];
+    let bar = (25.74, 25.77, 25.7, 25.74);
+    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.77, stop=25.7)"];
     let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
-    assert_eq!(exit_price(&result), low);
+    assert_eq!(exit_price(&result), 25.77);
 }
 
 /// The run option turns the setting on and off, over the declaration.
@@ -377,6 +381,57 @@ fn a_request_sees_the_path_so_far() {
     );
 }
 
+/// On a Heikin Ashi chart whose orders fill at the actual prices, the lower
+/// bars are actual ones too: they have to match those prices, not the chart's,
+/// and the broker walks them. The script still sees the chart bar's own four
+/// prices, each for a quarter of the lower prices.
+#[test]
+fn lower_bars_go_with_the_prices_that_orders_fill_at() {
+    const ACTUAL: &str = ", use_bar_magnifier=true, fill_orders_on_standard_ohlc=true";
+    let actual = magnified(DIP_FIRST, &DIP_FIRST_HOURS);
+    let mut chart = magnified((97.0, 110.0, 89.0, 99.0), &DIP_FIRST_HOURS);
+    chart.standard_ohlc = Some(StandardOhlc {
+        open: actual.open.clone(),
+        high: actual.high.clone(),
+        low: actual.low.clone(),
+        close: actual.close.clone(),
+    });
+    let whole = |outcome: &RunOutcome| serde_json::to_value(&outcome.strategy).unwrap();
+    for calculation in [
+        "",
+        ", process_orders_on_close=true",
+        ", calc_on_order_fills=true",
+        ", calc_on_every_history_tick=true",
+        ", calc_on_every_history_tick=true, calc_on_order_fills=true",
+    ] {
+        let source = script(&format!("{ACTUAL}{calculation}"), &[LONG, BRACKET]);
+        let result = outcome(&source, &chart);
+        assert_eq!(counts(&result), (1, 2, 0), "{calculation}");
+        assert_eq!(exit_price(&result), 92.0, "{calculation}");
+        assert_eq!(whole(&result), whole(&outcome(&source, &actual)));
+        // Without the actual prices the same lower bars are not the chart's.
+        let source = script(&format!("{ON}{calculation}"), &[LONG, BRACKET]);
+        assert_eq!(counts(&outcome(&source, &chart)), (0, 2, 1));
+    }
+    // Lower bars that have the chart's prices are not the actual ones.
+    let own = [(97.0, 110.0, 89.0, 99.0)];
+    chart.request_bars.insert("60".into(), hours(1, &own));
+    let result = outcome(&script(ACTUAL, &[LONG, BRACKET]), &chart);
+    assert_eq!(counts(&result), (0, 2, 1));
+    assert_eq!(exit_price(&result), 108.0);
+
+    chart.request_bars = actual.request_bars;
+    let source = format!(
+        "//@version=6\nstrategy(\"S\"{ACTUAL}, calc_on_every_history_tick=true)\n\
+         if bar_index == 1\n    log.info(\"{{0}} {{1}} {{2}}\", high, low, close)\n\
+         plot(close)\n"
+    );
+    let result = outcome(&source, &chart);
+    let messages: Vec<_> = result.logs.iter().map(|log| &log.message).collect();
+    let steps = ["97 97 97", "97 89 89", "110 89 110", "110 89 99"];
+    assert_eq!(messages, steps.map(|step| [step; 3]).concat());
+}
+
 /// The run after a fill places the bracket. The entry fills at the first
 /// price of the bar, and the bracket fills at a later one. That run sees the
 /// whole chart bar. With a run at every price, the fill shares the run of its
@@ -431,6 +486,29 @@ fn a_fill_at_every_lower_price_runs_the_script_once_each() {
              varip int n = -1\nn += 1\nplot(n)\n"
         );
         assert_eq!(plot(&outcome(&source, &data), 0), runs, "{more}");
+    }
+}
+
+/// A stop that is reached in the run that places it fills at the next price of
+/// the same lower bar. Nothing trades between two lower bars, so after the
+/// last price of one the order is judged again at the next open.
+#[test]
+fn a_reached_stop_fills_at_the_next_lower_price() {
+    let lower = [(100.0, 109.0, 90.0, 107.0), (104.0, 106.0, 99.0, 100.0)];
+    let data = magnified((100.0, 109.0, 90.0, 100.0), &lower);
+    for (at, stop, average) in [
+        (109.0, 106.0, 90.0),
+        (107.0, 106.0, 106.0),
+        (107.0, 104.0, 104.0),
+    ] {
+        let source = format!(
+            "//@version=6\n\
+             strategy(\"S\", use_bar_magnifier=true, calc_on_every_history_tick=true)\n\
+             if bar_index == 1 and close == {at}\n    \
+                 strategy.order(\"a\", strategy.long, stop={stop})\n\
+             plot(strategy.position_avg_price)\n"
+        );
+        assert_eq!(plot(&outcome(&source, &data), 0)[1], average, "{at} {stop}");
     }
 }
 
@@ -795,6 +873,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 
@@ -943,7 +1022,7 @@ enum Exit {
 fn walk(exit: Exit, bars: &[[i64; 4]], up_is: i64) -> Option<(usize, i64)> {
     let mut best: Option<i64> = None;
     for (index, &[open, high, low, close]) in bars.iter().enumerate() {
-        let path = if (high - open).abs() <= (open - low).abs() {
+        let path = if (high - open).abs() < (open - low).abs() {
             [open, high, low, close]
         } else {
             [open, low, high, close]
@@ -1063,4 +1142,161 @@ fn fills_agree_with_an_independent_walk() {
         changed += usize::from(default.strategy.unwrap().trades != *trades);
     }
     assert!(exits > 300 && changed > 50, "{exits} {changed}");
+}
+
+/// Exits a distance in ticks away have levels on the tick grid, and a lower bar
+/// that touches one exactly fills it. In decimal ticks the sum of the prices
+/// would miss the level by a float step.
+#[test]
+fn exits_in_ticks_fill_on_an_exact_touch_of_a_lower_bar() {
+    let at = |ticks: i32| f64::from(ticks) * 0.1;
+    let bar = |[open, high, low, close]: [i32; 4]| (at(open), at(high), at(low), at(close));
+    let flat = [102, 102, 102, 102];
+    let bracket = "strategy.exit(\"x\", \"a\", profit=3, loss=3)";
+    let trail = "strategy.exit(\"x\", \"a\", trail_points=3, trail_offset=2)";
+    // The chart bar and its lower bars, and the exits with the magnifier and
+    // without it.
+    let cases = [
+        // The stop loss at 99 comes first in the lower bars, the take profit at
+        // 105 in the chart bar.
+        (
+            bracket,
+            [102, 105, 98, 102],
+            [[102, 102, 99, 99], [99, 105, 98, 102]],
+            Some(99),
+            Some(105),
+        ),
+        // The high of 105 starts the trail. The jump to 107 moves its stop to
+        // 105, and the low of the second bar touches it.
+        (
+            trail,
+            [102, 107, 101, 105],
+            [[102, 105, 101, 105], [107, 107, 105, 105]],
+            Some(105),
+            Some(105),
+        ),
+        // One tick less does not reach it.
+        (
+            trail,
+            [102, 107, 101, 106],
+            [[102, 105, 101, 105], [107, 107, 106, 106]],
+            None,
+            None,
+        ),
+        // The first lower bar rises to 105 and falls to 103, where the trail
+        // stops. The chart bar only shows the fall from 108.
+        (
+            trail,
+            [102, 108, 101, 103],
+            [[102, 105, 101, 103], [103, 108, 103, 103]],
+            Some(103),
+            Some(106),
+        ),
+    ];
+    for (exit, whole, lower, on, off) in cases {
+        let mut data = daily(&[bar(flat), bar(whole), bar([104, 104, 104, 104])]);
+        data.mintick = 0.1;
+        data.request_bars
+            .insert("60".into(), hours(1, &lower.map(bar)));
+        for (setting, expected) in [(ON, on), ("", off)] {
+            let result = outcome(&script(setting, &[LONG, exit]), &data);
+            if setting == ON {
+                assert_eq!(counts(&result), (1, 2, 0));
+            }
+            let first = (result.strategy.as_ref().unwrap().trades.first())
+                .filter(|trade| trade.exit_bar == 1)
+                .map(|trade| trade.exit_price);
+            assert_eq!(first, expected.map(at), "{setting} {exit} {whole:?}");
+        }
+    }
+}
+
+/// The trail reaches 110 on the first day. On the second day the lower bars
+/// rise to 113 before they fall, so the stop is 110. The chart bar falls first
+/// and stops at 107. A call on every calculation changes neither.
+#[test]
+fn a_repeated_trailing_exit_follows_the_lower_bars() {
+    let exit = "strategy.exit(\"x\", \"a\", trail_points=100, trail_offset=300)";
+    let mut data = daily(&[
+        FLAT,
+        (100.0, 110.0, 100.0, 108.0),
+        (108.0, 113.0, 104.0, 105.0),
+        FLAT,
+    ]);
+    let mut lower = hours(
+        1,
+        &[(100.0, 104.0, 100.0, 103.0), (103.0, 110.0, 103.0, 108.0)],
+    );
+    let second = hours(
+        2,
+        &[
+            (108.0, 108.0, 107.5, 107.8),
+            (107.8, 113.0, 107.8, 113.0),
+            (113.0, 113.0, 104.0, 105.0),
+        ],
+    );
+    lower.time.extend(second.time);
+    lower.time_close.extend(second.time_close);
+    lower.open.extend(second.open);
+    lower.high.extend(second.high);
+    lower.low.extend(second.low);
+    lower.close.extend(second.close);
+    lower.volume.extend(second.volume);
+    data.request_bars.insert("60".into(), lower);
+    for (setting, expected) in [(ON, 110.0), ("", 107.0)] {
+        for calculation in [
+            "",
+            ", calc_on_order_fills=true",
+            ", calc_on_every_history_tick=true",
+            ", process_orders_on_close=true",
+        ] {
+            let arguments = format!("{setting}{calculation}");
+            let once = script(&arguments, &[LONG, exit]);
+            let repeated = script(&arguments, &[LONG]) + exit + "\n";
+            for source in [once, repeated] {
+                let result = outcome(&source, &data);
+                if setting == ON {
+                    assert_eq!(counts(&result), (2, 2, 0));
+                }
+                let trades = &result.strategy.as_ref().unwrap().trades;
+                let exits: Vec<_> = trades.iter().map(|t| (t.exit_bar, t.exit_price)).collect();
+                assert_eq!(exits, [(2, expected)], "{source}");
+            }
+        }
+    }
+}
+
+/// Lower bars do not have the prices of a chart bar that misses one. The broker
+/// then walks the known prices of the chart bar, as without the magnifier.
+#[test]
+fn a_bar_with_a_missing_price_is_not_magnified() {
+    let (open, high, low, close) = DIP_FIRST;
+    for missing in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (bar, profit) in [
+            // The entry fills at 89, already below the stop.
+            ((missing, high, low, close), 0.0),
+            ((open, missing, low, close), -8.0),
+            ((open, high, missing, close), 8.0),
+            ((open, high, low, missing), 8.0),
+            // The entry waits for the last day.
+            ((missing, missing, missing, missing), 0.0),
+        ] {
+            let data = magnified(bar, &DIP_FIRST_HOURS);
+            let on = outcome(&script(ON, &[LONG, BRACKET]), &data);
+            assert_eq!(counts(&on), (0, 2, 1), "{bar:?}");
+            assert_eq!(plot(&on, 0)[2], profit, "{bar:?}");
+            let off = outcome(&script("", &[LONG, BRACKET]), &data);
+            let (on, off) = (on.strategy.unwrap(), off.strategy.unwrap());
+            assert_eq!(on.trades, off.trades, "{bar:?}");
+            assert_eq!(on.equity, off.equity, "{bar:?}");
+        }
+        // An order that waited fills in a magnified bar along its lower bars.
+        let gap = (missing, missing, missing, missing);
+        let mut data = daily(&[FLAT, gap, DIP_FIRST]);
+        data.request_bars
+            .insert("60".into(), hours(2, &DIP_FIRST_HOURS));
+        let result = outcome(&script(ON, &[LONG, BRACKET]), &data);
+        assert_eq!(counts(&result), (1, 2, 0));
+        assert_eq!(plot(&result, 0), [0.0, 0.0, -8.0]);
+    }
 }

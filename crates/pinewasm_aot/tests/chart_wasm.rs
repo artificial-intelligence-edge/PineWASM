@@ -25,6 +25,8 @@ use pinewasm_vm::{run, MarketData, RunOptions, RunOutcome};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
 
+#[path = "support/tick_levels.rs"]
+mod tick_levels;
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 
@@ -594,6 +596,45 @@ fn lower_tf_guard_matches_the_interpreter_on_eligible_ignored_and_stopped_bars()
         if outcome == Agreement::Stopped {
             assert_eq!(reference.errors[0].bar_index, Some(2));
         }
+    }
+}
+
+#[test]
+fn cftc_codes_match_the_interpreter() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("CFTC code")
+code = syminfo.cftc_code
+other = request.security(bar_index == 1 ? "CBOT:ZW1!" : "CBOT:ZC1!", "", syminfo.cftc_code)
+plot(na(code) ? 0 : 1)
+plot(na(other) ? 0 : 1)
+symbol = syminfo.tickerid
+int passes = 0
+for i = 0 to 1
+    passes := passes * 10 + (na(request.security(symbol, "", syminfo.cftc_code)) ? 1 : 2)
+    symbol := "CBOT:ZW1!"
+plot(passes)
+log.info(na(other) ? "none" : other)
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for (code, plots) in [
+        ("", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [11.0, 11.0, 11.0]]),
+        (
+            "002602",
+            [[1.0, 1.0, 1.0], [1.0, 0.0, 1.0], [21.0, 21.0, 21.0]],
+        ),
+    ] {
+        let mut data = synthetic_data(3);
+        data.syminfo.prefix = "CBOT".to_string();
+        data.syminfo.ticker = "ZC1!".to_string();
+        data.syminfo.cftc_code = code.to_string();
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, code), Agreement::Finished);
+        assert_eq!(chart.plots, plots, "{code}");
     }
 }
 
@@ -2387,6 +2428,8 @@ fn strategies_match_the_interpreter() {
         "if bar_index % 10 == 2\n    strategy.entry(\"S\", strategy.short, qty=2, alert_message=\"short \" + str.tostring(close))\nif bar_index % 10 == 7\n    strategy.exit(\"X\", \"S\", profit=50, loss=50)\nplot(strategy.netprofit)\nplot(strategy.closedtrades)\n",
         "if bar_index == 5\n    strategy.order(\"A\", strategy.long, limit=close * 0.99)\nif bar_index == 20\n    strategy.close_all(comment=\"done\")\nplot(strategy.opentrades)\n",
         "strategy.cancel_all()\nif strategy.position_size == 0\n    strategy.entry(\"L\", strategy.long, limit=low)\nelse\n    strategy.close_all()\nplot(strategy.closedtrades)\n",
+        "if strategy.position_size == 0\n    strategy.entry(\"L\", strategy.long, stop=102.5, limit=100.5)\nstrategy.exit(\"X\", \"L\", trail_points=10, trail_offset=60)\nplot(strategy.closedtrades)\nplot(strategy.netprofit)\n",
+        "if bar_index % 16 == 2\n    strategy.entry(\"L\", strategy.long)\nif bar_index % 16 == 10\n    strategy.entry(\"S\", strategy.short)\nstrategy.exit(\"X\", \"L\", profit=60, loss=60)\nstrategy.exit(\"X\", \"S\", profit=60, loss=60)\nplot(strategy.closedtrades)\nplot(strategy.netprofit)\n",
     ] {
         let source = format!(
             "//@version=6\nstrategy(\"Broker\", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.1)\n{body}"
@@ -2411,6 +2454,63 @@ fn built_in_field_defaults_match_the_interpreter_in_linked_charts() {
         let source =
             format!("//@version=6\n{kind}(\"Defaults\")\ntype T\n    {default}\n{constructions}");
         assert_source_matches(&source, &RunOptions::default(), &[0, 1, 64]);
+    }
+}
+
+/// Orders fill at the host's actual prices inside a linked chart module, and
+/// malformed ones send the run to the interpreter.
+#[test]
+fn standard_prices_fill_orders_like_the_interpreter() {
+    let mut data = synthetic_data(64);
+    // Other prices than the chart's: every order fills somewhere else.
+    let moved = |lane: &[f64]| lane.iter().map(|price| price * 1.5 - 40.0).collect();
+    data.standard_ohlc = Some(pinewasm_vm::StandardOhlc {
+        open: moved(&data.open),
+        high: moved(&data.high),
+        low: moved(&data.low),
+        close: moved(&data.close),
+    });
+    let options = RunOptions::default();
+    for settings in ["", ", process_orders_on_close=true"] {
+        let source = |fills: &str| {
+            format!(
+                "//@version=6\nstrategy(\"Standard\", initial_capital=10000, fill_orders_on_standard_ohlc={fills}{settings})\nif bar_index % 10 == 2\n    strategy.entry(\"S\", strategy.short, qty=2)\nif bar_index % 10 == 5\n    strategy.entry(\"L\", strategy.long, limit=112)\nstrategy.exit(\"X\", \"S\", profit=50, loss=50)\nif bar_index % 10 == 9\n    strategy.close(\"L\", immediately=true)\nplot(close)\nplot(strategy.equity)\n"
+            )
+        };
+        let program = compile_csil(&source("true"));
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, 64, settings);
+        let own = run(&compile_csil(&source("false")), &data, &options);
+        assert_ne!(reference.strategy, own.strategy, "{settings}");
+    }
+
+    // An indicator places no orders, so the prices change nothing.
+    let indicator = "//@version=6\nindicator(\"Own\")\nplot(close)\n";
+    let program = compile_csil(indicator);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let chart = run_chart(&module, &program, &data, &options);
+    let own = MarketData {
+        standard_ohlc: None,
+        ..data.clone()
+    };
+    assert_run_matches(&run(&program, &own, &options), &chart, 64, "indicator");
+
+    // Malformed ones are refused, as by the interpreter.
+    data.standard_ohlc.as_mut().unwrap().high[7] = f64::INFINITY;
+    let strategy =
+        "//@version=6\nstrategy(\"Fit\")\nif bar_index == 2\n    strategy.entry(\"L\", strategy.long)\nplot(close)\n";
+    for source in [indicator, strategy] {
+        let program = compile_csil(source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let expected = &run(&program, &data, &options).errors[0].message;
+        let mut refused = Chart::new(&module);
+        assert_eq!(refused.prepare(64), status::OK);
+        assert_eq!(
+            &refused.init(&request(&data, &options, 64)).unwrap_err(),
+            expected
+        );
     }
 }
 
@@ -2447,6 +2547,22 @@ fn submatrix_endpoints_are_checked_before_narrowing_on_a_linked_chart() {
     }
 }
 
+/// An exit a distance in ticks away fills on an exact touch in a linked chart
+/// module.
+#[test]
+fn tick_distances_fill_on_an_exact_touch_like_the_interpreters() {
+    for case in &tick_levels::CASES {
+        let program = compile_csil(&case.source());
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let data = case.data(&synthetic_data(case.bars.len()));
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        case.assert_filled(&reference);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, case.bars.len(), "tick levels");
+    }
+}
+
 /// A script's own error stops the run on the bar it happens, with the
 /// interpreter's structured error and the bars before it intact.
 #[test]
@@ -2474,13 +2590,11 @@ fn a_runtime_error_is_the_interpreters() {
     }
 }
 
-/// A setter whose drawing or point is a bare `na`, or a constructor with such
-/// a point, stops both engines at the same instruction.
+/// `table.cell` on a bare `na`, and a bare `na` point for a setter of a live
+/// drawing or for a constructor, stop both engines at the same instruction.
 #[test]
-fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
+fn a_bare_na_table_or_point_stops_like_the_interpreter() {
     for call in [
-        "line.set_x1(na, 1)",
-        "box.set_lefttop(na, 1, 2.0)",
         "table.cell(na, 0, 0, \"x\")",
         "label.set_point(label.new(bar_index, close), na)",
         "line.new(first_point=na, second_point=na)",
@@ -2501,6 +2615,76 @@ fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
             assert_agrees(&reference, &chart, call),
             Agreement::Stopped,
             "{call}"
+        );
+    }
+}
+
+/// A setter on an `na` drawing does nothing and a copy of one is `na`, before
+/// and after bar 6 creates the drawings.
+#[test]
+fn setters_and_copies_of_na_drawings_match_the_interpreter() {
+    let create = "var line l = na\nvar label b = na\nvar box x = na\nvar linefill f = na\ntable t = na\nvar table u = table.new(position.top_left, 1, 1)\n\
+                  if bar_index == 6\n    l := line.new(0, low, bar_index, high)\n    b := label.new(0, high, \"t\")\n    \
+                  x := box.new(0, high, 1, low)\n    f := linefill.new(l, line.new(0, low, 1, low), color.red)\n";
+    for setters in [
+        "l.set_x2(bar_index + 5)\nl.set_y2(close)\nl.set_color(close > open ? color.green : color.red)\nl.set_width(2)\n\
+         l.set_style(line.style_dashed)\nplot(l.get_x2())\nplot(l.get_y2())\n",
+        "b.set_text(\"bar \" + str.tostring(bar_index))\nb.set_text_formatting(text.format_bold + text.format_italic)\n\
+         b.set_size(size.large)\nb.set_xy(bar_index + 1, ta.cum(close))\nplot(b.get_x())\nplot(b.get_y())\n\
+         plot(str.length(b.get_text()))\n",
+        "x.set_top(high + 1)\nx.set_rightbottom(bar_index, low)\nx.set_text_size(12)\n\
+         x.set_xloc(1, bar_index * 2, xloc.bar_index)\nplot(x.get_top())\nplot(x.get_right())\nplot(x.get_bottom())\n",
+        "f.set_color(close > open ? color.green : color.red)\nlinefill.get_line1(f).set_x1(bar_index)\n\
+         t.set_bgcolor(color.new(color.blue, bar_index % 90))\nt.set_frame_width(bar_index % 3)\nu.set_border_width(bar_index % 3)\nplot(l.get_x1())\n",
+        "chart.point p = bar_index == 2 ? na : chart.point.from_index(bar_index, close)\nl.set_first_point(p)\n\
+         b.set_point(p)\nx.set_top_left_point(p)\nx.set_bottom_right_point(p)\nplot(l.get_y1())\nplot(b.get_x())\n",
+        "c = b.copy()\nc.set_y(1.0)\nlabel.copy(b)\nplot(na(c) ? 1 : 0)\nplot(array.size(label.all))\nplot(b.get_y())\n\
+         l.copy().set_x1(3)\nplot(array.size(line.all))\n",
+        "if bar_index == 8\n    l.delete()\nl.set_xy1(bar_index, close)\nc = l.copy()\nplot(na(c) ? 1 : 0)\nplot(l.get_x1())\n",
+        "m = map.new<string, line>()\nm.put(\"l\", l)\nm.get(\"l\").set_xy2(bar_index, close)\nm.get(\"x\").set_x1(1)\n\
+         g = matrix.new<box>(1, 1)\ng.get(0, 0).set_left(1)\na = array.from(l, na)\na.get(1).set_x1(4)\nl[1].set_x1(bar_index)\n\
+         plot(l.get_x1())\nplot(l.get_x2())\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Set\", overlay=true)\n{create}{setters}");
+        assert_source_matches(&source, &RunOptions::default(), &[0, 1, 6, 12]);
+    }
+    // A script without a constructor never has a drawing.
+    for body in [
+        "line l = na\nl.set_x2(bar_index)\nl.set_xy1(bar_index, close)\nc = l.copy()\nplot(na(c) ? close : 0)\n",
+        "type Holder\n    label b\nh = Holder.new()\nh.b.set_text(\"x\")\nlabel.copy(h.b)\nplot(close)\n",
+        "table.set_bgcolor(na, color.red)\nlabel.set_point(na, na)\nplot(close)\n",
+        "table t = na\nt.cell_set_text(0, 9, \"x\")\ntable.clear(na, 0, 0)\nt.merge_cells(0, 0, 9, 9)\nplot(close)\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Set\", overlay=true)\n{body}");
+        assert_source_matches(&source, &RunOptions::default(), &[0, 1, 5]);
+    }
+}
+
+/// An evicted label and a deleted box or line are `na`, and setters leave them
+/// alone. Their copies are live drawings with the same fields, also after the
+/// heap was collected.
+#[test]
+fn setters_and_copies_of_retired_drawings_match_the_interpreter() {
+    for body in [
+        "old = label.new(0, 5.0)\nlabel.new(1, 6.0)\nold.set_y(9.0)\nc = old.copy()\nplot(na(old) and not na(c) and c.get_y() == 5.0 and na(old.get_y()) ? 1 : 0)\n",
+        "old = box.new(0, 5.0, 1, 4.0)\nold.delete()\nold.set_top(9.0)\nold.set_lefttop(1, 9.0)\nc = box.copy(old)\nplot(na(old) and c.get_top() == 5.0 and array.size(box.all) == bar_index + 1 ? 1 : 0)\n",
+        "var old = line.new(0, 1.0, 1, 2.0)\nvar saved = array.from(old)\nif barstate.isfirst\n    old.delete()\n\
+         for i = 0 to 20000\n    array.new_float(8, close)\nc = saved.get(0).copy()\nsize = array.size(line.all)\n\
+         y = c.get_y2()\nc.delete()\nplot(na(old) and y == 2.0 and size == 1 ? 1 : 0)\n",
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"Retired\", overlay=true, max_labels_count=1)\n{body}");
+        assert_source_matches(&source, &RunOptions::default(), &[1, 4]);
+        let outcome = run(
+            &compile_csil(&source),
+            &synthetic_data(4),
+            &RunOptions::default(),
+        );
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(
+            outcome.plots[0].values,
+            vec![Value::Float(1.0); 4],
+            "{body}"
         );
     }
 }
@@ -3437,6 +3621,54 @@ fn calculated_window_lengths_match_the_interpreter() {
     }
 }
 
+/// A call reads a flag that comes from an input or from the bar, and an offset
+/// of either sign, in the module's own code.
+#[test]
+fn flags_and_negative_offsets_follow_each_run() {
+    for (call, value) in [
+        ("a = ta.stdev(close, 5, b)", "a"),
+        ("a = ta.variance(close, 5, close > open)", "a"),
+        ("a = ta.variance(close, 5, b and close > open)", "a"),
+        (
+            "[a, c, d] = ta.kc(close, 5, n * 0.5, b)",
+            "a + c * 2 + d * 3",
+        ),
+        ("a = ta.kcw(close, 5, 2, b)", "a"),
+        ("a = ta.alma(close, 6, 0.55, 2, b)", "a"),
+        ("a = ta.tr(b)", "a"),
+        ("a = ta.linreg(close, 5, n)", "a"),
+        ("a = ta.linreg(close, 5, n * 2 - 1)", "a"),
+        ("a = ta.linreg(close, 5, b ? n : -n)", "a"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"P\")\nb = input.bool(true)\nn = input.int(1)\n{call}\nplot({value})\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{call}");
+        for (flag, offset) in [(true, 1), (false, -1), (true, -7), (false, 3), (true, 1)] {
+            let options = RunOptions {
+                inputs: [
+                    (0, pinewasm_hir::InputValue::Bool(flag)),
+                    (1, pinewasm_hir::InputValue::Int(offset)),
+                ]
+                .into(),
+                ..RunOptions::default()
+            };
+            for bars in [1, 3, 90] {
+                let data = synthetic_data(bars);
+                let reference = run(&program, &data, &options);
+                let chart = run_chart(&module, &program, &data, &options);
+                assert_eq!(
+                    assert_agrees(&reference, &chart, &source),
+                    Agreement::Finished,
+                    "{call} {flag} {offset}"
+                );
+            }
+        }
+    }
+}
+
 /// A parameter out of range stops the interpreter at its call. The module
 /// hands that run back, and also one whose `ta.supertrend` factor is `na`,
 /// which the interpreter finishes.
@@ -3447,7 +3679,7 @@ fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
         ("ta.alma(close, 6, 0.85, x - 1)", 1.0),
         ("ta.sar(x - 1, 0.02, 0.2)", 0.5),
         ("ta.percentile_nearest_rank(close, 7, x * 20)", 5.5),
-        ("ta.linreg(close, 5, math.round(x) - 2)", 1.0),
+        ("ta.linreg(close, 5, math.round(x) * -40000)", 3.0),
     ] {
         let source = format!(
             "//@version=6\nindicator(\"P\")\nx = input.float(2.0)\nplot(bar_index < 20 ? close : {call})\n"
@@ -3483,6 +3715,30 @@ fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
     assert!(reference.errors.is_empty(), "{:?}", reference.errors);
     let chart = run_chart(&module, &program, &data, &RunOptions::default());
     assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 20));
+}
+
+/// A median, a mode or a pivot runs in a linked chart only in a request, which
+/// the module's host works out. A missing length or width gives the
+/// interpreter's values there.
+#[test]
+fn requested_windows_without_a_length_match_in_linked_charts() {
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(close, n)",
+        "ta.pivothigh(n, n)",
+        "ta.pivotlow(close, 1, n)",
+    ] {
+        for timeframe in ["timeframe.period", "\"1W\""] {
+            for length in ["bar_index % 4 + 1", "(bar_index % 7 + 3) / 2"] {
+                let source = format!(
+                    "//@version=6\nindicator(\"L\")\n\
+                     int n = bar_index < 3 or bar_index % 7 == 5 ? na : {length}\n\
+                     plot(request.security(syminfo.tickerid, {timeframe}, {call}))\n"
+                );
+                assert_source_matches(&source, &RunOptions::default(), &[4, 300]);
+            }
+        }
+    }
 }
 
 /// A history offset computed at run time that no history buffer holds stops
@@ -5841,6 +6097,30 @@ plot(ta.correlation(x, y, 3))
 }
 
 #[test]
+fn sparse_deviations_and_ranges_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse deviations")
+n = input.int(2, minval=1, maxval=12)
+x = bar_index % 7 < 3 ? na : close
+h = bar_index % 11 == 0 ? na : high
+l = bar_index % 5 == 0 ? na : low
+plot(ta.stdev(x, n))
+plot(ta.variance(x, n, false))
+plot(ta.cmo(x, n))
+plot(ta.stoch(close, h, l, n))
+plot(ta.stoch(x, h, l, n))
+plot(ta.wpr(n))
+"#;
+    for n in [1, 2, 9] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_source_matches(source, &options, &[1, 50]);
+    }
+}
+
+#[test]
 fn linked_message_fields_match_the_interpreter() {
     let source = r#"//@version=6
 indicator("Substitutions")
@@ -5896,10 +6176,13 @@ plot(timestamp("1970-01-0" + str.tostring(bar_index + 1)))
     let loaded = Loaded::new(&module);
     let data = synthetic_data(4);
     for (text, outcome) in [
-        ("3 Nov 2024 01:30 America/New_York", Agreement::Finished),
-        ("Wed, 31 Dec 1969 23:59:59 +0000", Agreement::Finished),
+        ("3 Nov 2024 01:30 GMT-5", Agreement::Finished),
+        ("31 Dec 1969 23:59:59 +0000", Agreement::Finished),
         ("2024-01-01T12:34:56-05:00", Agreement::Finished),
-        ("2023-02-29", Agreement::Stopped),
+        ("1 Jan 24", Agreement::Finished),
+        // Text that is not a date gives na.
+        ("2023-02-29", Agreement::Finished),
+        ("3 Nov 2024 01:30 GMT+19", Agreement::Stopped),
     ] {
         let mut options = RunOptions::default();
         options.inputs.insert(0, InputValue::String(text.into()));

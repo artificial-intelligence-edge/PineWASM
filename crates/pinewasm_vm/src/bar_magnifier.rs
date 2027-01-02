@@ -6,7 +6,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::{resample, timeframe_in_seconds, BarMagnifierReport, MarketData, RequestTimeframeBars};
+use crate::{
+    broker::high_comes_first, resample, timeframe_in_seconds, BarMagnifierReport, MarketData,
+    RequestTimeframeBars, StandardPrices,
+};
 
 /// Instructions charged for each lower bar, one for each of its prices.
 const UNITS_PER_LOWER_BAR: u64 = 4;
@@ -136,15 +139,24 @@ impl BarMagnifier {
             .checked_mul(UNITS_PER_LOWER_BAR)
             .and_then(|work| instructions.checked_sub(work))
             .ok_or(())?;
+        // The broker fills along the lower bars, so they have to agree with the
+        // prices it uses, also when the chart shows others.
+        let StandardPrices {
+            open,
+            high,
+            low,
+            close,
+        } = data.broker_bar(bar);
         let path = LowerPath {
             feed: Arc::clone(feed),
+            count: bars.len(),
             next: 0,
             reached: None,
             finished_volume: 0.0,
-            open: data.open[bar],
-            high: data.high[bar],
-            low: data.low[bar],
-            close: data.close[bar],
+            open,
+            high,
+            low,
+            close,
             volume: data.volume[bar],
             same: data.mintick / 2.0,
             bars,
@@ -159,9 +171,10 @@ impl BarMagnifier {
 }
 
 /// The path of a bar from its open to its close. It visits the extreme nearer
-/// the open first, and the high when both are equally near.
+/// the open first, and the low when both are equally near. Without an open,
+/// the low comes first too.
 pub(crate) fn ohlc_path(open: f64, high: f64, low: f64, close: f64) -> [f64; 4] {
-    if (high - open).abs() <= (open - low).abs() {
+    if high_comes_first(open, high, low) {
         [open, high, low, close]
     } else {
         [open, low, high, close]
@@ -171,19 +184,24 @@ pub(crate) fn ohlc_path(open: f64, high: f64, low: f64, close: f64) -> [f64; 4] 
 /// One price that the broker visits in a historical bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PathPoint {
-    /// Where the price came from. Equal to `price` at an open: nothing traded
-    /// between the price before it and this one.
+    /// Where the price came from: the last known price of the path. Equal to
+    /// `price` at an open: nothing traded between the price before it and this
+    /// one.
     pub(crate) previous: f64,
     pub(crate) price: f64,
     /// The bar's volume up to this price.
     pub(crate) volume: f64,
+    /// Which of the chart bar's own four steps this is, 0 to 3, for a script
+    /// that sees other prices than the broker. Lower prices are spread evenly
+    /// over the four steps.
+    pub(crate) step: usize,
     pub(crate) first: bool,
     pub(crate) last: bool,
 }
 
 /// The prices that the broker visits in one historical bar, in order.
 pub(crate) enum Path {
-    /// The bar's own four prices.
+    /// The bar's own four prices. One that is not finite is missing.
     Chart {
         prices: [f64; 4],
         volume: f64,
@@ -195,13 +213,9 @@ pub(crate) enum Path {
 
 impl Path {
     pub(crate) fn of_chart_bar(data: &MarketData, bar: usize) -> Path {
+        let prices = data.broker_bar(bar);
         Path::Chart {
-            prices: ohlc_path(
-                data.open[bar],
-                data.high[bar],
-                data.low[bar],
-                data.close[bar],
-            ),
+            prices: ohlc_path(prices.open, prices.high, prices.low, prices.close),
             volume: data.volume[bar],
             next: 0,
         }
@@ -221,10 +235,14 @@ impl Iterator for Path {
                 let index = *next;
                 let price = *prices.get(index)?;
                 *next += 1;
+                // Nothing trades at a missing price, so the move to this one
+                // starts from the known price before it.
+                let known = prices[..index].iter().rev().find(|price| price.is_finite());
                 Some(PathPoint {
-                    previous: prices[index.saturating_sub(1)],
+                    previous: known.copied().unwrap_or(price),
                     price,
                     volume: *volume * (index as f64 + 1.0) / 4.0,
+                    step: index,
                     first: index == 0,
                     last: index == 3,
                 })
@@ -235,9 +253,11 @@ impl Iterator for Path {
 }
 
 /// The lower bars of one chart bar, read by index, with the chart bar's own
-/// prices.
+/// prices: the actual ones when the broker uses those.
 pub(crate) struct LowerPath {
     feed: Arc<RequestTimeframeBars>,
+    /// How many lower bars there are.
+    count: usize,
     bars: Range<usize>,
     /// The next price, 0 to 3, of the first bar in `bars`.
     next: usize,
@@ -266,7 +286,7 @@ impl LowerPath {
     }
 
     /// Whether the lower bars have the open, high, low and close of the chart
-    /// bar. Bars that miss a part of it, are adjusted in another way or cover
+    /// bar, as the broker sees it. Bars that miss a part of it, are adjusted in another way or cover
     /// other trading hours would give fills at prices the chart does not show.
     fn matches(&self) -> bool {
         let same = |a: f64, b: f64| (a - b).abs() < self.same;
@@ -293,9 +313,10 @@ impl LowerPath {
     }
 
     /// [`ohlc_path`] of a lower bar. As with prices, two distances from the open that
-    /// differ by less than half a tick are the same. The difference is float noise.
+    /// differ by less than half a tick are the same, and then the low comes first. The
+    /// difference is float noise.
     fn path_of(&self, open: f64, high: f64, low: f64, close: f64) -> [f64; 4] {
-        if (high - open) - (open - low) < self.same {
+        if (open - low) - (high - open) >= self.same {
             [open, high, low, close]
         } else {
             [open, low, high, close]
@@ -328,6 +349,7 @@ impl LowerPath {
         };
         // Nothing trades between two lower bars.
         let previous = self.reached.filter(|_| index > 0).unwrap_or(price);
+        let visited = (self.count - self.bars.len()) * 4 + index;
         self.reached = Some(price);
         self.next = (index + 1) % 4;
         if self.next == 0 {
@@ -338,6 +360,7 @@ impl LowerPath {
             previous,
             price,
             volume,
+            step: visited / self.count,
             first,
             last,
         })

@@ -401,13 +401,15 @@ pub fn ta_alma_arm<F: crate::state::FloatOps>(
 
 /// Root for the generic `State::Stoch` arm (`ta.stoch`).
 pub fn ta_stoch_arm<F: crate::state::FloatOps>(
-    ring: &mut crate::arena::PairRing,
+    highs: &mut crate::arena::Ring,
+    lows: &mut crate::arena::Ring,
+    last: &mut F,
     cells: &mut [F],
     source: F,
     high: F,
     low: F,
 ) -> F {
-    crate::engine::stoch_arm_generic(ring, cells, source, high, low)
+    crate::engine::stoch_arm_generic(highs, lows, last, cells, source, high, low)
 }
 
 /// Root for the generic `State::Sar` arm (`ta.sar`).
@@ -603,14 +605,15 @@ pub fn ta_cci_arm<F: crate::state::FloatOps>(
     crate::engine::cci_arm_generic(ring, cells, x)
 }
 
-/// Root for the generic `ta.cmo` arm (`State::Window` push, readiness,
-/// `cmo_arm!`).
+/// Root for the generic `State::Cmo` arm (`ta.cmo`).
 pub fn ta_cmo_arm<F: crate::state::FloatOps>(
-    ring: &mut crate::arena::Ring,
+    prev: &mut F,
+    gains: &mut crate::arena::Ring,
+    losses: &mut crate::arena::Ring,
     cells: &mut [F],
     x: F,
 ) -> F {
-    crate::engine::cmo_arm_generic(ring, cells, x)
+    crate::engine::cmo_arm_generic(prev, gains, losses, cells, x)
 }
 
 /// Root for the generic `ta.percentile_linear_interpolation` arm

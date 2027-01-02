@@ -219,6 +219,9 @@ fn exported_overloads_are_chosen_by_their_parameters() {
         "plot(math.abs(5))\nplot(math.abs(\"a\"))",
         &[1.0, 2.0],
     );
+    // The built-in `math.sign` would make this argument an int.
+    let user = "f(int x) => 1\nf(string x) => 2\nplot(f(math.sign(3)))";
+    check("math", exports, user, &[2.0]);
 }
 
 /// `for ... in` is no call in the script: the calls that it becomes stay built-ins.

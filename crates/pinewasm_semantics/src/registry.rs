@@ -56,20 +56,21 @@ pub enum TaParamKind {
     /// A number within `0 ..= 100` inclusive (the `ta.percentile_*`
     /// percentage), baked or read as [`TaParamKind::ConstFloat`] is.
     ConstPercent,
-    /// A const `true`/`false` literal, baked as 1/0; optional when `default`
-    /// is set.
+    /// A bool; optional when `default` is set. A constant is baked as 1/0;
+    /// every other value up to the parameter's [`TaParam::max_qualifier`] is
+    /// read on each call.
     ConstBool { default: Option<bool> },
     /// A `timeframe` string (`timeframe.change`). Its only user is lowered
     /// onto `time(timeframe)` before any param is baked, so it accepts a
     /// `series string`; see its declared [`TaParam::max_qualifier`].
-    /// Optional when `default` is set.
-    ConstTimeframe { default: Option<i64> },
+    /// Optional: without it, the call uses the chart's timeframe.
+    ConstTimeframe,
 }
 
 impl TaParamKind {
     /// The strongest qualifier this kind takes unless its parameter says
-    /// otherwise: runtime operands take `series`, a number takes `simple`, and
-    /// a bool must be a `true`/`false` literal.
+    /// otherwise: runtime operands take `series`, and a number or bool takes
+    /// `simple`.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
@@ -77,8 +78,9 @@ impl TaParamKind {
             }
             TaParamKind::ConstInt { .. }
             | TaParamKind::ConstFloat { .. }
-            | TaParamKind::ConstPercent => Qualifier::Simple,
-            TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
+            | TaParamKind::ConstPercent
+            | TaParamKind::ConstBool { .. } => Qualifier::Simple,
+            TaParamKind::ConstTimeframe => Qualifier::Const,
         }
     }
 }
@@ -118,9 +120,8 @@ impl TaParam {
         match self.kind {
             TaParamKind::ConstInt { default, .. } => default.is_none(),
             TaParamKind::ConstBool { default } => default.is_none(),
-            TaParamKind::ConstTimeframe { default } => default.is_none(),
             TaParamKind::ConstFloat { optional, .. } => !optional,
-            TaParamKind::SourceDefaulted(_) => false,
+            TaParamKind::SourceDefaulted(_) | TaParamKind::ConstTimeframe => false,
             _ => true,
         }
     }
@@ -509,7 +510,8 @@ pub enum ParamTypeRule {
     NumericOrColor,
     /// Any value-producing type.
     AnyValue,
-    /// Value-producing types other than bool; booleans cannot be na.
+    /// Value-producing types other than bool, plot and hline: booleans cannot
+    /// be na, and the reference lists no plot or hline type for `na()`.
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
@@ -526,7 +528,7 @@ impl ParamTypeRule {
             ParamTypeRule::NumericOrBool => "int, float, or bool",
             ParamTypeRule::NumericOrColor => "int, float, or color",
             ParamTypeRule::AnyValue => "any value",
-            ParamTypeRule::NonBooleanValue => "a non-boolean value",
+            ParamTypeRule::NonBooleanValue => "a non-boolean value other than a plot or hline ID",
             ParamTypeRule::StringOnly => "string",
             ParamTypeRule::Stringable => "int, float, bool, string, or an array of them",
         }
@@ -1779,17 +1781,6 @@ impl BuiltinRegistry {
         self.functions.get(name)
     }
 
-    /// Whether `name` without parentheses is a variable of the `ta` namespace,
-    /// such as `ta.obv`. `ta.tr` and `ta.vwap` are functions as well.
-    pub(crate) fn is_ta_variable(&self, name: &str) -> bool {
-        self.lookup_function(name).is_some_and(|function| {
-            matches!(
-                function.kind,
-                BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap)
-            ) || function.ta_engine.as_ref().is_some_and(Vec::is_empty)
-        })
-    }
-
     pub fn lookup_constant(&self, name: &str) -> Option<&BuiltinConstant> {
         self.constants.get(name)
     }
@@ -1818,16 +1809,17 @@ impl BuiltinRegistry {
     }
 
     /// Whether `name` is a built-in type or the namespace of a built-in
-    /// function, variable or constant (`ta`, `color`, `syminfo`, ...). The
-    /// An enum may not take such a name. The drawing,
-    /// collection and order-flow types are listed explicitly because some of
-    /// their calls are analyzed outside the registry.
+    /// function, variable or constant (`ta`, `color`, `syminfo`, ...).
+    /// An enum may not take such a name.
     pub fn is_builtin_type_or_namespace(&self, name: &str) -> bool {
-        const TYPES_AND_NAMESPACES: &[&str] = &[
-            "int",
-            "float",
-            "bool",
-            "string",
+        matches!(name, "int" | "float" | "bool" | "string") || self.is_builtin_namespace(name)
+    }
+
+    /// A variable of a user-defined type can have the name of a namespace.
+    /// Drawing, collection and order-flow calls can bypass the registry,
+    /// so their namespaces are also listed explicitly.
+    pub(crate) fn is_builtin_namespace(&self, name: &str) -> bool {
+        const NAMESPACES: &[&str] = &[
             "color",
             "array",
             "matrix",
@@ -1843,7 +1835,7 @@ impl BuiltinRegistry {
             "volume_row",
         ];
         let in_namespace = |full: &str| full.split_once('.').is_some_and(|(ns, _)| ns == name);
-        TYPES_AND_NAMESPACES.contains(&name)
+        NAMESPACES.contains(&name)
             || self.series.keys().any(|full| in_namespace(full))
             || self.functions.keys().any(|full| in_namespace(full))
             || self.constants.keys().any(|full| in_namespace(full))
@@ -2372,7 +2364,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         TaParamKind::ConstBool {
             default: Some(true),
         },
-    );
+    )
+    .accepting(Qualifier::Series);
     let percentage = TaParam::new("percentage", TaParamKind::ConstPercent);
     let pos_float = |name: &'static str| {
         TaParam::new(
@@ -2584,7 +2577,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                 TaParam::new(
                     "offset",
                     TaParamKind::ConstInt {
-                        min: 0,
+                        min: -100_000,
                         max: 100_000,
                         default: None,
                     },
@@ -2619,8 +2612,9 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.mfi", TaFunc::Mfi, vec![src("series"), length()]),
         ta_engine_function("ta.wpr", TaFunc::Wpr, vec![length()]),
         // Variable-style builtins: empty signatures. They read market data
-        // directly, are referenced as bare names (`ta.obv`), and keep
-        // per-site state like every other engine function.
+        // directly and are referenced as bare names (`ta.obv`). A mention that
+        // can miss bars reads a value that is worked out ahead of the script
+        // (`analyze_bar_variable`).
         ta_engine_function("ta.obv", TaFunc::Obv, vec![]),
         ta_engine_function("ta.accdist", TaFunc::AccDist, vec![]),
         ta_engine_function("ta.nvi", TaFunc::Nvi, vec![]),
@@ -2701,8 +2695,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "timeframe.change",
             TaFunc::TimeframeChange,
             vec![
-                TaParam::new("timeframe", TaParamKind::ConstTimeframe { default: None })
-                    .accepting(Qualifier::Series),
+                TaParam::new("timeframe", TaParamKind::ConstTimeframe).accepting(Qualifier::Series)
             ],
         ),
         // Tuple-returning engine functions (`[a, b, c] = f(...)`). Each pushes

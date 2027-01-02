@@ -916,7 +916,7 @@ impl Heap {
                     return None;
                 }
                 if contains_target {
-                    // `apply_refs_to_na` inspects these values once more.
+                    // `apply_refs_to_displaced_table` inspects these values once more.
                     work_units = work_units.saturating_add(value_count);
                     if work_units > max_work {
                         return None;
@@ -931,40 +931,24 @@ impl Heap {
         })
     }
 
-    /// Apply a plan produced by [`Heap::plan_refs_to_na`]. Returns the number
-    /// of reference values replaced. The heap must not change between planning
-    /// and applying; callers charge [`RefNaPlan::work_units`] first.
-    pub fn apply_refs_to_na(&mut self, target: HandleId, plan: &RefNaPlan) -> usize {
-        let mut replaced = 0;
-        for handle in &plan.affected {
-            if let Some(object) = self.get_mut(*handle) {
-                object.visit_values_mut(&mut |value| {
-                    if matches!(value, Value::Ref(reference) if *reference == target) {
-                        *value = Value::Na;
-                        replaced += 1;
-                    }
-                });
-            }
-        }
-        replaced
-    }
-
-    /// Apply the same charged alias plan for same-position table replacement.
-    /// Unlike explicit deletion, displacement preserves the supplied table
-    /// lifetime identity in the unavailable alias, without a heap reference.
-    /// The heap must not change between planning and applying the plan.
+    /// Apply a plan produced by [`Heap::plan_refs_to_na`] for a table that
+    /// another table replaced or that the script deleted. Each alias becomes
+    /// [`Value::DisplacedTable`] with the supplied token, without a heap
+    /// reference. Returns the number of reference values replaced. The heap
+    /// must not change between planning and applying; callers charge
+    /// [`RefNaPlan::work_units`] first.
     pub fn apply_refs_to_displaced_table(
         &mut self,
         target: HandleId,
         plan: &RefNaPlan,
-        identity: std::num::NonZeroU64,
+        token: std::num::NonZeroU64,
     ) -> usize {
         let mut replaced = 0;
         for handle in &plan.affected {
             if let Some(object) = self.get_mut(*handle) {
                 object.visit_values_mut(&mut |value| {
                     if matches!(value, Value::Ref(reference) if *reference == target) {
-                        *value = Value::DisplacedTable(identity);
+                        *value = Value::DisplacedTable(token);
                         replaced += 1;
                     }
                 });

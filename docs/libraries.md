@@ -145,7 +145,7 @@ forms are accepted in library source and in scripts that import it:
 | Trailing-dot floats (`8.`) | Equal to `8.0`; the dot stays separate before an identifier (`x.field`). |
 | Exponent literals (`10e10`, `2.5e-3`) | Float-typed. |
 | Line wrapping | A continuation line indented by a non-block amount joins the previous logical line. |
-| Typed / qualified parameters | `f(series float src, simple int n, array<color> shades)` — the qualifier is accepted and dropped; the type is recorded. A parameter literally named after a qualifier still works. |
+| Typed / qualified parameters | `f(series float src, simple int n, array<color> shades)` — the type and the qualifier are checked, and both take part in the choice of an overload. A parameter literally named after a qualifier still works. |
 | `array<T>` of any element / `T[]` sugar | `array<color>`, `int[]`, `MyType[]`. |
 | UDT / enum variable annotations | `Settings s = Settings.new(...)`, beyond the drawing types. |
 | Compound assignment | `+= -= *= /= %=` desugar to `x := x op e`. |

@@ -53,7 +53,7 @@ pub const E0202: &str = "E0202";
 /// Called a name that is a value, not a function.
 pub const E0203: &str = "E0203";
 /// Wrong argument count (also: missing `indicator` title, extra arguments,
-/// `timeframe_gaps` without `timeframe`).
+/// `timeframe_gaps` without `timeframe`, or `timeframe` with drawings or `alert()`).
 pub const E0204: &str = "E0204";
 /// Argument type mismatch (also: non-string `indicator` title, and a
 /// user-function parameter default that is not of the declared type).
@@ -72,8 +72,9 @@ pub const E0209: &str = "E0209";
 /// History offset is not an `int`.
 pub const E0210: &str = "E0210";
 /// Duplicate declaration in the same scope, shadowing a built-in variable the
-/// script also uses, or a user function with the name of a built-in function or
-/// a cast.
+/// script also uses, a user function with the name of a built-in function or a
+/// cast, or using a built-in member through a UDT variable with the name of its
+/// namespace.
 pub const E0211: &str = "E0211";
 /// Void misuse: assigning a void value, or an effect call inside an
 /// expression.
@@ -113,8 +114,8 @@ pub const E0224: &str = "E0224";
 /// `switch` structural error, or a tuple/destructuring error (arity
 /// mismatch, tuple in an illegal position, tuple call used as a scalar).
 pub const E0225: &str = "E0225";
-/// Type-annotated declaration mismatch (initializer incompatible with the
-/// annotation; only `float x = <int>` coerces).
+/// Incompatible declaration type. An initializer conflicts with its
+/// annotation, or `varip` would retain a drawing or table ID.
 pub const E0226: &str = "E0226";
 /// A value-producing `if`/`switch` branch is empty or does not end in a
 /// value expression.
@@ -159,7 +160,8 @@ pub const E0240: &str = "E0240";
 pub const E0241: &str = "E0241";
 /// `request.security(...)` restriction: non-constant symbol/timeframe,
 /// out-of-range timeframe, a merge setting that is not known when the script is compiled, lookahead-on with an
-/// external symbol.
+/// external symbol. Also a statement that is a `request.*` call and not the
+/// last one of its block.
 pub const E0242: &str = "E0242";
 /// Library/import/export error: unresolved import, `export` outside a
 /// library, a library that exports nothing, private call through an alias,
@@ -205,8 +207,7 @@ pub const E0252: &str = "E0252";
 /// A script limit is exceeded: more than 64 plot counts,
 /// or more than 1,200 variables in one scope.
 pub const E0253: &str = "E0253";
-/// Cannot use a plot-family call or `alertcondition()` in local scope, or a
-/// plot handle as a ternary operand.
+/// Cannot use a plot-family call or `alertcondition()` in local scope.
 pub const E0254: &str = "E0254";
 /// An indicator or strategy lacks an output or a strategy order placement.
 pub const E0255: &str = "E0255";
@@ -260,8 +261,13 @@ pub const W0015: &str = "W0015";
 /// A loop changes what the fixed symbol or timeframe of a request in it comes
 /// from, after the request. Every pass requests the value from before the loop.
 pub const W0016: &str = "W0016";
-/// A statement gives the result of a `request.*` call to nothing. The call still runs.
+/// The result of a `request.*` call is not used where that is accepted, such as at the
+/// end of an `if` block. The call still runs.
 pub const W0017: &str = "W0017";
 /// The compiler does not know the value of a constant bool setting of
 /// `indicator` or `library`, so the setting keeps its default.
 pub const W0018: &str = "W0018";
+/// An argument of `indicator()` or `strategy()` does not apply as written: a
+/// drawing count above its limit is held at the limit, and `linktoseries` has
+/// no effect.
+pub const W0019: &str = "W0019";

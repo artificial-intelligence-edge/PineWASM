@@ -11,6 +11,7 @@
 //! - a `:=` whose target cannot be assigned (`E0217`);
 //! - an output or declaration call that a local scope may not hold (`E0254`,
 //!   `E0214`);
+//! - a `request.*` call whose result is not used (`E0242`);
 //! - an unknown name (`E0201`, `E0202`, `E0237`, `E0238`, `E0239`, `E0243`);
 //! - recursion (`E0224`).
 //!
@@ -18,8 +19,9 @@
 //! arguments and declared types. Where a name could be legal the walk is
 //! silent, so it refuses no body that a call could accept. It is silent too
 //! where a call refuses a name that is legal in Pine. That is a method that calls
-//! the built-in one of its own name, and `m(x)`, which a call reads as the
-//! function or the output `m` where a method `m` can be meant.
+//! the built-in one of its own name with the same parameters, and `m(x)`, which
+//! a call reads as the function or the output `m` where a method `m` can be
+//! meant.
 //!
 //! The walk only reads the analysis and adds errors to it, so it changes nothing
 //! in a script that compiles. No list of the script or of a library is searched
@@ -97,6 +99,7 @@ enum Binding {
 enum Finding<'a> {
     Unassignable(&'a ast::Ident, Unassignable),
     GlobalOnlyCall(&'static str, Span),
+    BareRequest(&'a str, Span),
     IndicatorCall(Span),
     UnknownIdentifier {
         ident: &'a ast::Ident,
@@ -291,6 +294,7 @@ impl<'r> Analyzer<'r> {
         match finding {
             Finding::Unassignable(target, why) => self.report_unassignable(target, why),
             Finding::GlobalOnlyCall(name, span) => self.report_global_only_call(name, span),
+            Finding::BareRequest(name, span) => self.report_bare_request(name, span),
             Finding::IndicatorCall(span) => self.report_local_indicator_call(span),
             Finding::UnknownIdentifier {
                 ident,
@@ -494,10 +498,27 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         for (name, binding) in declared {
             self.declare(name, *binding);
         }
-        for stmt in stmts {
+        for (index, stmt) in stmts.iter().enumerate() {
             self.stmt(stmt);
+            // The last statement is the value of the block.
+            if index + 1 < stmts.len() {
+                self.bare_request(stmt);
+            }
         }
         self.scopes.pop();
+    }
+
+    /// Find a statement that is a `request.*` call.
+    fn bare_request(&mut self, stmt: &'a ast::Stmt) {
+        let ast::Stmt::Expr { expr, span } = stmt else {
+            return;
+        };
+        if let Some(name) = self.analyzer.bare_request(expr) {
+            // A variable can have the name of the namespace.
+            if !self.is_variable(head_segment(name)) {
+                self.findings.push(Finding::BareRequest(name, *span));
+            }
+        }
     }
 
     fn stmt(&mut self, stmt: &'a ast::Stmt) {
@@ -741,7 +762,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((_, alias, function)) = analyzer.library_call(name, generic) {
             // A variable and a type of that name come before the library.
             if self.is_variable(alias) {
-                self.own_method_edge(alias, function, span);
+                self.own_method_edge(alias, function, span, false);
             } else if let Some(type_name) = analyzer.declared_type(alias) {
                 self.findings.push(Finding::UnknownTypeMember {
                     type_name,
@@ -784,7 +805,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 }
                 if self.is_variable(head_segment(name)) {
                     // A variable can have the name of its type.
-                    self.own_method_edge(prefix, member, span);
+                    self.own_method_edge(prefix, member, span, false);
                 } else {
                     self.findings.push(Finding::UnknownTypeMember {
                         type_name,
@@ -816,7 +837,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((receiver, method)) = name.rsplit_once('.') {
             // A method of a variable, of a field of one, or of an enum member.
             if self.is_variable(head_segment(receiver)) {
-                self.own_method_edge(receiver, method, span);
+                self.own_method_edge(receiver, method, span, false);
                 return;
             }
             if self.enum_member(receiver, callee.span) || self.built_in_receiver(receiver, method) {
@@ -862,7 +883,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 ..
             }) = args.first()
             {
-                self.own_method_edge(&receiver.name, name, span);
+                self.own_method_edge(&receiver.name, name, span, true);
             }
             return;
         }
@@ -912,8 +933,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
     /// Note a call of a method on a parameter whose type is written in the
     /// definition. A built-in or imported method of that name is left out: a
-    /// method can replace it, and then this may be a call of the replaced one.
-    fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span) {
+    /// method can replace it, and then this may be a call of the replaced one. The
+    /// call is `receiver.method(...)`, or `method(receiver, ...)` in the `function_form`.
+    fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span, function_form: bool) {
         let Some(Binding::Parameter(place)) = self.local(receiver) else {
             return;
         };
@@ -924,15 +946,18 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         };
         let analyzer = self.analyzer;
         let find = |_: &str| analyzer.receiver_type_key(ty);
-        let Some(receiver) = found_once(&self.names.receivers, &ty.describe(), find) else {
+        let Some(receiver_type) = found_once(&self.names.receivers, &ty.describe(), find) else {
             return;
         };
-        let key = (receiver, method.to_string());
         let methods = analyzer.current_methods();
-        let Some(defs) = methods.and_then(|methods| methods.get(&key)) else {
+        let of_type = |receiver: &str| methods?.get(&(receiver.to_string(), method.to_string()));
+        // In the function form an `int` receiver reaches a `float` method too. With
+        // both, the one that a call means depends on the other arguments.
+        let widened = of_type("float").filter(|_| function_form && receiver_type == "int");
+        let ((Some(defs), None) | (None, Some(defs))) = (of_type(&receiver_type), widened) else {
             return;
         };
-        if !analyzer.is_built_in_method(&key.0, method) && !self.may_import_method(method) {
+        if !analyzer.is_built_in_method(&receiver_type, method) && !self.may_import_method(method) {
             self.edge(defs, call);
         }
     }
@@ -940,7 +965,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
 /// Whether `name` is one of the functions of the footprint namespaces, which
 /// the registry does not hold.
-fn is_footprint_function(name: &str) -> bool {
+pub(crate) fn is_footprint_function(name: &str) -> bool {
     match name.split_once('.') {
         Some(("request", "footprint")) => true,
         Some((footprint::FOOTPRINT_TYPE, member)) => {
@@ -1094,7 +1119,7 @@ mod tests {
             .collect();
         assert!(values.len() > 700 && calls.len() > 500);
         let values = values.iter().map(|name| format!("    x := {name}\n"));
-        let calls = calls.iter().map(|name| format!("    {name}()\n"));
+        let calls = calls.iter().map(|name| format!("    x := {name}()\n"));
         let lines: String = values.chain(calls).collect();
         let program = parsed(&format!("//@version=6\nf() =>\n    x = 1\n{lines}    1\n"));
         let mut analyzer = analyzer();

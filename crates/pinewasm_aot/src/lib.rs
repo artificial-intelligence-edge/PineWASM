@@ -820,6 +820,20 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             "per-field rollback requires interpreter".into(),
         ));
     }
+    // The emitted loop and direct feed loads use absolute bar numbers.
+    // Strategies have more specific preflight errors in both tiers.
+    if program.metadata.rebase_calculated_bars && program.metadata.strategy.is_none() {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator calc_bars_count requires interpreter".into(),
+        ));
+    }
+    // A later feature can raise the number of the program, so ask for the setting.
+    let declared = program.metadata.indicator.as_ref();
+    if declared.is_some_and(|info| info.timeframe.is_some()) {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator timeframe requires interpreter".into(),
+        ));
+    }
     // Until the host contract includes feed discovery, these reads need
     // the interpreter, including on paths dead to a signal slice.
     for instr in program.functions.iter().flat_map(|f| &f.code) {
@@ -1983,8 +1997,9 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
         // timeframe.in_seconds() and ticker.standard() supply the chart
         // timeframe and ticker respectively.
         (Some(CsilInstr::ReadBuiltin { .. }), Some(CsilInstr::CallPure { .. })) => shared(pc + 1),
-        // Drawing getters lower to `na(id) ? na : id.field`. The false
-        // branch loads the captured receiver and reads its field.
+        // Drawing getters lower to `na(id) ? na : id.field`, and setters use
+        // the same test. The false branch, which ends in a jump, loads its
+        // operands and then reads or writes the drawing.
         (
             Some(CsilInstr::CallPure {
                 func: pinewasm_hir::PureFunc::Na,
@@ -1992,8 +2007,16 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
             }),
             Some(CsilInstr::JumpIfFalse { target }),
         ) => {
-            let field = (*target as usize).saturating_add(1);
-            matches!(main.code.get(field), Some(CsilInstr::GetField { .. })) && shared(field)
+            let guarded = *target as usize;
+            (guarded..main.code.len())
+                .take_while(|pc| !matches!(main.code[*pc], CsilInstr::Jump { .. }))
+                .find(|pc| {
+                    matches!(
+                        main.code[*pc],
+                        CsilInstr::GetField { .. } | CsilInstr::SetField { .. }
+                    )
+                })
+                .is_some_and(shared)
         }
         // `line.get_price` compares the anchor of its line with two texts
         // and stops the run for a line with times.

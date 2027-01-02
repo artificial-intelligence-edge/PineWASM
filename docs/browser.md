@@ -163,8 +163,8 @@ version-skewed programs before running them.
 
 `MarketData` requires equal-length `open`, `high`, `low`, `close`, and `volume`
 arrays. Optional fields include `mintick`, `time`, `timeClose`,
-`requestTimeClose`, `requestBars`, `requestFeeds`, `tradingDay`, `timeframe`,
-`syminfo`, and explicit host tables for supported `request.*` and footprint
+`requestTimeClose`, `requestBars`, `requestFeeds`, `standardOhlc`, `tradingDay`,
+`timeframe`, `syminfo`, and explicit host tables for supported `request.*` and footprint
 interfaces. The keys of `footprintData` are described under
 [order-flow footprint interface](runtime.md#order-flow-footprint-interface). When `time` is absent, the VM creates a deterministic daily lane;
 when present, it must be strictly increasing and bar-aligned.
@@ -174,6 +174,10 @@ specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. A prefix names the first day of the trading week
 (`"1;1000-1500"` for Sunday). Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+For an [indicator calculation period](runtime.md#indicator-calculation-periods)
+use `runProgram` with historical data. A nonempty declaration publishes
+`programRuntimeAbi.indicatorTimeframe` in `renderingContract()` as the
+required ABI. The chart module compiler declines these declarations.
 The optional `syminfo.session` string names the active session. Omission
 selects `"regular"`. A supplied string, including a named subsession or
 an empty string, is preserved exactly and does not set trading hours.
@@ -211,6 +215,10 @@ requests that can switch contexts. An incremental append with authoritative
 clocks, requested bars or a nonempty `requestFeeds` requires rebuilding a complete history
 snapshot. Bars for the bar magnifier do not. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
+
+For a futures symbol, `syminfo.cftc_code` can hold the code of the Commodity Futures
+Trading Commission, such as `"002602"`. Scripts read it to find the commitment of
+traders data of the symbol. Without it `syminfo.cftc_code` is `na`.
 
 To distinguish regular and extended trading hours, also supply
 `syminfo.regular_session_hours`. For example, on a chart with
@@ -596,7 +604,7 @@ run. A host puts the two strings in their places:
 For the script line
 
 ```pine
-request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
+tether = request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
 ```
 
 on a one-hour chart of `COINBASE:BTCUSD`, that name is
@@ -953,7 +961,8 @@ timeframe and the market data's `syminfo.timezone` and
 bars on a fixed offset or on one of the exchange time zones it carries. An
 executed site stops with an `Indicator failure` message on any other timezone,
 an unsettled session (such as an overnight one, since a request has no
-`tradingDay`), a bar outside a day session, and intraday buckets across
+`tradingDay`; for the variable `ta.vwap` see
+[the VWAP variable](language-support.md#the-vwap-variable)), a bar outside a day session, and intraday buckets across
 a clock change; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
 A module with a request also lists `request_timeframes`, the smallest
@@ -1276,7 +1285,37 @@ a ticker ID. Like the chart colors, the chart type is fixed when the script is
 compiled. Include it in compiled-program cache keys and compile again when it
 changes.
 
-Strategy orders fill at the prices of the supplied bars for every chart type.
-A strategy that sets `fill_orders_on_standard_ohlc=true` asks for fills at the
-actual prices on a Heikin Ashi chart. PineWASM has only the supplied bars, so
-that setting has no effect and gives no message.
+### Actual prices for Heikin Ashi orders
+
+By default, strategy orders fill at the prices of the supplied bars for every
+chart type. A strategy that sets `fill_orders_on_standard_ohlc=true` asks for
+fills at the actual prices on a Heikin Ashi chart. The host supplies those
+prices next to the chart's own bars, one entry for each bar:
+
+```ts
+const data: MarketData = {
+  open: [104, 103.625], high: [110, 114], low: [95, 103.625], close: [103.25, 109.25],
+  volume: [1, 1],
+  standardOhlc: {
+    open: [100, 107], high: [110, 114], low: [95, 105], close: [108, 111],
+  },
+};
+```
+
+An order from the first bar then fills at 107. The script still reads the
+Heikin Ashi bars. The `strategy.fillOrdersOnStandardOhlc` run option replaces
+the script's setting.
+
+- Without `standardOhlc`, the setting has no effect and gives no message.
+- With the setting off, and for an indicator, `standardOhlc` has no effect.
+  Malformed prices are still refused, except in a compiled chart module of an
+  indicator, which ignores them.
+- Send `standardOhlc` only for a Heikin Ashi chart, whose bars match the
+  standard bars one to one. PineWASM does not check the chart type during a
+  run.
+- A live `Tick` carries the actual prices of its bar as
+  `standardOhlc: { open, high, low, close }`. A run that uses the prices needs
+  them on every tick.
+
+See [actual prices for orders](runtime.md#actual-prices-for-orders) for the
+rules.

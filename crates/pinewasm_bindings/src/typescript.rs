@@ -306,6 +306,12 @@ export interface SymbolInfo {
    * as the host supplies it. Empty when unavailable, which reads as `na`.
    */
   readonly current_contract?: string;
+  /**
+   * `syminfo.cftc_code`: the code of the Commodity Futures Trading Commission
+   * for the symbol, such as "13874A". Empty when unavailable, which reads as
+   * `na`. The Pine reference does not list this variable.
+   */
+  readonly cftc_code?: string;
   readonly minmove?: IntegerInput;
   readonly pricescale?: IntegerInput;
   readonly pointvalue?: number;
@@ -376,6 +382,22 @@ export interface RequestTimeframeBars {
   readonly volume: ReadonlyArray<number>;
 }
 
+/** Actual prices of the chart bars, one entry per bar, for a Heikin Ashi chart. */
+export interface StandardOhlc {
+  readonly open: ReadonlyArray<number>;
+  readonly high: ReadonlyArray<number>;
+  readonly low: ReadonlyArray<number>;
+  readonly close: ReadonlyArray<number>;
+}
+
+/** Actual prices of the bar of one tick. */
+export interface StandardPrices {
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+}
+
 export interface RequestedFeed {
   readonly symbol: string;
   readonly timeframe: string;
@@ -405,6 +427,7 @@ export interface MarketData {
    * magnifier reads is accepted: `strategy.barMagnifier.timeframe` names it. */
   readonly requestBars?: StringTable<RequestTimeframeBars>;
   readonly requestFeeds?: StringTable<StringTable<RequestTimeframeBars>>;
+  readonly standardOhlc?: StandardOhlc | null;
   readonly tradingDay?: ReadonlyArray<IntegerInput>;
   readonly timeframe?: string;
   readonly syminfo?: SymbolInfo;
@@ -432,6 +455,7 @@ export interface Tick {
    * follows RunOptions.timeNow.
    */
   readonly timeNow?: IntegerInput | null;
+  readonly standardOhlc?: StandardPrices | null;
   readonly tradingDay?: IntegerInput | null;
   readonly isBarClose: boolean;
 }
@@ -538,7 +562,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number; readonly varipFields: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number; readonly calculatedBars: number; readonly indicatorTimeframe: number; readonly varipFields: number };
 }
 
 export type DisplayKind =
@@ -736,7 +760,7 @@ export interface DrawingCaps {
   readonly max_polylines_count: number | null;
 }
 
-/** Const-folded presentation and history metadata from indicator(...). */
+/** Const-folded presentation, calculation and history metadata from indicator(...). */
 export interface IndicatorInfo {
   readonly title: string;
   readonly shorttitle: string | null;
@@ -745,6 +769,9 @@ export interface IndicatorInfo {
   readonly scale: string | null;
   readonly explicit_plot_zorder: boolean;
   readonly behind_chart: boolean;
+  readonly calc_bars_count?: number;
+  readonly timeframe?: string;
+  readonly timeframe_gaps?: boolean;
   readonly max_bars_back: number | null;
   readonly max_lines_count: number | null;
   readonly max_labels_count: number | null;
@@ -800,6 +827,7 @@ export interface ProgramMetadata {
   readonly rendering_contract_version?: number;
   readonly title: string | null;
   readonly indicator?: IndicatorInfo;
+  readonly rebase_calculated_bars?: boolean;
   readonly overlay: boolean;
   readonly strategy?: StrategyInfo;
   readonly drawing_caps?: DrawingCaps;
@@ -2407,6 +2435,8 @@ mod rendering_contract_tests {
         ("MarketData", "pinewasm_vm::MarketData"),
         ("SymbolInfo", "SymInfo"),
         ("RequestTimeframeBars", "RequestTimeframeBars"),
+        ("StandardOhlc", "StandardOhlc"),
+        ("StandardPrices", "StandardPrices"),
         ("HostFootprint", "HostFootprint"),
         ("HostVolumeRow", "HostVolumeRow"),
         ("UpcomingEvents", "UpcomingEvents"),

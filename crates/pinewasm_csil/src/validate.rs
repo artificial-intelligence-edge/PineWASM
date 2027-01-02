@@ -438,7 +438,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         // defaults). The overload with a leading timezone has the timezone
         // string under the six ints.
         PureFunc::Timestamp | PureFunc::TimestampExchange => vec![Req::Exact(Int); 6],
-        PureFunc::TimestampString => vec![Req::Exact(Str)],
+        PureFunc::TimestampString | PureFunc::TimestampSeriesString => vec![Req::Exact(Str)],
         PureFunc::TimestampTz => {
             let mut reqs = vec![Req::Exact(Int); 6];
             reqs.push(Req::Exact(Str));
@@ -515,7 +515,8 @@ pub fn pure_result_ty(func: PureFunc, argc: u8, popped: &[AbstractTy]) -> Abstra
         PureFunc::Timestamp
         | PureFunc::TimestampExchange
         | PureFunc::TimestampTz
-        | PureFunc::TimestampString => Int,
+        | PureFunc::TimestampString
+        | PureFunc::TimestampSeriesString => Int,
         PureFunc::Ticker(_) | PureFunc::StructuredTicker(_) => Str,
         // type casts: the cast names its own result type.
         PureFunc::CastInt => Int,
@@ -1141,6 +1142,17 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
         if child.plots.len() != request.outputs.len() {
             let (plots, outputs) = (child.plots.len(), request.outputs.len());
             bad(format!("{plots} plot(s) for {outputs} output(s)"));
+        }
+        if child.metadata.rebase_calculated_bars {
+            bad("a calculation window belongs on the chart declaration".into());
+        }
+        if child
+            .metadata
+            .indicator
+            .as_ref()
+            .is_some_and(|i| i.timeframe.is_some())
+        {
+            bad("an indicator timeframe belongs on the chart declaration".into());
         }
         if !child.request_programs.is_empty() {
             bad("holds a request program itself".into());
@@ -4029,8 +4041,13 @@ fn validate_ta_input_formulas(
         .ta_states
         .iter()
         .any(pinewasm_hir::TaStateDecl::reads_length_on_call);
+    let period = (program.metadata.indicator.as_ref()).is_some_and(|info| info.timeframe.is_some());
     let required = if crate::rolls_back_fields(program) {
         Some(crate::VARIP_FIELDS_ABI_VERSION)
+    } else if period {
+        Some(crate::INDICATOR_TIMEFRAME_ABI_VERSION)
+    } else if program.metadata.rebase_calculated_bars {
+        Some(crate::CALCULATED_BARS_ABI_VERSION)
     } else if identifiers {
         Some(crate::DYNAMIC_REQUEST_ABI_VERSION)
     } else if runtime_lengths {
@@ -4381,6 +4398,8 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
             crate::TA_RUNTIME_LENGTH_ABI_VERSION,
             crate::DYNAMIC_REQUEST_ABI_VERSION,
+            crate::CALCULATED_BARS_ABI_VERSION,
+            crate::INDICATOR_TIMEFRAME_ABI_VERSION,
             crate::VARIP_FIELDS_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
@@ -4458,6 +4477,12 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
 }
 fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
     if let Err(detail) = crate::validate_varip_fields(program) {
+        errors.push(ValidationError::Header(detail.into()));
+    }
+    if let Err(detail) = crate::validate_calculated_bars(program) {
+        errors.push(ValidationError::Header(detail.into()));
+    }
+    if let Err(detail) = crate::validate_indicator_timeframe(program) {
         errors.push(ValidationError::Header(detail.into()));
     }
     let context = BindingContext::new(program);

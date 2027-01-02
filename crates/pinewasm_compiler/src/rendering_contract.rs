@@ -759,6 +759,14 @@ pub fn rendering_contract() -> serde_json::Value {
                     "dynamicRequests",
                     json(pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION),
                 ),
+                (
+                    "calculatedBars",
+                    json(pinewasm_csil::CALCULATED_BARS_ABI_VERSION),
+                ),
+                (
+                    "indicatorTimeframe",
+                    json(pinewasm_csil::INDICATOR_TIMEFRAME_ABI_VERSION),
+                ),
                 ("varipFields", json(pinewasm_csil::VARIP_FIELDS_ABI_VERSION)),
             ]),
         ),
@@ -1058,6 +1066,7 @@ mod tests {
                 "indicator",
                 "max_bars_back",
                 "overlay",
+                "rebase_calculated_bars",
                 "rendering_contract_version",
                 "strategy",
                 "title"
@@ -1080,6 +1089,7 @@ mod tests {
             fields("IndicatorInfo"),
             [
                 "behind_chart",
+                "calc_bars_count",
                 "calc_on_every_tick",
                 "explicit_plot_zorder",
                 "format",
@@ -1093,6 +1103,8 @@ mod tests {
                 "scale",
                 "shorttitle",
                 "span",
+                "timeframe",
+                "timeframe_gaps",
                 "title"
             ]
             .into_iter()
@@ -1359,6 +1371,8 @@ mod tests {
                 "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
                 "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION,
                 "dynamicRequests": pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION,
+                "calculatedBars":pinewasm_csil::CALCULATED_BARS_ABI_VERSION,
+                "indicatorTimeframe":pinewasm_csil::INDICATOR_TIMEFRAME_ABI_VERSION,
                 "varipFields":pinewasm_csil::VARIP_FIELDS_ABI_VERSION
             })
         );

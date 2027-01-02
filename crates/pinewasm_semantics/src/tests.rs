@@ -2347,11 +2347,13 @@ fn ta_engine_const_argument_violations_are_e0219() {
     // alma's offset must be a simple number.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.alma(close, 9, close, 6))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
-    // tr's handle_na must be a bool literal.
-    let (_, diagnostics) = check("indicator(\"TA\")\nb = true\nplot(ta.tr(b))\n");
+    // tr's handle_na must be a simple bool.
+    let (_, diagnostics) = check("indicator(\"TA\")\nb = close > open\nplot(ta.tr(b))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     assert!(
-        diagnostics[0].message.contains("must be `true` or `false`"),
+        diagnostics[0]
+            .message
+            .contains("must be a simple bool, found series bool"),
         "diagnostics: {diagnostics:?}"
     );
 }
@@ -2502,19 +2504,7 @@ fn ta_vwap_variable_is_an_anchored_call_over_hlc3() {
     let hlc3 = call.find("hlc3").expect("the source");
     assert!(hlc3 < call.find("%tfc0").expect("the anchor"), "{dump}");
 
-    let (_, diagnostics) = check("indicator(\"VW\")\nplot(bar_index > 1 ? ta.vwap : na)\n");
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0].code.as_deref(), Some("W0004"));
-    assert!(diagnostics[0].message.starts_with("`ta.vwap`"));
-
-    for (body, code) in [
-        ("plot(hlc3.vwap())", "E0202"),
-        ("ta.vwap := 2", "E0217"),
-        (
-            "float s = 0\nfor i = 0 to 1\n    s += ta.vwap\nplot(s)",
-            "E0222",
-        ),
-    ] {
+    for (body, code) in [("plot(hlc3.vwap())", "E0202"), ("ta.vwap := 2", "E0217")] {
         let (_, diagnostics) = check(&format!("indicator(\"VW\")\n{body}\n"));
         assert_eq!(error_codes(&diagnostics), vec![code], "{body}");
         assert!(diagnostics
@@ -3162,7 +3152,7 @@ fn ta_extended_batch_const_argument_violations_are_e0219() {
     let (_, diagnostics) = check("indicator(\"TA\")\nn = bar_index\nplot(ta.tsi(close, n, 25))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
-    // ta.kcw's useTrueRange is a bool literal.
+    // ta.kcw's useTrueRange is a simple bool, not an int.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.kcw(close, 5, 2, 1))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 }
@@ -3344,9 +3334,39 @@ fn stateful_ta_in_a_loop_body_is_e0222() {
     // Engine-backed ta.ema inside a loop body.
     let (_, diagnostics) = check("indicator(\"L\")\nfor i = 1 to 10\n    x = ta.ema(close, 3)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
-    // A variable-style engine builtin referenced by bare name.
-    let (_, diagnostics) = check("indicator(\"L\")\nwhile close > 0\n    x = ta.obv\n");
+    let (_, diagnostics) = check("indicator(\"L\")\nwhile close > 0\n    x = ta.cum(close)\n");
     assert!(error_codes(&diagnostics).contains(&"E0222"));
+}
+
+/// A mention of a `ta.*` variable that can miss bars, or repeat within one, reads a
+/// hidden variable that the first statement of the script assigns. One that runs on
+/// every bar holds the call itself, as do the run-once `var` initializers.
+#[test]
+fn ta_variables_in_skipped_code_read_one_value_ahead_of_the_script() {
+    let (dump, diagnostics) = check(
+        "indicator(\"V\")\nplot(close)\nplot(close > open ? ta.obv : na)\n\
+         for i = 0 to 1\n    log.info(str.tostring(ta.obv[i]))\n",
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(dump.matches("CallTaState").count(), 1, "{dump}");
+    assert!(dump.find("CallTaState") < dump.find("Plot"), "{dump}");
+
+    for body in [
+        "plot(ta.obv)",
+        "f() => ta.obv\nplot(f())",
+        "var x = ta.obv\nplot(x)",
+        "show = input.bool(true)\nplot(show ? ta.obv : na)",
+        "plot(request.security(syminfo.tickerid, \"W\", close > open ? ta.obv : na))",
+    ] {
+        let source = format!("indicator(\"V\")\nplot(close)\n{body}\n");
+        let parsed = parse(&source);
+        let result = analyze(&parsed.program);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(
+            matches!(result.hir.body[0], pinewasm_hir::HirStmt::Plot { .. }),
+            "{body}: nothing runs ahead of the script"
+        );
+    }
 }
 
 #[test]
@@ -3860,6 +3880,34 @@ fn refused_calls_and_overloads_do_not_cost_more_than_they_count() {
     let parsed = parse(&format!("indicator(\"x\")\n{overloaded}"));
     let found = analyze(&parsed.program).diagnostics;
     assert_eq!(error_codes(&found), ["E0224"]);
+}
+
+/// A calculated argument makes a call choose again. The size limit has to stop many
+/// such calls among many overloads, by type and by qualifier.
+#[test]
+fn choosing_again_for_a_calculated_argument_counts_too() {
+    let types: String = (0..1600)
+        .map(|n| format!("type T{n}\n    int a\nf(T{n} x) => 0\n"))
+        .collect();
+    let calls = |argument: &str| {
+        let calls = format!("    f({argument})\n").repeat(200);
+        format!("g() =>\n{calls}    1\n{}", "g()\n".repeat(200))
+    };
+    let typed = format!("{types}{}", calls("T0.new()"));
+    let qualified = format!(
+        "{types}f(simple int x) => 0\nf(series int x) => 0\n{}",
+        calls("bar_index")
+    );
+    for script in [typed, qualified] {
+        let parsed = parse(&format!("indicator(\"x\")\n{script}"));
+        let found = analyze(&parsed.program).diagnostics;
+        assert_eq!(error_codes(&found), ["E0224"]);
+        let error = found.iter().find(|d| d.is_error()).unwrap();
+        assert!(
+            error.message.contains("code expansion exceeded"),
+            "{error:?}"
+        );
+    }
 }
 
 /// Lines in a block of a function count like those outside of it, and so do the parts
@@ -5985,9 +6033,15 @@ fn indicator_overlay_value_is_recorded() {
 }
 
 #[test]
-fn indicator_max_lines_count_out_of_range_is_e0219() {
-    let result = analyze_ok("indicator(\"I\", max_lines_count=9000)\nplot(close)\n");
+fn indicator_max_lines_count_out_of_range_is_e0219_or_held() {
+    let result = analyze_ok("indicator(\"I\", max_lines_count=-1)\nplot(close)\n");
     assert!(error_codes(&result.diagnostics).contains(&"E0219"));
+    let result = analyze_ok("indicator(\"I\", max_lines_count=9000)\nplot(close)\n");
+    assert!(error_codes(&result.diagnostics).is_empty());
+    assert_eq!(
+        result.hir.indicator.expect("indicator").max_lines_count,
+        Some(500)
+    );
 }
 
 /// Analyze `source`, asserting it is free of diagnostics, and return the
@@ -11624,6 +11678,32 @@ fn method_receiver_qualifier_and_default_are_accepted() {
 }
 
 #[test]
+fn value_method_receivers_keep_the_declared_qualifier_and_argument_limit() {
+    for (body, expected) in [
+        (
+            "method pass(series int x) => x\nn = 2\nsimple int k = n.pass()",
+            "E0226",
+        ),
+        (
+            "method pass(simple int x) => x\nn = bar_index\nk = n.pass()",
+            "E0206",
+        ),
+        (
+            "method pass(const int x) => x\nn = input.int(2)\nk = n.pass()",
+            "E0206",
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Receiver\")\n{body}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            [expected],
+            "{source}\n{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn conditional_tuple_checks_component_types_arity_and_scalar_contexts() {
     for (body, code) in [
         ("[a, b] = if true\n    [1, 2]\nelse\n    [3]", "E0225"),
@@ -11990,6 +12070,7 @@ fn na_return_qualifiers_follow_argument_type() {
         ("na(\"\")", Series),
         ("na(color.red)", Series),
         ("na(syminfo.isin)", Series),
+        ("na(syminfo.cftc_code)", Series),
         ("na(array.new<float>())", Series),
     ] {
         let result = analyze_src(&format!(

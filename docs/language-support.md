@@ -340,9 +340,22 @@ Notes on the grammar:
   against the bar's OHLC, or against lower bars with `use_bar_magnifier` — and reports the resulting trades, signed position,
   and per-bar equity in `RunOutcome.strategy`. Stop-limit activation, trailing
   exits, OCA groups, named/reserved partial exits, and strategy execution over
-  appended realtime ticks are implemented; see
+  appended realtime ticks are implemented. When a repeated call
+  changes a waiting order, an active trail with the same activation keeps its
+  best price, and an activated stop-limit order with the same prices stays
+  activated. A
+  `strategy.exit` call with `from_entry` changes only the exits of the entries
+  it names, so a long and a short entry can share one exit id. An exit fills
+  once for each entry order. With the default `close_entries_rule="FIFO"` a fill
+  closes the oldest trades, while the waiting exits stay with their own entry
+  orders. See
   [`stop_limit_activates_before_limit_and_persists_across_bars`](../crates/pinewasm_vm/src/tests.rs),
   [`strategy_short_trailing_exit_ratchets_across_bars`](../crates/pinewasm_vm/src/tests.rs),
+  [`a_repeated_trailing_exit_keeps_its_best_price`](../crates/pinewasm_vm/src/tests/strategy_replaced_orders.rs),
+  [`a_repeated_stop_limit_order_stays_activated`](../crates/pinewasm_vm/src/tests/strategy_replaced_orders.rs),
+  [`one_exit_id_serves_a_long_and_a_short_entry`](../crates/pinewasm_vm/src/tests/strategy_shared_exit_ids.rs),
+  [`an_exit_that_has_filled_does_not_close_another_part`](../crates/pinewasm_vm/src/tests/strategy_order_rules.rs),
+  [`an_exit_waits_for_its_own_entry_while_the_oldest_trade_closes`](../crates/pinewasm_vm/src/tests/strategy_order_rules.rs),
   [`strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups`](../crates/pinewasm_vm/src/tests.rs),
   [`separately_reserved_partial_exits_survive_each_others_fills`](../crates/pinewasm_vm/src/tests.rs),
   and
@@ -481,7 +494,9 @@ Notes on the grammar:
   bodies call any of them, and an importer calls an exported method on a value
   of its receiver type (`x.m(...)`, also off a call result) or through the alias
   with the receiver first (`alias.m(x, ...)`, where the receiver's type picks
-  the method). The importer's own methods are searched first. An imported
+  the method). The importer's own methods are searched first. In
+  `alias.m(x, ...)` an `int` receiver takes a `float` method when no `int` method
+  can take the call; `x.m(...)` needs a method on `int`. An imported
   method's body runs in the library's namespace, like an exported function's.
   A library's repeated definitions are `E0224` at the library's definition,
   whether or not the importer calls them: a second function with the same
@@ -495,11 +510,12 @@ Notes on the grammar:
   have this name, and then the built-in. For a name that no built-in method
   has, only the first namespace that has it counts. For example, a method
   `get(array<int> a, string key)` leaves `a.get(0)` available.
-  Computed arguments can disambiguate a method even when several types
-  are unknown before analysis. Each argument runs once, in the selected
-  signature's parameter order. A bare `na` and a ternary such as
+  Computed arguments can disambiguate a function or a method even when
+  several types are unknown before analysis. Each argument runs once, in the
+  selected signature's parameter order. A bare `na` and a ternary such as
   `cond ? na : na` take their type from the selected parameter. Neither can
-  distinguish overloads on its own. A ternary with one typed arm can.
+  distinguish the types of overloads on its own. A ternary with one typed arm
+  can.
   An error in an argument or in the chosen method body ends analysis of
   that call.
   Exported types and enums link through the library alias. A method
@@ -565,10 +581,11 @@ Notes on the grammar:
   accepted too; that section lists forms that tests cover.
 - **`varip` declares an intrabar-persistent variable.** It parses
   exactly like `var` (including `varip int x = 1` and the `varip x := e`
-  parse error) and lowers to a persistent slot; the difference is at
-  runtime — a `varip` slot is excluded from realtime-tick rollback, so it
-  persists across ticks (see [Realtime execution](runtime.md)). On
-  historical bars `varip` and `var` are indistinguishable.
+  parse error). Drawing and table IDs are disallowed, including through
+  collections (see [Type annotations](#type-annotations)). A `varip` slot is
+  excluded from realtime-tick rollback, so it persists across ticks (see
+  [Realtime execution](runtime.md)). On historical bars `varip` and `var`
+  are indistinguishable.
 - Statements end at the newline; extra tokens after a complete statement
   (e.g. `plot(x) plot(y)`) are a parse error (`E0110`).
 - The **ternary conditional** `cond ? a : b` is the loosest-binding
@@ -1069,6 +1086,13 @@ for a user function parameter with a declared type, as an argument of a type's
   `line.new(na, second_point=p)` with a point `p`. Without a named point, a
   first positional `na`, as in `line.new(na, na)`, selects the form with
   coordinates.
+  The `series` of `plotshape` and `plotchar` and the values of a formatted
+  `log.*` message accept several types. A bare `na` is a float there, so the
+  marker is not drawn and the message shows `NaN`. The size of an array
+  constructor and the index arguments of the array functions are ints. Some
+  parameters still refuse a bare `na` with `E0220`, such as the lengths of
+  `ta.*`, the fields of `timestamp`, the session and time zone of `time` and
+  `time_close`, and the ID of a collection.
 - **An arithmetic operand** — `na` adopts the other operand's type.
   `close + na` is float and `1 + na` is int. Both yield `na`.
   Comparisons with the literal `na` on either side fail with `E0207`.
@@ -1076,7 +1100,7 @@ for a user function parameter with a declared type, as an argument of a type's
   boolean, so `na and x` and `not na` fail with `E0220`.
 - **The value of a `:=` reassignment** — `na` adopts the target
   variable's declared type: `x := na` stores an `na` of `x`'s nullable
-  type. Boolean targets reject this with `E0220`.
+  type. Boolean variables reject this with `E0220`.
 - **A type-annotated declaration** — the annotation supplies the type the
   initializer's bare `na` adopts: `float x = na` types `x` as float, `int n
   = na` as int. This is how to declare an `na`-initialized
@@ -1087,12 +1111,18 @@ for a user function parameter with a declared type, as an argument of a type's
   (`close > 0 ? close : na` is float, `c ? na : 2` is int). When **both**
   branches are `na`, the surrounding context's expected type applies, as
   for a parenthesized `na`: `plot(c ? na : na)` is float, while
-  `x = c ? na : na` is `E0220` on each side. A ternary that has only `na`
-  values does not take a type as the branch of another ternary:
-  `plot(c ? na : d ? na : na)` is `E0220`.
+  `x = c ? na : na` is `E0220` on each side. A nested ternary with only `na`
+  branches counts as `na`: `c ? 1 : d ? na : na` is int.
+- **A value that nothing reads** — a bare `na` may stand as a statement, and may
+  end a branch of an `if` or `switch` statement, a loop body, or a function that
+  is called as a statement. It does nothing. It warns where another discarded
+  value warns (`W0002`, see [Statements](#statements-and-scoping)). In a function that is
+  called as a statement, a bare `na` beside a branch with a value still takes the
+  type of that value. Beside a boolean branch of an `if` or a ternary it is
+  `E0220`, and beside a tuple `E0225`.
 
 Where no type is expected — an *unannotated* declaration `x = na`, a `var`
-initializer without an annotation, a bare `na` statement, unary `-na`, an
+initializer without an annotation, unary `-na`, an
 `if` condition — the literal is rejected with
 `E0220` (with a note pointing to type annotations, e.g. `float x = na`). At
 runtime the literal is the ordinary `na` value and follows every na
@@ -1422,10 +1452,17 @@ flow skips the statement the variable's cell for that bar stays `na`.
   with that whole name (`label.style_label_left`, `label.all`). The type and the
   namespace may differ (*assumed*): `line = label.new(...)` leaves
   `line.style_dashed` readable. A variable of a user-defined type does hide the
-  namespace, so `syminfo.mintick` is `E0237` after `syminfo = MyType.new()`.
+  namespace, so `syminfo.mintick` is `E0211` after `syminfo = MyType.new()`.
 - Assigning a genuinely `void` call (for example, `x = array.clear(a)`) is
   `E0212`; `plot` and `hline` instead return compile-time handles that may be
-  bound and passed to `fill`.
+  bound and passed to `fill`. Pine infers these distinct ID types and has
+  no annotation keywords for them. A `fill` needs two IDs of the same
+  kind. A variable that holds an ID can be reassigned with `p := na`. A `fill`
+  then draws nothing on each bar where one of its two variables holds `na`, and
+  nothing at all if it has no color argument. The value of `?:`, `if` or
+  `switch` cannot be an ID (`E0220`), also where a branch is the call itself, as
+  in `cond ? plot(high) : na`. A history reference such as `p[1]` is not checked. A plot can still have missing samples, so
+  `p = plot(na)` returns a valid ID.
 - Without an explicit annotation, a variable's type and qualifier are inferred
   from its initializer.
 - A variable named `_` is unused: any number may be declared, several in
@@ -1510,7 +1547,7 @@ A declaration may name the variable's type explicitly with a leading scalar
 or `color` type, `array<T>`/`T[]`, drawing-object type, UDT name, or enum name.
 The annotation combines with `=` and optionally `var` or `varip`, for example
 `int count = 0`, `float x = na`, `var array<float> samples = na`,
-`varip line guide = na`, `Point p = na`, or `Signal s = na`. `matrix<T>` and
+`var line guide = na`, `Point p = na`, or `Signal s = na`. `matrix<T>` and
 `map<K, V>` annotations are accepted too; they are described after the rules
 below.
 
@@ -1579,11 +1616,19 @@ with run-time values pinned by
 keyword (never an identifier) and parses exactly like `var`: `varip x = e`,
 `varip int x = 1`, and the `varip x := e` parse error all mirror the `var`
 forms. It lowers to a persistent slot, so on historical bars it is
-indistinguishable from `var` (initialize-once + carry-forward). The one
-difference is realtime execution: a `varip` slot's current cell is excluded
-from the per-tick rollback, so it persists across the ticks of a realtime bar
-while a plain `var` rolls back to its bar-start value each tick. See
+indistinguishable from `var` (initialize-once + carry-forward). On a
+realtime bar, a `varip` slot's current cell persists across ticks while a
+plain `var` rolls back to its bar-start value each tick. See
 [Realtime execution](runtime.md).
+
+A `varip` declaration rejects `line`, `label`, `box`, `linefill`, `polyline`
+and `table` IDs (`E0226`). The rule applies to inferred types and explicit
+annotations, even when initialized to `na`. It also applies to
+array and matrix elements and map values, including drawing fields reached
+through a collection's user-defined element types. A direct user-defined
+object reference is allowed. `chart.point`, `footprint` and `volume_row` IDs
+are allowed both directly and in collections. PineWASM also accepts its
+compile-time `plot` and `hline` handles for `fill()`.
 
 A user-defined type can mark individual fields with `varip`, as in
 `varip int updates = 0`. The modifier goes before the field type.
@@ -1676,22 +1721,29 @@ gives `W0002`. A tuple `[a, b]` is the exception: it warns at the end of such a 
 too when nothing uses the value of the block. Only the last tuple of a function
 that is called as a statement does not warn.
 
-**Unused requests** — a `request.*` call runs also when nothing reads its
-result, and the compiler warns with `W0017` in place of `W0002`. It looks at a
-statement that is the call, and at one that calculates its value from the call
-with an operator, `?:` or `[]`, as `request.security(...) + 1` and
-`request.security(...)[1]` do. It also looks at a statement that calls a function
-by its name, such as `f()` or `alias.f()`, when the last expression of the
-function is one of these. The
-warning is also given at the end of an `if`, `switch`, `for`, `while` or `once`
-block whose value nothing reads, and for a function that returns the tuple of a
-request
-([`a_request_statement_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs),
+**Unused requests** — a statement that is a `request.*` call, such as
+`request.security(syminfo.tickerid, "D", close)` on its own line, is an error
+(`E0242`), also in parentheses. This is so at the top level of a script, and in a
+block or a function body where another statement follows it. It also holds in a
+body that [no call reaches](#uncalled-functions)
+([`a_request_statement_is_an_error`](../crates/pinewasm_compiler/tests/unused_requests.rs)).
+The last statement of a block or a function body is its value, so a request may
+stand there.
+
+Where a request is accepted and nothing reads its result, the call still runs,
+and the compiler warns with `W0017` in place of `W0002`. This is so at the end of
+an `if`, `switch`, `for`, `while` or `once` block whose value nothing reads, and
+for a statement that calculates its value from the call with an operator, `?:` or
+`[]`, as `request.security(...) + 1` and `request.security(...)[1]` do. It is also
+so for a statement that calls a function by its name, such as `f()` or
+`alias.f()`, when the last expression of the function is a request or one of
+these, also a request of a tuple
+([`an_unused_request_at_the_end_of_a_block_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs),
 [`a_value_that_comes_from_a_request_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs)).
 Any other unused value keeps `W0002`: a variable that holds the result, a method
 call such as `x.f()`, and a call that has the request as an argument, such as
 `math.max(request.security(...), 1)`. Assign the result to `_` to run a request
-without the warning. A request of a tuple such as `[open, close]` cannot be a
+without the error or the warning. A request of a tuple such as `[open, close]` cannot be a
 statement (`E0225`); write `[_, _] = request.security(...)`.
 
 **`if` / `else if` / `else`** — the condition must be `bool` (`E0208`;
@@ -1711,10 +1763,17 @@ Each branch body is an indented block. `else if` chains desugar to an
 - Redeclaring within the *same* scope is `E0211` (see above).
 - Name lookup searches scopes innermost-first.
 - Plot-family calls and `alertcondition()` are global-scope-only. Using one in
-  an `if` branch, loop, or user function, or a `plot()`/`hline()` call as a
-  ternary operand, is `E0254`; compute a conditional series locally and pass
-  that value to one top-level plot call. A user function is checked also when
-  [no call reaches it](#uncalled-functions).
+  an `if` branch, loop, or user function is `E0254`; compute a
+  conditional series locally and pass that value to one top-level plot call. A
+  user function is checked also when [no call reaches it](#uncalled-functions).
+  A `plot()` or `hline()` call at the top level may stand inside an operand of
+  `and` or `or` or a branch of `?:` as an argument of a function, as in
+  `cond ? f(plot(high)) : 0`, but its ID cannot be the operand or the value of the
+  branch. It runs on every bar and draws its value there, also where the operand
+  is skipped; its arguments run after the left operand or the condition.
+  A `plot()` or `hline()` call in the condition of a `switch` arm is different.
+  After the first arm, such a call does not run on a bar where an earlier arm
+  matched, and its output is empty there. Make the call on a line of its own before the `switch`.
 - A scope may declare at most 1,200 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
@@ -1896,7 +1955,7 @@ iteration
 ([`a_function_called_in_a_loop_has_one_scope`](../crates/pinewasm_compiler/tests/loop_state.rs)).
 
 Every other stateful call in a loop body is a compile error (**`E0222`**):
-`ta.ema`, `ta.rsi`, `ta.cum`, `ta.obv`, `ta.barssince`, `ta.pivothigh`,
+`ta.ema`, `ta.rsi`, `ta.cum`, `ta.barssince`, `ta.pivothigh`,
 `ta.pivot_point_levels`, `timeframe.change`, `math.sum`, `fixnan` and the rest
 of the [engine-backed built-ins](#engine-backed-stateful-built-ins--fixnan-mathsum-and-the-ta-batch).
 Their state advances when they run, so a loop would count one bar several times
@@ -1907,10 +1966,17 @@ requested bars and not in the loop. That expression cannot depend on what the
 loop changes ([Requests in loops](runtime.md#requests-in-loops)). See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
 
+The built-in variables such as `ta.obv`, `ta.vwap` and `ta.tr`, written without
+parentheses, are not calls. They have
+[one value per bar](#variable-style-stateful-built-ins--taobv-tavwap-and-friends), so
+a loop body, a `while` condition and the end of a `for` can read them, also with a
+changing offset as in `ta.obv[i]`
+([`a_loop_reads_the_value_of_the_bar_on_every_pass`](../crates/pinewasm_compiler/tests/bar_variables.rs)).
+
 A `while` condition is tested before every iteration, so a stateful call in it
 must not run for every check, whichever call it is. Some conditions need statements of their own, for
 example those that call a user method, a built-in method on an object's field,
-`timeframe.change`, `ta.vwap` without an anchor (the variable too), or a user
+`timeframe.change`, `ta.vwap(source)` without an anchor, or a user
 function with a parameter or more than one line. In
 such a condition, a stateful call or compound history runs once per bar, before
 the loop, and every check uses that value
@@ -2111,18 +2177,67 @@ Other rules:
   before analysis, so a call may name a function or method defined below it,
   at the top level or in another body.
 - **Overloads.** Several definitions may share a name when their parameter
-  counts or declared types differ. A call picks the one whose parameters can
-  bind its arguments (positional, named and defaulted); when more than one can,
-  the declared parameter types decide against the argument types known before
-  analysis: literals, variables, built-in series and constants, casts, pure
-  built-ins with a fixed result type, history references, and arithmetic,
-  comparisons, logic and ternaries over those. A known mismatch disqualifies,
-  and an exact match outranks an `int` argument for a `float` parameter. The
-  choice is never a guess: a tie, or candidates that declare different types
-  for an argument whose type is not known before analysis (a `ta.*` call, say),
-  is `E0224` ("cannot tell which overload"); assigning that argument to a
-  typed variable first resolves it. One overload may call another of the same
-  name; that is not recursion. A call no overload can take is `E0224`.
+  counts, declared types or qualifiers differ. A call picks the one whose
+  parameters can bind its arguments (positional, named and defaulted); when more
+  than one can, the declared parameter types decide against the argument types.
+  A mismatch disqualifies, and an exact match outranks an `int` argument for a
+  `float` parameter. An argument whose type does not follow from the source, such
+  as `f(ta.sma(close, 2))` or `f(g())`, is evaluated first, and its result
+  decides. It still runs once, and the arguments run in the order of the
+  parameters. The type and the qualifier are those that PineWASM gives the
+  argument. They differ from the Pine reference for some built-ins: for
+  example, the average of an `array<int>` is `float` here. The choice is never a guess: candidates
+  that declare different types for a bare `na` or for `cond ? na : na` are
+  `E0224` ("cannot tell which overload"), and assigning that argument to a typed
+  variable first resolves it. A tie is `E0224` too. Then pass an argument that
+  only one overload takes, or change an overload. One overload may call another
+  of the same name; that is not recursion. A call no overload can take is
+  `E0224`. Inputs in the arguments get their ids in the order of the parameters,
+  before those in a default that the call leaves out. If the overloads order the
+  named parameters differently, that is the order of the first overload with
+  parameters for all arguments. An overloaded method numbers the inputs in
+  calculated named arguments as they are written.
+- **Overloads by qualifier.** `f(simple int x)` and `f(series int x)` are two
+  overloads. The type decides first. Qualifiers are compared only among
+  overloads that match the argument types equally well.
+  - An overload cannot take an argument with a stronger qualifier than it
+    declares (`const` < `input` < `simple` < `series`). Of those that can, the
+    closest one wins: `f(1)` picks `simple`, and `f(bar_index)` picks `series`
+    (*assumed*). With several such arguments, one overload must be the closest
+    for each of them. Otherwise the call is `E0224`, and assigning one of the
+    arguments to a `series` variable first can resolve it.
+  - An overload whose parameter has a type and no qualifier takes any argument, as
+    a `series` one does, also where its function needs a `simple` value. So
+    `f(int x)` and `f(series int x)` are the same signature, and `f(int x)` and
+    `f(simple int x)` are two overloads. With `f(int n) => ta.ema(close, n)` and
+    `f(simple int n)`, the call `f(bar_index)` picks the first one, and the error
+    comes from its `ta.ema`.
+  - A variable without a qualifier keyword counts as `series` when a `:=`
+    assigns to it anywhere in its scope, before or after the call (*assumed*),
+    also in code that never runs, such as `if false`. So does a value that is
+    worked out from such a variable, and the result of a function that uses one.
+    A variable of a function is an exception where every `:=` to it is in the
+    block of its declaration and it is not `var` or `varip`. After the last `:=`
+    it has the strongest qualifier among the values that it was given.
+  - Inside a function or method, a scalar, color or enum parameter with a written
+    qualifier has that qualifier for the choice. This includes a method's
+    receiver.
+  - A parameter without a written qualifier has the qualifier of the argument of
+    this call, and so has a local variable that gets its value from it. With
+    `h(int n) => f(n)`, the call `h(1)` picks `f(simple int x)` and
+    `h(bar_index)` picks `f(series int x)` in the same script. If the parameter
+    has a type, it is at least `simple`, because it cannot supply a `const` or an
+    `input` argument. Outside the function, a returned value that depends on such
+    a typed parameter is `series`, as under "Parameter qualifiers" above. So
+    `f(pass(3))` with `pass(int n) => n` picks `f(series int x)`.
+  - A bare `na` counts as `const`. `cond ? na : na` has no known qualifier, so
+    the call is `E0224`.
+  - A qualifier makes no other overload on an optional parameter, on an array,
+    matrix, map, object or enum parameter.
+  - There is no way back to another type: with `f(simple int x)` and
+    `f(series float x)`, the call `f(bar_index)` is `E0206`. The same holds for
+    `f(simple int x)` and `f(x)`: the parameter with the type matches `bar_index`
+    more closely, but cannot take it.
 - **Names of built-ins.** A function may have the name of a built-in variable
   that is not also a built-in function: `open`, `high`, `low`, `close`, `volume`,
   `hl2`, `hlc3`, `ohlc4`, `hlcc4`, `bar_index`, `last_bar_index`,
@@ -2133,7 +2248,10 @@ Other rules:
   is `E0211`.
 - **Definitions are top-level only** (`E0224` inside a block); a **duplicate
   parameter name**, or a second definition with the **same name and
-  signature** (parameter count and declared types), is `E0224`.
+  signature** (parameter count, declared types and qualifiers, as above), is
+  `E0224`. Overloads that differ only in the type of an optional parameter are
+  accepted. The same types with a default in only one definition, as in
+  `f(int x, int y)` and `f(int x, int y = 5)`, are the same signature.
 - **Plot-family calls inside a function body are `E0254`; an
   `indicator(...)` declaration there is `E0214`.** Output declarations are
   global-scope-only, so use them at the top level.
@@ -2253,6 +2371,8 @@ same messages as for a call:
   cannot be assigned (`E0217`);
 - a plot-family call or `alertcondition()` (`E0254`) and `indicator(...)`
   (`E0214`; a call that uses it as a value reports `E0212` instead);
+- a statement that is a `request.*` call and not the last one of its block
+  (`E0242`);
 - an unknown value or function (`E0201`, `E0202`), an unknown member of an
   enum, a drawing namespace or a type (`E0239`, `E0238`, `E0237`), and a
   function that an imported library does not export (`E0243`);
@@ -2260,7 +2380,8 @@ same messages as for a call:
   so are a call through an import alias and a method call, except on a parameter
   with a declared type. A method call that could mean a built-in or imported
   method of the same name is left out too, as in
-  `method sum(array<float> a) => a.sum()`.
+  `method sum(array<float> a) => a.sum()`, and so is one on an `int` that could
+  mean an `int` or a `float` method.
 
 A name that PineWASM does not support counts as unknown, also when it is valid
 Pine. An unused function with such a name therefore refuses the script, and in
@@ -2280,8 +2401,8 @@ These names are not reported:
 
 A body that a call reaches can still be refused for the first two. For example,
 `close.m()` needs a method `m` for a `float`. The body is also refused for a method that calls the built-in method of
-its own name, and where `name(...)` means a method but an output, `indicator` or a
-function has that name too.
+its own name with the same parameters, and where `name(...)` means a method but
+an output, `indicator` or a function has that name too.
 
 This covers functions and methods, those that only another uncalled function
 calls, and every function of a linked library, whether or not it is exported
@@ -2383,6 +2504,14 @@ type Point
     array<float> samples
 ```
 
+A **variable** holding a user-defined object may have the name of a built-in
+namespace. After `Point ta = Point.new()`, `ta.x` is the field of the object.
+Reading or calling a built-in member of that namespace through the name, such as
+`ta.sma(close, 9)` or `ta.tr`, is `E0211` as long as the variable is in scope, even
+if the object has a field or method of that name. This rule does not apply to
+function parameters, and a scalar variable named `barstate` can coexist with
+`barstate.isfirst`.
+
 Each field declares a type, a name, and an optional `= default` value. Field
 types may be a scalar (`int`/`float`/`bool`/`string`), `color`, `array<T>`, or a
 bare name referring to another declared type or enum — **including the owning
@@ -2430,8 +2559,9 @@ a `matrix<T>` field has no test, so no claim is made for it (see
   always stay the functions of the type, so write `foo.copy(foo)` to copy the
   variable: `foo.copy()` is an error. Without a variable of that name in scope,
   `foo.run()` is `E0237`.
-  This holds for types that a script or library declares, unless the type has the
-  name of a built-in namespace (`type math`). With a variable named like a
+  This holds for types that a script or library declares. If the type has the
+  name of a built-in namespace (`type math`), only a variable that holds such an
+  object has its methods, not a parameter or a list. With a variable named like a
   drawing type, `footprint` or `volume_row`, `label.m()` still means the
   namespace.
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
@@ -2512,9 +2642,10 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the
   receiver as its first argument, when no function of that name exists. The
-  receiver is evaluated once and its type picks the method, exactly as for
-  `obj.f(args)`; a receiver of a type with no such method is `E0237`. This
-  also works on the right of a tuple destructure (`[a, b] = f(obj)`).
+  receiver is evaluated once and its type picks the method, as for
+  `obj.f(args)`, and an `int` also reaches a `float` method (see below). A
+  receiver of a type with no such method is `E0237`. This also works on the right
+  of a tuple destructure (`[a, b] = f(obj)`).
 - **Built-in objects.** The `footprint.*` and `volume_row.*` functions are also
   methods of their objects: `fp.poc().up_price()` reads
   `volume_row.up_price(footprint.poc(fp))`. A method that the script or an
@@ -2524,12 +2655,30 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   [`a_user_method_with_other_parameters_leaves_the_accessor`](../crates/pinewasm_compiler/tests/footprint_methods.rs)).
 - **Dispatch** keys on the receiver's concrete type, so the same method name may
   be declared on two different types without collision (`(type, name)` is the
-  key). Methods with the same receiver type and name can also overload
-  by argument count or type.
+  key). Methods of one name on the same type may also differ in their other
+  parameters, or in the qualifier of a scalar receiver. A call picks one as for
+  [functions](#functions-user-defined).
+- **An `int` receiver of a `float` method.** Given
+  `method half(float x) => x / 2`, the calls `half(3)` and `half(n)` for an `int`
+  `n` widen the receiver to `float`, as a plain function widens an `int`
+  argument, and so does `alias.half(n)` for a library's method. The dot form does
+  not: `n.half()` and `bar_index.half()` are `E0202`, and `(n + 2).half()` is
+  `E0237`. Write `half(n)` or `float(n).half()`
+  ([`the_dot_form_needs_a_method_on_int`](../crates/pinewasm_compiler/tests/method_receiver_widening.rs)).
+  In the function form a method that declares an `int` receiver goes first. The
+  `float` one is used when the `int` one cannot take the other arguments, by
+  their number, names or types. An argument whose type does not follow from the
+  source, such as `ta.sma(close, 5)`, is evaluated first when the `int` and the
+  `float` methods declare different types for it. Only `int` to `float` widens:
+  an `array<int>` does not reach a method on `array<float>`.
+- **Receiver qualifier.** A qualifier before the receiver's type, as in
+  `method m(simple float x)`, limits the receiver as it limits any other
+  parameter: a stronger value is `E0206`. It also helps to choose among
+  overloads that differ in it.
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
-  unknown type is `E0237`. A duplicate method signature for one receiver
-  type is `E0224`.
+  unknown type is `E0237`. A second method with the same signature for one
+  receiver type is `E0224`.
 
 ### Collections of UDTs
 
@@ -2783,7 +2932,10 @@ from bar to bar, because they follow the trading day and its sessions.
   `.sector`/`.type`/`.root`/`.prefix`/`.session`/`.timezone`/`.volumetype`/
   `.main_tickerid` (`string`) and `.mintick`/`.pointvalue`/`.mincontract`
   (`float`), `.minmove`/`.pricescale` (`int`) are host-or-default reads off the
-  `SymInfo` table (see `docs/browser.md`).
+  `SymInfo` table (see `docs/browser.md`). `syminfo.cftc_code` (`string`) is
+  not in the Pine reference, but published scripts use it. It gives the host's code of
+  the Commodity Futures Trading Commission, or `na`, and can be
+  [requested for a symbol](runtime.md#the-cftc-code-of-a-symbol).
 - `session.isfirstbar`/`.isfirstbar_regular`/`.islastbar`/`.islastbar_regular`/
   `.ismarket`/`.ispremarket`/`.ispostmarket` return `series bool` values.
   The first and last bar flags follow the trading day. A host daily close can
@@ -2810,6 +2962,8 @@ from bar to bar, because they follow the trading day and its sessions.
   `timeframe.in_seconds()` measures the chart timeframe, or inside a request
   the requested one. An empty string does the same (assumed), so an
   `input.timeframe("")` left as it is has the length of the chart timeframe.
+  `timeframe.change()` uses the same timeframe as `timeframe.change("")`
+  (*assumed*: the reference names no default).
 
 **Drawing-style constants.** The drawing namespaces contribute a set
 of enum-like *style* constants — `xloc.*`, `yloc.*`, `extend.*`,
@@ -2844,7 +2998,8 @@ serialized into `RunResult.drawings` for hosts
 to render (see [browser.md](browser.md)); `chart.point` is a coordinate object
 and is not registered/serialized. The indicator `max_lines_count`,
 `max_labels_count`, `max_boxes_count`, and `max_polylines_count` parameters set
-the corresponding oldest-first live-object caps; table and linefill lifetime
+the corresponding oldest-first live-object caps, up to 500 (100 for polylines; a
+greater value is held there with `W0019`); table and linefill lifetime
 details are recorded in the matrix. Conditional creation simply does not create
 on skipped bars, and realtime rollback undoes a rolled-back tick's drawing
 creations/mutations/deletions.
@@ -2861,14 +3016,51 @@ creations/mutations/deletions.
   (`table_id` on table members, `id` elsewhere). With the right number of
   arguments, an unknown or repeated name is `E0228`, and a named `table.clear`
   call that leaves `start_column` or `start_row` unbound is `E0204`. With a wrong
-  number, most members report `E0238` before they check the names. A getter
-  on an `na` object returns `na`, and a delete does nothing. A setter or a
-  table-cell function on an id that holds no object, and a setter on a deleted
-  table, are structured **runtime** errors, `NaFieldAccess` (never a panic). A
-  setter on any other deleted drawing has no effect. A bare `na` as the object
-  follows the same rules as a variable that holds `na`.
+  number, most members report `E0238` before they check the names. An `na`
+  object is no error, except for `table.cell` (see below). A bare `na` as the object follows the same rules as a variable that
+  holds `na`.
 
 See `tests/compile-pass/drawings.pine`.
+
+**Drawings that are `na`.** A script can declare `var line l = na`, create the
+line on a later bar and call its setters on every bar:
+
+```pine
+var line l = na
+if bar_index == 1
+    l := line.new(0, close, bar_index, close)
+line.set_x2(l, bar_index + 5)
+```
+
+- A setter on an `na` line, label, box, linefill or polyline does nothing.
+- A setter of a whole table, such as `table.set_bgcolor`, does nothing on an
+  `na` table. `table.set_position` has two gaps, on every table: it
+  does not remove another table that is already at the new position, and it does
+  not check the text of the position.
+- A getter and `line.get_price` return `na`. `delete` does nothing.
+- These rules also hold for a deleted or evicted drawing, because `na(id)` is
+  true for it.
+- A copy of an id that was never assigned is `na`, and no drawing is created.
+- A copy of a deleted or evicted line, label or box is a new live drawing with
+  the fields of the old one. `na(id)` of the old one stays true. A linefill and
+  a polyline follow the same rule (*assumed*). A deleted or replaced table keeps
+  no fields, so its copy is `na` (*assumed*).
+- The arguments of the call still run, once each and in parameter order.
+  They run before the drawing is tested and before the first field is written.
+- `table.cell` on a table that was never assigned stops the run with
+  `NaFieldAccess`. `table.cell_set_*`, `table.clear` and `table.merge_cells` do
+  nothing there, with any coordinates.
+- On a deleted table, `table.cell` and `table.clear` do nothing when their
+  coordinates are inside the table, and stop the run with
+  `CollectionIndexOutOfBounds` when they are outside. `table.cell_set_*` and
+  `table.merge_cells` do nothing with any coordinates. For a table that another
+  table replaced, see **Replacement receivers** below.
+- An object of a user-defined type and a `chart.point` still stop the run with
+  `NaFieldAccess`. If `t` is `na`, `t.ln.set_x1(3)` stops at the read of `t.ln`.
+
+The object can come from any expression: a variable, its history, an element of
+a collection, a field, a function result or a bare `na`
+([tests](../crates/pinewasm_compiler/tests/na_drawing_setters.rs)).
 
 **Compound and point-taking setters.** Beyond the single-field
 `set_<field>`, the drawing namespaces offer setters that touch several fields at
@@ -2907,11 +3099,9 @@ the call, so `l.set_xy2(x, l.get_price(x))` extends a line along its slope
   the three table colors become `na` (no color). See the
   [focused test](../crates/pinewasm_compiler/tests/v6_drawing_default_contracts.rs).
 
-A setter on an id that holds no drawing (or, for the point setters, with an `na`
-point) is a structured runtime error, never a panic. Otherwise a setter on a
-deleted line, label or box has no effect. `line.get_price` on an `na` or deleted
-line returns `na`. An `na` point in `line.new`, `label.new` or `box.new` is the
-same runtime error as in a point setter.
+A point setter reads its point only when the drawing is there. Then an `na`
+point is the runtime error `NaFieldAccess`, never a panic. An `na` point in
+`line.new`, `label.new` or `box.new` is the same error. Both are *assumed*.
 
 **Additional drawing namespaces.** Three further stateful namespaces
 reuse the same heap-reference-object model, live registry, GC, and
@@ -2925,15 +3115,17 @@ reuse the same heap-reference-object model, live registry, GC, and
   `drawings.tables`.
   - **Replacement receivers.** Creating a new table at an occupied position
     displaces the earlier table and makes its aliases `na`-observable. The VM
-    retains a runtime-only distinction: a full `table.cell` call on that
+    retains a runtime-only distinction: a `table.cell` call on that
     displaced receiver completes without modifying the replacement table.
-    Arguments still evaluate normally. A never-initialized `table t = na`
-    remains an error receiver, as do displaced receivers for the existing
-    single-property and table-level setters. The literal-`na` diagnostic
-    remains `NaFieldAccess`; zero-column tables raise PineWASM's own bounds
-    error.
+    `table.cell_set_*`, `table.clear`, `table.merge_cells` and the table-level
+    setters do nothing on it either (*assumed*). Arguments still evaluate
+    normally, but the cell coordinates are not checked. For a never-initialized
+    `table t = na` and for a table that `table.delete` removed, see **Drawings
+    that are `na`** above. Zero-column tables raise PineWASM's own bounds error.
     [Direct-source tests](../crates/pinewasm_compiler/tests/table_displaced_cell.rs)
-    cover the narrow full-cell call and marker; the
+    cover the full-cell call and marker, and
+    [setter tests](../crates/pinewasm_compiler/tests/na_drawing_setters.rs) the
+    other functions; the
     [VM lifetime tests](../crates/pinewasm_vm/src/tests/table_displacement.rs)
     cover copied aliases, ordinary unavailable-value cases and rollback.
     Displaced table handles keep their identity inside collections. The
@@ -2957,9 +3149,9 @@ reuse the same heap-reference-object model, live registry, GC, and
     start_column, start_row, end_column?, end_row?)` removes an inclusive cell
     range (end defaults to start); and `table.merge_cells(table, start_column,
     start_row, end_column, end_row)` marks a rectangular span merged. An
-    out-of-range `(column, row)` or an ordinary `na` table receiver is a
-    structured runtime error — never a panic; the displaced-receiver exception
-    above applies only to the full `table.cell` call. The populated cells serialize under
+    out-of-range `(column, row)` is a structured runtime error — never a panic.
+    An `na`, deleted or displaced table follows the rules above. The populated
+    cells serialize under
     `drawings.tables[i].cells` as `{ column, row, merged?, attrs }` entries in
     `(column, row)` order.
 - **`polyline`** — `polyline.new(points, curved?, closed?, xloc?, line_color?,
@@ -2984,7 +3176,7 @@ alongside the scalar `int`/`float`/`bool`/`string` keywords:
 line l = na              // na-typed declaration: l is a line
 l := line.new(0, o, 1, c)  // matching constructor — type-checks
 box b = box.new(1, 10.0, 4, 40.0)  // typed decl from the constructor
-var label lb = na        // combinable with var / varip
+var label lb = na        // retain a label across bars
 ```
 
 A drawing annotation resolves to the object type `Type::Object(<kind>)` (the same
@@ -3159,6 +3351,49 @@ Shared rules:
   [execution model](https://www.tradingview.com/pine-script-docs/language/execution-model/#time-series-in-scopes),
   the [skipped call tests](../crates/pinewasm_compiler/tests/skipped_lags.rs) and the
   [variable offset tests](../crates/pinewasm_compiler/tests/runtime_lags.rs).
+- <a id="a-length-that-is-missing-on-a-bar"></a>**A length that is missing on a
+  bar.** `ta.sma`, `ta.wma`, `ta.vwma`, `ta.highest`, `ta.lowest`, `ta.range`,
+  `ta.change`, `ta.mom` and `ta.roc` can read their length on each bar. If it is
+  `na` on a bar where the call runs, the run stops on that bar with
+  `InvalidTaLength`.
+
+  `ta.median` and `ta.mode` accept a length that is `na`. The result of that bar
+  is `na`, the run goes on, and the source of that bar still enters the window.
+
+  An int calculation that overflows on a bar is `na` too. For every function, a
+  number out of range stops the run, and a literal `na` as the argument is
+  `E0220`.
+
+  A length that the run calculates from int inputs with only `+`, `-`, `*` and
+  `%`, as described above, keeps its own check, also for `ta.median` and
+  `ta.mode`. A selected value that leaves it without a result rejects the run or
+  stops it at the call. For `ta.median(close, 5 % m)` with `m = input.int(3)`,
+  that is the selection 0. With `m = input.int(0)`, the length has no value to
+  start with. It is then read on each bar, and the result is `na`.
+
+  See the [missing length
+  tests](../crates/pinewasm_compiler/tests/missing_ta_lengths.rs).
+- <a id="a-pivot-width-that-is-missing-on-a-bar"></a>**A pivot width that is
+  missing on a bar.** A width of `ta.pivothigh` or `ta.pivotlow` that is `na`
+  on a bar counts as 0: that side needs no bars. With both widths missing, the
+  result is the source value of the bar. With one missing, the other side keeps
+  its width and its check. An int calculation that overflows on a bar is `na`
+  too, so it counts as 0. A width worked out from an average is missing until
+  the average has its first value, so this call gives `high` on those bars:
+
+  ```pine
+  w = math.round(ta.atr(14) / ta.sma(ta.tr, 50) * 5)
+  width = math.max(3, math.min(10, w))
+  plot(ta.pivothigh(width, width))
+  ```
+
+  To find no pivot on such a bar, test the width:
+  `na(width) ? na : ta.pivothigh(width, width)`. That call is skipped on those
+  bars, so their sources do not enter its window.
+
+  Two [widths that are fixed for the run](#calculated-fixed-arguments) keep
+  their own check. For `ta.pivothigh(5 % m, 1)` with `m = input.int(3)`, the
+  selection 0 still stops the run.
 - **Lengths checked when the call runs.** An int parameter of a chart `ta.*`
   call or `math.sum` that comes from inputs (a length, the `ta.linreg` offset,
   each length of `ta.macd`) is checked when execution reaches the call, not
@@ -3251,6 +3486,7 @@ Shared rules:
   the variable retains that computed result unless reassigned. Whether the
   initial result is `na` depends on the call's inputs and warmup
   ([`ta_call_in_var_initializer_warns_w0004`](../crates/pinewasm_semantics/src/tests.rs)).
+  The built-in variables such as `ta.obv` are not calls and never warn.
 
 ### Engine-backed stateful built-ins — `fixnan`, `math.sum`, and the `ta.*` batch
 
@@ -3277,7 +3513,7 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.rsi(source, length)` | float | `100·up/(up+down)` where up/down are `rma`s of the positive/negative parts of the bar-to-bar change. Bounded [0, 100]; all-flat windows (0/0) are `na` (*assumed*). Warm-up: `length` changes, i.e. `length + 1` source values. |
 | `ta.atr(length)` | float | `rma` of the true range (`ta.tr(true)` form). No source argument; reads high/low/close directly. |
 | `ta.tr(handle_na)` | float | `max(high − low, abs(high − close[1]), abs(low − close[1]))`. Without a previous close (bar 0 or a data hole): `high − low` when `handle_na` is true, `na` when false. |
-| `ta.stdev(source, length, biased = true)` | float | Standard deviation from the window's mean. `biased = true` (the default) divides by `length` (population); `false` divides by `length − 1` (sample; `na` for `length` 1). |
+| `ta.stdev(source, length, biased = true)` | float | Standard deviation from the window's mean. `biased = true` (the default) divides by `length` (population); `false` divides by `length − 1` (sample; `na` for `length` 1). The window counts the last `length` non-`na` observations, and a missing source holds the result. |
 | `ta.dev(source, length)` | float | Mean **absolute** deviation from the window's sma. The window counts the last `length` non-`na` observations. |
 | `ta.variance(source, length, biased = true)` | float | As `ta.stdev` without the square root. |
 | `ta.highest(source = high, length)` / `ta.lowest(source = low, length)` | float | Highest/lowest of the latest `length` non-`na` source values observed where this call ran. Missing values and skipped bars leave earlier observations available. The first result can appear on bar `length - 1`, even with fewer observations. An empty window gives `na`. The one-argument and named-`length` forms read the default high/low series. Runtime integer lengths, including `math.max(nz(n, 0), 1)` and lengths that change on each bar, run in chart and standalone WebAssembly. |
@@ -3289,32 +3525,33 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.cross(a, b)` | **bool** | `crossover or crossunder`. |
 | `ta.barssince(condition)` | **int** | Bars since the condition was last true (0 on a true bar); `na` until it has ever been true. |
 | `ta.valuewhen(condition, source, occurrence)` | float, int, bool, or color, matching `source` | The `source` value captured on the `occurrence`-th most recent bar where `condition` was true (0 = most recent); `na` until enough occurrences exist, or `false` for a bool `source`. A captured `na` source stays `na`. The int path uses an f64 state cell, so integer values above 2^53 are not exact. |
-| `ta.linreg(source, length, offset)` | float | Least-squares line over the window (x = 0 oldest .. length−1 newest), evaluated at `x = length − 1 − offset`. `length` 1 has an undefined slope → `na` (*assumed*). |
+| `ta.linreg(source, length, offset)` | float | Least-squares line over the window (x = 0 oldest .. length−1 newest), evaluated at `x = length − 1 − offset`. A negative `offset` continues the line past the window: -1 is one bar after the newest. `length` 1 has an undefined slope → `na` (*assumed*). |
 | `ta.rising(source, length)` / `ta.falling(source, length)` | **bool** | True when the current value is greater/less than **every** one of the previous `length` values (compared with every value in the window, not bar-to-bar monotonicity). The comparison skips missing predecessors. During warm-up or when the current source is missing it returns false. |
 | `ta.cci(source, length)` | float | `(source − sma) / (0.015 · dev)` using the newest `length` present prices for both averages. A missing current price or zero mean absolute deviation gives `na`. |
-| `ta.cmo(source, length)` | float | `100 · (Σup − Σdown) / (Σup + Σdown)` over the last `length` bar-to-bar changes (warm-up: `length + 1` values); an all-flat window (0/0) is `na`. |
+| `ta.cmo(source, length)` | float | `100 · (Σup − Σdown) / (Σup + Σdown)`, where `mom = ta.change(source)`, `up = mom >= 0 ? mom : 0` and `down = mom >= 0 ? 0 : −mom`. Each sum covers the last `length` non-`na` values of its own series, as in `math.sum`. A bar whose own or previous source is `na` has an `na` change. It adds a zero to the gains and nothing to the losses, so the result can change on that bar. The result is `na` until both sums have `length` values, which takes `length + 1` sources without gaps. An all-flat window (0/0) is `na`. |
 | `ta.cog(source, length)` | float | Center of gravity: `−Σ source[i]·(i+1) / Σ source[i]` over the newest `length` present prices where i = 0 denotes the newest observation. A zero window sum gives `na`. |
 | `ta.correlation(source1, source2, length)` | float | Pearson correlation coefficient over the newest `length` complete pairs. A missing value on either side skips the entire pair (*assumed* alignment). Zero variance on either side is `na`. |
-| `ta.median(source, length)` | float | Median of the newest `length` present values. Even lengths average the two middle values (*assumed*). |
-| `ta.mode(source, length)` | float | The most frequent of the newest `length` present values. Frequency ties — including all-distinct windows — resolve to the smallest value. |
+| `ta.median(source, length)` | float | Median of the newest `length` present values. Even lengths average the two middle values (*assumed*). A length that is missing on a bar gives [`na` on that bar](#a-length-that-is-missing-on-a-bar). |
+| `ta.mode(source, length)` | float | The most frequent of the newest `length` present values. Frequency ties — including all-distinct windows — resolve to the smallest value. A length that is missing on a bar gives [`na` on that bar](#a-length-that-is-missing-on-a-bar). |
 | `ta.percentile_linear_interpolation(source, length, percentage)` | float | Linear interpolation between the two nearest ranks over positions `0 ..= length − 1` (the inclusive method — *assumed*); the result need not be a window member. `percentage` is a [`simple` number](#parameters-read-on-each-call) in 0..=100 (`E0219`). |
 | `ta.percentile_nearest_rank(source, length, percentage)` | float | Nearest rank: the smallest window value with at least `percentage`% of the data at or below it — always a window member; percentage 0 selects the smallest value (*assumed*). |
 | `ta.percentrank(source, length)` | float | `100 · count(previous length values ≤ current) / length` (warm-up: `length + 1` values). |
 | `ta.range(source, length)` | float | Maximum minus minimum of the newest `length` present values. |
 | `ta.mfi(source, length)` | float | `100 − 100/(1 + Σup/Σdown)` over per-bar flows `volume · source` gated by the sign of the source's change; an **na** change (the first bar, or right after an `na` source) contributes to **both** flows (a `na` change takes the else branch). The two sums skip missing flow pairs. Reads volume. A zero down-flow pins to 100; 0/0 is `na`. |
-| `ta.wpr(length)` | float | Williams %R: `100 · (close − highest(high)) / (highest(high) − lowest(low))` over the window, in [−100, 0]. Reads high/low/close; no source argument. A flat window is `na`. |
-| `ta.stoch(source, high, low, length)` | float | `100 · (source − lowest(low)) / (highest(high) − lowest(low))` — scalar, three runtime sources; a flat window is `na`. |
+| `ta.wpr(length)` | float | Williams %R: `100 · (close − highest(high)) / (highest(high) − lowest(low))` over the window, in [−100, 0] when the bar has its own high and low. Reads high/low/close; no source argument. A flat window is `na`. Missing highs and lows follow the `ta.stoch` rule. A missing `close` gives `na` on its own bar only. |
+| `ta.stoch(source, high, low, length)` | float | `100 · (source − lowest(low)) / (highest(high) − lowest(low))` — scalar, three runtime sources; a flat window is `na`. The windows count the last `length` non-`na` highs and the last `length` non-`na` lows separately. The result is `na` until both are full (*assumed*). `ta.highest` and `ta.lowest` can give a value before their windows are full. The formula written with them can therefore start earlier when the first highs or lows are missing, for example with `ta.rsi` as the source. A missing `source` holds the last non-`na` result, and gives `na` if there is none yet. Its bar still adds its high and low to the windows. When the bar's own high or low is missing, the result can leave the range 0 to 100. |
 | `ta.sar(start, inc, max)` | float | Wilder's parabolic SAR: `na` on bar 0, trend seeded from the first close-to-close move, acceleration `start` growing by `inc` (capped at `max`) on new extremes, result clamped to the prior two bars' lows/highs, and reversal to the extreme point when price crosses the SAR. Reads high/low/close. `start`/`inc`/`max` accept [`simple` numbers](#parameters-read-on-each-call) and must be **positive** (*assumed*). A data hole is `na` and freezes the recursion (*assumed*). |
 | `ta.tsi(source, short_length, long_length)` | float | True strength index in **[−1, 1]** (not scaled by 100): double ema smoothing — long then short — of the bar-to-bar change, divided by the same smoothing of its absolute value; 0/0 (an all-flat history) is `na`. |
 | `ta.rci(source, length)` | float | Rank correlation index in [−100, 100]: Spearman's rank correlation between the source and the bar index over the window; tied prices share average ranks (*assumed*). A flat window (zero rank variance) is `na`. |
 | `ta.bbw(source, length, mult)` | float | Bollinger Bands width in percent units: `((basis + dev) − (basis − dev)) / basis · 100` with `basis = sma(source, length)`, `dev = mult · stdev(source, length)` (population). The window counts the last `length` non-`na` observations as `ta.bb` does. A zero basis is `na`. The finite [BBW unit test](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs) keeps the factor 100; KCW uses ratio units instead. |
 | `ta.kcw(source, length, mult, useTrueRange = true)` | float | Keltner Channels width as a ratio: `2·mult·r / basis`, with `basis = ema(source, length)` and `r = ema(span, length)`, where `span` is the true range (the `handle_na = false` form — `na` on bar 0) or `high − low` when `useTrueRange` is `false`. A zero basis is `na`; the result is not multiplied by 100. Existing smoothing and warm-up policies are unchanged. |
-| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Pivot widths](#pivot-widths)). A float width drops its fraction, so 2.7 is 2. A width that is `na` or outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar; a constant outside that range is refused (`E0219`). |
+| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Pivot widths](#pivot-widths)). A float width drops its fraction, so 2.7 is 2. A width outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar, and a width that is `na` [counts as 0](#a-pivot-width-that-is-missing-on-a-bar). A constant outside that range is refused (`E0219`). |
 
 #### Calculated fixed arguments
 
 The numeric parameters of the engine functions and pivot widths accept, besides
 a literal or a direct input, an expression whose value is fixed at compile time.
+A flag takes a constant bool.
 A call [reads every other `simple` value when it runs](#parameters-read-on-each-call).
 A pivot has [its own rules](#pivot-widths). The `num` of a
 `max_bars_back(var, num)` call accepts the same expressions, so
@@ -3450,8 +3687,8 @@ The literal `na` as the argument is `E0220`, because it has no type there. A
 variable, a parameter or a cast that gives `na` is read where the call runs, so a
 width can be optional: with
 `f(int len = na) => na(len) ? ta.pivothigh(close, 5, 5) : ta.pivothigh(close, len, len)`,
-the call `f()` finds the pivots of 5 bars on each side. A call that runs with `na`
-stops the run on that bar (`InvalidTaLength`).
+the call `f()` finds the pivots of 5 bars on each side. In a call that runs with
+`na`, the width [counts as 0](#a-pivot-width-that-is-missing-on-a-bar).
 
 Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta_calculated_fixed_arguments.rs),
 [`calculated_fixed_arguments`](../crates/pinewasm_semantics/src/tests.rs),
@@ -3464,7 +3701,7 @@ Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta
 
 #### Parameters read on each call
 
-The numeric parameters of these functions take every value up to this
+The numbers and flags of these functions take every value up to this
 qualifier. It is the one that the [Pine reference](https://www.tradingview.com/pine-script-reference/v6/) gives them, except that
 the reference also lets some of the lengths change between bars:
 
@@ -3481,17 +3718,20 @@ the reference also lets some of the lengths change between bars:
 | `sigma` of `ta.alma` | `simple` | above 0 | stops the run |
 | `start`, `inc` and `max` of `ta.sar` | `simple` | above 0 (*assumed*) | stops the run |
 | `percentage` of `ta.percentile_linear_interpolation` and `ta.percentile_nearest_rank` | `simple` | 0 to 100 | stops the run |
-| `offset` of `ta.linreg` | `simple int` | 0 to 100,000 | stops the run |
+| `offset` of `ta.linreg` | `simple int` | -100,000 to 100,000 (the limits are *assumed*) | stops the run |
+| `biased` of `ta.stdev` and `ta.variance` | `series bool` | any bool | a bool is never `na` |
+| `useTrueRange` of `ta.kc` and `ta.kcw`, `floor` of `ta.alma` and `handle_na` of `ta.tr` | `simple bool` | any bool | a bool is never `na` |
 
 A literal, a value that the compiler can calculate from constants and an
-unchanged input keep the fixed form of the call. The call reads any other value
-each time it runs. An int that is calculated from inputs with `+`, `-`, `*`,
+unchanged numeric input keep the fixed form of the call. The call reads any
+other value, and a flag from an input, each time it runs. An int that is calculated from inputs with `+`, `-`, `*`,
 `%`, signs, `math.max`, `math.min` and `nz` keeps the fixed form too, if the
 program can carry the calculation. So `ta.rsi(close, input.int(14) / 2)` and
 `ta.bb(close, 20, input.float(2.0) * 1.5)` follow the
 selected input, `ta.bb(close, 20, float(timeframe.multiplier) / 30.0)` uses the
 chart of the run, and `ta.supertrend(close > open ? 2 : 3, 10)` uses the factor
-of the bar. A `series` value for a `simple` parameter is `E0219`, and so is a
+of the bar. `ta.variance(close, 5, close > open)` divides by 5 on a bar that
+rises and by 4 on any other bar. The window is the same for both. A `series` value for a `simple` parameter is `E0219`, and so is a
 value that the compiler can calculate from constants, such as `-0.5 * 2`, if it
 is out of range. The compiler does not calculate every constant. A call such as
 `math.log(0.0)`, a ternary, a function result or an `int` variable that holds
@@ -3529,9 +3769,6 @@ another symbol, and some requests in loops, keep the length that the inputs'
 defaults give, with `W0010` (see
 [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)).
 
-The `simple bool` settings, such as `floor`
-of `ta.alma` and `useTrueRange` of `ta.kc`, still take only `true` or `false`.
-
 Native, linked chart and standalone modules read these parameters in their own
 code, except a length or an `occurrence` that sizes a window. For a call with
 one of those, `compileProgramToWasm` returns a module that runs the script in the
@@ -3558,11 +3795,39 @@ Nine `ta.*` built-in **variables** are implemented as engine
 functions with **empty signatures**: they read market data directly, like
 `ta.atr`, and pop no operands, except `ta.vwap`, which pops its source and its
 daily start. They are referenced as **bare names**
-— `plot(ta.obv)`, no parentheses. Each mention is its own call site with
-its own state (so the `W0004` conditional-execution warning applies as
-usual; a [field default](#user-defined-types) is worked out on every bar and
-does not warn), history works through the same hidden-slot materialization as
-compound expressions (`ta.obv[1]`), and passing arguments is `E0204`.
+— `plot(ta.obv)`, no parentheses. Passing arguments is `E0204`.
+
+A variable has one value on every bar, wherever the script reads it. The manual
+says that variables which [store data from calculations that update from bar to
+bar](https://www.tradingview.com/pine-script-docs/language/type-system/#series),
+such as `ta.vwap` and `ta.pvi`, always hold `series` values. So
+`close > open and close > ta.vwap` compares with the average over every bar, not
+only over the bars on which `close > open`. The same holds in an `if` or `switch`
+branch, an arm of `?:`, a `once` block, a loop, and a function that is not called on
+every bar (*assumed*, because the manual does not speak of local blocks).
+`ta.obv[1]` is the value one bar ago there too. None of these places gives `W0004`,
+`W0008` or `E0222` for a variable. A `var` takes the value of the bar on which it is
+initialized. In a requested expression, the value is that of the requested bars.
+
+A mention that runs on every bar, or that only an input or a chart property turns
+off, calculates the variable where it stands. All other mentions, including those in a
+loop or a `once` block, share one calculation per bar, ahead of the script's own code.
+A call with parentheses, such as `ta.tr(false)` or `ta.ema(close, 9)`, keeps its own state, which advances only when
+the call runs. A program that was compiled before this rule keeps one state for each
+mention until the script is compiled again.
+
+Pinned by
+[`a_variable_has_its_value_in_code_that_skips_bars`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_lazy_condition_reads_the_value_of_the_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`history_goes_back_by_bars_in_code_that_skips_bars`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`history_in_a_var_initializer_counts_back_from_its_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_flag_that_turns_on_later_does_not_start_the_count`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_requested_expression_reads_the_value_of_the_requested_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_library_reads_the_value_of_the_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`ta_variables_in_skipped_code_follow_every_live_tick`](../crates/pinewasm_vm/src/tests.rs)
+and
+[`ta_variables_in_skipped_code_keep_their_values_in_vm_and_wasm`](../crates/pinewasm_aot/tests/differential.rs).
+
 Formulas:
 
 | Name | Semantics |
@@ -3577,9 +3842,9 @@ Formulas:
 | `ta.vwap` | Volume-weighted average price of `hlc3` since the start of the day. It starts again on the first bar of each day (*assumed*, from the daily anchor of the function), and on a chart of a day or longer it is `hlc3`. It has a value from the first bar on, also when the data starts in the middle of a day (*assumed*). A bar with a missing price or volume is `na` and leaves the sums untouched (*assumed*). While the day has no volume the result is `na`. See [the VWAP variable](#the-vwap-variable) for the days and for the function `ta.vwap(source[, anchor[, stdev_mult]])`. |
 
 The `ta.tr` **variable** form (equivalent to `ta.tr(false)`) is supported: a
-bare `ta.tr` reference desugars to a `ta.tr(false)` call site (the `handle_na =
-false` argument is synthesized), so it shares the engine state and semantics of
-the explicit function form.
+bare `ta.tr` reference desugars to a `ta.tr(false)` call (the `handle_na =
+false` argument is synthesized), so it has the formula of the explicit function
+form. It follows the rules for variables above.
 
 #### Tuple-returning `ta.*` functions
 
@@ -3599,7 +3864,7 @@ or a hand-computed trace against an already-tested primitive.
 | Function | Returns | Semantics |
 |---|---|---|
 | `ta.macd(source, fast_length, slow_length, signal_length)` | `[macdLine, signalLine, histLine]` | `macdLine = ema(source, fast) − ema(source, slow)`; `signalLine = ema(macdLine, signal)`; `histLine = macdLine − signalLine`. Each line is `na` until its constituent emas warm up (the signal is warmer than the macd line, and the histogram warmer still). Verified: `macdLine == ta.ema(fast) − ta.ema(slow)` and `histLine == macdLine − signalLine` elementwise. |
-| `ta.bb(source, length, mult)` | `[middle, upper, lower]` | Bollinger Bands: `dev = mult · stdev(source, length)` (population — the `ta.stdev` default); `upper = middle + dev`, `lower = middle − dev`. The bands use the last `length` non-`na` sources, with `na` until that many exist. A missing source keeps a complete window intact. On the dense-source regression, `middle == ta.sma` and `upper == middle + mult·ta.stdev`; that test does not establish sparse-source equivalence with SMA's present-observation history. `ta.stdev` itself is `na` while its window holds a missing source, so the last identity holds only on data without gaps. |
+| `ta.bb(source, length, mult)` | `[middle, upper, lower]` | Bollinger Bands: `dev = mult · stdev(source, length)` (population — the `ta.stdev` default); `upper = middle + dev`, `lower = middle − dev`. The bands use the last `length` non-`na` sources, with `na` until that many exist. A missing source keeps a complete window intact. `middle == ta.sma` and `upper == middle + mult·ta.stdev` hold with and without gaps in the source. |
 | `ta.kc(source, length, mult, useTrueRange = true)` | `[middle, upper, lower]` | Keltner Channels: `middle = ema(source, length)`; `range = ema(span, length)` where `span` is the true range (the `handle_na = false` form — `na` on bar 0) or `high − low` when `useTrueRange` is `false`; `upper = middle + range·mult`, `lower = middle − range·mult`. Verified: `middle == ta.ema` and the bands are symmetric about the middle. |
 | `ta.dmi(di_length, adx_smoothing)` | `[+DI, −DI, ADX]` | Wilder's directional movement index (reads high/low/close; no source operand). `+DM`/`−DM` and the true range are `rma`-smoothed over `di_length`; `+DI = 100·rma(+DM)/rma(TR)`, `−DI` mirrored; `DX = 100·|+DI − −DI|/(+DI + −DI)`; `ADX = rma(DX, adx_smoothing)`. All three are in `[0, 100]`; `na` during warm-up (*assumed* seeding, shared with `ta.rma`/`ta.atr`). |
 | `ta.supertrend(factor, atr_period)` | `[supertrend, direction]` | SuperTrend trailing stop (reads high/low/close; no source operand). `atr = ta.atr(atr_period)`, `src = hl2`; `upperBasic = src + factor·atr`, `lowerBasic = src − factor·atr`; the final bands lock to the prior band unless the basic pierces it or `close[1]` crosses it (prev bands seeded to the current basic on the first valid bar). `direction` is **−1 in an uptrend, +1 in a downtrend** (`+1` on the first valid bar — *assumed*); `supertrend = direction == −1 ? lowerBand : upperBand`. `na` until the ATR seeds. Verified by a hand-computed rally-then-crash trace pinning both directions and both reversals. |
@@ -3624,8 +3889,8 @@ latest reset.
 #### The VWAP variable
 
 The variable `ta.vwap` starts again on the bars where `timeframe.change("1D")`
-is true, and also on the first bar on which it runs. So it has values on the
-first day of the data, where `ta.vwap(hlc3)` is still `na`. From the second day on
+is true, and also on the first bar of the data. So it has values on the
+first day, where `ta.vwap(hlc3)` is still `na`. From the second day on
 the two are equal.
 
 It needs the exchange's days, as the function does without an anchor. Where
@@ -3638,12 +3903,15 @@ on that feed. A chart module asks the interpreter host for the day, as it does f
 `timeframe.change`. On a chart whose timeframe the host leaves out, and on a tick chart,
 each bar counts as a day.
 
-In code that does not run on every bar, each mention averages only the bars on
-which it runs, and `W0004` warns in a conditional branch. A `while` condition
-counts each bar once, before the loop. When the condition may skip the variable,
-as in `while i < 2 and close > ta.vwap`, it is `E0222` if anything else that the
-same `and`, `or` or `?:` expression reads can change in the loop (see *Stateful
-calls in a loop body* under [Statements and scoping](#statements-and-scoping)).
+The average needs the day of every bar, also where the script reads it only on
+some bars. So on a feed whose day is not settled, a script stops even if the branch
+that reads `ta.vwap` never runs. An input that is off prevents this only where it
+alone decides, as in `show and close > ta.vwap`. In
+`show and close > open and close > ta.vwap` the average is calculated whatever `show`
+is. The same holds in a loop or a `once` block that `show` controls, and in the
+conditions of `while` and `once` and the end of a `for`. Supply a `tradingDay` lane,
+or take the variable out of the script
+([`ta_vwap_in_skipped_code_needs_a_settled_day`](../crates/pinewasm_compiler/tests/bar_variables.rs)).
 
 A program compiled before the variable had a daily start keeps its sum over all
 bars, and one compiled before `ta.vwap(source)` had a daily anchor does too.
@@ -3683,7 +3951,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 
 | Function | Result | Notes |
 |---|---|---|
-| `na(value)` | `bool` | Returns true for unavailable values and empty strings. A Boolean operand is rejected. |
+| `na(value)` | `bool` | Returns true for unavailable values and empty strings. `bool`, `plot` and `hline` operands are rejected (`E0205`). |
 | `nz(source)` | source's type | `na` replaced by the default of the type: `0`, `0.0`, or fully transparent black for a color. `source` must be int, float, or color (`E0205`). |
 | `nz(source, replacement)` | source's type | `na` replaced by `replacement`, which must match the source's type — mixed int/float widens both to float; any other mix is `E0221`. |
 | `math.abs(x)` | int → int, float → float | Checked: `math.abs` of the most negative int is `na`. |
@@ -4020,7 +4288,8 @@ elements. This has three observable consequences:
 initial = na)` and its `array.new_int`/`new_bool`/`new_string`/`new_color`
 siblings (`initial` is `false` for `array.new_bool`), plus
 `array.from(v0, v1, …)` with 1 to 255 arguments (`E0204`
-outside that range). The arguments determine the element type even when every
+outside that range). An `na` size gives an empty array, also when it is a bare
+`na` (assumed). The arguments determine the element type even when every
 runtime value is missing. A bare `na` needs a sibling that supplies a type
 and cannot stand for a boolean. Mixing integers and floats widens to float.
 Unrelated types and direct nesting of collections give `E0234`. An object
@@ -4048,7 +4317,9 @@ on an empty array are structured runtime errors. `get`, `set`, `insert` and
 from the end. On a nonempty array, `insert(-1, value)` inserts before the
 last element and `insert(-a.size(), value)` prepends to `a`. An index equal
 to the size appends, including at zero on an empty array. The endpoints of
-`slice` and `fill` must be nonnegative.
+`slice` and `fill` must be nonnegative. With an `na` index, `get` returns `na`
+and `set` changes nothing. `insert`, `remove`, `slice`, `percentrank` and the
+start index of `fill` stop the run. An `na` end index of `fill` fills to the end.
 Element typing is strict: `array<int>` is not `array<float>`, and the only
 implicit element coercion is int → float widening (`E0234` otherwise). A
 non-array receiver is `E0235`.
@@ -4427,14 +4698,14 @@ assignment.
 | E0201 | error | Unknown identifier (with "did you mean" suggestion when close to a built-in) |
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |
-| E0204 | error | Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
+| E0204 | error | An explicit `indicator()` timeframe conflicts with drawing operations and `alert()` calls, even when the default is empty. Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
 | E0205 | error | Argument type mismatch, including a script or output title that is not a string, a script or `plot` title without a value known at compile time, a value that is needed at compile time and depends on constant strings that are joined or made to more than 65,536 bytes, or made to more than 40,960 characters, or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `barmerge_gaps`, `barmerge_lookahead`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`;  computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
-| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a user function with the name of a built-in function or a cast |
+| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, a user function with the name of a built-in function or a cast, or using a built-in member such as `ta.sma` through a UDT variable with the name of its namespace |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
 | E0214 | error | An `indicator(...)` declaration appears in local scope |
@@ -4442,14 +4713,14 @@ assignment.
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
-| E0219 | error | Invalid argument to a parameter of a stateful builtin that does not change during the run, or a `calc_bars_count` of a request that is `series`, negative or `na`. A length accepts every in-range `simple int`: an int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; and every other one, which [the call reads when it runs](#parameters-read-on-each-call). A `series` value where the length cannot change between bars, a float-typed length other than a pivot width, and a calculation of constants that the compiler can work out and that is `na` or out of range (`1 / 0`, `nz(-1)`) are rejected. Another constant form, such as a ternary, a function result or an `int` variable that holds `na`, is checked when the call runs (`InvalidTaLength`). The `num` of `max_bars_back` and a call inside a request for another symbol accept only the fixed forms. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma`, `ta.change` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime. Pivot widths written as constants keep their own range rules. Boolean flags take only `true` or `false`. The [numeric parameters that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings and the ALMA offset and sigma, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. Also a constant `currency` of `request.dividends`, `request.earnings` or `request.financial` that is neither a code of `currency.*` nor [three capital letters](runtime.md#currency-of-dividends-earnings-and-financials). |
-| E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; also `na`, or a missing branch, where a [merge setting](#merge-settings-of-requests) is needed; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
+| E0219 | error | Invalid argument to a parameter of a stateful builtin that does not change during the run, or a `calc_bars_count` of a request that is `series`, negative or `na`. A length accepts every in-range `simple int`: an int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; and every other one, which [the call reads when it runs](#parameters-read-on-each-call). A `series` value where the length cannot change between bars, a float-typed length other than a pivot width, and a calculation of constants that the compiler can work out and that is `na` or out of range (`1 / 0`, `nz(-1)`) are rejected. Another constant form, such as a ternary, a function result or an `int` variable that holds `na`, is checked when the call runs (`InvalidTaLength`). The `num` of `max_bars_back` and a call inside a request for another symbol accept only the fixed forms. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma`, `ta.change` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime. Pivot widths written as constants keep their own range rules. The [numbers and flags that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings, the ALMA offset and sigma, and `biased`, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. Also a constant `currency` of `request.dividends`, `request.earnings` or `request.financial` that is neither a code of `currency.*` nor [three capital letters](runtime.md#currency-of-dividends-earnings-and-financials). |
+| E0220 | error | A `plot` or `hline` ID as the value of `?:`, `if`, `switch` or a loop, or `na` in place of one other than in `p := na`; the `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, unary `-`, `if` conditions); also an `if`/`switch` expression whose value is used and whose every branch is `na` with no outer expected type; also `na`, or a missing branch, where a [merge setting](#merge-settings-of-requests) is needed; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful call other than [those that keep one value per bar](#stateful-calls-in-a-loop-body) inside a `for`/`while` body, or a stateful call among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
 | E0224 | error | User-defined function error: a definition nested inside a block (definitions are top-level only), a duplicate parameter name, a second definition with the same name and signature, wrong argument count at a call site (or no overload taking the arguments), a call site that omits a parameter without a default (`f(a = 1.0, b)` called as `f(5.0)`), direct or mutual recursion, the per-program instantiation-size guard tripping (all calls and objects together expand to more than 1 048 576 nodes, or to a program that is too large to check, see [Instantiation-size guard](#functions-user-defined)), or the nesting guard tripping (expressions and blocks nest more than 200 units deep along one call path) |
 | E0225 | error | `switch` structural/context error (more than one `default` arm, a labeled arm after the default, or a `switch` subject that produces no value); **or** a tuple/destructuring error: a destructuring pattern whose target count does not match the tuple arity (including a scalar RHS treated as a 1-tuple), a tuple `[...]` in an illegal position (see [Tuples](#tuples)), or a tuple-returning call (`ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`/`ta.supertrend`, three-argument `ta.vwap`, or a tuple-bodied user function, method or library function) used where a single value is needed |
-| E0226 | error | Type-annotated declaration mismatch: the initializer's type is incompatible with the declared annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
+| E0226 | error | Incompatible declaration type. A `varip` variable or its collection cannot store a drawing or table ID. An initializer may also conflict with its type annotation (`int n = 1.5`, `bool b = 1`, `string s = 3`). Only a `float` annotation may take an `int` initializer (coerced); a bare `na` adopts the annotation |
 | E0227 | error | A value-producing `if`/`switch` branch is empty or lacks a value-producing tail, or the body of a [loop used as a value](#loop-values) does |
 | E0228 | error | A call with a bound signature supplies the same parameter twice or uses an unknown parameter name. Drawing members such as `line.set_y1` report a parameter given twice as `E0238`. The compiler may suggest a similar name from the signature. A positional argument after a named one is a parse error. Positional-only interfaces have dedicated diagnostics. |
 | E0229 | error | Color literal/value error. Currently emitted by the lexer for a malformed hex color literal — a `#` followed by anything other than exactly 6 (`#RRGGBB`) or 8 (`#RRGGBBAA`) hex digits. (Reserved for the remaining `color.*` function/value errors as they land.) |
@@ -4461,13 +4732,13 @@ assignment.
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form or attempts to write through a known historical ID. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
 | E0237 | error | User-defined type field or method resolution error |
-| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. Constructors, `copy`, and some setters report a wrong argument count as `E0204` or `E0237` (see **Drawing objects**). (A getter on an `na` drawing object returns `na`, a setter on one is a structured **runtime** error, `NaFieldAccess`, not this compile code, and a delete on one is a no-op.) |
+| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. Constructors, `copy`, and some setters report a wrong argument count as `E0204` or `E0237` (see **Drawing objects**). (A getter or a copy of an `na` drawing object returns `na`, and a setter or a delete on one is a no-op. A table-cell function on an `na` table is a structured **runtime** error, `NaFieldAccess`, not this compile code.) |
 | E0239 | error | Enum error. A duplicate enum name, a name or title shared by two members, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
-| E0242 | error | A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector or identifier, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. Also `na` written as an identifier or as the currency of a scalar `request.*` call, and a [currency](runtime.md#currency-of-dividends-earnings-and-financials) of one that can change with `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, a [merge setting](#merge-settings-of-requests) that is not known when the script is compiled, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. A `calc_bars_count` other than 0 is E0242 for another symbol, for one that the run works out, and for a changing selector: it [applies to the chart's own symbol](runtime.md#limiting-the-history-of-a-request). With `dynamic_requests=false`, a changing symbol of `request.security_lower_tf` is E0242 too. |
+| E0242 | error | A statement that is a `request.*` call and not the last one of its block (see unused requests in [statements](#statements-and-scoping)). A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector or identifier, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. Also `na` written as an identifier or as the currency of a scalar `request.*` call, and a [currency](runtime.md#currency-of-dividends-earnings-and-financials) of one that can change with `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, a [merge setting](#merge-settings-of-requests) that is not known when the script is compiled, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. A `calc_bars_count` other than 0 is E0242 for another symbol, for one that the run works out, and for a changing selector: it [applies to the chart's own symbol](runtime.md#limiting-the-history-of-a-request). With `dynamic_requests=false`, a changing symbol of `request.security_lower_tf` is E0242 too. |
 | E0243 | error | Library/import/export error: an unresolved `import` in the script or in a library (path absent from the provided source map), a duplicate `import` alias in either, in the editor tools the mark at the import of a library with an error, an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that is oversized, fails to parse or declares a version below 6 |
-| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, such as one with a `calc_bars_count`, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
+| E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. [`syminfo.cftc_code`](runtime.md#the-cftc-code-of-a-symbol) must be the whole expression and needs the chart's timeframe. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, an object with a `varip` field, another request (except one of `syminfo.cftc_code`), a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, such as one with a `calc_bars_count`, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments after the leading string of PineWASM's own `request.footprint` form |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires [the chart's own symbol](runtime.md#the-symbol-of-a-lower-timeframe-request) and a fixed timeframe selector. Another symbol is E0246 when the compiler knows it, and stops the run when only the run knows it. A timeframe input uses its default host key. Its expression can be [a calculation](runtime.md#expressions-on-lower-timeframe-bars). The message names what one that cannot run uses or changes: the time of a lower-timeframe bar (`time`, `hour`, `session.*`, `time(...)`, `timeframe.change(...)`, confirmation flags), which the host does not supply, a result that is no float, int or bool, or anything that `E0244` names for a request that runs as a program. |
 | E0247 | error | Reserved for `ta.pivot_point_levels` type errors; never emitted. A type that is not a string is `E0205`, and an unknown pivot system stops the run (`Unsupported`) |
@@ -4476,13 +4747,13 @@ assignment.
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
-| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
+| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope |
 | E0255 | error | An indicator has no output, or a strategy has neither an output nor an order placement command. |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017`. A tuple `[a, b]` that [nothing reads](#tuples) warns also at the end of a block, but not as the last tuple of a function that is called as a statement |
 | W0003 | warning | `//@version=` value above 6 (treated as 6), in the script or in a library it imports |
-| W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
+| W0004 | warning | A materialized history site, a stateful builtin call, or a function reading its parameter or local history can miss bars. A [variable such as `ta.obv`](#variable-style-stateful-built-ins--taobv-tavwap-and-friends) never does. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
 | W0006 | warning | A variable shadows a built-in variable |
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
@@ -4495,8 +4766,9 @@ assignment.
 | W0014 | warning | `request.quandl` refers to a retired data feed. Evaluating the call stops the script unless `ignore_invalid_symbol` is true. |
 | W0015 | warning | A constant title of an output other than `plot`, or the `shorttitle` of `indicator`, whose text the compiler does not know, such as `string(5)`, `"a" + na`, the result of an `if` or `switch`, or a variable that `:=` changes. The output has the name that it has without a title |
 | W0016 | warning | A loop changes a variable that the fixed symbol or timeframe of a `request.security(...)` call in it comes from, after the request. Every pass requests the value from before the loop, so the new value is not requested. Copy the value to a variable before the loop to keep it, or write a request for each value (see [requests in loops](runtime.md#requests-in-loops)). Reported once for each request and variable |
-| W0017 | warning | A statement gives the result of a `request.*` call to nothing. The call still runs. Use the result, remove the call, or assign it to `_` (see unused requests in [statements](#statements-and-scoping)). It takes the place of `W0002`, and is reported once for each statement |
+| W0017 | warning | The result of a `request.*` call is not used where that is accepted, such as at the end of an `if` block. The call still runs. Use the result, remove the call, or assign it to `_` (see unused requests in [statements](#statements-and-scoping)). It takes the place of `W0002`, and is reported once for each statement |
 | W0018 | warning | A constant bool setting of `indicator` or `library` whose value the compiler does not know: `overlay`, `dynamic_requests`, and for `indicator` also `explicit_plot_zorder` and `behind_chart`. Examples are the result of an `if` or `switch`, a variable that `:=` changes, and a name from a tuple. The setting keeps its default. Write `true` or `false` directly, or use a named constant, a comparison or a ternary |
+| W0019 | warning | An argument of `indicator()` or `strategy()` does not apply as written. A `max_lines_count`, `max_labels_count` or `max_boxes_count` above 500, or a `max_polylines_count` above 100, is held at that limit. `linktoseries`, which the Pine reference does not list, has no effect |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

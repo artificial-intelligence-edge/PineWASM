@@ -345,6 +345,8 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
                 && program.header.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
+                && program.header.runtime_abi_version != crate::CALCULATED_BARS_ABI_VERSION
+                && program.header.runtime_abi_version != crate::INDICATOR_TIMEFRAME_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -1025,6 +1027,7 @@ mod tests {
             pinewasm_hir::PureFunc::SyminfoTicker,
             pinewasm_hir::PureFunc::TimestampExchange,
             pinewasm_hir::PureFunc::TimestampString,
+            pinewasm_hir::PureFunc::TimestampSeriesString,
             pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::New),
             pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Modify),
             pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Heikinashi),

@@ -565,13 +565,13 @@ fn resting_exits_keep_their_share_while_others_fill() {
             run.bar(100.0, 100.0, |broker| {
                 (0..4).for_each(|i| place(broker, i));
             });
-            // Calling one of them again moves it behind the others.
+            // A repeated call leaves the others as they are.
             if case % 2 == 0 {
                 let again = rng.below(4) as usize;
                 run.bar(100.0, 100.0, |broker| place(broker, again));
             }
             if case % 4 == 0 {
-                // All on one bar, in placement order.
+                // All on one bar, as the price reaches them.
                 run.bar(100.0, 104.0, |_| {});
             } else {
                 for rank in 0..4 {
@@ -580,14 +580,8 @@ fn resting_exits_keep_their_share_while_others_fill() {
             }
             let context = format!("{parts:?} at {step}, reached as {order:?}");
             run.assert_flat(&context);
-            let mut closed = run.closed_units();
-            if case % 4 != 0 {
-                assert_eq!(closed, order.map(|i| parts[i]), "{context}");
-            }
-            closed.sort_unstable();
-            let mut want = parts;
-            want.sort_unstable();
-            assert_eq!(closed, want, "{context}");
+            let closed = run.closed_units();
+            assert_eq!(closed, order.map(|i| parts[i]), "{context}");
         }
     }
 }
@@ -606,7 +600,12 @@ fn close_and_close_all_close_everything_they_name() {
             let sign = if case % 4 < 2 { 1.0 } else { -1.0 };
             for percent in [None, Some(100.0)] {
                 let context = format!("{lots:?} at {step}, {rule}, {percent:?}");
-                let units: Vec<u64> = lots.iter().map(|lot| lot.1).collect();
+                // With "ANY" the trades of one entry id are listed together.
+                let mut listed = lots.clone();
+                if rule == "ANY" {
+                    listed.sort_by_key(|lot| lot.0);
+                }
+                let units: Vec<u64> = listed.iter().map(|lot| lot.1).collect();
                 let mut run = Run::new(step, sign, rule);
                 run.open(&lots);
                 run.close(None, None, percent);
@@ -973,9 +972,9 @@ fn many_lots_and_many_partial_closes_still_end_at_zero() {
             if case % 3 == 0 {
                 // One lot, closed in 500 parts.
                 run.open(&[("E", total)]);
-                for &part in &parts {
+                for (i, &part) in parts.iter().enumerate() {
                     let qty = part as f64 * step;
-                    run.exit("X", Some("E"), Size::Qty(qty), Leg::Limit);
+                    run.exit(&format!("X{i}"), Some("E"), Size::Qty(qty), Leg::Limit);
                     run.trigger(Leg::Limit);
                 }
             } else {

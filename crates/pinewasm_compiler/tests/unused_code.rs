@@ -692,6 +692,7 @@ fn live_ticks_give_the_same_results_without_the_unused_code() {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     };
     let options = RunOptions {
         realtime: Some(RealtimeSim {

@@ -171,6 +171,11 @@ pub(crate) const MERGED: &str = "the reason is `gaps` or `lookahead`, which publ
 pub(crate) const LIMITED: &str = "`calc_bars_count` makes the request run as a program of its \
     own, which is refused in more places than a request without it";
 
+/// The note where a requested text is refused.
+pub(crate) const ONE_TEXT: &str =
+    "the one text that it can request is `syminfo.cftc_code`, written in \
+    the call as the whole expression";
+
 /// The note where an expression is refused that could only be a program because the
 /// script had no steps left for it.
 pub(crate) fn program_after_steps() -> String {
@@ -216,7 +221,13 @@ impl Analyzer<'_> {
         let after_steps = asked == Asked::Security && self.request_expansion.script_is_spent();
         if let Some(value) = values.iter().find(|value| output_lane(&value.ty).is_none()) {
             let refusal = Refusal::new(typed("a result", &value.ty), value.span);
+            let before = self.diagnostics.mark();
             self.refuse_request_program(asked, expression, &refusal, after_steps);
+            if asked == Asked::Security && value.ty == Type::String {
+                for error in self.diagnostics.kept_since_mut(before) {
+                    error.notes.push(ONE_TEXT.into());
+                }
+            }
             return None;
         }
         let assign = |symbol, value: HirExpr| HirStmt::Assign {

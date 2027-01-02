@@ -9,6 +9,8 @@
 use super::super::{compile, data_from_close, floats, ohlc_data, run_strategy_full, tick};
 use crate::{run, IncrementalSession, RealtimeSim, RunOptions, RunOutcome, Tick};
 
+mod reached_orders;
+
 type Ohlc = (f64, f64, f64, f64);
 /// Settings, ticks, and the run counter and position of each bar.
 type LiveCase<'a> = (&'a str, &'a [Tick], [f64; 3], [f64; 3]);
@@ -66,8 +68,8 @@ const LOW_FIRST: [Ohlc; 3] = [
     (108., 108., 108., 108.),
 ];
 
-/// The second bar's path is 10, 12, 8, 11.
-const HIGH_FIRST: [Ohlc; 3] = [(9., 9., 9., 9.), (10., 12., 8., 11.), (12., 12., 12., 12.)];
+/// The second bar's path is 10, 11.5, 8, 11.
+const HIGH_FIRST: [Ohlc; 3] = [(9., 9., 9., 9.), (10., 11.5, 8., 11.), (12., 12., 12., 12.)];
 
 /// An immediate close on the closing tick of bar 2 fills at once and
 /// schedules one more run of that bar. The entry fills at bar 1's open and

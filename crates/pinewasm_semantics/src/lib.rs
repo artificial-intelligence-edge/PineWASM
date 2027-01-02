@@ -253,10 +253,12 @@ fn analyze_into(
     let max_bars_back = analyzer.effective_max_bars_back();
     analyzer.finalize_temporal_fixedness(&mut body);
     if !analyzer.diagnostics.errors_since(before_analysis) {
+        analyzer.check_indicator_timeframe(&body);
         analyzer.check_historical_collections(&mut body);
     }
     let clean = !analyzer.diagnostics.errors_since(before_analysis);
     let request_programs = analyzer.take_request_programs(&mut body, clean);
+    analyzer.drop_unread_bar_variables(&mut body);
     // A script with an error may hold a request that was rejected after its
     // expression lowered, so only a clean analysis says what its requests keep.
     if !analyzer.diagnostics.errors_since(before_analysis) {
@@ -390,6 +392,9 @@ struct Analyzer<'r> {
     /// across bars, so reassigning it anywhere in the script changes what the
     /// alias names from the next bar on.
     plot_handle_roots: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Variables of `plot_handles` that hold `na` instead on the bars where a
+    /// `:= na` ran, and their aliases.
+    cleared_plot_ids: HashSet<SymbolId>,
     /// `fill` endpoints that resolved through a `var`/`varip` symbol, keyed
     /// by that symbol. A `:=` of the symbol later in the source reports each
     /// one (`E0205`), since the band would otherwise keep the first-bar slot.
@@ -411,6 +416,8 @@ struct Analyzer<'r> {
     /// analyzed as statements. A tuple literal may stand there.
     discarded_tails: Vec<Span>,
     indicator: Option<IndicatorInfo>,
+    /// Even an empty default adds a user-selectable calculation timeframe.
+    indicator_timeframe: Option<Span>,
     /// The `strategy(...)` declaration, when the script declared one.
     /// Mutually exclusive with `indicator` (`E0240`).
     strategy: Option<StrategyInfo>,
@@ -449,8 +456,8 @@ struct Analyzer<'r> {
     /// Number of chained method-call receivers bound so far; used to mint the
     /// non-colliding `%recvN` synthetic names (method chaining).
     method_recv_counter: u32,
-    /// Stores for computed method arguments run on the first read of
-    /// their generated names in bound parameter order.
+    /// Stores for computed arguments of an overloaded function or method run
+    /// on the first read of their generated names in bound parameter order.
     method_arg_stmts: HashMap<String, Vec<HirStmt>>,
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
@@ -484,6 +491,10 @@ struct Analyzer<'r> {
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
     const_input_values: HashMap<SymbolId, ConstValue>,
+    /// Variables and parameters that hold one constant text although they are
+    /// declared `simple` or `series`. A date in them follows the rules for
+    /// constant dates.
+    widened_const_texts: HashSet<SymbolId>,
     /// A user function result can be const but cannot supply an input default.
     /// Count resolved calls and reads of their aliases during analysis, before
     /// inlining and short-circuit lowering erase them. Each initializer and
@@ -563,9 +574,9 @@ struct Analyzer<'r> {
     /// The requested expressions that an analysis found to need a program. A library's own
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
-    /// The variables that the code of a library's own variables declares, for each library
-    /// that is used, and the variables that hold field defaults. That code runs ahead of
-    /// the script ([`Self::is_library_variable`]).
+    /// The variables that code ahead of the script declares: that of a library's own
+    /// variables, of field defaults, and of a `ta.*` variable
+    /// ([`Self::is_library_variable`]).
     library_variables: Vec<std::ops::Range<u32>>,
     /// What the statements being analyzed change ahead of the expression being
     /// analyzed ([`Self::note_changes`]).
@@ -592,8 +603,13 @@ struct Analyzer<'r> {
     /// The `W0016` warnings given so far. Each call of a helper in a loop would
     /// repeat the one about a request in the helper.
     looped_argument_warnings: ReportedOnce,
-    /// The `W0017` warnings given so far, which each call of a helper would repeat too.
-    unused_request_warnings: ReportedOnce,
+    /// The reports of unused requests so far (`W0017`, `E0242`), which each call of a
+    /// helper would repeat too.
+    unused_request_reports: ReportedOnce,
+    /// Whether an object variable has the name of a built-in namespace.
+    namespace_objects: bool,
+    /// The built-in names that the script reads through such a variable.
+    hidden_member_errors: ReportedOnce,
     /// Input-display verdict (`input_display_bits`) of the initializer of a
     /// const `plot_display` alias. The folded set alone cannot tell
     /// `display.all - display.data_window - display.status_line` (valid for
@@ -793,6 +809,10 @@ struct Analyzer<'r> {
     /// controls, while source-closed controls and sole fallbacks remain
     /// unconditional. Inlined helpers inherit the caller's request context.
     request_branch_depth: u32,
+    /// How many of the conditions around the code being analyzed change during the run
+    /// although their qualifier says that they do not. They read a `var` of a function
+    /// or a library ahead of the `:=` that changes it.
+    changing_controls: u32,
     /// Enclosing if/switch conditions, distinct from series-only warning depth.
     /// Input/simple control still excludes const for writes to outer variables.
     assignment_controls: Vec<Qualifier>,
@@ -828,10 +848,13 @@ struct Analyzer<'r> {
     /// (`W0004`). Kept apart from `branch_depth` because an expression arm
     /// does not make reassignments path-dependent.
     ternary_branch_depth: u32,
-    /// Depth of ternary operands being analyzed, whatever the condition's
-    /// qualifier. Global-only calls (`plot`, `hline`, `alertcondition`, ...)
-    /// may not appear there.
-    ternary_operand_depth: u32,
+    /// Depth of ternary arms and right sides of `and`/`or` being analyzed, whose
+    /// statements run only on some bars. A `plot` or `hline` call there goes to
+    /// `lifted_outputs`.
+    guarded_operand_depth: u32,
+    /// Plots in the operands being analyzed, with the statements of their arguments.
+    /// They run before the outermost operator, on every bar.
+    lifted_outputs: Vec<HirStmt>,
     /// Depth of ternary arms, right sides of `and`/`or` and conditions of
     /// later `switch` arms being analyzed, whatever decides them: a call
     /// there may be skipped.
@@ -929,6 +952,19 @@ struct Analyzer<'r> {
     /// not analyzed yet, and a library does not know which script uses it, so each
     /// construction checks the declaration ([`Self::analyze_object_new`]).
     strategy_field_defaults: bool,
+    /// The `ta.*` variables that are calculated ahead of the script, in the order of
+    /// their first mention that needs it ([`Self::analyze_bar_variable`]).
+    bar_variables: Vec<BarVariable>,
+}
+
+/// A built-in `ta.*` variable, such as `ta.obv`, that the script reads in code which
+/// does not run exactly once on every bar.
+struct BarVariable {
+    ta: TaFunc,
+    /// The hidden variable that holds its value.
+    symbol: SymbolId,
+    /// What calculates it. The last one assigns `symbol`.
+    statements: Vec<HirStmt>,
 }
 
 /// Why a function's own history stores can miss bars at its call site.
@@ -969,6 +1005,10 @@ type Overloads = Vec<Rc<ast::FuncDef>>;
 /// The methods of one name and receiver type in one namespace. The unit is
 /// `Some` for an imported library's.
 type MethodSet = (Overloads, Option<usize>);
+
+/// The methods that a call on a receiver can reach, never empty: those declared
+/// on its type, then for an `int` those declared on `float`.
+type FoundMethods = Vec<MethodSet>;
 
 /// The functions of one namespace, by name.
 type FunctionTable = HashMap<String, Overloads>;
@@ -1346,8 +1386,13 @@ const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of it
 const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
-/// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
+/// (the per-kind ceiling). A greater count is held here with `W0019`, and a
+/// negative one is `E0219`.
 const DRAWING_COUNT_LIMIT: i64 = 500;
+
+/// The largest `max_polylines_count`. A greater count is held here with `W0019`,
+/// and one below 1 is `E0219`.
+const POLYLINE_COUNT_LIMIT: i64 = 100;
 
 /// What a call written as a statement returned, where the branches of a helper
 /// are compared.
@@ -1624,6 +1669,7 @@ impl<'r> Analyzer<'r> {
             fills: Vec::new(),
             plot_handles: HashMap::new(),
             plot_handle_roots: HashMap::new(),
+            cleared_plot_ids: HashSet::new(),
             persistent_fill_endpoints: Vec::new(),
             block_tail: false,
             discarded_call: None,
@@ -1631,6 +1677,7 @@ impl<'r> Analyzer<'r> {
             discarded_tails: Vec::new(),
             statement_body_tuple: None,
             indicator: None,
+            indicator_timeframe: None,
             strategy: None,
             declared_max_bars_back: None,
             requested_max_bars_back: 0,
@@ -1653,6 +1700,7 @@ impl<'r> Analyzer<'r> {
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
+            widened_const_texts: HashSet::new(),
             user_function_values: 0,
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
@@ -1688,7 +1736,9 @@ impl<'r> Analyzer<'r> {
             for_ends: Vec::new(),
             input_default_warnings: ReportedOnce::default(),
             looped_argument_warnings: ReportedOnce::default(),
-            unused_request_warnings: ReportedOnce::default(),
+            unused_request_reports: ReportedOnce::default(),
+            namespace_objects: false,
+            hidden_member_errors: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),
             display_set_ops: HashMap::new(),
@@ -1738,6 +1788,7 @@ impl<'r> Analyzer<'r> {
             else_if_link: false,
             branch_depth: 0,
             request_branch_depth: 0,
+            changing_controls: 0,
             assignment_controls: Vec::new(),
             assignment_declaration_depths: HashMap::new(),
             persistent_write_plan: persistent_writes::Summary::default(),
@@ -1749,7 +1800,8 @@ impl<'r> Analyzer<'r> {
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
-            ternary_operand_depth: 0,
+            guarded_operand_depth: 0,
+            lifted_outputs: Vec::new(),
             conditional_operand_depth: 0,
             repeated_operand_depth: 0,
             conditional_stateful_context: None,
@@ -1770,6 +1822,7 @@ impl<'r> Analyzer<'r> {
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
             strategy_field_defaults: false,
+            bar_variables: Vec::new(),
         }
     }
 
@@ -2012,6 +2065,16 @@ impl<'r> Analyzer<'r> {
     fn unresolved_request_control(&self, condition: &HirExpr) -> bool {
         condition.qualifier != Qualifier::Const
             && !self.source_closed_active_expr_is_proven(condition)
+    }
+
+    /// Count `condition` in `changing_controls` if it belongs there. Returns the count
+    /// from before, which the caller puts back behind the code that it controls.
+    fn enter_changing_control(&mut self, condition: &HirExpr) -> u32 {
+        let changes =
+            condition.qualifier != Qualifier::Series && self.temporal_dependencies(condition);
+        let around = self.changing_controls;
+        self.changing_controls += u32::from(changes);
+        around
     }
 
     fn analyze_expr_in_conditional_context(
@@ -2368,13 +2431,62 @@ impl<'r> Analyzer<'r> {
         self.check_uncalled_functions(program);
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
-        // the main body or in another library — reads it.
-        if !self.lib_global_stmts.is_empty() {
-            let mut prefixed = std::mem::take(&mut self.lib_global_stmts);
+        // the main body or in another library — reads it. A library's globals can
+        // read the `ta.*` variables, so these come first.
+        let variables = self.bar_variables.iter_mut();
+        let mut prefixed: Vec<_> = variables
+            .flat_map(|variable| std::mem::take(&mut variable.statements))
+            .collect();
+        prefixed.append(&mut self.lib_global_stmts);
+        if !prefixed.is_empty() {
             prefixed.append(&mut body);
             body = prefixed;
         }
         body
+    }
+
+    /// Remove the `ta.*` variables ahead of the script that the chart does not read.
+    /// Only requested expressions read those, and each has its own calculation.
+    fn drop_unread_bar_variables(&self, body: &mut Vec<HirStmt>) {
+        fn forget_read(statements: &[HirStmt], unread: &mut HashSet<SymbolId>) {
+            for statement in statements {
+                request_program::own_expressions(statement, &mut |value| {
+                    temporal_fixedness::visit_expr(value, &mut |expr| {
+                        if let HirExprKind::ReadVar { symbol, .. }
+                        | HirExprKind::ReadVarDynamic { symbol, .. } = &expr.kind
+                        {
+                            unread.remove(symbol);
+                        }
+                    });
+                });
+                for block in request_program::blocks(statement) {
+                    forget_read(block, unread);
+                }
+            }
+        }
+        if self.bar_variables.is_empty() {
+            return;
+        }
+        let mut unread = self
+            .bar_variables
+            .iter()
+            .map(|known| known.symbol)
+            .collect();
+        forget_read(body, &mut unread);
+        let mut start = 0;
+        for variable in &self.bar_variables {
+            let assigns = |statement: &HirStmt| matches!(statement, HirStmt::Assign { symbol, .. } if *symbol == variable.symbol);
+            let Some(last) = body[start..].iter().position(assigns) else {
+                debug_assert!(false, "a `ta.*` variable is assigned ahead of the script");
+                return;
+            };
+            let end = start + last + 1;
+            if unread.contains(&variable.symbol) {
+                body.drain(start..end);
+            } else {
+                start = end;
+            }
+        }
     }
 
     /// Whether `program` draws an output whose static colors are worked out from
@@ -2453,7 +2565,11 @@ impl<'r> Analyzer<'r> {
                 ast::Item::Import(_) => {}
                 // Function definitions are templates, not executable code:
                 // they were collected above and are expanded at call sites.
-                ast::Item::FuncDef(_) => {}
+                // The globals above a definition are known here, also to a
+                // function that no call reaches.
+                ast::Item::FuncDef(def) => {
+                    self.reject_hidden_namespace_members(|visit| def.for_each_outer_name(visit));
+                }
                 // Enum declarations are type definitions, not executable code:
                 // they were collected above and referenced by member accesses.
                 ast::Item::EnumDef(_) => {}
@@ -3555,24 +3671,70 @@ fn fmt_field_type_key(ty: &ast::FieldType) -> String {
 /// Whether two definitions share a signature, which makes the second one a
 /// redefinition rather than an overload: the same parameter count and, at
 /// each position, the same declared type (an untyped parameter matches only
-/// another untyped one). The compiler applies the same rule to each imported
-/// library's functions.
+/// another untyped one) and, where both definitions require the argument, the
+/// same qualifier of a scalar or color. The compiler applies the same rule to
+/// each imported library's functions.
 pub fn same_signature(a: &ast::FuncDef, b: &ast::FuncDef) -> bool {
     a.params.len() == b.params.len()
-        && a.params.iter().zip(&b.params).all(|(x, y)| {
-            x.ty.as_ref().map(fmt_field_type_key) == y.ty.as_ref().map(fmt_field_type_key)
-        })
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .enumerate()
+            .all(|(index, (x, y))| {
+                x.ty.as_ref().map(fmt_field_type_key) == y.ty.as_ref().map(fmt_field_type_key)
+                    && (x.default.is_some()
+                        || y.default.is_some()
+                        || declared_value_qualifier(a, index) == declared_value_qualifier(b, index))
+            })
+}
+
+/// The declared type of a parameter. A method keeps that of its first one as
+/// the receiver type.
+fn declared_param_type(def: &ast::FuncDef, index: usize) -> Option<&ast::FieldType> {
+    let ty = def.params.get(index)?.ty.as_ref();
+    ty.or(def.receiver.as_ref().filter(|_| index == 0))
+}
+
+/// The qualifier that tells a scalar or color parameter from one of the same
+/// type in another overload. It is series where the source writes none. Other
+/// parameters have none: a qualifier has no effect on a reference, and an enum
+/// looks like an object type here.
+fn declared_value_qualifier(def: &ast::FuncDef, index: usize) -> Option<Qualifier> {
+    match declared_param_type(def, index)?.kind {
+        ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color => {
+            let written = def.params[index].qualifier;
+            Some(written.map_or(Qualifier::Series, param_qualifier))
+        }
+        _ => None,
+    }
+}
+
+fn param_qualifier(written: ast::ParamQualifier) -> Qualifier {
+    match written {
+        ast::ParamQualifier::Const => Qualifier::Const,
+        ast::ParamQualifier::Input => Qualifier::Input,
+        ast::ParamQualifier::Simple => Qualifier::Simple,
+        ast::ParamQualifier::Series => Qualifier::Series,
+    }
 }
 
 /// Why [`Analyzer::select_overload`] found no single overload for a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OverloadMiss {
     /// No overload can bind the arguments, or every one that can declares a
-    /// type that a known argument type does not match.
+    /// type or a qualifier that a known argument does not match.
     NoneFits,
     /// Several overloads remain, and the argument types known before analysis
     /// do not single one out.
     Ambiguous,
+    /// Several overloads declare the same for every argument of the call.
+    SameParameters,
+    /// Each of several overloads is the closest by qualifier for one argument,
+    /// and none is for all of them.
+    CrossedQualifiers,
+    /// Several overloads remain that differ only in qualifiers, and those of
+    /// the arguments at these positions are not known before analysis.
+    UnknownQualifiers(Vec<usize>),
 }
 
 /// The index of the parameter of `def` that the argument at `index` binds to:

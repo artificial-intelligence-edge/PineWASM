@@ -25,6 +25,8 @@ mod matrix;
 
 #[path = "support/kept_quotients.rs"]
 mod kept_quotients;
+#[path = "support/tick_levels.rs"]
+mod tick_levels;
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 use kept_quotients::{
@@ -5054,6 +5056,88 @@ fn runtime_windows_only_reject_invalid_lengths_when_the_call_executes() {
     }
 }
 
+/// Medians, modes and pivots run in the interpreter that the module imports,
+/// so a missing length or width gives the same values there.
+#[test]
+fn hosted_windows_without_a_length_match_the_vm() {
+    let data = synthetic_data(70);
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(bar_index % 3, n)",
+        "ta.pivothigh(n, n)",
+        "ta.pivotlow(close, 1, n)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Hosted')\n\
+             int n = bar_index < 3 or bar_index % 7 == 5 ? na : bar_index % 4 + 1\nplot({call})\n"
+        ));
+        let artifact = compile_program_to_wasm(&program).expect("a module");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::InterpreterHosted
+        );
+        let expected = run(&program, &data, &RunOptions::default());
+        let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        assert!(
+            plot_floats(&expected, 0).iter().flatten().count() > 5,
+            "{call}"
+        );
+        assert_eq!(actual.plots, expected.plots, "{call}");
+    }
+}
+
+/// Every other window stops on the first bar without a length, in the module's
+/// own code and in the interpreter that a `ta.range` imports.
+#[test]
+fn runtime_windows_stop_on_the_first_bar_without_a_length() {
+    let data = synthetic_data(12);
+    let options = RunOptions::default();
+    for call in [
+        "ta.sma(close, n)",
+        "ta.wma(close, n)",
+        "ta.vwma(close, n)",
+        "ta.highest(close, n)",
+        "ta.lowest(close, n)",
+        "ta.highest(n)",
+        "ta.lowest(n)",
+        "ta.range(close, n)",
+        "ta.change(close, n)",
+        "ta.change(bar_index, n)",
+        "(ta.change(bar_index % 3 == 0, n) ? 1 : 0)",
+        "ta.mom(close, n)",
+        "ta.roc(close, n)",
+    ] {
+        // The second length is a float in the module: it can keep a fraction.
+        for length in ["2", "(bar_index % 7 + 3) / 2"] {
+            let context = format!("{call}: {length}");
+            let program = compile_csil(&format!(
+                "//@version=6\nindicator('Missing length')\n\
+                 int n = bar_index == 6 or bar_index == 9 ? na : {length}\nplot({call})\n"
+            ));
+            let expected = run(&program, &data, &options);
+            let error = &expected.errors[0];
+            assert_eq!(
+                error.kind,
+                pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                "{context}"
+            );
+            assert_eq!(error.bar_index, Some(6), "{context}");
+            if call.starts_with("ta.range") {
+                let artifact = compile_program_to_wasm(&program).expect("a module");
+                let actual = execute_hosted_wrapper(&artifact, &program, &data, &options);
+                assert_eq!(actual.errors, expected.errors, "{context}");
+                continue;
+            }
+            let aot = compile_program(&program).expect("native chart lowering");
+            let actual = run_aot(&aot, &program, &data, &options);
+            assert_eq!(actual.status, status::ABI_MISMATCH, "{context}");
+            assert_eq!(Some(actual.err_bar), error.bar_index, "{context}");
+            assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
+        }
+    }
+}
+
 /// `calls` call sites of a run-time average, summed into one plot.
 fn many_runtime_windows(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
     let mut source = String::from(
@@ -6291,6 +6375,23 @@ fn max_bars_back_calls_in_functions_match_interpreter() {
     let run = run_aot(&aot, &program, &synthetic_data(700), &RunOptions::default());
     assert_eq!(run.status, status::HISTORY_LIMIT);
     assert_eq!(run.err_bar, 650);
+}
+
+#[test]
+fn flags_and_negative_offsets_match_the_interpreter() {
+    let source = "indicator(\"P\")\nb = input.bool(false)\nn = input.int(-2)\n\
+        plot(ta.stdev(close, 5, close > open))\nplot(ta.variance(close, 5, b))\n\
+        plot(ta.variance(close, 1, close > open))\nplot(ta.kcw(close, 5, 1.5, b))\n\
+        [m, u, l] = ta.kc(close, 5, n * 0.5, b)\nplot(u)\nplot(l)\n\
+        plot(ta.alma(close, 6, 0.55, 2, b))\nplot(ta.tr(not b))\nplot(ta.tr(b))\n\
+        plot(ta.linreg(close, 5, -3))\nplot(ta.linreg(close, 5, n))\n\
+        plot(ta.linreg(close, 5, n - 1))\nplot(ta.linreg(close, 5, math.round(n * 1.5)))\n";
+    let program = compile_csil(source);
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    for bars in [1, 6, 120] {
+        differential(source, &synthetic_data(bars));
+    }
 }
 
 // ---- fallback classification -------------------------------------------------
@@ -9920,6 +10021,72 @@ fn strategy_feed() -> MarketData {
     data
 }
 
+/// The broker inside a compiled module reports a plain zero where the
+/// interpreter does: flat, in a short trade at its entry price, and after
+/// that trade closed there.
+#[test]
+fn a_compiled_strategy_reads_zeros_without_a_minus_sign() {
+    const GETTERS: [&str; 7] = [
+        "strategy.position_size",
+        "strategy.openprofit",
+        "strategy.openprofit_percent",
+        "strategy.opentrades.profit(0)",
+        "strategy.opentrades.max_drawdown(0)",
+        "strategy.closedtrades.profit(0)",
+        "strategy.closedtrades.profit_percent(0)",
+    ];
+    let mut source = String::from(
+        "//@version=6\nstrategy(\"Zero\", initial_capital=1000)\n\
+         if bar_index == 1\n    strategy.entry(\"S\", strategy.short)\n\
+         if bar_index == 3\n    strategy.close(\"S\")\n",
+    );
+    for getter in GETTERS {
+        source.push_str(&format!("plot({getter})\n"));
+    }
+    let mut data = window(&strategy_feed(), 6);
+    for lane in [
+        &mut data.open,
+        &mut data.high,
+        &mut data.low,
+        &mut data.close,
+    ] {
+        lane.fill(10.0);
+    }
+    let program = compile_csil(&source);
+    let outcome = run(&program, &data, &RunOptions::default());
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Strategy,
+        },
+    )
+    .expect("the strategy compiles natively");
+    let mut host = StandaloneWasmHost::new(&wasm);
+    host.evaluate(&standalone_wasm_wire(&data, None))
+        .expect("the module runs");
+    for (plot, getter) in GETTERS.iter().enumerate() {
+        let compiled = host.plot_lane(plot);
+        assert_eq!(compiled.len(), 6, "{getter}");
+        let mut zeros = 0;
+        for (bar, (compiled, interpreted)) in
+            compiled.iter().zip(&outcome.plots[plot].values).enumerate()
+        {
+            match interpreted {
+                Value::Float(value) => {
+                    assert_eq!(compiled.to_bits(), value.to_bits(), "{getter} at bar {bar}");
+                    if *value == 0.0 {
+                        assert!(value.is_sign_positive(), "{getter} at bar {bar}");
+                        zeros += 1;
+                    }
+                }
+                _ => assert!(compiled.is_nan(), "{getter} at bar {bar}"),
+            }
+        }
+        assert!(zeros > 0, "{getter} is zero on some bar");
+    }
+}
+
 #[test]
 fn strategy_fraction_truncates_the_evaluated_window() {
     // Under `fraction`, the evaluated window is max(1, floor(n × fraction))
@@ -10105,7 +10272,7 @@ fn fixture_trailing_exit_by_trail_price() {
         (100.00, 102.00, 99.50, 101.50), // entry fills at open 100
         (101.50, 103.50, 101.00, 103.00),
         (103.00, 105.00, 102.50, 104.50), // crosses the 104 activation
-        (104.50, 108.00, 104.00, 107.50), // best 108 → stop 107
+        (104.50, 108.00, 104.10, 107.50), // stop 104 holds; best 108 → stop 107
         (106.50, 106.80, 104.00, 104.50), // gap under the stop → exit at open
         (104.50, 105.50, 103.50, 104.00),
     ];
@@ -10123,10 +10290,9 @@ fn fixture_trailing_exit_by_trail_price() {
         1,
         "the trailing stop closed the long"
     );
-    assert!(
-        strategy.trades[0].exit_price > 104.0,
-        "the ratchet ran the stop above the activation level: {}",
-        strategy.trades[0].exit_price
+    assert_eq!(
+        strategy.trades[0].exit_price, 106.5,
+        "the call on every bar keeps the best price of 108"
     );
     assert_eq!(signals.last().map(|s| s.1), Some(0), "flat after the stop");
 }
@@ -10138,7 +10304,7 @@ fn fixture_trailing_exit_by_trail_points() {
         (100.00, 102.00, 99.50, 101.50),
         (101.50, 103.50, 101.00, 103.00),
         (103.00, 105.00, 102.50, 104.50),
-        (104.50, 108.00, 104.00, 107.50),
+        (104.50, 108.00, 104.10, 107.50),
         (106.50, 106.80, 104.00, 104.50),
         (104.50, 105.50, 103.50, 104.00),
     ];
@@ -10158,8 +10324,55 @@ fn fixture_trailing_exit_by_trail_points() {
         1,
         "the trailing stop closed the long"
     );
-    assert!(strategy.trades[0].exit_price > 104.0);
+    assert_eq!(strategy.trades[0].exit_price, 106.5);
     assert_eq!(signals.last().map(|s| s.1), Some(0));
+}
+
+#[test]
+fn fixture_repeated_stop_limit_entry_stays_activated() {
+    let mut rows = vec![
+        (100.00, 100.50, 99.50, 100.00),
+        (104.00, 106.00, 103.50, 104.50), // reaches the 105 stop
+        (104.50, 104.80, 102.20, 102.50), // falls to the 103 limit
+        (102.50, 103.00, 102.00, 102.50),
+    ];
+    rows.extend(drift(102.0, 4));
+    let data = fixture_data(&rows);
+    let source = "strategy(\"StopLimitAgain\")\n\
+                  if strategy.position_size == 0 and bar_index < 4\n\
+                  \tstrategy.entry(\"L\", strategy.long, stop=105.0, limit=103.0)\n\
+                  plot(close)\n";
+    let (signals, outcome) = assert_strategy_differential("stop-limit-again", source, &data, None);
+    assert_eq!(event_bars(&signals, &data), vec![(2, 1)]);
+    let strategy = outcome.strategy.expect("strategy outcome");
+    assert_eq!(strategy.position.avg_price, 103.0);
+}
+
+#[test]
+fn fixture_one_exit_id_for_both_sides() {
+    let mut rows = vec![
+        (100.00, 100.00, 100.00, 100.00),
+        (100.00, 101.00, 99.00, 100.00),
+        (100.00, 100.50, 94.00, 94.50), // falls through the 95 stop
+        (94.50, 95.00, 90.00, 91.00),
+    ];
+    rows.extend(drift(91.0, 4));
+    let data = fixture_data(&rows);
+    let long = "strategy.exit(\"X\", \"Long\", stop=95.0)\n";
+    let short = "strategy.exit(\"X\", \"Short\", stop=105.0)\n";
+    for (label, calls) in [
+        ("shared-exit-long-short", format!("{long}{short}")),
+        ("shared-exit-short-long", format!("{short}{long}")),
+    ] {
+        let source = format!(
+            "strategy(\"SharedExit\")\nif bar_index == 0\n\tstrategy.entry(\"Long\", strategy.long)\n{calls}plot(close)\n"
+        );
+        let (signals, outcome) = assert_strategy_differential(label, &source, &data, None);
+        assert_eq!(event_bars(&signals, &data), vec![(1, 1), (2, 0)], "{label}");
+        let trades = outcome.strategy.expect("strategy outcome").trades;
+        assert_eq!(trades.len(), 1, "{label}");
+        assert_eq!((trades[0].exit_bar, trades[0].exit_price), (2, 95.0));
+    }
 }
 
 #[test]
@@ -11464,6 +11677,35 @@ fn isin_host_string_matches_compiled_wasm() {
         assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
         assert!(actual.mismatch.is_none(), "{:?}", actual.mismatch);
         assert_eq!(actual.vm_logs[0].message, isin);
+    }
+}
+
+#[test]
+fn cftc_code_matches_compiled_wasm() {
+    let program = compile_csil(
+        "indicator(\"CFTC\")\ns = syminfo.cftc_code\n\
+         own = request.security(bar_index == 1 ? \"CBOT:ZW1!\" : \"CBOT:ZC1!\", \"\", syminfo.cftc_code)\n\
+         log.info(na(s) ? \"none\" : s)\nlog.info(na(own) ? \"none\" : own)\nplot(na(own) ? 1 : 0)\n\
+         symbol = syminfo.tickerid\nint passes = 0\nfor i = 0 to 1\n    \
+         passes := passes * 10 + (na(request.security(symbol, \"\", syminfo.cftc_code)) ? 1 : 2)\n    \
+         symbol := \"CBOT:ZW1!\"\nplot(passes)\n",
+    );
+    let artifact = compile_program_to_wasm(&program).expect("the code compiles");
+    for (code, messages) in [
+        ("", ["none", "none", "none", "none"]),
+        ("002602", ["002602", "002602", "002602", "none"]),
+    ] {
+        let mut data = synthetic_data(2);
+        data.syminfo.prefix = "CBOT".to_string();
+        data.syminfo.ticker = "ZC1!".to_string();
+        data.syminfo.cftc_code = code.to_string();
+        let actual = run_aot(&artifact, &program, &data, &RunOptions::default());
+        assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
+        assert!(actual.mismatch.is_none(), "{:?}", actual.mismatch);
+        let logged: Vec<_> = (actual.vm_logs.iter())
+            .map(|log| log.message.as_str())
+            .collect();
+        assert_eq!(logged, messages);
     }
 }
 
@@ -15825,6 +16067,14 @@ fn a_chart_strategy_closes_whole_lots_like_the_interpreter() {
 }
 
 #[test]
+fn a_chart_strategy_fills_tick_distances_on_an_exact_touch() {
+    for case in &tick_levels::CASES {
+        let data = case.data(&synthetic_data(case.bars.len()));
+        case.assert_filled(&strategy_differential(&case.source(), &data, "tick levels"));
+    }
+}
+
+#[test]
 fn chart_strategy_heap_runs_natively_beside_the_host_broker() {
     let aot = compile_program(&compile_csil(CHART_ARRAY_SIGNAL)).expect("lowers natively");
     assert!(aot.layout.native_heap, "the array lives on the native heap");
@@ -15897,6 +16147,99 @@ if bar_index == 377
     runtime.error(\"stopped at \" + str.tostring(bar_index))
 plot(strategy.equity)
 ";
+
+/// The Heikin Ashi chart of `data`, with the bars of `data` as its actual
+/// prices.
+fn heikin_ashi_chart(data: &MarketData) -> MarketData {
+    let mut chart = data.clone();
+    let mut previous = None;
+    for bar in 0..data.bars() {
+        let (o, h, l, c) = (
+            data.open[bar],
+            data.high[bar],
+            data.low[bar],
+            data.close[bar],
+        );
+        let open = previous.unwrap_or(f64::midpoint(o, c));
+        let close = (o + h + l + c) / 4.0;
+        chart.open[bar] = open;
+        chart.high[bar] = h.max(open).max(close);
+        chart.low[bar] = l.min(open).min(close);
+        chart.close[bar] = close;
+        previous = Some(f64::midpoint(open, close));
+    }
+    chart.standard_ohlc = Some(pinewasm_vm::StandardOhlc {
+        open: data.open.clone(),
+        high: data.high.clone(),
+        low: data.low.clone(),
+        close: data.close.clone(),
+    });
+    chart
+}
+
+/// Every chart strategy, on a Heikin Ashi chart whose orders fill at the
+/// actual prices.
+#[test]
+fn chart_strategies_fill_at_standard_prices_like_the_interpreter() {
+    let choose = |fill_orders_on_standard_ohlc| RunOptions {
+        strategy: pinewasm_vm::StrategyRunOverrides {
+            fill_orders_on_standard_ohlc,
+            ..pinewasm_vm::StrategyRunOverrides::default()
+        },
+        ..RunOptions::default()
+    };
+    let data = heikin_ashi_chart(&walk_data(400, 11));
+    for (name, source) in CHART_STRATEGIES {
+        let program = compile_csil(source);
+        let standard = strategy_run_matches(&program, &data, &choose(Some(true)), name);
+        let own = strategy_run_matches(&program, &data, &choose(None), name);
+        assert_ne!(
+            format!("{:?}", standard.strategy),
+            format!("{:?}", own.strategy),
+            "{name}: the prices must matter"
+        );
+        let mut short = choose(Some(true));
+        short.max_bars = Some(137);
+        strategy_run_matches(&program, &data, &short, name);
+    }
+    strategy_run_matches(
+        &compile_csil(CHART_STOPS),
+        &data,
+        &choose(Some(true)),
+        "stopped by an error",
+    );
+}
+
+/// A reset host fills at the actual prices again, and refuses malformed ones
+/// again even when the run does not use them.
+#[test]
+fn a_reset_host_keeps_its_standard_prices() {
+    let program = compile_csil(CHART_BRACKETS);
+    let aot = compile_program(&program).expect("lowers natively");
+    let mut data = heikin_ashi_chart(&walk_data(200, 3));
+    let mut options = RunOptions::default();
+    options.strategy.fill_orders_on_standard_ohlc = Some(true);
+    let expected = run(&program, &data, &options);
+    let host = fresh_vm_host(&aot, &program, &data, &options);
+    let (first, host) = run_aot_with_host(&aot, &program, &data, &options, host);
+    assert_strategy_match(&expected, &first, "first run");
+    let mut host = host.expect("a host-broker module imports host.vm");
+    host.reset();
+    let (second, _) = run_aot_with_host(&aot, &program, &data, &options, Some(host));
+    assert_strategy_match(&expected, &second, "after reset");
+
+    data.standard_ohlc.as_mut().unwrap().low.truncate(120);
+    let mut host = fresh_vm_host(&aot, &program, &data, &RunOptions::default()).expect("host");
+    assert_eq!(
+        host.strategy_refusal(),
+        Some("the market data is malformed")
+    );
+    host.reset();
+    assert_eq!(
+        host.strategy_refusal(),
+        Some("the market data is malformed")
+    );
+}
 
 /// A run a runtime error stops keeps the interpreter's strategy results:
 /// the error bar's order phase ran, its script did not finish, and the
@@ -16258,6 +16601,70 @@ fn chart_strategies_leave_lower_bars_to_the_interpreter() {
     assert_eq!(error.message, expected.errors[0].message);
 }
 
+/// The native walk treats a missing open or close as the interpreter does:
+/// orders and a risk close wait for the first known price of a bar, and an
+/// exit of an entry that fills there sees the rest of the bar.
+#[test]
+fn a_chart_strategy_fills_at_the_first_known_price() {
+    let na = f64::NAN;
+    // The third bar has no open: its path is 8.5, 12, 9.
+    let bars = [
+        (10.0, 11.0, 9.5, 10.0),
+        (10.0, 11.0, 9.5, 10.0),
+        (na, 12.0, 8.5, 9.0),
+        (11.0, 12.0, 8.5, na),
+        (13.0, 14.0, 12.0, 13.0),
+    ];
+    let data = MarketData {
+        open: bars.iter().map(|bar| bar.0).collect(),
+        high: bars.iter().map(|bar| bar.1).collect(),
+        low: bars.iter().map(|bar| bar.2).collect(),
+        close: bars.iter().map(|bar| bar.3).collect(),
+        volume: vec![1.0; bars.len()],
+        time: (0..5)
+            .map(|day| 1_600_000_000_000 + day * 86_400_000)
+            .collect(),
+        timeframe: "D".to_string(),
+        ..MarketData::default()
+    };
+    let exit = "if bar_index == 1\n    strategy.entry(\"L\", strategy.long)\n    \
+                strategy.exit(\"X\", \"L\", limit = 10)\n";
+    let close = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
+                 if bar_index == 1\n    strategy.close(\"L\")\n";
+    let drawdown = format!("strategy.risk.max_drawdown(2, strategy.cash)\n{close}");
+    // The third day starts at 8.5 and falls from 12 to 9. The step from 10 on
+    // the day before to 8.5 is no loss of that day.
+    let intraday = "strategy.risk.max_intraday_loss(1.2, strategy.cash)\n\
+                    if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
+    let gap = close.replace("== 1", "== 3");
+    for (props, body, expected) in [
+        ("", intraday, (1, 10.0, 2, 9.0)),
+        ("", exit, (2, 8.5, 2, 10.0)),
+        ("", close, (1, 10.0, 2, 8.5)),
+        ("", drawdown.as_str(), (1, 10.0, 2, 8.5)),
+        ("", gap.as_str(), (1, 10.0, 4, 13.0)),
+        (
+            ", process_orders_on_close = true",
+            gap.as_str(),
+            (0, 10.0, 4, 13.0),
+        ),
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nstrategy(\"G\", initial_capital = 1000{props})\n{body}\
+             plot(strategy.equity)\nplot(strategy.position_size)\n"
+        ));
+        let outcome = strategy_run_matches(&program, &data, &RunOptions::default(), body);
+        let strategy = outcome.strategy.expect("strategy");
+        let trades: Vec<_> = strategy
+            .trades
+            .iter()
+            .map(|t| (t.entry_bar, t.entry_price, t.exit_bar, t.exit_price))
+            .collect();
+        assert_eq!(trades, [expected], "{props}: {body}");
+        assert!(strategy.equity.iter().all(|value| value.is_finite()));
+    }
+}
+
 /// A host checks the bars it was built for, not the whole feed: a bar its
 /// closing tick would not show as supplied refuses a run that executes it,
 /// and one past the host's bar count changes nothing.
@@ -16342,6 +16749,10 @@ fn a_chart_indicator_host_refuses_malformed_market_data() {
     short_high.high.truncate(12);
     let mut unordered = valid.clone();
     unordered.time[7] = unordered.time[6];
+    // No script here fills at the actual prices, and a reset host has to
+    // refuse them again.
+    let mut short_actual = valid.clone();
+    short_actual.standard_ohlc = Some(pinewasm_vm::StandardOhlc::default());
     for (source, strategy) in [
         (
             "//@version=6\nindicator(\"Text\")\nif bar_index % 5 == 0\n    log.info(str.tostring(high))\nplot(high)\n",
@@ -16353,7 +16764,7 @@ fn a_chart_indicator_host_refuses_malformed_market_data() {
         let aot = compile_program(&program).expect("lowers natively");
         assert_eq!(aot.layout.host_broker, strategy);
         assert!(!aot.layout.host_sites.is_empty());
-        for data in [&unknown_zone, &short_high, &unordered] {
+        for data in [&unknown_zone, &short_high, &unordered, &short_actual] {
             let expected = run(&program, data, &options);
             let message = expected.errors[0].message.as_str();
             assert_eq!(
@@ -17422,6 +17833,113 @@ fn ta_vwap_variable_restarts_each_day_in_vm_and_wasm() {
     }
 }
 
+/// The `ta.*` variables have the value of the bar in code that skips bars and in
+/// loops, in the interpreter and in every kind of module.
+#[test]
+fn ta_variables_in_skipped_code_keep_their_values_in_vm_and_wasm() {
+    let mut data = hourly_timeframe_feed();
+    for bar in 0..data.bars() {
+        data.close[bar] += (bar * 7 % 5) as f64 * 0.125;
+        data.volume[bar] = 1000.0 + (bar * 11 % 7) as f64 * 100.0;
+    }
+    let names = [
+        "obv", "pvt", "accdist", "nvi", "pvi", "wad", "vwap", "tr", "wvad", "iii",
+    ];
+    let forms =
+        "plot(X)\nplot(bar_index % 3 == 2 ? X : na)\nplot(bar_index % 3 == 2 ? X[1] : na)\n\
+                 plot(bar_index % 3 == 2 and X > 1 ? 1 : 0)\n";
+    let sum = "f_X() =>\n    float s = 0\n    for i = 0 to 1\n        s += nz(ta.X[i])\n    s\nplot(f_X())\n";
+    let body: String = names
+        .iter()
+        .map(|name| forms.replace('X', &format!("ta.{name}")) + &sum.replace('X', name))
+        .collect();
+    let trades = "if close > open and close > ta.vwap\n    strategy.entry(\"L\", strategy.long)\n\
+                  if close < open and close < ta.vwap\n    strategy.close(\"L\")\n";
+    for (source, module_type) in [
+        (
+            format!("//@version=6\nindicator(\"V\")\n{body}"),
+            StandaloneWasmModuleType::Indicator,
+        ),
+        (
+            format!("//@version=6\nstrategy(\"V\")\n{body}{trades}"),
+            StandaloneWasmModuleType::Strategy,
+        ),
+    ] {
+        let program = compile_csil(&source);
+        let out = differential_program(&program, &data, "the ta variables in skipped code");
+        let number = |value: &Value| match value {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            _ => f64::NAN,
+        };
+        for (name, plots) in names.iter().zip(out.plots.chunks(5)) {
+            let lane =
+                |slot: usize| -> Vec<f64> { plots[slot].values.iter().map(number).collect() };
+            let value = lane(0);
+            let before = |bar: usize| if bar == 0 { f64::NAN } else { value[bar - 1] };
+            let some = |value: f64| if value.is_nan() { 0.0 } else { value };
+            for bar in 0..data.bars() {
+                let runs = bar % 3 == 2;
+                let only = |value: f64| if runs { value } else { f64::NAN };
+                for (slot, expected) in [
+                    (1, only(value[bar])),
+                    (2, only(before(bar))),
+                    (3, f64::from(u8::from(runs && value[bar] > 1.0))),
+                    (4, 0.0 + some(value[bar]) + some(before(bar))),
+                ] {
+                    let found = lane(slot)[bar];
+                    assert!(
+                        found == expected || (found.is_nan() && expected.is_nan()),
+                        "ta.{name}, plot {slot}, bar {bar}: {found}, not {expected}"
+                    );
+                }
+            }
+        }
+        let wasm = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            },
+        )
+        .expect("the ta variables can run standalone");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        let clock = "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",\"bars\":";
+        host.evaluate(&standalone_wasm_wire(&data, None).replace("\"bars\":", clock))
+            .expect("the module runs");
+        for (slot, plot) in out.plots.iter().enumerate() {
+            for (found, expected) in host.plot_lane(slot).iter().zip(&plot.values) {
+                let expected = number(expected);
+                assert!(
+                    *found == expected || (found.is_nan() && expected.is_nan()),
+                    "plot {slot}: {found}, not {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// A request calculates the variable on the requested bars in native and linked code too.
+#[test]
+fn ta_variables_in_skipped_requested_code_match_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    for name in ["obv", "nvi", "vwap"] {
+        let read = |value: &str| {
+            format!(
+                "request.security(syminfo.tickerid, \"240\", bar_index % 2 == 1 ? {value} : na)"
+            )
+        };
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator(\"R\")\nz = ta.{name}\nplot({})\nplot({})\n",
+            read(&format!("ta.{name}")),
+            read("z"),
+        ));
+        let out = differential_program(&program, &data, "a requested ta variable");
+        assert_eq!(out.plots[0].values, out.plots[1].values, "ta.{name}");
+        assert!(out.plots[0].values.iter().any(|value| *value != Value::Na));
+    }
+}
+
 /// A program compiled when the variable `ta.vwap` was a running sum keeps it.
 #[test]
 fn an_earlier_ta_vwap_variable_keeps_its_running_sum_in_vm_and_wasm() {
@@ -17897,7 +18415,8 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
         "x := ta.rsi(close, LEN)",
         "x := ta.wma(close, LEN)",
         "x := ta.vwma(close, LEN)",
-        "x := ta.linreg(close, 10, LEN)",
+        // The offset is legal from -100,000.
+        "x := ta.linreg(close, 10, LEN - 100000)",
         "x := ta.sma(close, LEN)",
         "x := ta.change(close, LEN)",
         "[di, dm, adx] = ta.dmi(4, LEN)\n    x := adx",
@@ -18384,6 +18903,42 @@ plot(ta.correlation(x, y, 3))
 }
 
 #[test]
+fn sparse_deviations_and_ranges_match_in_both_module_paths() {
+    let source = r#"//@version=6
+indicator("Sparse deviations")
+x = bar_index % 37 < 23 ? na : close
+h = bar_index % 11 == 0 ? na : high
+l = bar_index % 7 == 0 ? na : low
+plot(ta.stdev(x, 5))
+plot(ta.variance(x, 5, false))
+plot(ta.cmo(x, 5))
+plot(ta.stoch(close, h, l, 5))
+plot(ta.stoch(x, h, l, 5))
+plot(ta.wpr(5))
+"#;
+    let mut data = synthetic_data(256);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse deviations");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse deviations");
+    // `ta.wpr` reads the market data itself, so its gaps are in the bars.
+    // The JSON bars of a standalone module cannot have such gaps.
+    for bar in (9..256).step_by(13) {
+        data.high[bar] = f64::NAN;
+        data.low[bar - 2] = f64::NAN;
+        data.close[bar - 4] = f64::NAN;
+    }
+    differential(source, &data);
+}
+
+#[test]
 fn session_flags_follow_shortened_closes_and_keep_history_across_host_calls() {
     let program = compile_csil(
         r#"//@version=6
@@ -18544,5 +19099,19 @@ fn hosted_drawing_index_errors_match_the_interpreter() {
         assert_eq!(reference.errors[0].bar_index, Some(2));
         assert_eq!(actual.err_bar, 2, "{op}");
         assert_eq!(actual.host_error.as_ref(), reference.errors.first(), "{op}");
+    }
+}
+
+#[test]
+fn a_bare_na_without_another_type_gives_equal_native_values() {
+    for (name, body) in [
+        ("discarded", "var int n = 0\nna\nif close > open\n    n += 1\nelse\n    na\nfor i = 0 to 2\n    na\nplot(n)"),
+        ("discarded_call", "var n = array.new<int>(1, 0)\nf() =>\n    if close > open\n        n.set(0, n.get(0) + 1)\n        na\nf()\nplot(n.get(0))"),
+        ("discarded_nested", "var n = array.new<int>(1, 0)\nf() =>\n    if close > open\n        if bar_index > 1\n            n.set(0, n.get(0) + 1)\n            na\n    else if close < open\n        na\n    else\n        \"s\"\nf()\nplot(n.get(0))"),
+        ("array_size", "var a = array.new<float>(na, 3)\na.push(close)\nplot(a.sum())\nplot(a.size())"),
+        ("array_index", "a = array.from(close, open)\na.set(na, 1)\nplot(a.get(na))\nplot(a.sum())"),
+        ("marker", "plotshape(na)\nplotchar(na, \"x\", \"\", location.top)\nplot(close)"),
+    ] {
+        differential_with(&format!("//@version=6\nindicator(\"Bare na\")\n{body}\n"), &synthetic_data(6), name);
     }
 }

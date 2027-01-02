@@ -88,8 +88,9 @@ impl Vm {
         if !self.request_limits.first.contains_key(&key) {
             self.reserve_vm_bytes(RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES, pc)?;
         }
+        let bar = self.bar + self.chart_offset();
         let first = self.request_limits.first.entry(key).or_default();
-        Ok(first.get_or_insert((self.bar, bars)).1)
+        Ok(first.get_or_insert((bar, bars)).1)
     }
 
     /// The requested bars of `timeframe` in the whole history, while the ticks of a history

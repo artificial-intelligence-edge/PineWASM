@@ -422,7 +422,7 @@ fn each_code_is_accepted_and_nothing_else() {
         for value in [format!("currency.{code}"), format!("'{code}'")] {
             writeln!(
                 body,
-                "request.financial('X:Y', 'REV', 'FQ', currency = {value})"
+                "_ = request.financial('X:Y', 'REV', 'FQ', currency = {value})"
             )
             .unwrap();
         }
@@ -1135,5 +1135,29 @@ fn the_neighbors_do_not_change() {
         RequestFunc::Seed,
     ] {
         assert!(!func.param_names().contains(&"currency"));
+    }
+}
+
+/// A later feature raises the version of the program and keeps the currency.
+#[test]
+fn a_currency_works_in_a_calculation_window() {
+    let data = market(&[
+        ("currency/EUR/dividends/NASDAQ:AAPL/F", 3.0),
+        ("dividends/NASDAQ:AAPL/F", 1.0),
+    ]);
+    for code in ["'EUR'", "late('EUR')", "'USD'"] {
+        let program = compile(&format!(
+            "//@version=6\nindicator('Currency', calc_bars_count = 2)\n{LATE}plot(request.dividends(syminfo.tickerid, 'F', currency = {code}))\n"
+        ));
+        assert_eq!(
+            program.header.runtime_abi_version,
+            pinewasm_csil::CALCULATED_BARS_ABI_VERSION
+        );
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{code}: {:?}", outcome.errors);
+        let base = if code == "'USD'" { 1.0 } else { 3.0 };
+        let plot = floats(&outcome.plots[0].values);
+        assert_eq!(plot[4..], values(base)[4..], "{code}");
+        assert_eq!(plot[..4], [None; 4]);
     }
 }

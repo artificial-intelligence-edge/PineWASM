@@ -1384,6 +1384,7 @@ fn a_live_session_matches_a_fresh_run() {
     for bar in start - 1..start + 20 {
         for (price, is_bar_close) in [(4.0, false), (6.0, false), (5.0, true)] {
             let tick = Tick {
+                standard_ohlc: None,
                 bar_index: bar,
                 open: 5.0,
                 high: 9.0,
@@ -1415,6 +1416,7 @@ fn a_live_bar_without_rows_gives_empty_arrays() {
         IncrementalSession::new(&program, &data, &RunOptions::default()).expect("a session");
     for bar in 4..7 {
         let tick = Tick {
+            standard_ohlc: None,
             bar_index: bar,
             open: 5.0,
             high: 9.0,
@@ -1466,6 +1468,70 @@ fn a_strategy_that_runs_a_bar_again_keeps_the_values() {
     let once = values("");
     assert_eq!(values(", calc_on_every_history_tick = true"), once);
     assert_eq!(values(", calc_on_order_fills = true"), once);
+}
+
+/// The script begins on a later chart bar, and its requests do not.
+#[test]
+fn a_calculation_window_of_the_script_does_not_limit_the_rows() {
+    let lower = lower_chart();
+    let lengths = lengths();
+    let chart = chart_of(&lower, &lengths);
+    let code = format!(
+        "xs = L(ta.ema(close, 9) + bar_index)\n{}ys = L(close)\n{}",
+        shown("xs"),
+        shown("ys")
+    );
+    let whole = program(&source(&code));
+    let counted = source(&code).replace("\"t\"", "\"t\", calc_bars_count = 5");
+    let counted = program(&counted);
+    let start = lengths.len() - 5;
+    let expected = plots(&run_program(&whole, &chart, &RunOptions::default()));
+    let outcome = run_program(&counted, &chart, &RunOptions::default());
+    assert!(
+        outcome.runtime_errors.is_empty(),
+        "{:?}",
+        outcome.runtime_errors
+    );
+    for (own, all) in plots(&outcome).iter().zip(&expected) {
+        assert_eq!(bits(&own[start..]), bits(&all[start..]));
+        assert_eq!(own[..start], vec![None; start]);
+    }
+
+    // A session that begins with fewer bars goes on over the rows of its live ones.
+    let history = lengths.len() - 3;
+    let options = RunOptions::default();
+    let values = |program: &Program| {
+        let mut session =
+            IncrementalSession::new(program, &first_bars(&chart, history), &options).unwrap();
+        let mut values = Vec::new();
+        // The first ticks run the last bar of the history again.
+        for bar in history - 1..lengths.len() {
+            for is_bar_close in [false, true] {
+                let tick = Tick {
+                    standard_ohlc: None,
+                    bar_index: bar,
+                    open: 5.0,
+                    high: 9.0,
+                    low: 1.0,
+                    close: 5.0,
+                    volume: 3.0,
+                    time: chart.time[bar],
+                    trading_day: None,
+                    is_bar_close,
+                    time_now: None,
+                };
+                let live = session.advance(&[tick]);
+                assert!(live.runtime_errors.is_empty(), "{:?}", live.runtime_errors);
+                values.push(plots(&live));
+            }
+        }
+        values
+    };
+    for (own, all) in values(&counted).iter().zip(&values(&whole)) {
+        for (own, all) in own.iter().zip(all) {
+            assert_eq!(bits(&own[history - 5..]), bits(&all[history - 5..]));
+        }
+    }
 }
 
 /// A read past the history buffer starts the program again with a larger one.

@@ -326,6 +326,7 @@ impl RuntimeParamError {
         let wanted = match decl.func.engine_param_rule(param) {
             Some(Rule::FloatBits { positive: true }) => "greater than zero".to_owned(),
             Some(Rule::Percent) => "between 0 and 100".to_owned(),
+            Some(Rule::Bool01) => "0 or 1".to_owned(),
             Some(rule) => match crate::ta_params::int_bounds(rule) {
                 Some((min, max)) => format!("between {min} and {max}"),
                 None => "a number".to_owned(),

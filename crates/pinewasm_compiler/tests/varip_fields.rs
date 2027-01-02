@@ -40,6 +40,7 @@ fn trace_program(p: &CsilProgram, updates: &[(usize, bool)]) -> Vec<Vec<f64>> {
             close: 1.0,
             volume: 1.0,
             time: 1000 + i64::try_from(bar_index).unwrap() * 60_000,
+            standard_ohlc: None,
             trading_day: None,
             time_now: None,
             is_bar_close,

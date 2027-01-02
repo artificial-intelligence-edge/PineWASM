@@ -372,8 +372,7 @@ fn a_call_whose_state_advances_on_every_run_is_refused() {
         ("ta.rma(close, 3)", "ta.rma"),
         ("ta.rsi(close, 3)", "ta.rsi"),
         ("ta.cum(close)", "ta.cum"),
-        ("ta.obv", "ta.obv"),
-        ("ta.obv[1]", "ta.obv"),
+        ("ta.obv()", "ta.obv"),
         ("ta.mom(close, 1)", "ta.mom"),
         ("ta.stdev(close, 3)", "ta.stdev"),
         ("ta.median(close, 3)", "ta.median"),
@@ -454,6 +453,7 @@ fn an_open_bar_starts_each_run_from_the_last_closed_bar() {
                 trading_day: None,
                 time_now: None,
                 is_bar_close: closing,
+                standard_ohlc: None,
             }]);
             assert!(
                 result.runtime_errors.is_empty(),

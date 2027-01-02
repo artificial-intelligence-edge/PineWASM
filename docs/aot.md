@@ -94,9 +94,9 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `0760e06840e0e734301c3ce010079232a46c80db00b6c3ecad8bca31168744b9` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `a326e9952a7d039deba3dff033cd85026d22c1485943b7faa8551b031f00f4ad` |
-| `pinewasm_aot_runtime_broker.wasm` | `ff22f49b76a6a276a269b68aba7ed9bb2a1a93daefd8ae1572ab3b574804b359` |
-| `pinewasm_aot_runtime_ta.wasm` | `f552da2139b23e70603707018ff9baf129c2714f3975dab40b476a9e0a48ed82` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `3a886c1443a41c6e8623f4489e2ac25b4875694c4d8ec20f94df5d96802292ec` |
+| `pinewasm_aot_runtime_broker.wasm` | `8467e78785f8a8dea965c6f0fadc9514fb977fd41d35c0967ae732ae99e550d1` |
+| `pinewasm_aot_runtime_ta.wasm` | `93c9ca408e2b2f3e25237e4ed6b42e706fd4d9da7cf5d9f3320c8ac85f478865` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
 dedicated hosted-CI reproducibility job then reject any byte difference from
@@ -357,9 +357,11 @@ the slots forward, runs the heap collection check of §13 (so a collection
 sees the same roots as in an unsplit bar) and runs the first piece.
 For a standalone strategy, the wrapper runs the broker's pre-script phase
 before the piece tree and its post-script close pass and equity sample
-after the tree returns 0. A nonzero stop returns immediately, unchanged,
-without running that post-script phase. A normal CSIL `Return` leaves the
-body and still completes the post-script phase.
+after the tree returns 0. The broker fills at the bars the module receives,
+also when the script sets `fill_orders_on_standard_ohlc`. A nonzero stop
+returns immediately, unchanged, without running that post-script phase. A
+normal CSIL `Return` leaves the body and still completes the post-script
+phase.
 The pieces sit after the heap helpers and before the stop functions, so
 `bar_step` stays last for chart artifacts and just before the consumer
 entry point for standalone artifacts. Engine compilation, tiering,
@@ -448,6 +450,12 @@ a marketing list of Pine Script® features. The current backend includes:
 - analyzable collection and UDT operations on the bounded native heap;
 - explicit `host.vm` plans for supported residual operations.
 
+A positive `calc_bars_count` declaration needs the interpreter's
+[calculation window](runtime.md#historical-calculation-windows). The
+portable compiler selects hosted execution. Native, linked chart and
+standalone WebAssembly builds reject positive windows even when a
+particular feed would fit inside the window.
+
 On the ordinary chart tier a `strategy()` declaration lowers natively and keeps
 the interpreter's broker in the host (`host_broker` in the layout). Orders,
 `strategy.*` reads, trade accessors and currency conversions are `host.vm`
@@ -472,6 +480,12 @@ and stays interpreter-hosted. The narrower standalone WebAssembly export can
 lower eligible strategy sources natively by linking the shared broker and
 emitting posture events. Other blockers are reported by `AotError` and recorded
 as `nativeBlocker` by the universal path.
+
+A nonempty `indicator(timeframe = ...)` declaration requires the
+[interpreter's calculation and publication schedule](runtime.md#indicator-calculation-periods).
+The universal artifact stays interpreter-hosted. Native, linked chart
+and standalone exports reject this declaration even if a future host
+might supply a chart with a matching period.
 
 The reproducible fixture census classifies compiler-valid programs as
 native or interpreter-hosted, then separates standalone modules from bounded
@@ -1299,7 +1313,12 @@ CSAW artifacts keep the flat default, which their loader may overwrite.
 The interpreter's cumulative budget (`max_instructions_per_run`) defaults
 to four billion regardless of bar count. The standalone budget is lower below
 4,000 bars, equal at 4,000 bars, and higher above 4,000 bars. A host comparing
-the two routes can give the interpreter the same budget as the module.
+the two routes can give the interpreter the same budget as the module. The
+interpreter also charges an order call for the
+[order book it goes through](runtime.md#resource-limits-and-runtime-errors),
+and an exit for each open trade after the first that it can close. A
+standalone module does not: it limits waiting orders, stored exits and open
+trades to 10,000 each instead.
 
 **Naming a refusal.** `StandaloneWasmNotStandalone` says only that `host.vm`
 would be imported. The refusal `standalone_eligibility` returns names the Pine

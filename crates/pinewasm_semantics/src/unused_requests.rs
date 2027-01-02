@@ -1,13 +1,15 @@
-//! Statements that give the result of a `request.*` call to nothing (`W0017`).
+//! Statements that give the result of a `request.*` call to nothing.
 //!
-//! The call still runs. The warning takes the place of `W0002`, so a statement has
-//! one of the two.
+//! A statement that is the call itself, in parentheses or not, is an error (`E0242`),
+//! unless it is the last one of its block. Any other is a warning (`W0017`), and the
+//! call still runs. The warning takes the place of `W0002`, so a statement has one of
+//! the two.
 
 use std::collections::HashSet;
 
 use crate::registry::BuiltinFunctionKind;
 use crate::Analyzer;
-use pinewasm_span::Span;
+use pinewasm_span::{codes, Span};
 use pinewasm_syntax::ast;
 
 /// What [`Analyzer::unused_request`] has looked at.
@@ -19,6 +21,37 @@ struct Search {
 }
 
 impl Analyzer<'_> {
+    /// The name of the `request.*` function that `expr` is a call of, in parentheses or
+    /// not.
+    pub(crate) fn bare_request<'e>(&self, mut expr: &'e ast::Expr) -> Option<&'e str> {
+        while let ast::Expr::Group { inner, .. } = expr {
+            expr = inner;
+        }
+        let ast::Expr::Call {
+            callee, generic, ..
+        } = expr
+        else {
+            return None;
+        };
+        let name = callee.name.as_str();
+        // A library can export a function that takes the place of a built-in.
+        (self.is_request(name) && self.library_call(name, *generic).is_none()).then_some(name)
+    }
+
+    /// Report a statement that is a call of the request `name` and not the last one of
+    /// its block. Each call of a function repeats its body, but not the error.
+    pub(crate) fn report_bare_request(&mut self, name: &str, span: Span) {
+        let message = format!("the result of `{name}()` must be used");
+        if self.unused_request_reports.insert((span, message.clone())) {
+            self.error(
+                codes::E0242,
+                message,
+                span,
+                "assign the result to a variable, or remove the call",
+            );
+        }
+    }
+
     /// The name of a `request.*` function whose result the value of `expr` is, or is
     /// calculated from with operators, `?:`, `[]`, or the last expression of a
     /// function that `expr` calls by its name.
@@ -113,6 +146,10 @@ impl Analyzer<'_> {
 
     /// Whether the built-in `name` is a `request.*` function.
     fn is_request(&self, name: &str) -> bool {
+        // A call through an object named `request` has its own error.
+        if self.starts_with_namespace_object(name) {
+            return false;
+        }
         // The registry does not list the constructor of a footprint.
         name == "request.footprint"
             || self.registry.lookup_function(name).is_some_and(|function| {

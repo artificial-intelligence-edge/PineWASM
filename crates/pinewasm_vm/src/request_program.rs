@@ -178,9 +178,14 @@ impl LiveBars {
         self.clocks.get(at).copied().flatten()
     }
 
-    /// `timenow` when chart bar `bar` of `feed` ran for the last time. `run_clock` is
-    /// the run's own clock.
-    pub(crate) fn timenow(&self, feed: &MarketData, run_clock: Option<i64>, bar: usize) -> i64 {
+    /// `timenow` when chart bar `bar` ran for the last time. `close` gives the close
+    /// of a chart bar, and `run_clock` is the run's own clock.
+    pub(crate) fn timenow(
+        &self,
+        close: impl Fn(usize) -> i64,
+        run_clock: Option<i64>,
+        bar: usize,
+    ) -> i64 {
         let ended = if bar < self.first {
             self.history.saturating_sub(1)
         } else {
@@ -188,7 +193,7 @@ impl LiveBars {
         };
         self.clock(bar)
             .or(run_clock)
-            .unwrap_or_else(|| feed.time_close_at(ended))
+            .unwrap_or_else(|| close(ended))
     }
 }
 
@@ -475,7 +480,7 @@ struct Requested {
 /// continuous UTC grid. An overnight trading day, a shortened bar or a
 /// multi-day chart can cross a boundary that the open alone cannot identify.
 /// Never use prices or the absence of a later trade to infer an early close.
-fn continuous_closes(
+pub(super) fn continuous_closes(
     feed: &MarketData,
     seconds: i64,
     calendar: CalendarAlignment,
@@ -520,7 +525,8 @@ fn continuous_closes(
                     pinewasm_tz::midnight_grid_end(&TimeZone::Fixed(0), bar.time, width)
                 }
                 CalendarAlignment::Weeks(_) | CalendarAlignment::Months(_) => {
-                    resample::calendar_bucket_end(feed, seconds, calendar, bar.last_chart_bar)?
+                    resample::calendar_bucket_dates(feed, seconds, calendar, bar.last_chart_bar)?
+                        .1
                         .checked_mul(DAY)?
                 }
             };
@@ -584,7 +590,7 @@ impl Requested {
             let last = buckets.bars[bucket].last_chart_bar;
             let is_live = live_from.is_some_and(|first| bucket >= first);
             match live.filter(|_| is_live) {
-                Some(live) => live.timenow(feed, chart.run_clock, last),
+                Some(live) => live.timenow(|bar| feed.time_close_at(bar), chart.run_clock, last),
                 None => (chart.run_clock).unwrap_or_else(|| feed.time_close_at(history_end)),
             }
         };
@@ -659,7 +665,7 @@ impl Requested {
 /// have the same one, and in a session of one period within one local day, where it is
 /// the date. In every other session an evening can belong to the next day, and a day
 /// can start at any hour.
-fn trading_days(
+pub(super) fn trading_days(
     feed: &MarketData,
     buckets: &Resampled,
     seconds: i64,

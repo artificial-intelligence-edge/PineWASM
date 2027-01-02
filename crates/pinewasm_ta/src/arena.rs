@@ -529,9 +529,8 @@ impl ExtremumWindow {
         F: FloatOps; F);
 }
 
-/// A ring of `(a, b)` pairs — `ta.vwma`, `ta.correlation`, `ta.stoch` and
-/// `ta.mfi` all buffer two series at once. A pair is absent (`na`) when
-/// either side is.
+/// A ring of `(a, b)` pairs — `ta.vwma`, `ta.correlation` and `ta.mfi` all
+/// buffer two series at once. A pair is absent (`na`) when either side is.
 /// `PairRing::push`'s body over an operation dictionary:
 /// `f64_op` for the shipped method, `generic_op` for the extracted twin.
 macro_rules! pair_push_fn {
@@ -652,7 +651,7 @@ impl PairRing {
 }
 
 /// The extracted generic twins of the `f64` pair-ring methods
-/// (`ta.stoch`).
+/// (`ta.correlation` and `ta.mfi`).
 #[cfg(feature = "aeneas")]
 impl PairRing {
     pair_push_fn!(generic_op, push_generic, F: FloatOps; F);

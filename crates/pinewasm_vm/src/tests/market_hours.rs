@@ -94,6 +94,7 @@ fn extended_hours_observe_exchange_time_history_and_realtime_ticks() {
             trading_day: None,
             time_now: None,
             is_bar_close,
+            standard_ohlc: None,
         }]);
         check_sessions(
             &result,

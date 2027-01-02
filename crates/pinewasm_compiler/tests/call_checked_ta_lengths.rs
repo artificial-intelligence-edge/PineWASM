@@ -142,7 +142,7 @@ fn sites() -> Vec<Site> {
                     TaParamKind::ConstFloat { .. } => "2.0",
                     TaParamKind::ConstPercent => "60",
                     TaParamKind::ConstBool { .. } => "true",
-                    TaParamKind::ConstTimeframe { .. } => "\"1D\"",
+                    TaParamKind::ConstTimeframe => "\"1D\"",
                 })
                 .collect();
             sites.push(Site {
@@ -326,6 +326,7 @@ fn ema_rejects_forwarded_series_lengths_before_folding_or_binding_inputs() {
         "f(series int l) => ta.ema(length = l, source = close)\nplot(f(l = n))",
         "f(series int l = 2) => ta.ema(close, l)\nplot(f())",
         "g(x) => ta.ema(close, x)\nf(series int l) => g(l)\nplot(f(2))",
+        "method avg(series int l) => ta.ema(close, l)\nplot(n.avg())",
         "f(series int l) => ta.ema(close, l)\nplot(request.security(syminfo.tickerid, \"D\", f(2)))",
     ] {
         let source = format!("{}{body}\n", header(2));
@@ -466,7 +467,7 @@ fn a_reached_illegal_length_stops_at_the_call() {
         for (default, length) in [
             (site.min - 1, "n"),
             (200_000, "n"),
-            (-3, "n * 2"),
+            ((-3).min(site.min - 1), "n * 2"),
             (60_000, "n * 2"),
         ] {
             let source = format!(

@@ -123,7 +123,7 @@ pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 /// lower ones allow.
 pub const VARIP_FIELDS_ABI_VERSION: u32 = 13;
 
-/// A TA call that reads a numeric parameter each time it runs
+/// A TA call that reads a number or a flag each time it runs
 /// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
 /// the lower versions allow. Readers without it reject such programs instead
 /// of leaving the values on the stack and running the placeholders.
@@ -139,6 +139,14 @@ pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
 /// stack, or whose selector names a currency, and a run that lists the host series it
 /// asked for. It includes everything the lower versions allow.
 pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
+
+/// Positive declaration windows start the script on logical bar zero.
+/// Earlier readers skip strategy executions without fencing chart history
+/// and ignore indicator counts. They must refuse these programs.
+pub const CALCULATED_BARS_ABI_VERSION: u32 = 11;
+
+/// Changing the source and publication schedule requires a period-aware runtime.
+pub const INDICATOR_TIMEFRAME_ABI_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -429,6 +437,10 @@ pub struct ProgramMetadata {
     /// when the field is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<StrategyInfo>,
+    /// Distinguish a rebased declaration window from the absolute bar
+    /// numbers of a cached strategy. Requires runtime ABI 11 or later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebase_calculated_bars: bool,
     /// The `indicator(max_*_count=)` per-kind drawing GC caps. Consumed
     /// by the VM's `DrawingRegistry`. Defaults to all-`None`.
     #[serde(default, skip_serializing_if = "DrawingCaps::is_empty")]
@@ -559,6 +571,93 @@ pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> 
     };
     if !agrees {
         return Err("varip fields and runtime ABI do not agree");
+    }
+    Ok(())
+}
+
+/// Check the declaration capability independently of code validation. The
+/// low-level VM also uses this gate when called with a borrowed program.
+///
+/// # Errors
+///
+/// Returns an error for an unsupported or inconsistent declaration marker.
+/// Before ABI 11 a strategy count skipped executions but kept absolute indices.
+/// Old indicators did not carry a count at all.
+pub fn validate_calculated_bars(program: &CsilProgram) -> Result<(), &'static str> {
+    let meta = &program.metadata;
+    let abi = program.header.runtime_abi_version;
+    let count = meta
+        .indicator
+        .as_ref()
+        .and_then(|info| info.calc_bars_count);
+    let strategy = meta.strategy.as_ref().map(|info| info.calc_bars_count);
+    let valid = if meta.rebase_calculated_bars {
+        abi >= CALCULATED_BARS_ABI_VERSION
+            && match (&meta.indicator, strategy) {
+                (Some(_), None) => matches!(count, Some(1..)),
+                (None, Some(count)) => count > 0,
+                _ => false,
+            }
+    } else {
+        // Only an older strategy can have a count without the marker. A later
+        // feature alone can ask for a higher version, but not for this one.
+        count.is_none()
+            && (abi < CALCULATED_BARS_ABI_VERSION
+                || (abi > CALCULATED_BARS_ABI_VERSION && strategy.unwrap_or(0) == 0))
+    };
+    if valid {
+        return Ok(());
+    }
+    Err("a rebased positive calc_bars_count requires a single chart declaration and runtime ABI 11 or later")
+}
+
+/// Validate declaration settings before choosing a data source, including
+/// when a host passes a borrowed program directly to the interpreter.
+///
+/// # Errors
+///
+/// Reject an inconsistent runtime version, period or side effect.
+pub fn validate_indicator_timeframe(program: &CsilProgram) -> Result<(), &'static str> {
+    let declared = program.metadata.indicator.as_ref();
+    let period = declared.and_then(|info| info.timeframe.as_deref());
+    let gaps = declared.and_then(|info| info.timeframe_gaps);
+    let abi = program.header.runtime_abi_version;
+    // Another feature can need a higher ABI, which includes this one.
+    let agrees = if period.is_some() {
+        abi >= INDICATOR_TIMEFRAME_ABI_VERSION
+    } else {
+        abi != INDICATOR_TIMEFRAME_ABI_VERSION
+    };
+    if period.is_some() != gaps.is_some()
+        || !agrees
+        || period.is_some_and(|tf| {
+            pinewasm_hir::indicator_period(tf).as_deref() != Some(tf)
+                || program.metadata.strategy.is_some()
+        })
+    {
+        return Err("an indicator calculation timeframe requires a canonical period, a gaps mode and runtime ABI 12 or later");
+    }
+    if period.is_some()
+        && program
+            .functions
+            .iter()
+            .flat_map(|function| &function.code)
+            .any(|i| {
+                matches!(
+                    i,
+                    CsilInstr::RegisterDrawing { .. }
+                        | CsilInstr::DeleteDrawing { .. }
+                        | CsilInstr::SetCell { .. }
+                        | CsilInstr::ClearCells
+                        | CsilInstr::MergeCells
+                        | CsilInstr::Alert
+                        | CsilInstr::Order { .. }
+                )
+            })
+    {
+        return Err(
+            "an indicator calculation timeframe cannot contain drawing effects, alert() or orders",
+        );
     }
     Ok(())
 }
@@ -1218,8 +1317,10 @@ pub enum CsilInstr {
         field_count: u32,
     },
     /// Pop an object handle and push a NEW handle whose field values are copied
-    /// (shallow copy). An `na` source is a structured runtime error. Metering:
-    /// costs the source object's field count.
+    /// (shallow copy). An `na` source gives `na` for a drawing type and is a
+    /// structured runtime error for any other type. A deleted or evicted
+    /// drawing is copied like a live one. Metering: costs the source object's
+    /// field count.
     CopyObject {
         type_id: u32,
     },
@@ -1252,8 +1353,8 @@ pub enum CsilInstr {
         kind: DrawKind,
     },
     /// Pop a drawing-object handle and remove it from `kind`'s live registry
-    /// (push nothing). An `na` receiver is a structured runtime error; deleting
-    /// an already-absent handle is a no-op. Metering: 1 unit.
+    /// (push nothing). Deleting an `na` handle, or one that is already absent,
+    /// is a no-op. Metering: 1 unit.
     DeleteDrawing {
         kind: DrawKind,
     },
@@ -1261,9 +1362,13 @@ pub enum CsilInstr {
     // ---- table cells -----------------------------------------------------
     /// Pop `attrs.len()` attribute values (last attr on top), then `row`, then
     /// `column`, then the table object handle, and write each attribute of the
-    /// cell at (`column`, `row`). Pushes nothing. An `na` receiver or an
-    /// out-of-range coordinate (against the table's declared `columns`×`rows`)
-    /// is a structured runtime error. Metering: `attrs.len()` units (min 1).
+    /// cell at (`column`, `row`). Pushes nothing. An out-of-range coordinate
+    /// (against the table's declared `columns`×`rows`) is a structured runtime
+    /// error, and so is an `na` receiver when `attrs` is every attribute
+    /// (`table.cell`). With one attribute an `na` or deleted table is a no-op.
+    /// With every attribute a deleted table only checks the coordinates. On a
+    /// table that another table replaced, this and the next two instructions do
+    /// nothing. Metering: `attrs.len()` units (min 1).
     /// See docs/ir.md (table cells).
     SetCell {
         #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]
@@ -1271,12 +1376,13 @@ pub enum CsilInstr {
     },
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
     /// handle (table lowest), and clear every cell in the inclusive range.
-    /// Pushes nothing. `na` receiver / out-of-range = structured error.
+    /// Pushes nothing. Out-of-range = structured error, also for a deleted
+    /// table, which has no cells to clear. An `na` receiver is a no-op.
     /// Metering: 1 unit.
     ClearCells,
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
-    /// handle, and mark the span merged. Pushes nothing. `na` receiver /
-    /// out-of-range = structured error. Metering: 1 unit.
+    /// handle, and mark the span merged. Pushes nothing. Out-of-range =
+    /// structured error. An `na` or deleted table is a no-op. Metering: 1 unit.
     MergeCells,
 
     // ---- event streams ---------------------------------------------------

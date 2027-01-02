@@ -626,3 +626,56 @@ fn the_instruction_requires_its_runtime_version() {
     }
     assert!(validate(&program).is_err());
 }
+
+/// Later features raise the version of the program, and the request still works there.
+#[test]
+fn changing_identifiers_work_beside_later_features() {
+    let data = market(&[("dividends/A/F", 1.0), ("dividends/B/F", 2.0)]);
+    let body = format!("{TURNS}plot(request.dividends(x, 'F'))");
+    let values = plotted(&body, &data);
+    let fields = "type Count\n    varip int n = 0\nvar c = Count.new()\nc.n += 1\nplot(c.n)";
+    // The window starts on bar 2, so the names take the same turns.
+    for (declared, more, start, version) in [
+        ("", fields, 0, pinewasm_csil::VARIP_FIELDS_ABI_VERSION),
+        (
+            ", calc_bars_count = 4",
+            "",
+            2,
+            pinewasm_csil::CALCULATED_BARS_ABI_VERSION,
+        ),
+        (
+            ", calc_bars_count = 4",
+            fields,
+            2,
+            pinewasm_csil::VARIP_FIELDS_ABI_VERSION,
+        ),
+    ] {
+        let program = compile(&format!(
+            "//@version=6\nindicator('Identifiers'{declared})\n{body}\n{more}\n"
+        ));
+        assert!(is_dynamic(&program));
+        assert_eq!(program.header.runtime_abi_version, version);
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let own = floats(&outcome.plots[0].values);
+        assert_eq!(own[start..], values[start..]);
+        assert_eq!(own[..start], vec![None; start]);
+        assert_eq!(
+            names(&outcome),
+            [("dividends/A/F", true), ("dividends/B/F", true)]
+        );
+    }
+    // Rows of the chart's bars have no meaning on other bars.
+    let program = compile(&format!(
+        "//@version=6\nindicator('Identifiers', timeframe = '1W')\n{body}\n"
+    ));
+    assert_eq!(
+        program.header.runtime_abi_version,
+        pinewasm_csil::INDICATOR_TIMEFRAME_ABI_VERSION
+    );
+    let mut data = data;
+    data.timeframe = "1D".into();
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::Unsupported);
+    assert!(outcome.errors[0].message.contains("host-backed requests"));
+}

@@ -107,6 +107,7 @@ fn live(
         trading_day: data.trading_day.get(bar).copied(),
         time_now: None,
         is_bar_close: true,
+        standard_ohlc: None,
     });
     ticks
         .map(|tick| {

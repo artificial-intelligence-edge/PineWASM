@@ -19,6 +19,7 @@ fn chart(bars: usize, rows: usize) -> MarketData {
 
 fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
     Tick {
+        standard_ohlc: None,
         bar_index: bar,
         open: 1.0,
         high: 50.0,

@@ -406,6 +406,7 @@ fn ticks() -> Vec<Tick> {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     })
     .collect()
 }

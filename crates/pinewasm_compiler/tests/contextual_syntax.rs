@@ -66,7 +66,6 @@ fn drawing_count_bounds_distinguish_polylines() {
         for invalid in [
             source.replace("max_lines_count=0", "max_lines_count=-1"),
             source.replace("max_polylines_count=1", "max_polylines_count=0"),
-            source.replace("max_polylines_count=1", "max_polylines_count=101"),
         ] {
             let result = compile(&invalid, CompileOptions::default());
             assert!(!result.success);

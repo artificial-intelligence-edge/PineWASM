@@ -97,6 +97,7 @@ fn a_count_reserves_its_memory_once() {
     let mut reserved = Vec::new();
     for at in 0..3_000 {
         let tick = Tick {
+            standard_ohlc: None,
             bar_index: 10,
             open: 1.0,
             high: 90.0,
