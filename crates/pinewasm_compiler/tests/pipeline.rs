@@ -1311,7 +1311,7 @@ fn if_expression_selects_branch_value() {
     assert_eq!(json, "[10.0,12.0,12.0,10.75]");
 }
 
-/// A missing `else` yields `na` of the then-branch type on unmatched bars.
+/// An unmatched numeric `if` expression without an `else` yields `na`.
 #[test]
 fn if_expression_missing_else_is_na() {
     let json =
@@ -1479,11 +1479,11 @@ fn max_bars_back_function_call_compiles_runs_and_is_a_noop() {
 
 #[test]
 fn history_offset_beyond_max_bars_back_blocks_compilation_e0233() {
-    // 5000 bars is the most a history buffer holds: no declaration reaches a
-    // deeper literal offset.
+    // 5000 bars is the most the history buffer of most series holds: no
+    // declaration reaches a deeper literal offset.
     for source in [
-        "//@version=6\nindicator(\"Ex\")\nplot(close[5001])\n",
-        "//@version=6\nindicator(\"Ex\", max_bars_back=5000)\nplot(close[5001])\n",
+        "//@version=6\nindicator(\"Ex\")\nplot(volume[5001])\n",
+        "//@version=6\nindicator(\"Ex\", max_bars_back=5000)\nplot(volume[5001])\n",
     ] {
         let result = compile(source, CompileOptions::default());
         assert!(!result.success);
@@ -1579,49 +1579,34 @@ fn literal_history_offset_is_the_same_program_as_the_declaration_it_replaces() {
 }
 
 #[test]
-fn literal_history_offset_raises_the_ceiling_for_dynamic_offsets() {
-    // The ceiling a run-time offset is checked against is the largest request
-    // the script makes. With nothing but the default (500) an offset of 600
-    // stops the run; a literal `[600]` elsewhere in the script asks for that
-    // much history, so the same dynamic read is then within the buffer.
+fn literal_history_offset_raises_the_buffer_for_dynamic_offsets() {
+    // The history buffer starts with the largest request the script makes, so a
+    // literal `[600]` elsewhere leaves the dynamic read nothing to grow. Both
+    // scripts give the same values.
     let dynamic = "lag = input.int(600)\nx = close * 2\nplot(x[lag])\n";
     let without = format!("//@version=6\nindicator(\"Ex\")\n{dynamic}");
     let with = format!("//@version=6\nindicator(\"Ex\")\n{dynamic}plot(close[600])\n");
     let bars = counting_bars(620);
-
-    let stopped = compile_and_run(
-        &without,
-        &bars,
-        CompileOptions::default(),
-        &RunOptions::default(),
-    );
-    assert_eq!(
-        stopped.runtime_errors.len(),
-        1,
-        "{:?}",
-        stopped.runtime_errors
-    );
-    assert_eq!(
-        stopped.runtime_errors[0].kind,
-        pinewasm_compiler::RuntimeErrorKind::HistoryBufferLimitExceeded
-    );
-
-    let run = compile_and_run(
-        &with,
-        &bars,
-        CompileOptions::default(),
-        &RunOptions::default(),
-    );
-    assert!(
-        run.diagnostics.iter().all(|d| !d.is_error()),
-        "{:?}",
-        run.diagnostics
-    );
-    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
-    let dynamic = plot_floats(&run.plots[0]);
-    assert_eq!(dynamic[599], None);
-    assert_eq!(dynamic[600], Some(0.0));
-    assert_eq!(dynamic[619], Some(38.0));
+    for (source, buffer) in [(without, 500), (with, 600)] {
+        let compiled = compile(&source, CompileOptions::default());
+        assert_eq!(compiled.program.unwrap().metadata.max_bars_back, buffer);
+        let run = compile_and_run(
+            &source,
+            &bars,
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(
+            run.diagnostics.iter().all(|d| !d.is_error()),
+            "{:?}",
+            run.diagnostics
+        );
+        assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+        let dynamic = plot_floats(&run.plots[0]);
+        assert_eq!(dynamic[599], None);
+        assert_eq!(dynamic[600], Some(0.0));
+        assert_eq!(dynamic[619], Some(38.0));
+    }
 }
 
 /// Strip the trailing `; start..end` span comments from a CSIL dump so two

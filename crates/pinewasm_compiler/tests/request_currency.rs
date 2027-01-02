@@ -153,6 +153,7 @@ fn a_session_keeps_the_names_of_history() {
         time: (BARS as i64 - 1) * 86_400_000,
         trading_day: None,
         is_bar_close,
+        time_now: None,
     };
     let result = session.advance(&[tick(110.0, false), tick(111.0, true)]);
     assert_eq!(plot(&result, 0), [20.0, 21.0, 22.0, 23.0, 24.0, 15.0]);

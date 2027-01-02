@@ -450,7 +450,7 @@ fn each_code_is_accepted_and_nothing_else() {
     assert_eq!(outcome.requested_data.len(), CODES.len());
 
     for bad in [
-        "usd", "", "EURO", "EUR ", " EUR", "EUR/USD", "nonsense", "GBX",
+        "usd", "", "EURO", "EUR ", " EUR", "EUR/USD", "nonsense", "EU1", "dop",
     ] {
         for call in [
             "financial('X:Y', 'REV', 'FQ', currency = c)",
@@ -525,6 +525,30 @@ fn a_computed_currency_that_is_no_code_stops_the_run() {
     assert_eq!(plotted(body, &data)[5], Some(1.0));
 }
 
+/// A code of three capital letters needs no constant of `currency.*`.
+#[test]
+fn a_code_outside_the_constants_reads_its_own_series() {
+    let name = "currency/DOP/financial/X:Y/REV/FQ";
+    for currency in ["'DOP'", "input.string('DOP')", "late('DOP')"] {
+        let body =
+            format!("{LATE}plot(request.financial('X:Y', 'REV', 'FQ', currency = {currency}))");
+        let plain = ("financial/X:Y/REV/FQ", 2.0);
+        for (series, expected) in [
+            (vec![plain, (name, 1.0)], values(1.0)),
+            (vec![plain], vec![None; BARS]),
+        ] {
+            let outcome = executed(&body, &market(&series));
+            assert_eq!(floats(&outcome.plots[0].values), expected, "{currency}");
+            assert_eq!(names(&outcome), [(name, series.len() == 2)], "{currency}");
+        }
+    }
+    for call in ["dividends", "earnings"] {
+        let program = script(&format!("plot(request.{call}('X:Y', currency = 'DOP'))"));
+        let selectors = selectors(&program);
+        assert!(selectors[0].starts_with("currency/DOP/"), "{selectors:?}");
+    }
+}
+
 #[test]
 fn an_unlisted_currency_of_the_chart_is_accepted() {
     let mut data = market(&[
@@ -562,15 +586,24 @@ fn an_unlisted_currency_of_the_chart_is_accepted() {
             }
         }
     }
-    // The text of the chart's currency: an input can hold it, but the compiler does
-    // not know the chart that a constant would be right for.
-    data.syminfo.currency = "GBX".into();
-    let program = plot("syminfo.tickerid", "input.string('GBX')");
-    let outcome = run(&program, &data, &RunOptions::default());
-    assert_eq!(floats(&outcome.plots[0].values), values(1.0));
+    // The text of the chart's currency: an input can hold any, but the compiler does
+    // not know the chart that an unusual constant would be right for.
+    for chart in ["GBX", "GBp"] {
+        data.syminfo.currency = chart.into();
+        let program = plot("syminfo.tickerid", &format!("input.string('{chart}')"));
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert_eq!(floats(&outcome.plots[0].values), values(1.0));
+    }
     let source =
-        format!("{HEAD}plot(request.financial(syminfo.tickerid, 'REV', 'FQ', currency = 'GBX'))\n");
+        format!("{HEAD}plot(request.financial(syminfo.tickerid, 'REV', 'FQ', currency = 'GBp'))\n");
     assert_eq!(security_error_codes(&source), ["E0219"]);
+    data.syminfo.currency = "GBX".into();
+    let outcome = run(
+        &plot("syminfo.tickerid", "'GBX'"),
+        &data,
+        &RunOptions::default(),
+    );
+    assert_eq!(floats(&outcome.plots[0].values), values(1.0));
     data.syminfo.currency = String::new();
     // The omitted argument names no currency, so it needs none from the chart.
     let program = script("plot(request.financial('NASDAQ:AAPL', 'REV', 'FQ'))");
@@ -607,26 +640,20 @@ fn types_and_static_rules() {
 #[test]
 fn arguments_run_once_in_the_order_of_the_parameters() {
     let data = market(&[("currency/EUR/financial/A/B/C", 1.0)]);
-    let list = "a = array.from('A', 'B', 'C', 'EUR', 'x')\ntake() =>\n    v = array.shift(a)\n    v\nflag() =>\n    array.push(a, 'y')\n    false\n";
+    let list =
+        "a = array.from('A', 'B', 'C', 'EUR', 'x')\ntake() =>\n    v = array.shift(a)\n    v\n";
     for call in [
         "request.financial(array.shift(a), array.shift(a), array.shift(a), currency = array.shift(a))",
         "request.financial(take(), take(), take(), currency = take())",
         "request.financial(currency = take(), period = take(), financial_id = take(), symbol = take())",
-        "request.financial(take(), array.shift(a), take(), barmerge.gaps_off, flag(), take())",
-        "request.financial(array.shift(a), take(), array.shift(a), ignore_invalid_symbol = flag(), currency = array.shift(a))",
+        "request.financial(take(), array.shift(a), take(), barmerge.gaps_off, false, take())",
+        "request.financial(array.shift(a), take(), array.shift(a), ignore_invalid_symbol = input.bool(true), currency = array.shift(a))",
     ] {
         let outcome = executed(&format!("{list}plot({call})\nplot(array.size(a))"), &data);
         assert_eq!(floats(&outcome.plots[0].values)[0], Some(10.0), "{call}");
-        let left = if call.contains("flag") { 2.0 } else { 1.0 };
-        assert_eq!(floats(&outcome.plots[1].values)[0], Some(left), "{call}");
+        assert_eq!(floats(&outcome.plots[1].values)[0], Some(1.0), "{call}");
         assert_eq!(names(&outcome), [("currency/EUR/financial/A/B/C", true)]);
     }
-    // The flag is read before the currency's statements change it.
-    let body = "var skip = array.from(true)\nc() =>\n    array.set(skip, 0, false)\n    'EUR'\n\
-                bar = bar_index == 0 ? 'EUR' : c()\n\
-                plot(request.financial(bar_index < 0 ? '' : na, 'B', 'C', ignore_invalid_symbol = array.get(skip, 0), currency = c()))";
-    let outcome = run(&script(body), &data, &RunOptions::default());
-    stops(&outcome, 1, &["`symbol` is na"]);
 }
 
 #[test]
@@ -871,7 +898,8 @@ fn the_length_and_the_number_of_names_are_limited() {
     let limit = pinewasm_hir::MAX_REQUEST_KEY_BYTES;
     let at = |bytes: usize, currency: &str| {
         let body = format!(
-            "s = str.repeat('x', {bytes})\nplot(request.financial(s, 'B', 'C', currency = {currency}))"
+            "s = str.repeat('é', 32000) + str.repeat('x', {})\nplot(request.financial(s, 'B', 'C', currency = {currency}))",
+            bytes - 64_000
         );
         run(&script(&body), &market(&[]), &RunOptions::default())
     };
@@ -883,7 +911,7 @@ fn the_length_and_the_number_of_names_are_limited() {
         stops(&at(room + 1, currency), 0, &["65536 bytes"]);
     }
     // A fixed name is not put together in the run. Only the memory limit counts it.
-    let symbol = "x".repeat(limit);
+    let symbol = "é".repeat(limit / 2);
     let body = format!("plot(request.financial('{symbol}', 'B', 'C', currency = 'EUR'))");
     let outcome = executed(&body, &market(&[]));
     let name = format!("currency/EUR/financial/{symbol}/B/C");

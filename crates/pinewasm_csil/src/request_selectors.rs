@@ -2,7 +2,7 @@
 
 use pinewasm_hir::request_tree::{is_worked_out, RUN_TREE_PREFIX};
 
-use pinewasm_hir::{is_currency_code, CurrencySelector, NO_CURRENCY};
+use pinewasm_hir::{is_request_currency_code, CurrencySelector, NO_CURRENCY};
 
 use crate::{CsilInstr, CsilProgram, InputKind, RequestFunc};
 
@@ -26,9 +26,9 @@ pub(crate) fn currency_problem(func: RequestFunc, selector: &str) -> Option<&'st
     if !func.takes_currency() {
         return Some("takes no currency");
     }
-    let known = |code| code != NO_CURRENCY && is_currency_code(code);
+    let known = |code| code != NO_CURRENCY && is_request_currency_code(code);
     if !currency.code.is_none_or(known) {
-        return Some("names an unknown currency");
+        return Some("names a malformed currency");
     }
     let parts = currency.plain.matches('/').count();
     let head = currency.plain.split('/').next().unwrap_or_default();

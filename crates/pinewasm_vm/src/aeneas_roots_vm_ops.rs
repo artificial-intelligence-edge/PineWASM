@@ -5,7 +5,7 @@
 //! constant, arithmetic, comparison, logic, `select`, conditional-jump, dynamic
 //! user-slot and string-`+` arms, and `pop_float`/`pop_bool`), and the read and
 //! pop kernels (the market-feed builtin series, the
-//! `max_bars_back` check of the dynamic builtin read, the scalar input values
+//! limit check of the dynamic builtin read, the scalar input values
 //! and `Pop`). Extract with
 //! `--opaque=pinewasm_vm::vm_ops::vm_f64_ops`, `--opaque=pinewasm_vm::vm_ops::vm_str_ops`
 //! and `--opaque=pinewasm_vm::vm_ops::F64Model`, and include the body of
