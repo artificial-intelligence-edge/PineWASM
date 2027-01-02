@@ -120,6 +120,13 @@ pub enum MirInstr {
         args: Vec<ValueId>,
         span: Span,
     },
+    /// A scalar `request.*` read whose identifiers are operands.
+    ReadDynamicRequest {
+        dst: ValueId,
+        func: pinewasm_hir::RequestFunc,
+        args: Vec<ValueId>,
+        span: Span,
+    },
     /// `request.security(sym, tf, expr)` over a plain builtin `source` series.
     /// `selector=None` reads `source` from the chart feed resampled to
     /// `htf_seconds`, back-mapped per chart bar under `gaps_on`/`lookahead_on`;
@@ -188,10 +195,21 @@ pub enum MirInstr {
     },
     /// Build the current bar's order-flow `footprint` object from the optional
     /// host table. Lowers 1:1 to
-    /// `pinewasm_csil::CsilInstr::BuildFootprint`.
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRows`.
     BuildFootprint {
         dst: ValueId,
         selector: String,
+        span: Span,
+    },
+    /// Build the same object for the host-table key that the three numeric
+    /// arguments of `request.footprint` name. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRequest`. The last argument is
+    /// on top of the stack.
+    BuildFootprintRequest {
+        dst: ValueId,
+        ticks_per_row: ValueId,
+        va_percent: ValueId,
+        imbalance_percent: ValueId,
         span: Span,
     },
     /// Build the current bar's `array<float>` of intrabar values from the
@@ -202,6 +220,18 @@ pub enum MirInstr {
         selector: String,
         span: Span,
     },
+    /// Build the array of an output of a request program that runs on
+    /// lower-timeframe bars. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::ReadLowerTfProgram`.
+    ReadLowerTfProgram {
+        dst: ValueId,
+        program: u32,
+        output: u32,
+        span: Span,
+    },
+    /// Let the read of a request program that follows see only the last `bars` requested
+    /// bars of the history. Lowers 1:1 to `pinewasm_csil::CsilInstr::LimitRequest`.
+    LimitRequest { bars: ValueId, span: Span },
     /// Build the current bar's `array<float>` of pivot levels for the pivot
     /// `system` from the prior completed `anchor_seconds`-period HLC
     /// (`ta.pivot_point_levels`). Lowers 1:1 to
@@ -330,7 +360,7 @@ pub enum MirInstr {
         highest: bool,
         span: Span,
     },
-    /// Runtime-sized median, mode, or range over a user series slot.
+    /// Runtime-sized window statistic or lag over a user series slot.
     WindowStatisticDynamic {
         dst: ValueId,
         slot: SeriesSlot,
@@ -563,12 +593,16 @@ impl MirInstr {
             | MirInstr::ReadUserSeriesDynamic { span, .. }
             | MirInstr::ReadInput { span, .. }
             | MirInstr::ReadDynamicSecurity { span, .. }
+            | MirInstr::ReadDynamicRequest { span, .. }
             | MirInstr::ReadSecurity { span, .. }
             | MirInstr::ReadSecurityExpr { span, .. }
             | MirInstr::ReadRequestProgram { span, .. }
             | MirInstr::ReadRequest { span, .. }
             | MirInstr::BuildFootprint { span, .. }
+            | MirInstr::BuildFootprintRequest { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
+            | MirInstr::ReadLowerTfProgram { span, .. }
+            | MirInstr::LimitRequest { span, .. }
             | MirInstr::ReadPivotLevels { span, .. }
             | MirInstr::CallPivotPointLevels { span, .. }
             | MirInstr::ReadTimeTf { span, .. }
@@ -647,7 +681,7 @@ pub struct MirBlock {
 }
 
 /// One user series slot: its source name plus its persistence mode.
-/// Persistent slots (`var` declarations) carry the previous bar's final
+/// Persistent slots (`var` and history that can skip bars) carry the previous bar's final
 /// value forward at the start of each bar; non-persistent slots start each
 /// bar as `na`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -660,6 +694,12 @@ pub struct SlotDef {
     /// the field existed deserialize as plain `var`/non-persistent slots.
     #[serde(default)]
     pub varip: bool,
+    /// True only for a `varip` slot whose type can hold a user-defined object,
+    /// directly or in a collection. The rollback of such an object follows its
+    /// fields. Omitted from the serialized form when false, so other programs
+    /// serialize exactly as they did before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_objects: bool,
     /// Declared lane: every value stored here is na or has this runtime tag.
     /// `None` means no claim; the slot is dynamically typed. Omitted from the
     /// serialized form when `None`, so a program without declarations
@@ -690,8 +730,7 @@ pub struct MirMetadata {
     /// eviction limits. Defaults to all-`None`.
     #[serde(default)]
     pub drawing_caps: DrawingCaps,
-    /// Effective historical-buffer ceiling used by dynamic history-offset
-    /// runtime checks.
+    /// The history buffer that slots read at a dynamic offset start with.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// Definition of each user series slot, indexed by slot.
@@ -721,7 +760,7 @@ pub struct MirMetadata {
     /// fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by
-    /// `ReadRequestProgram`'s `program` operand.
+    /// the `program` operand of `ReadRequestProgram` and `ReadLowerTfProgram`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<MirBody>>,
 }
@@ -882,6 +921,16 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                         dst.0
                     );
                 }
+                MirInstr::ReadDynamicRequest {
+                    dst, func, args, ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_dynamic_request {} {args:?}",
+                        dst.0,
+                        func.member()
+                    );
+                }
                 MirInstr::ReadSecurity {
                     dst,
                     selector,
@@ -957,8 +1006,36 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 MirInstr::BuildFootprint { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = build_footprint [{selector}]", dst.0);
                 }
+                MirInstr::BuildFootprintRequest {
+                    dst,
+                    ticks_per_row,
+                    va_percent,
+                    imbalance_percent,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = build_footprint_request v{}, v{}, v{}",
+                        dst.0, ticks_per_row.0, va_percent.0, imbalance_percent.0
+                    );
+                }
                 MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = read_security_lower_tf [{selector}]", dst.0);
+                }
+                MirInstr::ReadLowerTfProgram {
+                    dst,
+                    program,
+                    output,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_lower_tf_program {program}.{output}",
+                        dst.0
+                    );
+                }
+                MirInstr::LimitRequest { bars, .. } => {
+                    let _ = writeln!(out, "  limit_request v{}", bars.0);
                 }
                 MirInstr::ReadPivotLevels {
                     dst,

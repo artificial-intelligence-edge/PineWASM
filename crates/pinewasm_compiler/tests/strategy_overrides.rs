@@ -212,3 +212,41 @@ fn host_override_enables_history_tick_execution() {
     );
     assert_eq!(overridden.plots[0].values, vec![Value::Float(4.0)]);
 }
+
+/// The run option and the lower bars arrive as an app sends them, and a
+/// prepared program that went through JSON fills along them too.
+#[test]
+fn host_override_walks_the_supplied_lower_bars() {
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"a\", strategy.long)\n    \
+        strategy.exit(\"x\", \"a\", limit=108, stop=92)\nplot(close)\n";
+    let hour = 3_600_000_i64;
+    let day = 24 * hour;
+    let market: MarketData = serde_json::from_value(json!({
+        "open": [100, 100, 100], "high": [101, 110, 101], "low": [99, 89, 99],
+        "close": [100, 100, 100], "volume": [24, 24, 24],
+        "time": [0, day, 2 * day], "timeframe": "1D",
+        "requestBars": {"60": {
+            "time": [day, day + hour, day + 2 * hour],
+            "timeClose": [day + hour, day + 2 * hour, day + 3 * hour],
+            "open": [100, 89, 110], "high": [100, 110, 110], "low": [89, 89, 100],
+            "close": [89, 110, 100], "volume": [1, 1, 1]
+        }}
+    }))
+    .unwrap();
+    let compiled = pinewasm_compiler::compile(source, CompileOptions::default());
+    let program: pinewasm_compiler::Program =
+        serde_json::from_value(serde_json::to_value(compiled.program.unwrap()).unwrap()).unwrap();
+    // 100 to 89 comes first in the lower bars, 110 in the chart bar's path.
+    for (setting, profit) in [(true, -8.0), (false, 8.0)] {
+        let options: RunOptions =
+            serde_json::from_value(json!({"strategy": {"useBarMagnifier": setting}})).unwrap();
+        let direct = compile_and_run(source, &market, CompileOptions::default(), &options);
+        let prepared = pinewasm_compiler::run_program(&program, &market, &options);
+        for strategy in [direct.strategy.unwrap(), prepared.strategy.unwrap()] {
+            assert_eq!(strategy.net_profit, profit);
+            let report = strategy.bar_magnifier.map(|report| report.bars_magnified);
+            assert_eq!(report, setting.then_some(1));
+        }
+    }
+}

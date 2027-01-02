@@ -17,9 +17,9 @@ use std::{
 use pinewasm_csil::{CsilInstr, InputActiveExpr, InputValue};
 use pinewasm_hir::{
     request_tree::{
-        is_exact_input, is_worked_out, request_tree_is_constant, request_tree_reads_chart,
-        RequestCall, BASE_CURRENCY_PREFIX, INPUT_TREE_PREFIX, MAX_REQUEST_TREE_DEPTH,
-        RUN_TREE_PREFIX,
+        is_exact_input, is_worked_out, request_tree_is_constant, request_tree_measured_timeframes,
+        request_tree_reads_chart, RequestCall, BASE_CURRENCY_PREFIX, INPUT_TREE_PREFIX,
+        MAX_REQUEST_TREE_DEPTH, RUN_TREE_PREFIX,
     },
     InputActiveBinaryOp, InputActiveUnaryOp, MAX_INPUT_ACTIVE_STRING_BYTES,
 };
@@ -30,6 +30,8 @@ use crate::{
     RuntimeErrorKind, SecurityTimeframe, Vm,
 };
 
+mod limit;
+
 /// The most hex digits of a tree.
 const MAX_TREE_DIGITS: usize = 128 * 1024;
 
@@ -37,6 +39,8 @@ const MAX_TREE_DIGITS: usize = 128 * 1024;
 /// timeframe are fixed for a run, so realtime ticks keep the entries.
 #[derive(Default)]
 pub(crate) struct RequestFeeds {
+    /// Selected requests across this entire run, including its live ticks.
+    count: limit::Count,
     /// By the instruction offset of a run-constant request.
     feeds: HashMap<usize, RequestFeed>,
     /// Per-site, per-execution selectors first seen on historical bars.
@@ -44,11 +48,38 @@ pub(crate) struct RequestFeeds {
     /// First-use order for the host. Different sites can share a feed.
     pub(super) discovered: Vec<crate::RequestedFeed>,
     by_name: HashMap<String, HashMap<String, usize>>,
+    /// The series that the identifiers of the other requests named on historical
+    /// bars, in first-use order, and the same names to look them up by.
+    pub(super) requested_data: Vec<crate::RequestedData>,
+    /// It also has the names of fixed requests that a live bar read this way.
+    named_data: HashSet<String>,
+    /// The fixed requests that ran for the first time on a live bar. History did
+    /// not read what they name.
+    first_run_live: HashSet<usize>,
     /// The names of the host's series that the script's requests ask for, once a
     /// request has to know them.
     requested: Option<HashSet<String>>,
     /// At most the nine plain-price source names, each a static string.
     dynamic_prices: HashSet<&'static str>,
+}
+
+impl RequestFeeds {
+    /// Whether a fixed request read the host's series `name` on a historical bar.
+    fn fixed_request_read(&self, name: &str) -> bool {
+        self.feeds.iter().any(|(pc, feed)| {
+            matches!(feed, RequestFeed::Host(read) if **read == *name)
+                && !self.first_run_live.contains(pc)
+        })
+    }
+}
+
+/// `name` as a message shows it.
+fn shortened(name: &str) -> std::borrow::Cow<'_, str> {
+    const SHOWN: usize = 120;
+    match name.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}...", &name[..end]).into(),
+        None => name.into(),
+    }
 }
 
 /// Where a request takes its values.
@@ -228,6 +259,7 @@ impl Vm {
             const ENTRY_OVERHEAD: usize = 192;
             self.reserve_vm_bytes(ENTRY_OVERHEAD.saturating_add(bytes), pc)?;
             let pair = self.requested_pair(spec, &key.1, &key.2);
+            self.prepare_request_counts(pc, budget)?;
             let feed = self.dynamic_feed(spec, &pair, pc)?;
             self.record_dynamic_feed(pair, !matches!(feed, DynamicFeed::Missing), pc)?;
             &*self.request_feeds.dynamic.entry(key).or_insert(feed)
@@ -286,6 +318,120 @@ impl Vm {
             }
         };
         self.push(value, pc)
+    }
+
+    /// Read the host series that the identifiers on the stack name. The name is the
+    /// one that a call with the same constants looks up.
+    pub(crate) fn exec_dynamic_request(
+        &mut self,
+        func: pinewasm_hir::RequestFunc,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let mistyped = |vm: &Self, expected: &str| {
+            let message = format!("request.{}: expected {expected}", func.member());
+            vm.fail(RuntimeErrorKind::TypeMismatch, message, pc)
+        };
+        let ignores_invalid = match self.pop(pc)? {
+            Value::Bool(ignores) => ignores,
+            Value::Na => false,
+            _ => return Err(mistyped(self, "a bool")),
+        };
+        let params = func.identifiers();
+        let mut identifiers = Vec::with_capacity(params.len());
+        for _ in params {
+            identifiers.push(match self.pop(pc)? {
+                Value::String(text) => Some(text),
+                Value::Na => None,
+                _ => return Err(mistyped(self, "a string identifier")),
+            });
+        }
+        identifiers.reverse();
+        let mut name = func.member().to_owned();
+        let bytes = identifiers.iter().flatten().map(|text| text.len() + 1);
+        let bytes = bytes.fold(name.len(), usize::saturating_add);
+        self.charge_extra_work(budget, bytes as u64, pc)?;
+        if let Some(missing) = identifiers.iter().position(Option::is_none) {
+            if ignores_invalid {
+                return self.push(Value::Na, pc);
+            }
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!("request.{}: `{}` is na", func.member(), params[missing]),
+                pc,
+            ));
+        }
+        // A currency is worth one of itself, without data from the host.
+        if func == pinewasm_hir::RequestFunc::CurrencyRate && identifiers[0] == identifiers[1] {
+            return self.push(Value::from_f64(1.0), pc);
+        }
+        if bytes > pinewasm_hir::MAX_REQUEST_KEY_BYTES {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "request.{}: its identifiers take more than {} bytes",
+                    func.member(),
+                    pinewasm_hir::MAX_REQUEST_KEY_BYTES
+                ),
+                pc,
+            ));
+        }
+        name.reserve_exact(bytes - name.len());
+        for text in identifiers.iter().flatten() {
+            name.push('/');
+            name.push_str(text);
+        }
+        self.prepare_request_counts(pc, budget)?;
+        if self.counts_request(pc) {
+            self.charge_extra_work(budget, name.len() as u64, pc)?;
+            self.count_external_key(func, &name, pc)?;
+        }
+        let series = self.data.request_data.get(&name);
+        let sample = series.and_then(|series| series.get(self.bar).copied());
+        if !self.request_feeds.named_data.contains(&name) {
+            let supplied = series.is_some();
+            self.record_requested_data(func, name, supplied, pc, budget)?;
+        }
+        self.push(sample.map_or(Value::Na, Value::from_f64), pc)
+    }
+
+    /// List the series `name` for the host, once for the whole script. A live bar
+    /// reads only what the script asked for on historical bars, also with a fixed
+    /// request.
+    fn record_requested_data(
+        &mut self,
+        func: pinewasm_hir::RequestFunc,
+        name: String,
+        supplied: bool,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        const MAX_REQUESTED_DATA: usize = 4096;
+        // The two copies of the name and the entries that hold them.
+        const ENTRY_OVERHEAD: usize = 128;
+        let refusal = if self.realtime_active {
+            self.charge_extra_work(budget, self.request_feeds.feeds.len() as u64, pc)?;
+            if self.request_feeds.fixed_request_read(&name) {
+                self.reserve_vm_bytes(name.len() + ENTRY_OVERHEAD, pc)?;
+                self.request_feeds.named_data.insert(name);
+                return Ok(());
+            }
+            format!(
+                "cannot ask for new data on a realtime bar: no historical bar read `{}`",
+                shortened(&name)
+            )
+        } else if self.request_feeds.requested_data.len() >= MAX_REQUESTED_DATA {
+            format!("exceeds the limit of {MAX_REQUESTED_DATA} distinct series")
+        } else {
+            self.reserve_vm_bytes(name.len() * 2 + ENTRY_OVERHEAD, pc)?;
+            self.request_feeds.named_data.insert(name.clone());
+            self.request_feeds
+                .requested_data
+                .push(crate::RequestedData { name, supplied });
+            return Ok(());
+        };
+        let message = format!("request.{} {refusal}", func.member());
+        Err(self.fail(RuntimeErrorKind::Unsupported, message, pc))
     }
 
     fn requested_pair(
@@ -386,6 +532,9 @@ impl Vm {
                 pc,
             ));
         }
+        if self.counts_request(pc) {
+            self.count_dynamic_price(symbol, spec, seconds, calendar, pc)?;
+        }
         if !pair.chart_symbol {
             let source = spec.source.name();
             let len = "security///".len() + symbol.len() + timeframe.len() + source.len();
@@ -408,7 +557,11 @@ impl Vm {
             }
         }
         self.check_security_timeframe(seconds, pc)?;
-        Ok(DynamicFeed::Chart((seconds, calendar, pair.chart_period)))
+        Ok(DynamicFeed::Chart(self.chart_security_timeframe(
+            seconds,
+            calendar,
+            pair.chart_period,
+        )))
     }
 }
 
@@ -440,9 +593,20 @@ fn decode_tree(encoded: &str) -> Result<InputActiveExpr, String> {
 }
 
 impl Vm {
+    /// Request arguments can be evaluated without ever pushing a string on the
+    /// VM stack. Apply the same limit to the script's text, before building any
+    /// (potentially much larger) host keys.
+    fn check_request_text(&self, text: &str, pc: usize) -> Result<(), RuntimeError> {
+        if pinewasm_hir::exceeds_string_limit(text) {
+            return Err(self.string_length_error(pc));
+        }
+        Ok(())
+    }
+
     /// Check a string supplied by the script before any duration conversion.
     /// A chart's own metadata keeps the host's nominal fallback rules.
     pub(crate) fn check_script_timeframe(&self, text: &str, pc: usize) -> Result<(), RuntimeError> {
+        self.check_request_text(text, pc)?;
         pinewasm_hir::check_script_timeframe(text)
             .map_err(|message| self.fail(RuntimeErrorKind::Unsupported, message, pc))
     }
@@ -518,10 +682,27 @@ impl Vm {
                 self.check_script_timeframe(text, pc)?;
             }
         }
-        let is_charts = text.as_deref().is_none_or(|text| {
-            request_tree_reads_chart(&tree) && bars(text) == bars(&self.data.timeframe)
-        });
+        let is_charts = match text.as_deref() {
+            None => true,
+            Some(text) => {
+                bars(text) == bars(&self.data.timeframe)
+                    && (request_tree_reads_chart(&tree) || self.measures_chart(&tree, pc))
+            }
+        };
         Ok(WorkedOutTimeframe { text, is_charts })
+    }
+
+    /// Whether `tree` holds a `timeframe.in_seconds` of an empty string, which
+    /// measures the chart's timeframe as the call without an argument does.
+    fn measures_chart(&mut self, tree: &InputActiveExpr, pc: usize) -> bool {
+        request_tree_measured_timeframes(tree)
+            .into_iter()
+            .any(|timeframe| {
+                matches!(
+                    self.worked_out_value(timeframe, "timeframe", pc),
+                    Ok(Value::String(text)) if text.trim().is_empty()
+                )
+            })
     }
 
     /// The string that the tree in `encoded` gives, or `None` for `na`, and the tree.
@@ -532,15 +713,16 @@ impl Vm {
         encoded: &str,
         pc: usize,
     ) -> Result<(Option<String>, InputActiveExpr), RuntimeError> {
-        let text = decode_tree(encoded).and_then(|tree| {
-            let text = match self.worked_out_value(&tree, pc)? {
-                Value::String(text) => Some(text),
-                Value::Na => None,
-                other => return Err(format!("it gives {}, not a string", other.type_name())),
-            };
-            Ok((text, tree))
-        });
-        text.map_err(|why| self.unworkable(argument, &why, pc))
+        let tree = decode_tree(encoded).map_err(|why| self.unworkable(argument, &why, pc))?;
+        let text = match self.worked_out_value(&tree, argument, pc)? {
+            Value::String(text) => Some(text),
+            Value::Na => None,
+            other => {
+                let why = format!("it gives {}, not a string", other.type_name());
+                return Err(self.unworkable(argument, &why, pc));
+            }
+        };
+        Ok((text, tree))
     }
 
     /// The error for an `argument` of `request.security` that has no value.
@@ -555,9 +737,13 @@ impl Vm {
     /// The value of `tree` in this run, by the operators and functions that the
     /// script's own code runs, or why it has none. An int that overflows and a
     /// remainder by zero are `na` in a script, but no symbol or timeframe.
-    fn worked_out_value(&mut self, tree: &InputActiveExpr, pc: usize) -> Result<Value, String> {
-        let mistyped = |_| "it mixes values of different types".to_string();
-        match tree {
+    fn worked_out_value(
+        &mut self,
+        tree: &InputActiveExpr,
+        argument: &str,
+        pc: usize,
+    ) -> Result<Value, RuntimeError> {
+        let value: Result<Value, String> = match tree {
             InputActiveExpr::Value { value } => match value {
                 InputValue::String(text) => Ok(Value::String(text.clone())),
                 InputValue::Int(value) => Ok(Value::Int(*value)),
@@ -568,18 +754,19 @@ impl Vm {
             InputActiveExpr::Input { input } => {
                 let declared = self.program.inputs.get(*input as usize);
                 if !declared.is_some_and(is_exact_input) {
-                    return Err(format!(
-                        "input {input} is not a string, an int or a bool input"
-                    ));
+                    let why = format!("input {input} is not a string, an int or a bool input");
+                    return Err(self.unworkable(argument, &why, pc));
                 }
                 self.resolve_input_uncached(*input, pc)
                     .map_err(|error| error.message)
             }
             InputActiveExpr::Unary { op, operand } => {
-                let operand = self.worked_out_value(operand, pc)?;
+                let operand = self.worked_out_value(operand, argument, pc)?;
                 match op {
                     InputActiveUnaryOp::Neg => {
-                        let value = vm_ops::int_neg(&operand).map_err(mistyped)?;
+                        let value = vm_ops::int_neg(&operand).map_err(|_| {
+                            self.unworkable(argument, "it mixes values of different types", pc)
+                        })?;
                         in_range(value, &[&operand])
                     }
                     InputActiveUnaryOp::Not => vm_ops::bool_operand(operand)
@@ -589,7 +776,7 @@ impl Vm {
                 }
             }
             InputActiveExpr::Binary { op, lhs, rhs } => {
-                let lhs = self.worked_out_value(lhs, pc)?;
+                let lhs = self.worked_out_value(lhs, argument, pc)?;
                 // A script evaluates the right side of `and` and `or` only when it
                 // decides.
                 match (op, &lhs) {
@@ -597,16 +784,29 @@ impl Vm {
                     | (InputActiveBinaryOp::Or, Value::Bool(true)) => return Ok(lhs),
                     _ => {}
                 }
-                let rhs = self.worked_out_value(rhs, pc)?;
+                let rhs = self.worked_out_value(rhs, argument, pc)?;
+                // Preserve the independent byte bound on selector evaluation.
+                // If both limits would fail, report the script error first.
+                if let (InputActiveBinaryOp::Add, Value::String(a), Value::String(b)) =
+                    (op, &lhs, &rhs)
+                {
+                    if a.len() + b.len() > MAX_INPUT_ACTIVE_STRING_BYTES
+                        && a.chars().count() + b.chars().count() > pinewasm_hir::MAX_STRING_CHARS
+                    {
+                        return Err(self.string_length_error(pc));
+                    }
+                }
                 combine(*op, &lhs, &rhs)
             }
             InputActiveExpr::Ternary {
                 condition,
                 when_true,
                 when_false,
-            } => match self.worked_out_value(condition, pc)? {
-                Value::Bool(true) => self.worked_out_value(when_true, pc),
-                Value::Bool(false) | Value::Na => self.worked_out_value(when_false, pc),
+            } => match self.worked_out_value(condition, argument, pc)? {
+                Value::Bool(true) => return self.worked_out_value(when_true, argument, pc),
+                Value::Bool(false) | Value::Na => {
+                    return self.worked_out_value(when_false, argument, pc)
+                }
                 _ => Err("it chooses by a value that is not a bool".into()),
             },
             InputActiveExpr::Call { function, args } => {
@@ -615,7 +815,7 @@ impl Vm {
                     Some(RequestCall::Function(func)) => {
                         let args = args
                             .iter()
-                            .map(|arg| self.worked_out_value(arg, pc))
+                            .map(|arg| self.worked_out_value(arg, argument, pc))
                             .collect::<Result<Vec<_>, _>>()?;
                         // None of these functions takes from the budget itself.
                         let mut budget = u64::MAX;
@@ -628,7 +828,12 @@ impl Vm {
                     )),
                 }
             }
+        };
+        let value = value.map_err(|why| self.unworkable(argument, &why, pc))?;
+        if let Value::String(text) = &value {
+            self.check_request_text(text, pc)?;
         }
+        Ok(value)
     }
 
     /// The current bar's value of the host's series that `selector` names, or
@@ -654,6 +859,9 @@ impl Vm {
                 self.reserve_vm_bytes(name.len(), pc)?;
             }
             self.request_feeds.feeds.insert(pc, feed);
+            if self.realtime_active {
+                self.request_feeds.first_run_live.insert(pc);
+            }
         }
         let Some(RequestFeed::Host(name)) = self.request_feeds.feeds.get(&pc) else {
             return Ok(None);
@@ -692,6 +900,7 @@ impl Vm {
         #[cfg(test)]
         crate::request_resolutions::record();
         let series = self.requested_series(selector, symbol_input, pc)?;
+        self.count_host_request(&series, pc)?;
         let supplied = |name: &String| self.data.request_data.contains_key(name);
         if !series.name.as_ref().is_some_and(supplied) {
             if let Some(default) = series.default.filter(supplied) {
@@ -775,7 +984,16 @@ impl Vm {
                 let why = "the program does not name the default of its input";
                 return Err(self.unworkable("symbol", why, pc));
             }
-            return Ok(RequestedSeries::named(self.chart_symbol_selector(selector)));
+            let name = self.chart_symbol_selector(selector, pc)?;
+            // Non-security requests store their literal arguments in a flat
+            // host key. A slash can be inside an argument too, so only reject
+            // a part that independently proves an argument was too long.
+            if name.len() > pinewasm_hir::MAX_STRING_CHARS {
+                for part in name.split('/').skip(1) {
+                    self.check_request_text(part, pc)?;
+                }
+            }
+            return Ok(RequestedSeries::named(name));
         };
         let timeframe = match parts.timeframe {
             SelectorTimeframe::Chart => None,
@@ -804,8 +1022,12 @@ impl Vm {
             let (symbol, tree) = self.worked_out_text("symbol", parts.symbol, pc)?;
             match symbol {
                 // The compiler does not fold every constant. Each is as good as
-                // written out.
-                Some(symbol) if !symbol.is_empty() && request_tree_is_constant(&tree) => {
+                // written out, unless it depends on the chart's length.
+                Some(symbol)
+                    if !symbol.is_empty()
+                        && request_tree_is_constant(&tree)
+                        && !self.measures_chart(&tree, pc) =>
+                {
                     return Ok(RequestedSeries::named(parts.name(&symbol, &timeframe)));
                 }
                 symbol => symbol,
@@ -813,8 +1035,12 @@ impl Vm {
         } else {
             // A symbol that the script names is the host's, also when it is the
             // chart's.
+            self.check_request_text(parts.symbol, pc)?;
             return Ok(RequestedSeries::named(parts.name(parts.symbol, &timeframe)));
         };
+        if let Some(symbol) = symbol.as_deref() {
+            self.check_request_text(symbol, pc)?;
+        }
         Ok(RequestedSeries {
             is_charts: symbol
                 .as_deref()
@@ -826,17 +1052,19 @@ impl Vm {
 
     /// `selector` with the chart's own symbol in it, where it asks for that: the
     /// selectors of `request.dividends` and the others that take a symbol.
-    fn chart_symbol_selector(&self, selector: &str) -> String {
-        let filled = selector.split_once('/').and_then(|(head, rest)| {
-            let (member, symbol) = if let Some(member) = head.strip_suffix("_chart_tickerid") {
-                (member, self.chart_tickerid())
-            } else {
-                let member = head.strip_suffix("_chart_ticker")?;
-                (member, self.data.syminfo.ticker.clone())
-            };
-            Some(format!("{member}/{symbol}/{rest}"))
-        });
-        filled.unwrap_or_else(|| selector.to_owned())
+    fn chart_symbol_selector(&self, selector: &str, pc: usize) -> Result<String, RuntimeError> {
+        let Some((head, rest)) = selector.split_once('/') else {
+            return Ok(selector.to_owned());
+        };
+        let (member, symbol) = if let Some(member) = head.strip_suffix("_chart_tickerid") {
+            (member, self.chart_tickerid())
+        } else if let Some(member) = head.strip_suffix("_chart_ticker") {
+            (member, self.data.syminfo.ticker.clone())
+        } else {
+            return Ok(selector.to_owned());
+        };
+        self.check_request_text(&symbol, pc)?;
+        Ok(format!("{member}/{symbol}/{rest}"))
     }
 
     /// `syminfo.tickerid`.

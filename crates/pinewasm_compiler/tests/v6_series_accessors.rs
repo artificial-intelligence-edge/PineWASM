@@ -98,9 +98,9 @@ fn footprint_accessor_history_reads_the_previous_bar() {
 plot(footprint.buy_volume(fp)[1])
 plot(footprint.sell_volume(fp)[1])
 plot(footprint.total_volume(fp)[1])
-plot(footprint.poc(fp)[1])
-plot(footprint.vah(fp)[1])
-plot(footprint.val(fp)[1])
+plot(volume_row.total_volume(footprint.poc(fp))[1])
+plot(volume_row.buy_volume(footprint.vah(fp))[1])
+plot(volume_row.delta(footprint.val(fp))[1])
 "
         ),
         &footprint_data(),
@@ -110,9 +110,9 @@ plot(footprint.val(fp)[1])
         (1, "[null,30.0,31.0,32.0]"),
         (2, "[null,20.0,19.0,18.0]"),
         (3, "[null,50.0,60.0,70.0]"),
-        (4, "[null,101.0,102.0,103.0]"),
-        (5, "[null,102.0,103.0,104.0]"),
-        (6, "[null,100.0,101.0,102.0]"),
+        (4, "[null,5.0,6.0,7.0]"),
+        (5, "[null,3.0,4.0,5.0]"),
+        (6, "[null,1.0,2.0,3.0]"),
     ] {
         assert_eq!(values(&result, plot), want, "plot {plot}");
     }
@@ -197,16 +197,16 @@ fn footprint_accessors_do_not_satisfy_simple_parameters() {
 /// function forms, called with a `series string` that changes per bar.
 const TICKER_SERIES_BODY: &str = r#"s = close > open ? "AAA" : "BBB"
 n = close > open ? 2 : 3
-plot(ticker.new("X", s) == "new:X:AAA" ? 1 : 0)
-plot(ticker.new("X", "Y", session = s) == "new:X:Y:AAA" ? 1 : 0)
-plot(ticker.modify(s) == "modify:AAA" ? 1 : 0)
-plot(ticker.heikinashi(s) == "heikinashi:AAA" ? 1 : 0)
-plot(ticker.kagi(s, 3) == "kagi:AAA:3" ? 1 : 0)
-plot(ticker.linebreak("X", n) == "linebreak:X:2" ? 1 : 0)
-plot(ticker.pointfigure(s, "hl", "Traditional", 1, 3) == "pointfigure:AAA:hl:Traditional:1:3" ? 1 : 0)
-plot(ticker.renko("X", s, n) == "renko:X:AAA:2" ? 1 : 0)
-plot(ticker.standard(s) == "standard:AAA" ? 1 : 0)
-plot(ticker.inherit("X", s) == "inherit:X:AAA" ? 1 : 0)
+plot(ticker.new("X", s) == "X:AAA" ? 1 : 0)
+plot(ticker.new("X", "Y", session = s) == "@ticker1+X|Y|AAA||||" ? 1 : 0)
+plot(ticker.modify(s) == "AAA" ? 1 : 0)
+plot(ticker.heikinashi(s) == "@ticker1+|AAA|||||heikinashi" ? 1 : 0)
+plot(ticker.kagi(s, 3) == "@ticker1+|AAA|||||kagi|3" ? 1 : 0)
+plot(ticker.linebreak("X", n) == "@ticker1+|X|||||linebreak|2" ? 1 : 0)
+plot(ticker.pointfigure(s, "hl", "Traditional", 1, 3) == "@ticker1+|AAA|||||pointfigure|hl|Traditional|1|3" ? 1 : 0)
+plot(ticker.renko("X", s, n) == "@ticker1+|X|||||renko|AAA|2" ? 1 : 0)
+plot(ticker.standard(s) == "AAA" ? 1 : 0)
+plot(ticker.inherit("X", s) == "AAA" ? 1 : 0)
 plot(syminfo.prefix(s + ":Z") == "AAA" ? 1 : 0)
 plot(syminfo.ticker("E:" + s) == "AAA" ? 1 : 0)
 plot(str.length(ticker.new("X", s)[1]))
@@ -224,7 +224,7 @@ fn ticker_functions_accept_series_arguments_and_evaluate_per_bar() {
             "plot {plot}:\n{source}"
         );
     }
-    assert_eq!(values(&result, 12), "[null,9.0,9.0,9.0]");
+    assert_eq!(values(&result, 12), "[null,5.0,5.0,5.0]");
 }
 
 #[test]
@@ -294,22 +294,26 @@ fn series_ticker_ids_require_dynamic_security() {
             "E0242",
         );
     }
-    for (body, code) in [
-        (
-            "plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))",
-            "E0246",
-        ),
-        ("plot(request.dividends(ticker.new(\"X\", s)))", "E0242"),
-        (
-            "plot(request.financial(ticker.new(\"X\", s), \"TOTAL_REVENUE\", \"FQ\"))",
-            "E0242",
-        ),
-        (
-            "plot(request.seed(\"src\", ticker.new(\"X\", s), close))",
-            "E0242",
-        ),
+    // The run checks that the text names the chart.
+    let source = format!("{prelude}plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))\n");
+    let result = compile(&source, CompileOptions::default());
+    assert!(result.success, "{source} {:?}", result.diagnostics);
+    rejected_with(
+        &source.replace("indicator(\"t\")", "indicator('t', dynamic_requests=false)"),
+        "E0242",
+    );
+    for body in [
+        "plot(request.dividends(ticker.new(\"X\", s)))",
+        "plot(request.financial(ticker.new(\"X\", s), \"TOTAL_REVENUE\", \"FQ\"))",
+        "plot(request.seed(\"src\", ticker.new(\"X\", s), close))",
     ] {
-        rejected_with(&format!("{prelude}{body}\n"), code);
+        let source = format!("{prelude}{body}\n");
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{source} {:?}", result.diagnostics);
+        rejected_with(
+            &source.replace("indicator(\"t\")", "indicator('t', dynamic_requests=false)"),
+            "E0242",
+        );
     }
 }
 
@@ -368,5 +372,118 @@ fn ticker_box_and_line_counts_take_int_arguments_only() {
             CompileOptions::default(),
         );
         assert!(result.success, "{call}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn ticker_options_require_their_own_constant_families() {
+    let prelude = r#"//@version=6
+indicator("ticker options")
+fake = "backadjustment.on"
+"#;
+    for prefix in [r#"ticker.new("X", "Y""#, r#"ticker.modify("X:Y""#] {
+        for arg in [
+            r#"backadjustment = "bogus""#,
+            r#"settlement_as_close = "bogus""#,
+            r#"backadjustment = """#,
+            r#"settlement_as_close = "settlement_as_close.on""#,
+            "backadjustment = fake",
+            "backadjustment = settlement_as_close.inherit",
+            "settlement_as_close = backadjustment.off",
+            "settlement_as_close = true",
+            "backadjustment = 1",
+            "adjustment = backadjustment.on",
+            "adjustment = settlement_as_close.on",
+            r#""regular", "none", "backadjustment.off""#,
+            r#""regular", "none", backadjustment.off, "on""#,
+        ] {
+            rejected_with(
+                &format!("{prelude}plot(str.length({prefix}, {arg})))\n"),
+                "E0205",
+            );
+        }
+        for arg in ["backadjustment = na", "settlement_as_close = na"] {
+            rejected_with(
+                &format!("{prelude}plot(str.length({prefix}, {arg})))\n"),
+                "E0220",
+            );
+        }
+    }
+}
+
+#[test]
+fn ticker_options_preserve_inferred_types_and_named_gaps() {
+    let source = r#"//@version=6
+indicator("ticker options")
+option(x) => x
+enabled = input.bool(true)
+back = enabled ? backadjustment.on : backadjustment.off
+settle = enabled ? settlement_as_close.off : settlement_as_close.inherit
+a = ticker.new("X", "Y", settlement_as_close = option(settle))
+b = ticker.modify("X:Y", settlement_as_close = settle, backadjustment = back)
+c = ticker.new("X", "Y", "regular", adjustment.splits, backadjustment.inherit, settlement_as_close.on)
+d = ticker.modify("X:Y", backadjustment = back)
+plot(str.length(a + b + c + d))
+"#;
+    let result = compile(source, CompileOptions::default());
+    assert!(result.success, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn ticker_options_cannot_be_missing_or_recovered_from_their_string_encoding() {
+    for (body, code) in [
+        ("o = true ? backadjustment.on : na", "E0220"),
+        ("o = if true\n    settlement_as_close.off", "E0220"),
+        ("o = switch\n    true => backadjustment.off", "E0220"),
+        ("o = switch\n    true => settlement_as_close.on\n    => na", "E0220"),
+        ("o = na(backadjustment.on)", "E0205"),
+        ("o = input(backadjustment.on)", "E0230"),
+        ("o = input.string(settlement_as_close.off)", "E0230"),
+        ("enum settlement\n    on\no = ticker.modify(\"X:Y\", settlement_as_close = settlement.on)", "E0205"),
+        ("o = array.from(settlement_as_close.on)", "E0234"),
+        ("o = backadjustment.off\nv = o[1]", "E0209"),
+        ("o = backadjustment.on + \"\"", "E0207"),
+        ("o = request.security(backadjustment.on, \"D\", close)", "E0205"),
+        ("o = request.security(\"\", settlement_as_close.on, close)", "E0242"),
+        ("o = request.financial(\"A\", backadjustment.on, \"FQ\")", "E0205"),
+        ("o = request.security_lower_tf(syminfo.tickerid, backadjustment.on, close)", "E0205"),
+    ] {
+        rejected_with(
+            &format!("//@version=6\nindicator(\"options\")\n{body}\nplot(1)\n"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn a_reassigned_persistent_ticker_option_follows_the_rule_of_other_fixed_values() {
+    for (option, other, parameter) in [
+        ("backadjustment.on", "backadjustment.off", "backadjustment"),
+        (
+            "settlement_as_close.on",
+            "settlement_as_close.off",
+            "settlement_as_close",
+        ),
+    ] {
+        let read = format!("plot(str.length(ticker.modify(\"X:Y\", {parameter} = x)))");
+        for mode in ["var", "varip"] {
+            for write in [
+                format!("x := {other}"),
+                format!("if input.bool(true)\n    x := {other}"),
+            ] {
+                let source = format!(
+                    "//@version=6\nindicator(\"A\")\n{mode} x = {option}\n{write}\n{read}\n"
+                );
+                let result = compile(&source, CompileOptions::default());
+                assert!(result.success, "{source}: {:?}", result.diagnostics);
+            }
+            // This read sees the value of the bar before.
+            rejected_with(
+                &format!(
+                    "//@version=6\nindicator(\"A\")\n{mode} x = {option}\n{read}\nx := {other}\n"
+                ),
+                "E0206",
+            );
+        }
     }
 }

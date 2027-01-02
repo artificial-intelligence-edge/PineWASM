@@ -76,7 +76,11 @@ pub fn dump_csil(program: &CsilProgram) -> String {
         }
     }
     for (i, decl) in program.ta_states.iter().enumerate() {
-        let _ = writeln!(out, "TA_STATE {i} {} {:?}", decl.func.name(), decl.params);
+        let _ = write!(out, "TA_STATE {i} {} {:?}", decl.func.name(), decl.params);
+        for param in decl.runtime_param_indexes() {
+            let _ = write!(out, " runtime:{param}");
+        }
+        let _ = writeln!(out);
     }
     for decl in &program.inputs {
         let _ = writeln!(
@@ -137,6 +141,9 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadUserSlotDynamic { slot } => format!("READ_USER_SLOT_DYNAMIC {slot}"),
         CsilInstr::ReadInput { input } => format!("READ_INPUT {input}"),
         CsilInstr::ReadDynamicSecurity { spec } => format!("READ_DYNAMIC_SECURITY {spec:?}"),
+        CsilInstr::ReadDynamicRequest { func } => {
+            format!("READ_DYNAMIC_REQUEST {}", func.member())
+        }
         CsilInstr::ReadSecurity {
             selector,
             symbol_input,
@@ -190,9 +197,14 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
             format!("READ_REQUEST {} {selector}", func.member())
         }
         CsilInstr::BuildFootprint { selector } => format!("BUILD_FOOTPRINT {selector}"),
+        CsilInstr::BuildFootprintRows { selector } => format!("BUILD_FOOTPRINT_ROWS {selector}"),
         CsilInstr::ReadSecurityLowerTf { selector } => {
             format!("READ_SECURITY_LOWER_TF {selector}")
         }
+        CsilInstr::ReadLowerTfProgram { program, output } => {
+            format!("READ_LOWER_TF_PROGRAM {program}.{output}")
+        }
+        CsilInstr::LimitRequest { expression } => format!("LIMIT_REQUEST {expression}"),
         CsilInstr::ReadPivotLevels {
             system,
             anchor_seconds,
@@ -207,6 +219,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
             )
         }
         CsilInstr::FootprintRowByPrice => "FOOTPRINT_ROW_BY_PRICE".to_string(),
+        CsilInstr::BuildFootprintRequest => "BUILD_FOOTPRINT_REQUEST".to_string(),
         CsilInstr::StoreUserSlotCurrent { slot } => format!("STORE_USER_SLOT_CURRENT {slot}"),
         CsilInstr::WindowMean { slot, length } => format!("WINDOW_MEAN {slot} {length}"),
         CsilInstr::WindowMeanDynamic { slot } => format!("WINDOW_MEAN_DYNAMIC {slot}"),
