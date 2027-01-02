@@ -475,19 +475,14 @@ fn values_of_a_wrong_type_stay_refused() {
             "E0237: `line.new` argument `first_point` must be a chart.point, found int",
         ),
         (
-            "line.new(first_point = na, second_point = p)",
-            "E0220: `na` has no type of its own here",
-        ),
-        (
-            "line.new(na, second_point = p)",
-            "E0220: `na` has no type of its own here",
-        ),
-        (
             "line.new(p.copy())",
             "E0237: `line.new` is missing the `second_point` argument",
         ),
     ] {
         assert_eq!(errors(&format!("{POINT}{call}")), [expected], "{call}");
     }
+    // A bare `na` in first place is a coordinate, unless a named point has
+    // already selected the point form.
     assert!(!errors(&format!("{POINT}line.new(na, p)")).is_empty());
+    assert!(errors(&format!("{POINT}line.new(na, second_point = p)")).is_empty());
 }

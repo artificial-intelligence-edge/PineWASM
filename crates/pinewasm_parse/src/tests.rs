@@ -91,6 +91,24 @@ fn lex_directives_are_kept_beside_the_tokens() {
 }
 
 #[test]
+fn alert_directive_requires_a_separator_and_its_own_line() {
+    for delimiter in [" ", "\t", "="] {
+        for indent in ["", " ", "    ", "\t"] {
+            let text = format!(
+                "{indent}//@strategy_alert_message{delimiter}  Δ = 1  \r\nx = 1 // @strategy_alert_message rest\n//@strategy_alert_messageOther suffix\n//@strategy_alert_message: near\n//@strategy_alert_message"
+            );
+            let result = parse(&text);
+            assert!(result.diagnostics.iter().all(|d| !d.is_error()), "{text}");
+            assert_eq!(
+                result.program.strategy_alert_message.as_deref(),
+                Some("Δ = 1")
+            );
+            assert_eq!(lex(&text).directives.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn lex_unterminated_string_diagnostic() {
     let result = lex("s = \"oops\nx = 1\n");
     assert!(has_errors(&result.diagnostics));
@@ -2778,12 +2796,51 @@ fn comma_separated_statements_in_blocks_and_inline_bodies() {
 }
 
 #[test]
-fn comma_does_not_end_declaration_lines() {
-    // Declarations and type fields still end at the line end.
-    let result = parse("indicator(\"x\"), a = 1\n");
-    assert!(has_errors(&result.diagnostics));
-    let result = parse("type T\n    int a, int b\n");
-    assert!(has_errors(&result.diagnostics));
+fn comma_may_follow_the_declaration_statement() {
+    for (name, node) in [
+        ("indicator", "Indicator"),
+        ("strategy", "Strategy"),
+        ("library", "Library"),
+    ] {
+        let heads = item_heads(&format!("{name}(\"x\"), a = 1, plot(a)\nb = 2\n"));
+        assert_eq!(heads.len(), 4, "{heads:#?}");
+        assert!(heads[0].starts_with(node), "{heads:#?}");
+        assert!(heads[1].starts_with("Assign `a`"), "{heads:#?}");
+        assert!(heads[2].starts_with("ExprStmt"), "{heads:#?}");
+        assert!(heads[3].starts_with("Assign `b`"), "{heads:#?}");
+
+        // Between other statements.
+        let heads = item_heads(&format!("a = 1, {name}(\"x\"), b = 2\n"));
+        assert_eq!(heads.len(), 3, "{heads:#?}");
+        assert!(heads[1].starts_with(node), "{heads:#?}");
+        assert!(heads[2].starts_with("Assign `b`"), "{heads:#?}");
+
+        // A trailing comma ends the statement at a line end, before a
+        // comment and at the end of the script.
+        for tail in [",\nb = 2\n", ", // note\nb = 2\n", ",\n\nb = 2"] {
+            let heads = item_heads(&format!("{name}(\"x\"){tail}"));
+            assert_eq!(heads.len(), 2, "{heads:#?}");
+        }
+        assert_eq!(item_heads(&format!("{name}(\"x\"),")).len(), 1);
+
+        // Only one comma separates two statements, and one is needed.
+        for bad in [",, a = 1\n", " a = 1\n", ", , a = 1\n"] {
+            let result = parse(&format!("{name}(\"x\"){bad}"));
+            assert!(has_errors(&result.diagnostics), "{name}{bad}");
+        }
+    }
+}
+
+#[test]
+fn comma_does_not_end_import_field_or_member_lines() {
+    for source in [
+        "import me/Lib/1 as lib, a = 1\n",
+        "type T\n    int a, int b\n",
+        "enum E\n    a, b\n",
+    ] {
+        let result = parse(source);
+        assert!(has_errors(&result.diagnostics), "{source}");
+    }
 }
 
 #[test]
@@ -2856,4 +2913,56 @@ fn var_declaration_may_name_a_type_keyword() {
     assert!(dump.contains("VarAssign `int`"), "{dump}");
     assert!(dump.contains("VaripAssign `string`"), "{dump}");
     assert!(dump.contains("VarAssign `x` : float"), "{dump}");
+}
+
+#[test]
+fn square_brackets_wrap_at_any_indent_and_preserve_local_scope() {
+    let single = "f() =>\n    [a, b] = [close[1], open]\n    a + b\nplot(f())\n";
+    for indent in ["", " ", "    ", "        ", "\t"] {
+        let wrapped = format!(
+            "f() =>\r\n    [\r\n{indent}a, // first\r\n\t// second\r\n{indent}b\r\n] = [\r\n{indent}close[\r\n{indent}1\r\n],\r\n{indent}open\r\n]\r\n    a + b\r\nplot(f())\r\n"
+        );
+        assert_eq!(token_kinds(&wrapped), token_kinds(single));
+        let result = parse(&wrapped);
+        assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn bracket_wrapping_respects_strings_comments_and_value_blocks() {
+    let src = "[a, b] = ['first ]\n    second', // ]\n    close[if x\n    high[\n        1\n    ]\nelse\n    0\n]]\nplot(b)\n";
+    let result = parse(src);
+    assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);
+    assert_eq!(
+        token_kinds(src)
+            .iter()
+            .filter(|&&k| k == TokenKind::Str)
+            .count(),
+        1
+    );
+    for bad in [
+        "x = close[\n    1\n",
+        "x = close[1] +\n    2\n",
+        "x = '[' +\n    ']'\n",
+    ] {
+        assert!(has_errors(&parse(bad).diagnostics), "{bad}");
+    }
+}
+
+#[test]
+fn an_unclosed_bracket_recovers_without_breaking_later_wrapped_statements() {
+    let source = "broken = close[1 // ]\ntext = ']'\n[a,\n    b] = [1,\n    2]\nplot(a)\n";
+    let result = parse(source);
+    assert!(has_errors(&result.diagnostics));
+    let dump = dump_program(&result.program);
+    assert!(dump.contains("Call `plot`"), "{dump}");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn many_unmatched_brackets_preserve_the_following_line() {
+    let source = format!("{}\nplot(1)\n", "[".repeat(100_000));
+    let tokens = token_kinds(&source);
+    assert_eq!(tokens[100_000], TokenKind::Newline);
+    assert_eq!(tokens[100_001], TokenKind::Ident);
 }
