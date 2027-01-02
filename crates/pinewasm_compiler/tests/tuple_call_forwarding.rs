@@ -463,14 +463,18 @@ fn a_tuple_ta_call_that_stands_alone_keeps_the_rules_for_state() {
 }
 
 #[test]
-fn a_loop_that_ends_in_a_tuple_call_has_no_value() {
+fn a_loop_that_ends_in_a_tuple_call_returns_the_tuple() {
     for body in [
         "h() =>\n    for i = 0 to 1\n        inner(i)\nx = h()\nplot(close)\n",
         "h() =>\n    for i = 0 to 1\n        y = i\n        inner(y)\nplot(h())\n",
     ] {
-        let (success, errors) = errors(body);
-        assert!(!success, "{body}");
-        assert!(codes(&errors).contains(&"E0227"), "{body}\n{errors:?}");
+        assert_only_e0225(body);
+    }
+    for body in [
+        "h() =>\n    for i = 1 to 3\n        inner(i)\n[p, q] = h()\nplot(p + q)\n",
+        "[p, q] = for i = 1 to 3\n    inner(i)\nplot(p + q)\n",
+    ] {
+        assert_eq!(float_values(&plots(body)[0]), [Some(9.0); 12], "{body}");
     }
 }
 
@@ -771,8 +775,18 @@ fn a_literal_tail_may_stand_beside_a_loop() {
             let sizes = float_values(&plots(&format!("{g}g(close, c)\nplot(a.size())\n"))[0]);
             // The loop runs on the eight bars that close below their open.
             assert_eq!(sizes[11], Some(24.0), "{g}");
-            let (_, read) = errors(&format!("{g}[p, q] = g(close, c)\nplot(p)\n"));
-            assert_eq!(codes(&read), ["E0227"], "{g}\n{read:?}");
+            // Read, the loop gives the tuple of its last iteration.
+            let read = plots(&format!("{g}[p, q] = g(close, c)\nplot(p)\nplot(q)\n"));
+            let (p, q) = (float_values(&read[0]), float_values(&read[1]));
+            let bars = market();
+            for bar in 0..12 {
+                let first = match bars.close[bar] > bars.open[bar] {
+                    true => bars.close[bar],
+                    false if g.contains("while") => 3.0,
+                    false => 2.0,
+                };
+                assert_eq!((p[bar], q[bar]), (Some(first), Some(first * 2.0)), "{g}");
+            }
         }
         // The other branches still have to agree with it.
         for (other, code) in [
@@ -786,13 +800,18 @@ fn a_literal_tail_may_stand_beside_a_loop() {
             assert_eq!(codes(&errors), [code], "{literal}, {other}\n{errors:?}");
         }
     }
-    // Only the last expression of a branch may be a literal.
+    // Before the last expression of a branch or a loop, a literal is dropped.
+    let plain = plots("plot(close)\n");
     for body in [
         "    if k\n        [x, x]\n        inner(x)\n    else\n        for i = 0 to 1\n            inner(i)\n",
-        "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\n",
+        "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\n            inner(i)\n",
     ] {
-        assert_only_e0225(&format!("g(x, bool k) =>\n{body}g(close, c)\nplot(close)\n"));
+        let script = format!("g(x, bool k) =>\n{body}g(close, c)\nplot(close)\n");
+        assert_eq!(plots(&script), plain, "{body}");
     }
+    let literal = "g(x, bool k) =>\n    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\ng(close, c)\nplot(close)\n";
+    let (success, errors) = errors(literal);
+    assert!(success, "{errors:?}");
 }
 
 /// An element can hold its effect itself, not only in the body of a helper

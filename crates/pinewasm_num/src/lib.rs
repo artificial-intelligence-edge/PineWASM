@@ -27,6 +27,13 @@
 //! The decimal logarithm scales the same approximation before rounding,
 //! using the 192-bit kernel when the result is close to a midpoint.
 //!
+//! Exponential, power, sine, cosine and tangent use a table reduction
+//! with a low-order correction and a 320-bit interval fallback. Power
+//! also handles exact dyadic ties. An interval that cannot distinguish
+//! two answers for power or a trigonometric function falls back to the
+//! pinned library. Inverse trigonometric functions use that library
+//! directly.
+//!
 //! The rest of the float surface needs no such pinning and deliberately does
 //! not appear here: `sqrt`, `floor`, `ceil`, `round`, `trunc`, `abs`, and
 //! `fmod` (Rust's `%`) are exact operations, so every conforming
@@ -45,6 +52,7 @@
 
 pub mod comparison;
 mod ln;
+mod wide;
 
 /// Charon/Aeneas extraction roots for the comparison kernel. Production
 /// builds never enable this feature.
@@ -55,7 +63,7 @@ pub mod aeneas_roots_comparison;
 /// `Value`-level `na` handling around these.
 pub mod raw {
     pub fn exp(x: f64) -> f64 {
-        libm::exp(x)
+        super::ln::exp(x)
     }
     pub fn ln(x: f64) -> f64 {
         super::ln::rounded_log(x)
@@ -64,13 +72,13 @@ pub mod raw {
         super::ln::decimal::log10(x)
     }
     pub fn sin(x: f64) -> f64 {
-        libm::sin(x)
+        super::ln::sin(x)
     }
     pub fn cos(x: f64) -> f64 {
-        libm::cos(x)
+        super::ln::cos(x)
     }
     pub fn tan(x: f64) -> f64 {
-        libm::tan(x)
+        super::ln::tan(x)
     }
     pub fn asin(x: f64) -> f64 {
         libm::asin(x)
@@ -82,7 +90,7 @@ pub mod raw {
         libm::atan(x)
     }
     pub fn powf(x: f64, y: f64) -> f64 {
-        libm::pow(x, y)
+        super::ln::pow(x, y)
     }
 
     /// Degrees from radians, as `x * 180 / pi` — two operations, not a

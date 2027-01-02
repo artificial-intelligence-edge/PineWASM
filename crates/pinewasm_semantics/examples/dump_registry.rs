@@ -34,7 +34,7 @@ fn main() {
                         TaParamKind::ConstFloat { .. } => "const_float",
                         TaParamKind::ConstPercent => "const_percent",
                         TaParamKind::ConstBool { .. } => "const_bool",
-                        TaParamKind::ConstTimeframe { .. } => "const_timeframe",
+                        TaParamKind::ConstTimeframe => "const_timeframe",
                     };
                     format!(
                         "{}:{}:engine:{:?}:{}",

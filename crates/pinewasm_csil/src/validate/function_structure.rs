@@ -323,6 +323,14 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
             }
         }
         CsilInstr::CallCollection { func, argc } => {
+            if let pinewasm_hir::CollectionFunc::ArrayFromTyped(
+                pinewasm_hir::ArrayFromType::Object(type_id),
+            ) = *func
+            {
+                if type_id as usize >= program.object_types.len() {
+                    issues.push(StructureIssue::ObjectType { type_id });
+                }
+            }
             if matches!(
                 func,
                 pinewasm_hir::CollectionFunc::InternalDistanceScan
@@ -333,6 +341,10 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
                 && program.header.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_SECURITY_ABI_VERSION
+                && program.header.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
+                && program.header.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
+                && program.header.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
+                && program.header.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -359,11 +371,32 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
             program: index,
             output,
             ..
+        }
+        | CsilInstr::ReadLowerTfProgram {
+            program: index,
+            output,
         } if !request_output_in_range(program, *index, *output) => {
             issues.push(StructureIssue::RequestOutput {
                 program: *index,
                 output: *output,
             });
+        }
+        CsilInstr::ReadDynamicRequest { func, currency } => {
+            if func.identifiers().is_empty() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "takes no identifiers from the script",
+                });
+            }
+            if currency.is_given() && !func.takes_currency() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "takes no currency",
+                });
+            }
+        }
+        CsilInstr::ReadRequest { func, selector } => {
+            if let Some(problem) = crate::request_selectors::currency_problem(*func, selector) {
+                issues.push(StructureIssue::RequestSymbol { problem });
+            }
         }
         CsilInstr::ReadDynamicSecurity { spec } => {
             if !spec.source.is_price_source() {
@@ -566,6 +599,14 @@ fn baseline_instruction_issues(
             }
         }
         CsilInstr::CallCollection { func, argc } => {
+            if let pinewasm_hir::CollectionFunc::ArrayFromTyped(
+                pinewasm_hir::ArrayFromType::Object(type_id),
+            ) = *func
+            {
+                if type_id as usize >= program.object_types.len() {
+                    issues.push(StructureIssue::ObjectType { type_id });
+                }
+            }
             let (min, max) = func.argc_bounds();
             if !(min..=max).contains(argc) {
                 issues.push(StructureIssue::CollectionArity {
@@ -982,6 +1023,20 @@ mod tests {
             pinewasm_hir::PureFunc::Ticker(pinewasm_hir::TickerFunc::Inherit),
             pinewasm_hir::PureFunc::SyminfoPrefix,
             pinewasm_hir::PureFunc::SyminfoTicker,
+            pinewasm_hir::PureFunc::TimestampExchange,
+            pinewasm_hir::PureFunc::TimestampString,
+            pinewasm_hir::PureFunc::TimestampSeriesString,
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::New),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Modify),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Heikinashi),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Kagi),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Linebreak),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Pointfigure),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Renko),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Standard),
+            pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Inherit),
+            pinewasm_hir::PureFunc::TickerPrefix,
+            pinewasm_hir::PureFunc::TickerSymbol,
         ];
         let collections = [
             pinewasm_hir::CollectionFunc::ArrayNewFloat,
@@ -991,6 +1046,7 @@ mod tests {
             pinewasm_hir::CollectionFunc::ArrayNewColor,
             pinewasm_hir::CollectionFunc::ArrayNewObject,
             pinewasm_hir::CollectionFunc::ArrayFrom,
+            pinewasm_hir::CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int),
             pinewasm_hir::CollectionFunc::StrSplit,
             pinewasm_hir::CollectionFunc::ArrayPush,
             pinewasm_hir::CollectionFunc::ArrayPop,
@@ -1010,6 +1066,7 @@ mod tests {
             pinewasm_hir::CollectionFunc::ArrayLast,
             pinewasm_hir::CollectionFunc::ArrayConcat,
             pinewasm_hir::CollectionFunc::ArraySlice,
+            pinewasm_hir::CollectionFunc::ArrayView,
             pinewasm_hir::CollectionFunc::ArrayCopy,
             pinewasm_hir::CollectionFunc::ArrayFill,
             pinewasm_hir::CollectionFunc::ArrayJoin,
@@ -1068,6 +1125,8 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixSum,
             pinewasm_hir::CollectionFunc::MatrixDiff,
             pinewasm_hir::CollectionFunc::MatrixMult,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorInt,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorFloat,
             pinewasm_hir::CollectionFunc::MatrixDet,
             pinewasm_hir::CollectionFunc::MatrixInv,
             pinewasm_hir::CollectionFunc::MatrixTrace,
@@ -1095,6 +1154,19 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixEigenvectors,
             pinewasm_hir::CollectionFunc::MatrixPinv,
             pinewasm_hir::CollectionFunc::MatrixSort,
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode),
+            pinewasm_hir::CollectionFunc::IntAggregate(
+                pinewasm_hir::IntAggregate::ArrayPercentileNearestRank,
+            ),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax),
+            pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            pinewasm_hir::CollectionFunc::ArrayAbsInt,
         ];
         for argc in [0, 1, 127, u8::MAX] {
             for (min, max) in [(0, 0), (0, u8::MAX), (u8::MAX, u8::MAX), (u8::MAX, 0)] {
@@ -1133,6 +1205,7 @@ mod tests {
             name: "sample".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         p
@@ -1494,6 +1567,7 @@ mod tests {
             name: "T".into(),
             field_count: 2,
             field_lanes: Vec::new(),
+            varip_fields: Vec::new(),
         }];
         assert_eq!(
             messages(
@@ -1578,6 +1652,7 @@ mod tests {
                 anchor_seconds: 0,
             },
             CsilInstr::CallPivotPointLevels { argc: 0 },
+            CsilInstr::BuildFootprintRequest,
             CsilInstr::ReadTimeTf {
                 close: false,
                 tf_seconds: 0,
@@ -1652,6 +1727,7 @@ mod tests {
                 fill_slot: 0,
                 color_count: 0,
             },
+            CsilInstr::LimitRequest { expression: 0 },
             CsilInstr::RuntimeError,
             CsilInstr::NewObject {
                 type_id: 0,
@@ -1698,7 +1774,7 @@ mod tests {
         empty.inputs.clear();
         empty.object_types.clear();
         let cases = every_opcode();
-        assert_eq!(cases.len(), 81);
+        assert_eq!(cases.len(), 83);
         for program in [&p, &empty] {
             for len in [0, 1, 3] {
                 for instr in &cases {
@@ -1814,7 +1890,7 @@ mod tests {
         empty_tables.inputs.clear();
         empty_tables.object_types.clear();
         let opcodes = every_opcode();
-        assert_eq!(opcodes.len(), 81);
+        assert_eq!(opcodes.len(), 83);
         for base in [&p, &empty_tables] {
             let mut bodies: Vec<Vec<CsilInstr>> =
                 opcodes.iter().cloned().map(|i| vec![i]).collect();

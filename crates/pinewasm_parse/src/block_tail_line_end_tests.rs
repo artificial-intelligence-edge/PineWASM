@@ -109,7 +109,7 @@ fn a_bracket_that_closes_a_block_ends_the_expression() {
             ("=> 2", "`=>`"),
         ] {
             let source = format!("{head} {rest}\nz = 1\n");
-            let at = head.len() as u32 + 1;
+            let at = u32::try_from(head.len()).unwrap() + 1;
             let result = parse(&source);
             let [diagnostic] = result.diagnostics.as_slice() else {
                 panic!("one diagnostic for {source:?}: {:?}", result.diagnostics);
@@ -1958,16 +1958,8 @@ fn a_default_arm_after_a_broken_arm_with_a_block_is_kept() {
 fn a_line_that_only_goes_on_with_a_broken_one_is_not_reported_again() {
     for (source, message) in [
         (
-            "x = [c ? 1\n: 2]\nafter = 1\n",
-            "expected `:`, found end of line",
-        ),
-        (
             "x = c ? 1\n: 2\nafter = 1\n",
             "expected `:`, found end of line",
-        ),
-        (
-            "x = [a, [b\n]]\nafter = 1\n",
-            "expected `]`, found end of line",
         ),
         (
             "x = for i = 0\nto 3\n    1\nafter = 1\n",
@@ -2017,6 +2009,22 @@ fn a_line_that_only_goes_on_with_a_broken_one_is_not_reported_again() {
             panic!("one diagnostic for {source:?}: {:?}", result.diagnostics);
         };
         assert_eq!(diagnostic.message, message, "{source:?}");
+        assert_eq!(after_count(&result), 1, "{source:?}");
+    }
+}
+
+#[test]
+fn continuations_inside_brackets_keep_the_following_statement() {
+    for source in [
+        "x = [c ? 1\n: 2]\nafter = 1\n",
+        "x = [a, [b\n]]\nafter = 1\n",
+    ] {
+        let result = parse(source);
+        assert!(
+            result.diagnostics.is_empty(),
+            "{source:?} {:?}",
+            result.diagnostics
+        );
         assert_eq!(after_count(&result), 1, "{source:?}");
     }
 }

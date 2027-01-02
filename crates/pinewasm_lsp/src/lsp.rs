@@ -1,9 +1,9 @@
 //! Language Server Protocol transport and feature adapters.
 
 use crate::analysis::{
-    exported_symbol_from_source, is_keyword, language_function, symbols_from_source,
-    CompletionCandidate, DocumentAnalysis, InspectionStage, LanguageItemKind, LocalSymbol,
-    LocalSymbolKind, SERVER_NAME,
+    call_hint, exported_functions, exported_symbol_from_source, is_keyword, overloads,
+    symbols_from_source, CompletionCandidate, DocumentAnalysis, InspectionStage, LanguageItemKind,
+    LocalSymbol, LocalSymbolKind, SERVER_NAME,
 };
 use crate::query;
 use crate::query::{builtin_markdown, local_markdown, valid_identifier};
@@ -12,6 +12,8 @@ use crate::workspace::{read_bounded_text, Workspace};
 use crate::ToolResult;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::*;
+use pinewasm_hir::TaFunc;
+use pinewasm_semantics::{BuiltinFunctionKind, BuiltinRegistry};
 use pinewasm_span::{Diagnostic as CompilerDiagnostic, Severity, SourceId, Span};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -532,6 +534,17 @@ fn document_position<'a>(
     Ok((analysis, offset))
 }
 
+/// Whether a built-in function is also a variable, such as `ta.tr`.
+fn is_also_a_variable(name: &str) -> bool {
+    let function = BuiltinRegistry::standard_ref().lookup_function(name);
+    function.is_some_and(|function| {
+        matches!(
+            function.kind,
+            BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap)
+        ) || function.ta_engine.as_ref().is_some_and(Vec::is_empty)
+    })
+}
+
 fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
     let (analysis, offset) = document_position(state, &params.text_document_position)?;
     let namespace = analysis.dotted_name_at(offset).and_then(|(name, _)| {
@@ -553,7 +566,11 @@ fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
                 ),
                 documentation: Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: local_markdown(symbol, analysis.line_index()),
+                    value: local_markdown(
+                        symbol,
+                        analysis.line_index(),
+                        analysis.local_documentation(symbol),
+                    ),
                 })),
                 insert_text: Some(
                     if matches!(
@@ -609,21 +626,17 @@ fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
         {
             if let Some(import_path) = module.detail.strip_prefix("import ") {
                 if let Some((_, library_source)) = state.library_source(import_path) {
-                    let mut seen = items
-                        .iter()
-                        .map(|item| item.label.clone())
-                        .collect::<HashSet<_>>();
-                    for symbol in
-                        symbols_from_source(&library_source)
-                            .into_iter()
-                            .filter(|symbol| {
-                                symbol.detail.starts_with("exported ")
-                                    && matches!(
-                                        symbol.kind,
-                                        LocalSymbolKind::Function | LocalSymbolKind::Method
-                                    )
-                            })
-                    {
+                    // A function of the library takes the place of a built-in function
+                    // of that name. One that is also a variable, such as `ta.tr`,
+                    // stays beside it.
+                    let functions = exported_functions(&library_source).collect::<Vec<_>>();
+                    items.retain(|item| {
+                        item.kind != Some(CompletionItemKind::FUNCTION)
+                            || is_also_a_variable(&format!("{namespace}.{}", item.label))
+                            || functions.iter().all(|symbol| symbol.name != item.label)
+                    });
+                    let mut seen = HashSet::new();
+                    for symbol in functions {
                         if !seen.insert(symbol.name.clone()) {
                             continue;
                         }
@@ -658,31 +671,73 @@ fn hover(state: &ServerState, params: HoverParams) -> RequestResult {
 
 fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestResult {
     let (analysis, offset) = document_position(state, &params.text_document_position_params)?;
-    let Some(call) = analysis.enclosing_call(offset) else {
+    let Some((call, start, names, active_name)) = call_hint(&analysis.source()[..offset as usize])
+    else {
         return to_value(Option::<SignatureHelp>::None);
     };
-    if let Some(item) = language_function(&call.callee) {
-        let parameters = item
-            .parameters
+    let library = analysis.library_functions(&call.callee);
+    if !library.is_empty() {
+        let signatures = library
             .iter()
-            .map(|parameter| ParameterInformation {
-                label: ParameterLabel::Simple(parameter.label.clone()),
-                documentation: Some(Documentation::String(parameter.detail.clone())),
+            .map(|function| SignatureInformation {
+                label: function.symbol.signature.clone().unwrap_or_default(),
+                documentation: Some(Documentation::String(format!(
+                    "Exported by Pine library `{}`.",
+                    function.import_path
+                ))),
+                parameters: None,
+                active_parameter: Some(call.argument as u32),
             })
-            .collect::<Vec<_>>();
-        let active = call.argument.min(parameters.len().saturating_sub(1)) as u32;
+            .collect();
         return to_value(Some(SignatureHelp {
-            signatures: vec![SignatureInformation {
-                label: item.signature.clone().unwrap_or_else(|| item.name.clone()),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: builtin_markdown(item),
-                })),
-                parameters: Some(parameters),
-                active_parameter: Some(active),
-            }],
+            signatures,
             active_signature: Some(0),
-            active_parameter: Some(active),
+            active_parameter: Some(call.argument as u32),
+        }));
+    }
+    if let Some(item) = analysis.callable_at(&call.callee, start) {
+        let forms = overloads(item);
+        let selected = forms
+            .iter()
+            .position(|form| {
+                names
+                    .iter()
+                    .all(|name| form.parameters.iter().any(|p| p.label == *name))
+            })
+            .unwrap_or_default();
+        let signatures: Vec<_> = forms
+            .iter()
+            .map(|form| {
+                let parameters = form
+                    .parameters
+                    .iter()
+                    .map(|parameter| ParameterInformation {
+                        label: ParameterLabel::Simple(parameter.label.clone()),
+                        documentation: Some(Documentation::String(parameter.detail.clone())),
+                    })
+                    .collect::<Vec<_>>();
+                let active_parameter = (!parameters.is_empty())
+                    .then(|| {
+                        active_name
+                            .and_then(|name| form.parameters.iter().position(|p| p.label == name))
+                            .unwrap_or_else(|| call.argument.min(parameters.len() - 1))
+                    })
+                    .and_then(|index| u32::try_from(index).ok());
+                SignatureInformation {
+                    label: form.signature.clone().unwrap_or_else(|| form.name.clone()),
+                    documentation: Some(Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: query::builtin_signature_markdown(form),
+                    })),
+                    parameters: Some(parameters),
+                    active_parameter,
+                }
+            })
+            .collect();
+        return to_value(Some(SignatureHelp {
+            active_parameter: signatures[selected].active_parameter,
+            signatures,
+            active_signature: u32::try_from(selected).ok(),
         }));
     }
     if let Some(symbol) = analysis
@@ -693,7 +748,15 @@ fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestRe
         return to_value(Some(SignatureHelp {
             signatures: vec![SignatureInformation {
                 label: symbol.signature.clone().unwrap_or_default(),
-                documentation: Some(Documentation::String(symbol.detail.clone())),
+                documentation: Some(analysis.call_documentation(symbol).map_or_else(
+                    || Documentation::String(symbol.detail.clone()),
+                    |text| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: text.to_owned(),
+                        })
+                    },
+                )),
                 parameters: None,
                 active_parameter: Some(call.argument as u32),
             }],
@@ -815,13 +878,10 @@ fn code_actions(state: &ServerState, params: CodeActionParams) -> RequestResult 
     to_value(actions)
 }
 
-/// Whether the first version directive in `source` is `//@version=5`.
+/// Whether the compiler reads `source` as a version 5 script.
 fn declares_version_5(source: &str) -> bool {
-    source
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("//@version="))
-        .is_some_and(|line| line.trim_start_matches("//@version=").trim() == "5")
+    let version = pinewasm_parse::parse(source).program.version;
+    version.is_some_and(|directive| directive.version == 5)
 }
 
 /// The most edits one code-action request offers as individual quick fixes.
@@ -1444,16 +1504,21 @@ mod tests {
     use super::*;
     use crate::query::{did_you_mean, valid_identifier};
     use lsp_server::RequestId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_workspace(label: &str) -> (PathBuf, PathBuf) {
+        // Tests that run side by side can read the same time from the clock, so
+        // a counter keeps their directories apart.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock must follow the Unix epoch")
             .as_nanos();
         let sandbox = std::env::temp_dir().join(format!(
-            "pinewasm-lsp-{label}-{}-{nonce}",
+            "pinewasm-lsp-{label}-{}-{nonce}-{number}",
             std::process::id()
         ));
         let root = sandbox.join("workspace");
@@ -1469,6 +1534,184 @@ mod tests {
             ),
             new_name: "renamed".to_string(),
             work_done_progress_params: WorkDoneProgressParams::default(),
+        }
+    }
+
+    fn editor_request(body: &str, method: &str) -> Value {
+        let (sandbox, root) = scratch_workspace("editor");
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        let mut source = format!("//@version=6\nindicator(\"Editor\")\n{body}\n");
+        let byte = source.find('|').unwrap();
+        source.remove(byte);
+        state.update_document(uri.clone(), 1, source);
+        let position = state
+            .analysis(&uri)
+            .unwrap()
+            .line_index()
+            .position(u32::try_from(byte).unwrap());
+        let params = json!({"textDocument":{"uri":uri},"position":position});
+        let value = match method {
+            "completion" => completion(&state, serde_json::from_value(params).unwrap()),
+            "signature" => signature_help(&state, serde_json::from_value(params).unwrap()),
+            _ => hover(&state, serde_json::from_value(params).unwrap()),
+        }
+        .unwrap();
+        std::fs::remove_dir_all(sandbox).unwrap();
+        value
+    }
+
+    #[test]
+    fn accessor_completion_is_unique_and_uses_the_receivers_type() {
+        for (body, name, insert) in [
+            ("line.|", "new", "new("),
+            ("line.|", "get_y1", "get_y1("),
+            ("chart.|", "point", "point"),
+            ("chart.point.|", "new", "new("),
+            ("footprint.|", "poc", "poc("),
+            ("volume_row.|", "has_sell_imbalance", "has_sell_imbalance("),
+            ("line ln = na\nln.|", "get_y1", "get_y1()"),
+            ("ln = line.new(0,1,1,2)\nln.ge|", "set_xy1", "set_xy1("),
+        ] {
+            let result = editor_request(body, "completion");
+            let items = result.as_array().unwrap();
+            let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
+            assert_eq!(found.len(), 1, "{body} {name}");
+            assert_eq!(found[0]["insertText"], insert, "{body} {name}");
+            if body.contains("ln.") {
+                assert!(!items
+                    .iter()
+                    .any(|v| matches!(v["label"].as_str(), Some("new" | "all"))));
+            }
+        }
+    }
+
+    #[test]
+    fn a_variable_named_like_a_drawing_namespace_keeps_the_namespace_members() {
+        for namespace in ["line", "label", "box", "table"] {
+            for body in [
+                format!("var {namespace} {namespace} = na\n{namespace}.|"),
+                format!("{namespace} = {namespace}.copy(na)\n{namespace}.|"),
+                // A drawing of another kind does not change what the name means.
+                format!("linefill {namespace} = na\n{namespace}.|"),
+            ] {
+                let result = editor_request(&body, "completion");
+                let items = result.as_array().unwrap();
+                for (name, insert) in [("new", "new("), ("delete", "delete("), ("all", "all")] {
+                    let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
+                    assert_eq!(found.len(), 1, "{body} {name}");
+                    assert_eq!(found[0]["insertText"], insert, "{body} {name}");
+                }
+            }
+        }
+        let result = editor_request("var line line = na\nline.|", "completion");
+        let items = result.as_array().unwrap();
+        assert!(items.iter().any(|v| v["label"] == "style_dashed"));
+        // `label.` has no `get_y1`, so the method of the `line` gives no signature.
+        let result = editor_request("line label = na\nplot(label.get_y1(|))", "signature");
+        assert!(result.is_null(), "{result}");
+    }
+
+    #[test]
+    fn a_function_named_like_a_built_in_variable_keeps_both_meanings() {
+        let hover = |body: &str| {
+            editor_request(body, "hover")["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        for body in [
+            "hi|gh(k) => high + k\nplot(high(1))",
+            "high(k) => high + k\nplot(hi|gh(1))",
+        ] {
+            assert!(hover(body).contains("Declared on line 3"), "{body}");
+        }
+        for body in [
+            "high(k) => hi|gh + k\nplot(high(1))",
+            "high(k) => high + k\nplot(hi|gh)",
+        ] {
+            assert!(hover(body).contains("series float"), "{body}");
+        }
+        let result = editor_request("high(k) => high + k\nplot(hi|)", "completion");
+        let inserts: Vec<_> = (result.as_array().unwrap().iter())
+            .filter(|item| item["label"] == "high")
+            .map(|item| item["insertText"].as_str().unwrap())
+            .collect();
+        assert_eq!(inserts, ["high(", "high"]);
+        // A variable of the name takes the built-in's place.
+        let result = editor_request("high = 1\nhigh(k) => k\nplot(hi|)", "completion");
+        let items = result.as_array().unwrap();
+        let found = items.iter().filter(|item| item["label"] == "high");
+        assert_eq!(found.count(), 2);
+        let result = editor_request("high(k) => high + k\nplot(high(|))", "signature");
+        let label = result["signatures"][0]["label"].as_str().unwrap();
+        assert!(label.starts_with("high(k"), "{label}");
+    }
+
+    #[test]
+    fn semantic_tokens_tell_such_a_function_from_the_built_in_variable() {
+        let (sandbox, root) = scratch_workspace("tokens");
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        state.update_document(uri.clone(), 1, "high() => high\nx = high()\n".to_string());
+        let params = json!({"textDocument":{"uri":uri}});
+        let tokens = semantic_tokens(&state, serde_json::from_value(params).unwrap()).unwrap();
+        let kinds: Vec<_> = (tokens["data"].as_array().unwrap().chunks(5))
+            .map(|token| token[3].as_u64().unwrap())
+            .collect();
+        // Function, variable; variable `x`, function.
+        assert_eq!(kinds, [2, 3, 3, 2]);
+        std::fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
+    fn drawing_signatures_keep_overloads_named_parameters_and_method_arguments() {
+        let result = editor_request(
+            "a = line.new(first_point=chart.point.from_index(0, 1.0), second_point=|)",
+            "signature",
+        );
+        assert_eq!(result["signatures"].as_array().unwrap().len(), 2);
+        assert_eq!(result["activeSignature"], 1);
+        assert_eq!(result["activeParameter"], 1);
+        assert_eq!(
+            result["signatures"][1]["parameters"][0]["label"],
+            "first_point"
+        );
+        for (body, active, label) in [
+            ("a = line.new(x2=|)", 2, "x2"),
+            ("line ln = na\nline.set_xy1(y=|, id=ln, x=0)", 2, "y"),
+            ("line ln = na\nln.set_xy1(y=|, x=0)", 1, "y"),
+            ("line ln = na\nln.set_xy1(0, math.max(2,3)+|)", 1, "y"),
+            (
+                "fp = request.footprint()\nrow = footprint.get_row_by_price(price=|, id=fp)",
+                1,
+                "price",
+            ),
+            ("table.cell(table_id=|)", 0, "table_id"),
+        ] {
+            let result = editor_request(body, "signature");
+            assert_eq!(result["activeParameter"], active, "{body}: {result}");
+            assert_eq!(
+                result["signatures"][0]["parameters"][active]["label"], label,
+                "{body}"
+            );
+        }
+        let result = editor_request("line ln = na\nplot(ln.get_y1(|))", "signature");
+        assert!(result["activeParameter"].is_null());
+        assert_eq!(result["signatures"][0]["parameters"], json!([]));
+    }
+
+    #[test]
+    fn unknown_or_shadowed_members_never_receive_drawing_signatures() {
+        for body in [
+            "plot(line.get_force_overlay(|))",
+            "float n = close\nplot(n.get_y1(|))",
+            "line ln = na\nln.new(|)",
+            "line ln = na\nif close > open\n    float ln = close\n    x = ln.get_y1(|)",
+            "label mark = na\nplot(mark.get_y1(|))",
+            "plot(volume_row.unknown(|))",
+        ] {
+            assert!(editor_request(body, "signature").is_null(), "{body}");
         }
     }
 
@@ -1732,6 +1975,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(sandbox);
     }
 
+    /// The editor converts exactly the documents that the compiler rejects as
+    /// version 5.
+    #[test]
+    fn conversion_is_offered_when_the_compiler_reads_version_5() {
+        let (sandbox, root) = scratch_workspace("version-spelling");
+        std::fs::write(root.join("old.pine"), "").unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.canonicalize().unwrap().join("old.pine")).unwrap();
+        for (lines, converts) in [
+            ("//@version=5", true),
+            ("// @version=5", true),
+            ("//@version = 5", true),
+            ("  //@Version=5", true),
+            ("// @version = 2\n//@version=5", true),
+            ("// @version=5\n//@version=6", false),
+            ("// @version=6", false),
+            ("// @version=4", false),
+            ("// from @version=5", false),
+            ("// @version=5\nonce\n    x = 1", true),
+            ("// @version = 20261231123456\n// @version=5", true),
+        ] {
+            let source = format!("{lines}\nindicator(\"T\")\nplot(5 / 2)\n");
+            state.update_document(uri.clone(), 1, source);
+            let document = &state.documents[&uri];
+            assert_eq!(document.migration.is_some(), converts, "{lines:?}");
+            let rejected = document.analysis.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code.as_deref() == Some("E0249")
+                    && diagnostic.message.contains("version=5")
+            });
+            assert_eq!(rejected, converts, "{lines:?}");
+        }
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_retargeted_outside_workspace_cannot_receive_edits() {
@@ -1935,7 +2212,7 @@ mod tests {
         let uri = Url::from_file_path(&file).unwrap();
         state.update_document(uri.clone(), 1, source.to_string());
 
-        for new_name in ["plot", "color"] {
+        for new_name in ["plot", "color", "time"] {
             let params = RenameParams {
                 text_document_position: TextDocumentPositionParams::new(
                     TextDocumentIdentifier::new(uri.clone()),
@@ -2000,6 +2277,86 @@ mod tests {
         assert_eq!(related.len(), 1);
         assert_eq!(related[0].message, "first declared here");
         assert_eq!(related[0].location.uri, uri);
+    }
+
+    /// A function that a library exports takes the place of the built-in where the
+    /// import alias is the name of its namespace. The editor shows that function.
+    #[test]
+    fn shows_the_library_function_that_replaces_a_built_in() {
+        let root =
+            std::env::temp_dir().join(format!("pinewasm-lsp-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("me_M_1.pine.local"),
+            "//@version=6\nlibrary(\"M\")\nexport round(float x) => x * 100\nexport round(string x) => 1\nexport tr(float x) => x\nmax(float x) => x\n",
+        )
+        .unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("aliases.pine")).unwrap();
+        // The position after `text`, in a script with this alias and last line.
+        let mut open = |alias: &str, line: &str, text: &str| {
+            let source =
+                format!("//@version=6\nindicator(\"T\")\nimport me/M/1 as {alias}\n{line}");
+            let offset = source.rfind(text).unwrap() + text.len();
+            state.update_document(uri.clone(), 1, source);
+            let index = state.analysis(&uri).unwrap().line_index();
+            let position = TextDocumentPositionParams::new(
+                TextDocumentIdentifier::new(uri.clone()),
+                index.position(offset as u32),
+            );
+            let hover = hover(
+                &state,
+                serde_json::from_value(serde_json::to_value(&position).unwrap()).unwrap(),
+            );
+            let signatures = signature_help(
+                &state,
+                serde_json::from_value(serde_json::to_value(&position).unwrap()).unwrap(),
+            );
+            let completion = completion(
+                &state,
+                serde_json::from_value(serde_json::to_value(&position).unwrap()).unwrap(),
+            );
+            [hover, signatures, completion].map(Result::unwrap)
+        };
+        let library = "Exported by Pine library `me/M/1`.";
+
+        let [hover, signatures, _] = open("math", "x = math.round(", "math.round");
+        assert!(signatures.is_null());
+        let text = hover["contents"]["value"].as_str().unwrap();
+        assert_eq!(text.matches(library).count(), 2, "{text}");
+        assert!(text.contains("round(float x)"), "{text}");
+        let [_, signatures, _] = open("math", "x = math.round(", "math.round(");
+        assert_eq!(signatures["signatures"].as_array().unwrap().len(), 2);
+        assert_eq!(signatures["signatures"][0]["documentation"], library);
+        // A private function replaces nothing, and neither does another alias.
+        for (alias, line, name) in [
+            ("math", "x = math.max(", "math.max"),
+            ("m", "x = math.round(", "math.round"),
+            ("ta", "x = ta.tr + ta.sma(", "ta.tr"),
+        ] {
+            let [hover, _, _] = open(alias, line, name);
+            let text = hover["contents"]["value"].as_str().unwrap();
+            assert!(!text.contains(library), "{text}");
+            let [_, signatures, _] = open(alias, line, "(");
+            assert_ne!(signatures["signatures"][0]["documentation"], library);
+        }
+
+        let labelled = |completion: &Value, label: &str| -> Vec<Value> {
+            let items = completion.as_array().unwrap().iter();
+            items
+                .filter(|item| item["label"] == label)
+                .map(|item| item["documentation"].clone())
+                .collect()
+        };
+        let [_, _, completion] = open("math", "x = math.", "math.");
+        assert_eq!(labelled(&completion, "round"), [library]);
+        assert_eq!(labelled(&completion, "max").len(), 1);
+        assert_eq!(labelled(&completion, "pi").len(), 1);
+        // The variable and the function `ta.tr` are both there.
+        let [_, _, completion] = open("ta", "x = ta.", "ta.");
+        assert_eq!(labelled(&completion, "tr").len(), 2);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2103,6 +2460,70 @@ mod tests {
     }
 
     #[test]
+    fn an_error_in_a_library_is_published_at_the_import_line() {
+        let (sandbox, root) = scratch_workspace("library-error");
+        let folder = root.join("library/me/L");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("1.pine");
+        let library = |call: &str| format!("//@version=6\nlibrary(\"L\")\nexport g() => {call}\n");
+        std::fs::write(&file, library("nosuch(1)")).unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        let source = "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n";
+        state.update_document(uri.clone(), 1, source.to_string());
+        let published = |state: &ServerState| {
+            let (server, client) = Connection::memory();
+            publish_one(&server, &uri, &state.documents[&uri]).unwrap();
+            let Message::Notification(sent) = client.receiver.recv().unwrap() else {
+                panic!("expected a notification");
+            };
+            serde_json::from_value::<PublishDiagnosticsParams>(sent.params)
+                .unwrap()
+                .diagnostics
+        };
+
+        let found = published(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(found[0].code, Some(NumberOrString::String("E0243".into())));
+        assert_eq!(
+            found[0].message,
+            "error in library `me/L/1`: unknown function `nosuch`\n\nimported here"
+        );
+        assert_eq!(
+            found[0].range,
+            Range::new(Position::new(2, 0), Position::new(2, 18))
+        );
+        assert_eq!(
+            found[0].related_information,
+            Some(vec![DiagnosticRelatedInformation {
+                location: Location::new(
+                    Url::from_file_path(file.canonicalize().unwrap()).unwrap(),
+                    Range::new(Position::new(2, 14), Position::new(2, 20)),
+                ),
+                message: "unknown function `nosuch`".into(),
+            }])
+        );
+
+        // A library that the client supplies has no file to point at.
+        let supply = |state: &mut ServerState, call: &str| {
+            state.set_client_libraries(vec![ClientLibrary {
+                import_path: "me/L/1".into(),
+                source: library(call),
+            }]);
+            state.reanalyze_all();
+        };
+        supply(&mut state, "other(1)");
+        let found = published(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("unknown function `other`"));
+        assert_eq!(found[0].related_information, None);
+        supply(&mut state, "1");
+        assert_eq!(published(&state), []);
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    #[test]
     fn in_memory_lsp_session_publishes_diagnostics_and_answers_hover() {
         let workspace = Workspace::new(env!("CARGO_MANIFEST_DIR")).unwrap();
         let (server, client) = Connection::memory();
@@ -2178,5 +2599,85 @@ mod tests {
         };
         assert!(shutdown.response_result.is_ok());
         server_thread.join().unwrap();
+    }
+    #[test]
+    fn local_help_and_completion_share_the_hover_documentation() {
+        let source = "//@function Echoes the price.\n//@param x Input series.\n//@returns Unchanged price.\necho(float x) => x";
+        let signature = editor_request(&format!("{source}\nplot(echo(|close))"), "signature");
+        let completion = editor_request(&format!("{source}\nplot(ec|)"), "completion");
+        let item = completion
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["label"] == "echo")
+            .unwrap();
+        let hover = editor_request(&format!("{source}\nplot(ec|ho(close))"), "hover");
+        for value in [
+            &signature["signatures"][0]["documentation"]["value"],
+            &item["documentation"]["value"],
+            &hover["contents"]["value"],
+        ] {
+            let text = value.as_str().unwrap();
+            for phrase in ["Echoes the price.", "Input series.", "Unchanged price."] {
+                assert!(text.contains(phrase), "{text}");
+            }
+        }
+    }
+    #[test]
+    fn drawing_help_and_local_documentation_work_on_the_same_names() {
+        let hover = |body: &str| {
+            let value = editor_request(body, "hover");
+            value["contents"]["value"].as_str().unwrap().to_owned()
+        };
+        // The type comes from the drawing call, the text from the comment.
+        for declaration in ["ln = line.new(0, 1, 1, 2)", "var ln = line.copy(na)"] {
+            let text = hover(&format!(
+                "//@variable Trend line.\n{declaration}\nplot(l|n.get_y1())"
+            ));
+            assert!(
+                text.contains("\nline\n") && text.contains("Trend line."),
+                "{text}"
+            );
+            let text = hover(&format!(
+                "//@variable Trend line.\n{declaration}\nplot(ln.get|_y1())"
+            ));
+            assert!(
+                text.contains("get_y1() -> series float") && !text.contains("Trend line."),
+                "{text}"
+            );
+            let text = hover(&format!(
+                "//@function Moves the line.\nmethod shift(line self) => self.get_y1()\n{declaration}\nplot(ln.sh|ift())"
+            ));
+            assert!(text.contains("Moves the line."), "{text}");
+        }
+        // A method of the script wins over the builtin of the same name, but
+        // only for its own receiver type.
+        let source =
+            "//@function Own price.\nmethod get_y1(line self) => 42.0\nline ln = na\nplot(ln.";
+        let text = hover(&format!("{source}get|_y1())"));
+        assert!(
+            text.contains("Own price.") && !text.contains("-> series float"),
+            "{text}"
+        );
+        assert!(editor_request(&format!("{source}get_y1(|))"), "signature").is_null());
+        let text = hover(
+            "//@function Own price.\nmethod get_y1(label self) => 42.0\nline ln = na\nplot(ln.get|_y1())",
+        );
+        assert!(
+            text.contains("get_y1() -> series float") && !text.contains("Own price."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_named_point_argument_still_selects_the_point_overload() {
+        for body in [
+            "ln = line.new(color=color.red, first_point=p, width=|)",
+            "ln = line.new(color=color.blue, second_point=p, |",
+            "ln = line.new(\n    // supply the points below\n    first_point=p, color=|)",
+        ] {
+            let result = editor_request(body, "signature");
+            assert_eq!(result["activeSignature"], 1, "{body}: {result}");
+        }
     }
 }

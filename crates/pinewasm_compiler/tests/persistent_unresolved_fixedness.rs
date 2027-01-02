@@ -397,8 +397,7 @@ fn input_branch_joins_keep_pending_roots_and_while_rejections_keep_their_owner()
             ("alias = if choose\n    shift\nelse\n    0", "E0252"),
             ("alias = switch choose\n    true => shift\n    => 0", "E0252"),
             // While-body reassignments already strengthen alias to Series.
-            // This zero/one-iteration case keeps the existing E0206 diagnostic;
-            // it is not evidence that a loop-result expression is supported.
+            // This zero/one-iteration case keeps the existing E0206 diagnostic.
             ("int alias = 0\ncounter = 0\nwhile choose and counter < 1\n    alias := shift\n    counter := counter + 1", "E0206"),
         ] {
             let source = format!("//@version=6\nindicator(\"Pending alias joins\")\nchoose = input.bool({default}, \"Read carried value\")\nf() => 1 + 1 == 2\nvar int shift = 1\n{selection}\nplot(close, offset=alias)\nif f()\n    shift := 2\n");
@@ -846,6 +845,17 @@ fn empty_request_symbols_and_sort_fields_stay_fixed_only_for_dead_writes() {
         let script = |condition: &str| format!(
             "//@version=6\nindicator(\"Selector\")\n{setup}f(change) =>\n    var string choice = \"{value}\"\n    {call}\n    if change\n        choice := \"{replacement}\"\n    x\nplot(f({condition}))\n"
         );
+        // The run checks a lower-timeframe symbol that changes, unless requests are fixed.
+        let script = |condition: &str| {
+            let fixed = "indicator(\"Selector\", dynamic_requests = false)";
+            let source = script(condition);
+            if call.contains("security_lower_tf") {
+                assert!(compile(&source, options()).success, "{source}");
+                source.replace("indicator(\"Selector\")", fixed)
+            } else {
+                source
+            }
+        };
         let dead = compile(&script("false"), options());
         assert!(dead.success, "{arg}: {:?}", dead.diagnostics);
         let live = compile(&script("bar_index == 1"), options());
