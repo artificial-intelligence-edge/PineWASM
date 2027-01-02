@@ -397,8 +397,7 @@ fn input_branch_joins_keep_pending_roots_and_while_rejections_keep_their_owner()
             ("alias = if choose\n    shift\nelse\n    0", "E0252"),
             ("alias = switch choose\n    true => shift\n    => 0", "E0252"),
             // While-body reassignments already strengthen alias to Series.
-            // This zero/one-iteration case keeps the existing E0206 diagnostic;
-            // it is not evidence that a loop-result expression is supported.
+            // This zero/one-iteration case keeps the existing E0206 diagnostic.
             ("int alias = 0\ncounter = 0\nwhile choose and counter < 1\n    alias := shift\n    counter := counter + 1", "E0206"),
         ] {
             let source = format!("//@version=6\nindicator(\"Pending alias joins\")\nchoose = input.bool({default}, \"Read carried value\")\nf() => 1 + 1 == 2\nvar int shift = 1\n{selection}\nplot(close, offset=alias)\nif f()\n    shift := 2\n");
