@@ -734,6 +734,15 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if DrawKind::from_array_constructor_name(name).is_some() {
             return;
         }
+        if let Some((prefix, "new" | "copy")) = name.rsplit_once('.') {
+            // A record can have the name of a drawing namespace.
+            let record = |ty: String| ty != prefix;
+            if ObjectTypeDecl::is_builtin_name(prefix)
+                && analyzer.object_type_name(prefix).is_some_and(record)
+            {
+                return;
+            }
+        }
         if let Some((kind, _)) = analyzer.split_drawing_callee(name) {
             // A variable or an import can have the name of the namespace.
             let namespace = head_segment(name);

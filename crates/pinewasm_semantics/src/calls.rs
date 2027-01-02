@@ -297,7 +297,10 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         let mut diag = Diagnostic::error(
             codes::E0237,
-            format!("type `{type_name}` has no method `{method}`"),
+            format!(
+                "type `{}` has no method `{method}`",
+                ObjectTypeDecl::display_name(type_name)
+            ),
         )
         .with_label(callee.span, "unknown method on this object type");
         let methods = &self.methods;
@@ -375,6 +378,20 @@ impl<'r> Analyzer<'r> {
                 .expect("drawing types are seeded")
                 .type_id;
             return self.analyze_object_array_constructor(type_id, type_name, args, span);
+        }
+        // A record can shadow a built-in namespace. Only resolve the
+        // written constructor and copy here. A method on an actual drawing
+        // still dispatches by its receiver's type, even across imports.
+        if let Some((name, member @ ("new" | "copy"))) = callee.name.rsplit_once('.') {
+            if ObjectTypeDecl::is_builtin_name(name) {
+                if let Some(record) = self.object_type_name(name).filter(|ty| ty != name) {
+                    return if member == "new" {
+                        self.analyze_object_new(&record, args, span)
+                    } else {
+                        self.analyze_object_copy(&record, args, span)
+                    };
+                }
+            }
         }
         // Stateful drawing namespaces (`chart.point.*`, `line.*`, `label.*`,
         // `box.*`): intercepted before the user-defined-type path and the registry lookup so
@@ -627,7 +644,10 @@ impl<'r> Analyzer<'r> {
     pub(crate) fn report_unknown_type_member(&mut self, type_name: &str, member: &str, span: Span) {
         self.error(
             codes::E0237,
-            format!("type `{type_name}` has no method `{member}`"),
+            format!(
+                "type `{}` has no method `{member}`",
+                ObjectTypeDecl::display_name(type_name)
+            ),
             span,
             "a user-defined type supports `.new(...)` and `.copy(obj)`",
         );
@@ -1840,8 +1860,8 @@ impl<'r> Analyzer<'r> {
             codes::E0205,
             format!(
                 "`{function}` default for parameter `{param}` must be {}, found {}",
-                expected.describe(),
-                found.describe()
+                expected.describe_beside(found),
+                found.describe_beside(expected)
             ),
             default,
             format!("expected {}", expected.describe()),
@@ -2376,8 +2396,8 @@ impl<'r> Analyzer<'r> {
                             format!(
                                 "`{name}` argument `{}` must be {}, found {}",
                                 param.name.name,
-                                expected.describe(),
-                                value.ty.describe()
+                                expected.describe_beside(&value.ty),
+                                value.ty.describe_beside(&expected)
                             ),
                             arg_expr.span(),
                             format!("expected {}", expected.describe()),

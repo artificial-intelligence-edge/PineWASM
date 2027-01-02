@@ -1364,9 +1364,23 @@ enum TupleRhs {
 }
 
 impl<'r> Analyzer<'r> {
-    /// Resolve source spellings to a stable library-qualified object identity.
+    /// Keep a declaration distinct from a seeded drawing or order-flow
+    /// layout. As with a library identity, the prefix cannot occur in a
+    /// source identifier. Ordinary script type names keep their wire form.
+    fn declared_object_name(&self, name: &str) -> String {
+        match self.lib_ctx.last() {
+            Some(frame) => format!("@lib{}.{name}", frame.unit),
+            None if ObjectTypeDecl::is_builtin_name(name) => format!("@script.{name}"),
+            None => name.to_owned(),
+        }
+    }
+
+    /// Resolve source spellings to a stable object identity.
     /// Bare library types never leak into the importer; aliases expose exports only.
     pub(crate) fn object_type_name(&self, name: &str) -> Option<String> {
+        if let Some(built_in) = name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return ObjectTypeDecl::is_builtin_name(built_in).then(|| built_in.to_owned());
+        }
         if let Some((alias, member)) = name.split_once('.') {
             if let Some(unit) = self.resolve_alias(alias) {
                 if self.libs.units[unit]
@@ -1388,12 +1402,13 @@ impl<'r> Analyzer<'r> {
                 return Some(format!("@lib{}.{name}", frame.unit));
             }
             // A library cannot capture an importer type with the same bare name.
-            if !name.starts_with("@lib")
-                && !DrawKind::all().iter().any(|kind| kind.type_name() == name)
-                && name != "footprint"
-                && name != "volume_row"
-            {
+            if !name.starts_with("@lib") && !ObjectTypeDecl::is_builtin_name(name) {
                 return None;
+            }
+        } else if ObjectTypeDecl::is_builtin_name(name) {
+            let local = self.declared_object_name(name);
+            if self.types.contains_key(&local) {
+                return Some(local);
             }
         }
         self.types.contains_key(name).then(|| name.to_string())
@@ -1450,10 +1465,33 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// [`Self::qualify_library_type`] for a library's own signature. Callers
+    /// resolve its types again, and a caller may declare a record with the name
+    /// of a built-in object type. The name of a built-in type is therefore
+    /// marked, so that it means the same in every scope.
+    fn pin_library_type(&self, ty: &mut ast::FieldType) {
+        fn mark(ty: &mut ast::FieldType) {
+            match &mut ty.kind {
+                ast::FieldTypeKind::Named(name) if ObjectTypeDecl::is_builtin_name(name) => {
+                    *name = pinned_builtin_name(name);
+                }
+                ast::FieldTypeKind::Array(inner) | ast::FieldTypeKind::Matrix(inner) => mark(inner),
+                ast::FieldTypeKind::Map(key, value) => {
+                    mark(key);
+                    mark(value);
+                }
+                _ => {}
+            }
+        }
+        self.qualify_library_type(ty);
+        mark(ty);
+    }
+
     /// The type a signature declares, spelled as [`Self::value_type_key`]
     /// spells a value of it. A script writes an imported type through its
-    /// alias, while a value carries the library-qualified name. The names in a
-    /// library's own signatures are already qualified and stay the same.
+    /// alias and a record that shadows a drawing by its own name, while a value
+    /// carries the qualified identity. The names in a library's own signatures
+    /// are already qualified and stay the same.
     pub(crate) fn declared_type_key(&self, ty: &ast::FieldType) -> String {
         let mut ty = ty.clone();
         self.qualify_library_type(&mut ty);
@@ -1502,11 +1540,11 @@ impl<'r> Analyzer<'r> {
                 .chain(unit.methods.iter_mut())
             {
                 if let Some(receiver) = &mut def.receiver {
-                    self.qualify_library_type(receiver);
+                    self.pin_library_type(receiver);
                 }
                 for param in &mut def.params {
                     if let Some(ty) = &mut param.ty {
-                        self.qualify_library_type(ty);
+                        self.pin_library_type(ty);
                     }
                 }
             }
@@ -3420,6 +3458,12 @@ fn scalar_type_from_name(name: &str) -> Option<Type> {
         "color" => Some(Type::Color),
         _ => None,
     }
+}
+
+/// The name that [`Analyzer::object_type_name`] resolves to the built-in object
+/// type `name` in every scope, also where a record has that name.
+pub(crate) fn pinned_builtin_name(name: &str) -> String {
+    format!("{BUILTIN_IDENT_PREFIX}{name}")
 }
 
 /// The canonical string key for a method's declared receiver [`ast::FieldType`].

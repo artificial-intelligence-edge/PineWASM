@@ -1497,8 +1497,8 @@ impl<'r> Analyzer<'r> {
                     format!(
                         "operator `{}` cannot be applied to {} and {}",
                         hir_op.symbol(),
-                        lhs_hir.ty.describe(),
-                        rhs_hir.ty.describe()
+                        lhs_hir.ty.describe_beside(&rhs_hir.ty),
+                        rhs_hir.ty.describe_beside(&lhs_hir.ty)
                     ),
                     span,
                     "operand types do not match this operator",
@@ -1881,8 +1881,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0207,
                 format!(
                     "`?:` branches have mismatched types: {} and {}",
-                    then_hir.ty.describe(),
-                    else_hir.ty.describe()
+                    then_hir.ty.describe_beside(&else_hir.ty),
+                    else_hir.ty.describe_beside(&then_hir.ty)
                 ),
                 span,
                 "both branches must produce the same type",
@@ -2538,8 +2538,8 @@ impl<'r> Analyzer<'r> {
                             codes::E0207,
                             format!(
                                 "`switch` arms have mismatched types: {} and {}",
-                                prev.describe(),
-                                arm.value.ty.describe()
+                                prev.describe_beside(&arm.value.ty),
+                                arm.value.ty.describe_beside(&prev)
                             ),
                             span,
                             "all arms must produce the same type",
@@ -3010,8 +3010,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0207,
                 format!(
                     "branches have mismatched types: {} and {}",
-                    then_val.ty.describe(),
-                    else_val.ty.describe()
+                    then_val.ty.describe_beside(&else_val.ty),
+                    else_val.ty.describe_beside(&then_val.ty)
                 ),
                 span,
                 "all branches must produce the same type",

@@ -2303,6 +2303,14 @@ legal. A `map<K, V>` field is accepted too, with a compile-time test only (a
 a `matrix<T>` field has no test, so no claim is made for it (see
 [Type annotations](#type-annotations)). Field order is the runtime slot order.
 
+- **Type names.** A user-defined type can share the name of a drawing or an
+  order-flow type. For example, after `type line`, the annotation `line`,
+  `line.new(...)` and `line.copy(...)` refer to that record in its own script
+  or library. A line returned by a different library keeps its drawing
+  methods. A type name in a library's signature means what it means in that
+  library, so an exported `f(line x)` takes a drawing also when the caller
+  declares `type line`. The drawing registry `line.all` still lists drawings. Declaring a
+  type named `int`, `float`, `bool`, `string` or `color` is an error (`E0236`).
 - **Reference values on the heap.** An object is a `Value::Ref` handle into the
   per-run heap (`HeapObj::Object`), exactly like an `array`/`map`/`matrix`.
   Assignment copies the *handle*, so two variables can alias one object and

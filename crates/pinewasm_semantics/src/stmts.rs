@@ -1290,7 +1290,16 @@ impl<'r> Analyzer<'r> {
     /// declared on `array<float>` (or a UDT) is found from a value of that type.
     pub(crate) fn value_type_key(ty: &Type) -> String {
         match ty {
+            // `describe` shortens the name of a shadowing record for messages.
+            // Dispatch needs its identity, also inside a collection.
             Type::Object(name) => name.clone(),
+            Type::Array(elem) => format!("array<{}>", Self::value_type_key(elem)),
+            Type::Matrix(elem) => format!("matrix<{}>", Self::value_type_key(elem)),
+            Type::Map(key, value) => format!(
+                "map<{}, {}>",
+                Self::value_type_key(key),
+                Self::value_type_key(value)
+            ),
             other => other.describe(),
         }
     }
@@ -1400,10 +1409,18 @@ impl<'r> Analyzer<'r> {
             let ast::Item::TypeDef(decl) = item else {
                 continue;
             };
-            let type_name = self.lib_ctx.last().map_or_else(
-                || decl.name.name.clone(),
-                |frame| format!("@lib{}.{}", frame.unit, decl.name.name),
-            );
+            // Unlike enums, a UDT can share a namespace name, but the five
+            // fundamental type keywords are reserved. Check the source name
+            // before qualifying a library type. Keep it for error recovery.
+            if scalar_type_from_name(&decl.name.name).is_some() {
+                self.error(
+                    codes::E0236,
+                    format!("a user-defined type cannot be named `{}`", decl.name.name),
+                    decl.name.span,
+                    "choose a name other than int, float, bool, string or color",
+                );
+            }
+            let type_name = self.declared_object_name(&decl.name.name);
             // Duplicate type name (or a name already taken by an enum).
             if let Some(existing) = self.types.get(&type_name) {
                 self.diagnostics.push(
@@ -1510,10 +1527,10 @@ impl<'r> Analyzer<'r> {
             ast::FieldTypeKind::Named(name) => {
                 // The owning type is in scope for self-reference even though it
                 // is not yet inserted into `self.types` (it is being collected).
-                if let Some(resolved) = self.object_type_name(name) {
+                if name == owner {
+                    Some(Type::Object(self.declared_object_name(name)))
+                } else if let Some(resolved) = self.object_type_name(name) {
                     Some(Type::Object(resolved))
-                } else if name == owner {
-                    Some(Type::Object(name.clone()))
                 } else if let Some(resolved) = self.enum_type_name(name) {
                     Some(Type::Enum(resolved))
                 } else {
@@ -2020,8 +2037,8 @@ impl<'r> Analyzer<'r> {
                             codes::E0226,
                             format!(
                                 "declared type {} does not match initializer type {}",
-                                ann_ty.describe(),
-                                value_hir.ty.describe()
+                                ann_ty.describe_beside(&value_hir.ty),
+                                value_hir.ty.describe_beside(ann_ty)
                             ),
                         )
                         .with_label(ann_span, format!("declared as {}", ann_ty.describe()))
@@ -2562,8 +2579,8 @@ impl<'r> Analyzer<'r> {
                 format!(
                     "cannot reassign `{}`: it has type {}, but the value is {}",
                     name.name,
-                    symbol_ty.describe(),
-                    value_hir.ty.describe()
+                    symbol_ty.describe_beside(&value_hir.ty),
+                    value_hir.ty.describe_beside(&symbol_ty)
                 ),
                 value.span(),
                 format!("expected {}", symbol_ty.describe()),
@@ -4639,6 +4656,13 @@ impl<'r> Analyzer<'r> {
             Type::Bool => ("array.new_bool", Vec::new()),
             Type::String => ("array.new_string", Vec::new()),
             Type::Color => ("array.new_color", Vec::new()),
+            Type::Object(name) if ObjectTypeDecl::is_builtin_name(name) => (
+                "array.new",
+                vec![ast::Ident {
+                    name: pinned_builtin_name(name),
+                    span,
+                }],
+            ),
             Type::Enum(name) | Type::Object(name) if !name.contains('@') => (
                 "array.new",
                 vec![ast::Ident {

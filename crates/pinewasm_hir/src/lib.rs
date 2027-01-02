@@ -177,9 +177,33 @@ impl Type {
             Type::Matrix(elem) => format!("matrix<{}>", elem.describe()),
             Type::Map(key, val) => format!("map<{}, {}>", key.describe(), val.describe()),
             Type::Enum(name) => name.clone(),
-            Type::Object(name) => name.clone(),
+            Type::Object(name) => ObjectTypeDecl::display_name(name).to_owned(),
             Type::Unknown => "unknown".into(),
             Type::Error => "<error>".into(),
+        }
+    }
+
+    /// [`Self::describe`] for a message that also names `other`. A record can
+    /// have the name of a built-in object type such as `line`. When the two
+    /// types print alike, each name says which one it is.
+    pub fn describe_beside(&self, other: &Type) -> String {
+        fn kinds(ty: &Type) -> String {
+            match ty {
+                Type::Array(elem) => format!("array<{}>", kinds(elem)),
+                Type::Matrix(elem) => format!("matrix<{}>", kinds(elem)),
+                Type::Map(key, value) => format!("map<{}, {}>", kinds(key), kinds(value)),
+                Type::Object(name) if ObjectTypeDecl::is_builtin_name(name) => {
+                    format!("built-in {name}")
+                }
+                Type::Object(_) => format!("user-defined {}", ty.describe()),
+                _ => ty.describe(),
+            }
+        }
+        let plain = self.describe();
+        if self != other && plain == other.describe() {
+            kinds(self)
+        } else {
+            plain
         }
     }
 
@@ -4118,6 +4142,20 @@ pub struct ObjectTypeDecl {
     /// has established it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_lanes: Vec<Option<Lane>>,
+}
+
+impl ObjectTypeDecl {
+    /// Display a shadowing script declaration by its source spelling.
+    /// Keep the qualified identity for type comparisons and dispatch.
+    pub fn display_name(name: &str) -> &str {
+        name.strip_prefix("@script.").unwrap_or(name)
+    }
+
+    /// Whether this spelling already has a built-in object layout.
+    pub fn is_builtin_name(name: &str) -> bool {
+        DrawKind::all().iter().any(|kind| kind.type_name() == name)
+            || matches!(name, footprint::FOOTPRINT_TYPE | footprint::VOLUME_ROW_TYPE)
+    }
 }
 
 /// The runtime tag every non-na value stored in a slot or an object field
