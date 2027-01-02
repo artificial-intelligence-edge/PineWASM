@@ -272,3 +272,58 @@ fn complete_strategy_surface_compiles_to_validated_csil() {
     assert!(result.mir_debug.is_some());
     assert!(result.csil_text.is_some());
 }
+
+#[test]
+fn strategy_alert_message_survives_compilation_wherever_its_line_appears() {
+    let declaration = "strategy(\"S\")";
+    let message = "Buy Δ = {{ticker}} @ {{strategy.order.price}}";
+    let directive = format!("//@strategy_alert_message {message}");
+    let nested = format!(
+        "{declaration}\nif bar_index == 0\n    {directive}\n    \
+         strategy.entry(\"L\", strategy.long, alert_message=\"order\")\nplot(close)"
+    );
+    let ignored = format!(
+        "{declaration}\nplot(close) {directive}\n\
+         //@strategy_alert_messageSuffix ignored\n//@strategy_alert_message: ignored"
+    );
+    let scripts = [
+        (format!("{directive}\n{declaration}\nplot(close)"), message),
+        (format!("{declaration}\n{directive}\nplot(close)"), message),
+        (nested, message),
+        (
+            format!(
+                "//@strategy_alert_message=old\r\n{declaration}\r\nplot(close)\r\n  {directive}"
+            ),
+            message,
+        ),
+        (
+            format!("{declaration}\nplot(close)\n//@strategy_alert_message=legacy"),
+            "legacy",
+        ),
+        (format!("{declaration}\nplot(close)"), ""),
+        (ignored, ""),
+    ];
+    for (script, expected) in scripts {
+        let result = compile(
+            &format!("//@version=6\n{script}"),
+            CompileOptions::default(),
+        );
+        assert!(result.success, "{script}\n{:?}", result.diagnostics);
+        let metadata = result.program.expect("validated CSIL").metadata;
+        let strategy = metadata.strategy.as_ref().expect("strategy metadata");
+        assert_eq!(strategy.alert_message, expected, "{script}");
+        let wire = serde_json::to_value(&metadata).expect("serialized metadata");
+        assert_eq!(wire["strategy"]["alert_message"], expected, "{script}");
+    }
+    let indicator = compile(
+        &format!("//@version=6\n{directive}\nindicator(\"I\")\nplot(close)"),
+        CompileOptions::default(),
+    );
+    assert!(indicator.success, "{:?}", indicator.diagnostics);
+    assert!(indicator
+        .program
+        .expect("indicator")
+        .metadata
+        .strategy
+        .is_none());
+}

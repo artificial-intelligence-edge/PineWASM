@@ -98,9 +98,9 @@ fn footprint_accessor_history_reads_the_previous_bar() {
 plot(footprint.buy_volume(fp)[1])
 plot(footprint.sell_volume(fp)[1])
 plot(footprint.total_volume(fp)[1])
-plot(footprint.poc(fp)[1])
-plot(footprint.vah(fp)[1])
-plot(footprint.val(fp)[1])
+plot(volume_row.total_volume(footprint.poc(fp))[1])
+plot(volume_row.buy_volume(footprint.vah(fp))[1])
+plot(volume_row.delta(footprint.val(fp))[1])
 "
         ),
         &footprint_data(),
@@ -110,9 +110,9 @@ plot(footprint.val(fp)[1])
         (1, "[null,30.0,31.0,32.0]"),
         (2, "[null,20.0,19.0,18.0]"),
         (3, "[null,50.0,60.0,70.0]"),
-        (4, "[null,101.0,102.0,103.0]"),
-        (5, "[null,102.0,103.0,104.0]"),
-        (6, "[null,100.0,101.0,102.0]"),
+        (4, "[null,5.0,6.0,7.0]"),
+        (5, "[null,3.0,4.0,5.0]"),
+        (6, "[null,1.0,2.0,3.0]"),
     ] {
         assert_eq!(values(&result, plot), want, "plot {plot}");
     }
