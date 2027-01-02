@@ -3882,6 +3882,34 @@ fn refused_calls_and_overloads_do_not_cost_more_than_they_count() {
     assert_eq!(error_codes(&found), ["E0224"]);
 }
 
+/// A calculated argument makes a call choose again. The size limit has to stop many
+/// such calls among many overloads, by type and by qualifier.
+#[test]
+fn choosing_again_for_a_calculated_argument_counts_too() {
+    let types: String = (0..1600)
+        .map(|n| format!("type T{n}\n    int a\nf(T{n} x) => 0\n"))
+        .collect();
+    let calls = |argument: &str| {
+        let calls = format!("    f({argument})\n").repeat(200);
+        format!("g() =>\n{calls}    1\n{}", "g()\n".repeat(200))
+    };
+    let typed = format!("{types}{}", calls("T0.new()"));
+    let qualified = format!(
+        "{types}f(simple int x) => 0\nf(series int x) => 0\n{}",
+        calls("bar_index")
+    );
+    for script in [typed, qualified] {
+        let parsed = parse(&format!("indicator(\"x\")\n{script}"));
+        let found = analyze(&parsed.program).diagnostics;
+        assert_eq!(error_codes(&found), ["E0224"]);
+        let error = found.iter().find(|d| d.is_error()).unwrap();
+        assert!(
+            error.message.contains("code expansion exceeded"),
+            "{error:?}"
+        );
+    }
+}
+
 /// Lines in a block of a function count like those outside of it, and so do the parts
 /// of an expression, the default of a parameter and the fields of an object.
 #[test]
@@ -11647,6 +11675,32 @@ fn method_receiver_qualifier_and_default_are_accepted() {
          v = close\ns = \"a\"\nt = s.tag()\nplot(v.twice())\n",
     );
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+}
+
+#[test]
+fn value_method_receivers_keep_the_declared_qualifier_and_argument_limit() {
+    for (body, expected) in [
+        (
+            "method pass(series int x) => x\nn = 2\nsimple int k = n.pass()",
+            "E0226",
+        ),
+        (
+            "method pass(simple int x) => x\nn = bar_index\nk = n.pass()",
+            "E0206",
+        ),
+        (
+            "method pass(const int x) => x\nn = input.int(2)\nk = n.pass()",
+            "E0206",
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Receiver\")\n{body}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            [expected],
+            "{source}\n{diagnostics:?}"
+        );
+    }
 }
 
 #[test]

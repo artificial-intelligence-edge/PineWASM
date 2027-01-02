@@ -495,11 +495,12 @@ Notes on the grammar:
   have this name, and then the built-in. For a name that no built-in method
   has, only the first namespace that has it counts. For example, a method
   `get(array<int> a, string key)` leaves `a.get(0)` available.
-  Computed arguments can disambiguate a method even when several types
-  are unknown before analysis. Each argument runs once, in the selected
-  signature's parameter order. A bare `na` and a ternary such as
+  Computed arguments can disambiguate a function or a method even when
+  several types are unknown before analysis. Each argument runs once, in the
+  selected signature's parameter order. A bare `na` and a ternary such as
   `cond ? na : na` take their type from the selected parameter. Neither can
-  distinguish overloads on its own. A ternary with one typed arm can.
+  distinguish the types of overloads on its own. A ternary with one typed arm
+  can.
   An error in an argument or in the chosen method body ends analysis of
   that call.
   Exported types and enums link through the library alias. A method
@@ -2154,18 +2155,67 @@ Other rules:
   before analysis, so a call may name a function or method defined below it,
   at the top level or in another body.
 - **Overloads.** Several definitions may share a name when their parameter
-  counts or declared types differ. A call picks the one whose parameters can
-  bind its arguments (positional, named and defaulted); when more than one can,
-  the declared parameter types decide against the argument types known before
-  analysis: literals, variables, built-in series and constants, casts, pure
-  built-ins with a fixed result type, history references, and arithmetic,
-  comparisons, logic and ternaries over those. A known mismatch disqualifies,
-  and an exact match outranks an `int` argument for a `float` parameter. The
-  choice is never a guess: a tie, or candidates that declare different types
-  for an argument whose type is not known before analysis (a `ta.*` call, say),
-  is `E0224` ("cannot tell which overload"); assigning that argument to a
-  typed variable first resolves it. One overload may call another of the same
-  name; that is not recursion. A call no overload can take is `E0224`.
+  counts, declared types or qualifiers differ. A call picks the one whose
+  parameters can bind its arguments (positional, named and defaulted); when more
+  than one can, the declared parameter types decide against the argument types.
+  A mismatch disqualifies, and an exact match outranks an `int` argument for a
+  `float` parameter. An argument whose type does not follow from the source, such
+  as `f(ta.sma(close, 2))` or `f(g())`, is evaluated first, and its result
+  decides. It still runs once, and the arguments run in the order of the
+  parameters. The type and the qualifier are those that PineWASM gives the
+  argument. They differ from the Pine reference for some built-ins: for
+  example, the average of an `array<int>` is `float` here. The choice is never a guess: candidates
+  that declare different types for a bare `na` or for `cond ? na : na` are
+  `E0224` ("cannot tell which overload"), and assigning that argument to a typed
+  variable first resolves it. A tie is `E0224` too. Then pass an argument that
+  only one overload takes, or change an overload. One overload may call another
+  of the same name; that is not recursion. A call no overload can take is
+  `E0224`. Inputs in the arguments get their ids in the order of the parameters,
+  before those in a default that the call leaves out. If the overloads order the
+  named parameters differently, that is the order of the first overload with
+  parameters for all arguments. An overloaded method numbers the inputs in
+  calculated named arguments as they are written.
+- **Overloads by qualifier.** `f(simple int x)` and `f(series int x)` are two
+  overloads. The type decides first. Qualifiers are compared only among
+  overloads that match the argument types equally well.
+  - An overload cannot take an argument with a stronger qualifier than it
+    declares (`const` < `input` < `simple` < `series`). Of those that can, the
+    closest one wins: `f(1)` picks `simple`, and `f(bar_index)` picks `series`
+    (*assumed*). With several such arguments, one overload must be the closest
+    for each of them. Otherwise the call is `E0224`, and assigning one of the
+    arguments to a `series` variable first can resolve it.
+  - An overload whose parameter has a type and no qualifier takes any argument, as
+    a `series` one does, also where its function needs a `simple` value. So
+    `f(int x)` and `f(series int x)` are the same signature, and `f(int x)` and
+    `f(simple int x)` are two overloads. With `f(int n) => ta.ema(close, n)` and
+    `f(simple int n)`, the call `f(bar_index)` picks the first one, and the error
+    comes from its `ta.ema`.
+  - A variable without a qualifier keyword counts as `series` when a `:=`
+    assigns to it anywhere in its scope, before or after the call (*assumed*),
+    also in code that never runs, such as `if false`. So does a value that is
+    worked out from such a variable, and the result of a function that uses one.
+    A variable of a function is an exception where every `:=` to it is in the
+    block of its declaration and it is not `var` or `varip`. After the last `:=`
+    it has the strongest qualifier among the values that it was given.
+  - Inside a function or method, a scalar, color or enum parameter with a written
+    qualifier has that qualifier for the choice. This includes a method's
+    receiver.
+  - A parameter without a written qualifier has the qualifier of the argument of
+    this call, and so has a local variable that gets its value from it. With
+    `h(int n) => f(n)`, the call `h(1)` picks `f(simple int x)` and
+    `h(bar_index)` picks `f(series int x)` in the same script. If the parameter
+    has a type, it is at least `simple`, because it cannot supply a `const` or an
+    `input` argument. Outside the function, a returned value that depends on such
+    a typed parameter is `series`, as under "Parameter qualifiers" above. So
+    `f(pass(3))` with `pass(int n) => n` picks `f(series int x)`.
+  - A bare `na` counts as `const`. `cond ? na : na` has no known qualifier, so
+    the call is `E0224`.
+  - A qualifier makes no other overload on an optional parameter, on an array,
+    matrix, map, object or enum parameter.
+  - There is no way back to another type: with `f(simple int x)` and
+    `f(series float x)`, the call `f(bar_index)` is `E0206`. The same holds for
+    `f(simple int x)` and `f(x)`: the parameter with the type matches `bar_index`
+    more closely, but cannot take it.
 - **Names of built-ins.** A function may have the name of a built-in variable
   that is not also a built-in function: `open`, `high`, `low`, `close`, `volume`,
   `hl2`, `hlc3`, `ohlc4`, `hlcc4`, `bar_index`, `last_bar_index`,
@@ -2176,7 +2226,10 @@ Other rules:
   is `E0211`.
 - **Definitions are top-level only** (`E0224` inside a block); a **duplicate
   parameter name**, or a second definition with the **same name and
-  signature** (parameter count and declared types), is `E0224`.
+  signature** (parameter count, declared types and qualifiers, as above), is
+  `E0224`. Overloads that differ only in the type of an optional parameter are
+  accepted. The same types with a default in only one definition, as in
+  `f(int x, int y)` and `f(int x, int y = 5)`, are the same signature.
 - **Plot-family calls inside a function body are `E0254`; an
   `indicator(...)` declaration there is `E0214`.** Output declarations are
   global-scope-only, so use them at the top level.
@@ -2323,8 +2376,8 @@ These names are not reported:
 
 A body that a call reaches can still be refused for the first two. For example,
 `close.m()` needs a method `m` for a `float`. The body is also refused for a method that calls the built-in method of
-its own name, and where `name(...)` means a method but an output, `indicator` or a
-function has that name too.
+its own name with the same parameters, and where `name(...)` means a method but
+an output, `indicator` or a function has that name too.
 
 This covers functions and methods, those that only another uncalled function
 calls, and every function of a linked library, whether or not it is exported
@@ -2576,12 +2629,17 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   [`a_user_method_with_other_parameters_leaves_the_accessor`](../crates/pinewasm_compiler/tests/footprint_methods.rs)).
 - **Dispatch** keys on the receiver's concrete type, so the same method name may
   be declared on two different types without collision (`(type, name)` is the
-  key). Methods with the same receiver type and name can also overload
-  by argument count or type.
+  key). Methods of one name on the same type may also differ in their other
+  parameters, or in the qualifier of a scalar receiver. A call picks one as for
+  [functions](#functions-user-defined).
+- **Receiver qualifier.** A qualifier before the receiver's type, as in
+  `method m(simple float x)`, limits the receiver as it limits any other
+  parameter: a stronger value is `E0206`. It also helps to choose among
+  overloads that differ in it.
 - **Errors.** An unknown method on an object receiver is `E0237` (with a
   did-you-mean over that type's methods); a `method` whose receiver names an
-  unknown type is `E0237`. A duplicate method signature for one receiver
-  type is `E0224`.
+  unknown type is `E0237`. A second method with the same signature for one
+  receiver type is `E0224`.
 
 ### Collections of UDTs
 

@@ -1350,7 +1350,8 @@ impl<'r> Analyzer<'r> {
             }
 
             // A second definition with an identical signature. Different
-            // parameter counts or declared types make an overload instead.
+            // parameter counts, declared types or qualifiers make an overload
+            // instead.
             if let Some(existing) = self
                 .functions
                 .get(&def.name.name)
@@ -1893,7 +1894,10 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Ident(ident) => {
                 self.registry.lookup_series(&ident.name).is_some()
                     || self.registry.lookup_constant(&ident.name).is_some()
-                    || self.registry.is_ta_variable(&ident.name)
+                    || self
+                        .registry
+                        .lookup_function(&ident.name)
+                        .is_some_and(|function| function.variable_ta().is_some())
                     || ident.name.strip_suffix(".all").is_some_and(|name| {
                         DrawKind::from_tag(name).is_some_and(DrawKind::is_registered)
                     })
@@ -2434,7 +2438,8 @@ impl<'r> Analyzer<'r> {
             !is_var && !is_varip && self.current_chart_timeframe_for_expr(&value_hir);
         if let Some(origin) = input_origin {
             if let Some(decl) = self.inputs.get_mut(origin.input as usize) {
-                if decl.title.is_none() {
+                // A hidden variable is not a name that the script gives it.
+                if decl.title.is_none() && !name.name.starts_with('%') {
                     decl.title = Some(name.name.clone());
                 }
             }
@@ -2945,6 +2950,10 @@ impl<'r> Analyzer<'r> {
             self.invalidate_plot_handle(symbol_id);
         }
         self.note_sources(symbol_id, names);
+        let declared = self.symbols[symbol_id.0 as usize].decl_span;
+        if self.persistent_write_plan.last_writes.get(&declared) == Some(&name.span) {
+            self.names.end_writes(symbol_id);
+        }
 
         self.temporal_reassignment(symbol_id, &value_hir);
         self.rendering_inline.attach(

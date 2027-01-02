@@ -9,6 +9,7 @@ use pinewasm_hir::footprint::{
     FpField, FOOTPRINT_FIELDS, FOOTPRINT_TYPE, VOLUME_ROW_FIELDS, VOLUME_ROW_TYPE,
 };
 use pinewasm_hir::TickerFunc;
+use std::borrow::Cow;
 
 /// Resolve the fast path for a user-function call with exactly one collected
 /// candidate. Its parameter and argument checks still run during expansion.
@@ -1137,22 +1138,21 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         }
         let display = format!("{alias}.{fname}");
-        let index = match self.select_overload(&candidates, args) {
-            Ok(index) => index,
-            Err(miss) => return self.overload_miss(&display, miss, args, span),
-        };
-        // Build (once, lazily) the library's global scope. The library
-        // namespace is activated by `expand_def_scoped` for the body only — not
-        // for the argument evaluation, which must resolve in the caller's
-        // namespace (the importer's, or the enclosing library's).
-        let global_scope = self.library_global_scope(unit);
-        self.expand_def_scoped(
-            &display,
-            &candidates[index],
-            args,
-            span,
-            Some((unit, global_scope)),
-        )
+        self.with_own_staged_args(|this| {
+            let mut args = Cow::Borrowed(args);
+            let index = match this.choose_overload(&candidates, &mut args, false) {
+                Ok(index) => index,
+                Err(None) => return this.error_expr(span),
+                Err(Some(miss)) => return this.overload_miss(&display, miss, &args, span),
+            };
+            // Build (once, lazily) the library's global scope. The library
+            // namespace is activated by `expand_def_scoped` for the body only — not
+            // for the argument evaluation, which must resolve in the caller's
+            // namespace (the importer's, or the enclosing library's).
+            let global_scope = this.library_global_scope(unit);
+            let lib = Some((unit, global_scope));
+            this.expand_def_scoped(&display, &candidates[index], &args, span, lib)
+        })
     }
 
     /// Expand `alias.m(x, ...)`, an exported library method called as a
@@ -1335,17 +1335,20 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         let defs = self.current_functions()[&callee.name].clone();
-        let index = match self.select_overload(&defs, args) {
-            Ok(index) => index,
-            Err(miss) => return self.overload_miss(&callee.name, miss, args, span),
-        };
-        self.expand_def(&callee.name, &defs[index], args, span)
+        self.with_own_staged_args(|this| {
+            let mut args = Cow::Borrowed(args);
+            match this.choose_overload(&defs, &mut args, false) {
+                Ok(index) => this.expand_def(&callee.name, &defs[index], &args, span),
+                Err(None) => this.error_expr(span),
+                Err(Some(miss)) => this.overload_miss(&callee.name, miss, &args, span),
+            }
+        })
     }
 
     /// Expand a user-defined method call `obj.f(args)`. The receiver `recv` (a variable
     /// name) is prepended as the first positional argument, the call picks one
     /// of the overloads [`Self::find_method`] returned with
-    /// [`Self::select_overload`], and that method template is inlined exactly like a plain
+    /// [`Self::choose_overload`], and that method template is inlined exactly like a plain
     /// function — so a method body gets fresh per-call-site state (`var`/`ta.*`)
     /// and reference semantics on the receiver object flow through the ordinary
     /// argument temp. A method imported from a library runs in that library's
@@ -1360,10 +1363,17 @@ impl<'r> Analyzer<'r> {
         span: Span,
         function_form: bool,
     ) -> HirExpr {
-        // A nested call has its own staging area. Drop any unconsumed
-        // argument statements on errors, including a rejected signature.
+        self.with_own_staged_args(|this| {
+            this.expand_method_overload(recv, key, found, args, span, function_form)
+        })
+    }
+
+    /// Choose an overload and expand it in `call`. A nested call has its own
+    /// staging area. Drop any unconsumed argument statements on errors,
+    /// including a rejected signature.
+    fn with_own_staged_args<T>(&mut self, call: impl FnOnce(&mut Self) -> T) -> T {
         let enclosing = std::mem::take(&mut self.method_arg_stmts);
-        let result = self.expand_method_overload(recv, key, found, args, span, function_form);
+        let result = call(self);
         self.method_arg_stmts = enclosing;
         result
     }
@@ -1401,21 +1411,12 @@ impl<'r> Analyzer<'r> {
                 BuiltinOverload::Builtin(result) => return result,
             }
         };
-        let mut selected = self.select_overload(&defs, &full_args);
-        if selected == Err(OverloadMiss::Ambiguous) {
-            // Overloads such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are
-            // told apart only by argument types that may not follow from the
-            // source alone (`s.add(Mesh.new())`, `s.add(f())`). Evaluate each
-            // such argument once, in order, into a hidden variable whose type
-            // is then known, and choose again.
-            if !self.stage_method_args(&mut full_args[1..]) {
-                return self.error_expr(span);
-            }
-            selected = self.select_overload(&defs, &full_args);
-        }
+        let mut full_args = Cow::Owned(full_args);
+        let selected = self.choose_overload(&defs, &mut full_args, true);
         let def = match selected {
             Ok(index) => defs[index].clone(),
-            Err(miss) => return self.overload_miss(&display, miss, &full_args[1..], span),
+            Err(None) => return self.error_expr(span),
+            Err(Some(miss)) => return self.overload_miss(&display, miss, &full_args[1..], span),
         };
         match unit {
             Some(unit) => {
@@ -1443,14 +1444,12 @@ impl<'r> Analyzer<'r> {
         };
         // Leave the built-in's ordinary argument analysis untouched if
         // shape or known types already rule out every user method.
-        let mut types: Vec<_> = args
-            .iter()
-            .map(|arg| self.inferred_arg_type(&arg.value))
-            .collect();
+        let mut types = self.inferred_arg_types(args);
         let mut fits = self.fitting_methods(key, &first, args, &types);
         if fits.is_some() && !types.iter().all(Option::is_some) {
             // An analysis error is final, never a signature mismatch.
-            if !self.stage_method_args(&mut args[1..]) {
+            let unknown = self.unknown_arg_types(args);
+            if !self.stage_method_args(args, &unknown) {
                 return BuiltinOverload::Builtin(self.error_expr(span));
             }
             for (ty, arg) in types.iter_mut().zip(args.iter()) {
@@ -1543,24 +1542,145 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Resolve an unknown argument once into a typed hidden variable.
-    /// Delay its setup until the winning binder reads the variable. This
-    /// keeps an earlier inline read ahead of a later call, and lets named
-    /// arguments run in the signature's order, including built-in fallback.
-    fn stage_method_args(&mut self, args: &mut [ast::CallArg]) -> bool {
+    /// The overload that a function or method call with `args` picks. Overloads
+    /// such as `Scene.add(Mesh)` and `Scene.add(Label3D)` are told apart only by
+    /// argument types that may not follow from the source alone
+    /// (`s.add(Mesh.new())`, `f(ta.sma(close, 2))`), and others only by an
+    /// argument's qualifier. Where [`Self::select_overload`] needs one of them,
+    /// evaluate each such argument once into a hidden variable, which has both,
+    /// and choose again. `Err(None)` is an argument whose own error is reported.
+    ///
+    /// Call it in [`Self::with_own_staged_args`], together with what reads the
+    /// arguments.
+    fn choose_overload(
+        &mut self,
+        defs: &[Rc<ast::FuncDef>],
+        args: &mut Cow<'_, [ast::CallArg]>,
+        method: bool,
+    ) -> Result<usize, Option<OverloadMiss>> {
+        let mut selected = self.select_overload(defs, args);
+        if matches!(
+            selected,
+            Err(OverloadMiss::Ambiguous
+                | OverloadMiss::SameParameters
+                | OverloadMiss::CrossedQualifiers)
+        ) {
+            let unknown = self.unknown_arg_types(args);
+            if !unknown.is_empty() {
+                self.stage_overloaded_args(defs, args, unknown, method)?;
+                selected = self.select_overload(defs, args);
+            }
+        }
+        if let Err(OverloadMiss::UnknownQualifiers(unknown)) = selected {
+            self.stage_overloaded_args(defs, args, unknown, method)?;
+            selected = self.select_overload(defs, args);
+        }
+        selected.map_err(Some)
+    }
+
+    /// Stage the arguments at `positions`. `Err(None)` when one has an error.
+    fn stage_overloaded_args(
+        &mut self,
+        defs: &[Rc<ast::FuncDef>],
+        args: &mut Cow<'_, [ast::CallArg]>,
+        mut positions: Vec<usize>,
+        method: bool,
+    ) -> Result<(), Option<OverloadMiss>> {
+        // Hosts number the inputs of a script in the order of their analysis.
+        // Keep the order that a function with one definition has: that of the
+        // parameters, with the inputs of the other arguments in their place. A
+        // method call keeps the numbers it has always had.
+        if !method {
+            let others = (0..args.len()).filter(|i| !positions.contains(i));
+            let inputs: Vec<usize> = others
+                .filter(|&i| self.may_create_input(&args[i].value))
+                .collect();
+            positions.extend(inputs);
+            if let Some(def) = defs.iter().find(|def| accepts_call_args(def, args)) {
+                positions.sort_by_key(|&i| param_index_for_arg(def, i, &args[i]));
+            }
+        }
+        if self.stage_method_args(args.to_mut(), &positions) {
+            Ok(())
+        } else {
+            Err(None)
+        }
+    }
+
+    /// Whether `expr` calls an `input` function, or a function or a method whose
+    /// body may call one.
+    fn may_create_input(&self, expr: &ast::Expr) -> bool {
+        let may = |expr: &ast::Expr| self.may_create_input(expr);
+        match expr {
+            ast::Expr::Int { .. }
+            | ast::Expr::Float { .. }
+            | ast::Expr::Bool { .. }
+            | ast::Expr::Na { .. }
+            | ast::Expr::Str { .. }
+            | ast::Expr::Color { .. }
+            | ast::Expr::Ident(_) => false,
+            ast::Expr::Unary { operand, .. } => may(operand),
+            ast::Expr::Group { inner, .. } => may(inner),
+            ast::Expr::FieldAccess { receiver, .. } => may(receiver),
+            ast::Expr::Binary { lhs, rhs, .. } => may(lhs) || may(rhs),
+            ast::Expr::History { target, offset, .. } => may(target) || may(offset),
+            ast::Expr::Ternary {
+                cond,
+                then_e,
+                else_e,
+                ..
+            } => may(cond) || may(then_e) || may(else_e),
+            ast::Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
+                let name = callee.name.as_str();
+                let builtin = is_cast_name(name) || self.builtin_function(name, *generic).is_some();
+                !builtin
+                    || name == "input"
+                    || name.starts_with("input.")
+                    || args.iter().any(|arg| may(&arg.value))
+            }
+            _ => true,
+        }
+    }
+
+    /// The type of each argument that [`Self::inferred_arg_type`] can tell.
+    fn inferred_arg_types(&self, args: &[ast::CallArg]) -> Vec<Option<Type>> {
+        args.iter()
+            .map(|arg| self.inferred_arg_type(&arg.value))
+            .collect()
+    }
+
+    /// The arguments whose type is not known before analysis and could be.
+    fn unknown_arg_types(&self, args: &[ast::CallArg]) -> Vec<usize> {
+        (0..args.len())
+            .filter(|&i| {
+                // A bare `na` or a ternary with only `na` arms needs the selected
+                // parameter's type. Staging it as an untyped assignment loses that
+                // context. A single missing arm instead takes its sibling's type, so
+                // the argument can still distinguish overloads.
+                let value = &args[i].value;
+                self.inferred_arg_type(value).is_none() && !Self::is_only_na(value)
+            })
+            .collect()
+    }
+
+    /// Resolve the arguments at `positions` once, in that order, into typed
+    /// hidden variables. Delay the setup of each until the winning binder reads
+    /// the variable. This keeps an earlier inline read ahead of a later call,
+    /// and lets named arguments run in the signature's order, including
+    /// built-in fallback.
+    fn stage_method_args(&mut self, args: &mut [ast::CallArg], positions: &[usize]) -> bool {
         // Discovery is not consumption by the enclosing call. Nested
         // expressions still build their own argument-order frames.
         let frames = std::mem::take(&mut self.arg_order_frames);
         let mark = self.diagnostics.mark();
         let mut ok = true;
-        for arg in args {
-            // A bare `na` or a ternary with only `na` arms needs the selected
-            // parameter's type. Staging it as an untyped assignment loses that
-            // context. A single missing arm instead takes its sibling's type, so
-            // the argument can still distinguish overloads.
-            if self.inferred_arg_type(&arg.value).is_some() || Self::is_only_na(&arg.value) {
-                continue;
-            }
+        for &index in positions {
+            let arg = &mut args[index];
             let span = arg.value.span();
             let saved = std::mem::take(&mut self.pending_stmts);
             let bound = self.bind_method_receiver(&arg.value, span);
@@ -1684,9 +1804,10 @@ impl<'r> Analyzer<'r> {
     /// more than one does, the declared parameter types decide against the
     /// argument types [`Self::inferred_arg_type`] can tell without analysis: a
     /// known mismatch disqualifies, and an exact match outranks an `int`
-    /// argument for a `float` parameter. The choice must not be a guess: a tie,
-    /// or remaining candidates that declare different types for an argument
-    /// whose type is not known, is [`OverloadMiss::Ambiguous`].
+    /// argument for a `float` parameter. Candidates that declare the same types
+    /// are told apart by [`Self::closest_by_qualifier`]. The choice must not be a
+    /// guess: a tie, or remaining candidates that declare different types for an
+    /// argument whose type is not known, is [`OverloadMiss::Ambiguous`].
     pub(crate) fn select_overload(
         &mut self,
         defs: &[Rc<ast::FuncDef>],
@@ -1705,20 +1826,13 @@ impl<'r> Analyzer<'r> {
             [only] => return Ok(*only),
             _ => {}
         }
-        let types: Vec<Option<Type>> = args
-            .iter()
-            .map(|arg| self.inferred_arg_type(&arg.value))
-            .collect();
+        let types = self.inferred_arg_types(args);
         let scored: Vec<(usize, u32)> = fitting
             .iter()
             .filter_map(|&i| Some((i, self.overload_type_score(&defs[i], args, &types)?)))
             .collect();
         let Some(top) = scored.iter().map(|&(_, score)| score).max() else {
             return Err(OverloadMiss::NoneFits);
-        };
-        let mut best = scored.iter().filter(|&&(_, score)| score == top);
-        let (Some(&(winner, _)), None) = (best.next(), best.next()) else {
-            return Err(OverloadMiss::Ambiguous);
         };
         // An argument of unknown type could still overturn the choice when the
         // remaining candidates declare different types for it.
@@ -1737,7 +1851,121 @@ impl<'r> Analyzer<'r> {
                 return Err(OverloadMiss::Ambiguous);
             }
         }
-        Ok(winner)
+        let best = scored.iter().filter(|&&(_, score)| score == top);
+        let best: Vec<usize> = best.map(|&(i, _)| i).collect();
+        match best.as_slice() {
+            [only] => Ok(*only),
+            _ => self.closest_by_qualifier(defs, &best, args),
+        }
+    }
+
+    /// The one of the overloads `tied`, which match the argument types equally
+    /// well, whose declared qualifiers are the closest to those of `args`. An
+    /// overload cannot take an argument with a stronger qualifier than it
+    /// declares. Of those that can, the winner declares the weakest qualifier
+    /// for every argument.
+    fn closest_by_qualifier(
+        &self,
+        defs: &[Rc<ast::FuncDef>],
+        tied: &[usize],
+        args: &[ast::CallArg],
+    ) -> Result<usize, OverloadMiss> {
+        let mut deciding = Vec::new();
+        for (j, arg) in args.iter().enumerate() {
+            let declared = |&i: &usize| {
+                let def = &defs[i];
+                let index = param_index_for_arg(def, j, arg)?;
+                let ty = declared_param_type(def, index)?;
+                Some((
+                    self.declared_type_key(ty),
+                    declared_value_qualifier(def, index),
+                ))
+            };
+            let first = declared(&tied[0]);
+            let mut differs = false;
+            for other in tied[1..].iter().map(declared) {
+                if first.as_ref().map(|(ty, _)| ty) != other.as_ref().map(|(ty, _)| ty) {
+                    return Err(OverloadMiss::Ambiguous);
+                }
+                differs |= first != other;
+            }
+            if differs {
+                deciding.push(j);
+            }
+        }
+        if deciding.is_empty() {
+            return Err(OverloadMiss::SameParameters);
+        }
+        let found: Vec<_> = deciding
+            .iter()
+            .map(|&j| self.arg_qualifier(&args[j].value))
+            .collect();
+        let unknown = deciding.iter().zip(&found).filter(|(_, q)| q.is_none());
+        let unknown: Vec<usize> = unknown.map(|(&j, _)| j).collect();
+        if !unknown.is_empty() {
+            let context = |&j: &usize| Self::is_only_na(&args[j].value);
+            return Err(if unknown.iter().any(context) {
+                OverloadMiss::Ambiguous
+            } else {
+                OverloadMiss::UnknownQualifiers(unknown)
+            });
+        }
+        // What each overload declares for the deciding arguments.
+        let declared = tied.iter().map(|&i| {
+            let qualifiers = deciding.iter().map(|&j| {
+                param_index_for_arg(&defs[i], j, &args[j])
+                    .and_then(|index| declared_value_qualifier(&defs[i], index))
+            });
+            (i, qualifiers.collect::<Vec<_>>())
+        });
+        let declared: Vec<_> = declared.collect();
+        let takes = |declared: &[Option<Qualifier>]| {
+            let mut pairs = declared.iter().zip(&found);
+            pairs.all(|(declared, found)| declared >= found)
+        };
+        let able: Vec<_> = declared.iter().filter(|(_, d)| takes(d)).collect();
+        if able.is_empty() {
+            return Err(OverloadMiss::NoneFits);
+        }
+        // The weakest that any of them declares, for each argument.
+        let closest: Vec<_> = (0..deciding.len())
+            .map(|k| able.iter().filter_map(|(_, declared)| declared[k]).min())
+            .collect();
+        let mut winners = able.iter().filter(|(_, declared)| *declared == closest);
+        match (winners.next(), winners.next()) {
+            (Some((winner, _)), None) => Ok(*winner),
+            (Some(_), Some(_)) => Err(OverloadMiss::SameParameters),
+            (None, _) => Err(OverloadMiss::CrossedQualifiers),
+        }
+    }
+
+    /// The qualifier of a call argument when it follows from the source alone:
+    /// that of a literal or a variable. A wrong one would silently pick the
+    /// wrong overload, so a variable that may change is series, wherever in its
+    /// scope that happens. In a function, a `:=` that always runs gives it the
+    /// qualifier of the value instead. A typed parameter without a written
+    /// qualifier has that of its argument, and is at least simple.
+    fn arg_qualifier(&self, expr: &ast::Expr) -> Option<Qualifier> {
+        match Self::ungroup_expr(expr) {
+            ast::Expr::Int { .. }
+            | ast::Expr::Float { .. }
+            | ast::Expr::Bool { .. }
+            | ast::Expr::Na { .. }
+            | ast::Expr::Str { .. }
+            | ast::Expr::Color { .. } => Some(Qualifier::Const),
+            ast::Expr::Ident(ident) => {
+                let id = self.lookup_variable(&ident.name)?;
+                Some(if self.symbol_is_temporal(id) {
+                    Qualifier::Series
+                } else {
+                    let known = self.symbols[id.0 as usize].qualifier;
+                    known
+                        .max(self.names.overload_qualifier(id))
+                        .max(self.parameter_overload_qualifier(id))
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The type of a call argument when it follows from the source alone,
@@ -1840,14 +2068,23 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        let unclear = || format!("cannot tell which overload of `{name}` this call means");
         let (message, label) = match miss {
             OverloadMiss::NoneFits => (
                 format!("no overload of `{name}` takes these {} argument(s)", args.len()),
-                "check the number, names and types of the arguments",
+                "check the number, names, types and qualifiers of the arguments",
             ),
-            OverloadMiss::Ambiguous => (
-                format!("cannot tell which overload of `{name}` this call means"),
+            OverloadMiss::Ambiguous | OverloadMiss::UnknownQualifiers(_) => (
+                unclear(),
                 "give the deciding argument an explicit type, e.g. assign it to a `float` or `int` variable first",
+            ),
+            OverloadMiss::SameParameters => (
+                unclear(),
+                "several overloads take these arguments equally well; pass an argument that only one of them takes, or change an overload",
+            ),
+            OverloadMiss::CrossedQualifiers => (
+                unclear(),
+                "no overload has the closest qualifier for every argument; assign one of them to a `series` variable first, e.g. `series int x = 1`",
             ),
         };
         self.error(codes::E0224, message, span, label);
@@ -2666,12 +2903,14 @@ impl<'r> Analyzer<'r> {
             // Reference parameters retain reference qualification regardless
             // of a written qualifier. Only scalar/color/enum declarations enter
             // this value-type branch.
-            let value_parameter = param.ty.as_ref().is_some_and(|ty| {
+            let value_parameter = declared_param_type(def, i).is_some_and(|ty| {
                 matches!(
                     &ty.kind,
                     ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color
                 ) || matches!(&ty.kind, ast::FieldTypeKind::Named(name) if self.enums.contains_key(name))
             });
+            let written_qualifier = param.qualifier.filter(|_| value_parameter);
+            let written_qualifier = written_qualifier.map(param_qualifier);
             let fixed_numeric_argument = if matches!(
                 param.qualifier,
                 None | Some(ast::ParamQualifier::Const | ast::ParamQualifier::Simple)
@@ -2680,14 +2919,9 @@ impl<'r> Analyzer<'r> {
             } else {
                 None
             };
+            // A written qualifier of a method's receiver limits it as well.
             if value_parameter {
-                if let Some(declared) = param.qualifier {
-                    let qualifier = match declared {
-                        ast::ParamQualifier::Const => Qualifier::Const,
-                        ast::ParamQualifier::Input => Qualifier::Input,
-                        ast::ParamQualifier::Simple => Qualifier::Simple,
-                        ast::ParamQualifier::Series => Qualifier::Series,
-                    };
+                if let Some(qualifier) = written_qualifier {
                     let found = self.limited_qualifier(&value, qualifier);
                     if qualifier < Qualifier::Series {
                         self.defer_temporal_fixedness_at(
@@ -2732,6 +2966,9 @@ impl<'r> Analyzer<'r> {
             let temp = self.allocate_synthetic_slot(value.ty.clone(), param.span);
             let temp_id = SymbolId(temp.0);
             self.note_sources(temp_id, names);
+            if let Some(written) = written_qualifier {
+                self.names.settle_qualifier(temp_id, written);
+            }
             self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths
                 .insert(temp_id, (self.assignment_controls.len(), self.branch_depth));
@@ -2862,7 +3099,7 @@ impl<'r> Analyzer<'r> {
         self.call_stack.push(frame);
         if self.analyzed_functions.insert(def.span) {
             let scan = self.scan_body_writes(&def.body);
-            self.persistent_write_plan.include(scan);
+            self.persistent_write_plan.include_function(scan);
         }
         let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // A function body's trailing statement may be a tuple expression

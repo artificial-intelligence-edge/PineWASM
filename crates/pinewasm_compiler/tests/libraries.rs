@@ -1821,13 +1821,12 @@ plot(lc.h(close))
 
 #[test]
 fn an_overload_choice_that_would_be_a_guess_is_an_error() {
-    // `ta.sma`'s type is not known before analysis, and the candidates
-    // disagree on it.
+    // A bare `na` has no type of its own, and the candidates disagree on it.
     let unknown = r#"//@version=6
 indicator("Unknown argument type")
 f(float x) => x + 0.5
 f(int x) => x * 10
-plot(f(ta.sma(close, 2)))
+plot(f(na))
 "#;
     assert!(fails_with(
         unknown,

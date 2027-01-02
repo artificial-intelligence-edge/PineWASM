@@ -62,6 +62,13 @@ pub(crate) struct NamesFound {
     /// For each variable that a library's own code writes, what the lowered value
     /// and the conditions around the write read.
     library_flow: HashMap<SymbolId, Vec<SymbolId>>,
+    /// The least qualifier with which a variable chooses an overload: series for
+    /// one of `Summary::reassigned`, the written one for a parameter, and for others
+    /// the strongest among those of their sources.
+    overload_qualifiers: HashMap<SymbolId, Qualifier>,
+    /// The variables of `Summary::last_writes` whose last `:=` is still to come.
+    /// Until then they choose an overload as series.
+    awaiting_write: HashSet<SymbolId>,
     /// The names of the parameters, whose variables are hidden.
     parameters: HashMap<SymbolId, String>,
     /// A library input can be read directly by a write or by a condition
@@ -77,6 +84,26 @@ impl NamesFound {
     /// `variable` is the parameter `name` of a function.
     pub(crate) fn note_parameter(&mut self, variable: SymbolId, name: &str) {
         self.parameters.insert(variable, name.to_owned());
+    }
+
+    /// The least qualifier with which `variable` chooses an overload.
+    pub(crate) fn overload_qualifier(&self, variable: SymbolId) -> Qualifier {
+        if self.awaiting_write.contains(&variable) {
+            return Qualifier::Series;
+        }
+        let known = self.overload_qualifiers.get(&variable);
+        known.copied().unwrap_or(Qualifier::Const)
+    }
+
+    /// The qualifier of the parameter `variable` is the `written` one, whatever
+    /// its value comes from.
+    pub(crate) fn settle_qualifier(&mut self, variable: SymbolId, written: Qualifier) {
+        self.overload_qualifiers.insert(variable, written);
+    }
+
+    /// The last `:=` to `variable` is analyzed.
+    pub(crate) fn end_writes(&mut self, variable: SymbolId) {
+        self.awaiting_write.remove(&variable);
     }
 
     /// The name of `variable`, if it is a parameter.
@@ -258,9 +285,29 @@ impl Analyzer<'_> {
         let mut names = found.split_off(since.names.min(found.len()));
         let mut seen = HashSet::with_capacity(names.len());
         names.retain(|name| seen.insert(*name));
+        let declared = self.symbols[variable.0 as usize].decl_span;
+        if !self.declared_qualifiers.contains_key(&variable) {
+            let least = if self.persistent_write_plan.reassigned.contains(&declared) {
+                Some(Qualifier::Series)
+            } else {
+                let others = names.iter().filter(|name| **name != variable);
+                others
+                    .map(|name| self.names.overload_qualifier(*name))
+                    .max()
+            };
+            if let Some(least) = least {
+                let known = self.names.overload_qualifiers.entry(variable);
+                let known = known.or_insert(least);
+                *known = least.max(*known);
+            }
+        }
+        let writes = &self.persistent_write_plan.last_writes;
+        if writes.contains_key(&declared) && !self.names.sources.contains_key(&variable) {
+            self.names.awaiting_write.insert(variable);
+        }
         let sources = self.names.sources.entry(variable).or_default();
         sources.extend_from_slice(&names);
-        found.append(&mut names);
+        self.names.found.get_mut().append(&mut names);
     }
 
     /// The hidden variable `slot` gets its value from what `value` reads.

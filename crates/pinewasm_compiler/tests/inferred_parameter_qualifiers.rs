@@ -69,6 +69,7 @@ fn arguments_are_independent_and_callers_cannot_restrict_a_returned_parameter() 
         "pass(int x, int y) =>\n    fixed(x)\n    y\nplot(fixed(pass(2,3)))",
         "first(x,y) => x\npass(int x,int y) =>\n    fixed(first(x,y))\n    y\nplot(fixed(pass(2,3)))",
         "pass(int x,int y) =>\n    z = x\n    copy = z\n    z := y\n    fixed(copy)\n    y\nplot(fixed(pass(2,3)))",
+        "method pass(int x) => x\nn = input.int(3)\nplot(fixed(n.pass()))",
     ] {
         rejects(&format!("{sink}{body}"), "E0206");
     }
@@ -82,6 +83,7 @@ fn arguments_are_independent_and_callers_cannot_restrict_a_returned_parameter() 
         "apply(int n) =>\n    simple int z = 1\n    switch n\n        2 => z := 3\n        => z := 1\n    z\nplot(apply(3))",
         "pair(x, y) => [x,y]\napply(int n) =>\n    [a,b] = pair(n,3)\n    fixed(a)\nplot(apply(3))",
         "apply(int n) =>\n    [a,b] = if n > 1\n        [2,3]\n    else\n        [3,4]\n    fixed(a)\nplot(apply(3))",
+        "method keep(simple int n) => n\napply(int n) => n.keep()\nplot(fixed(apply(3)))",
     ] {
         accepts(&format!("{sink}{body}"));
     }
@@ -369,4 +371,28 @@ fn a_sort_field_is_a_constant() {
     accepts(&sort.replace("PARAMETER", "const int n"));
     accepts(&sort.replace("PARAMETER", "n"));
     rejects(&sort.replace("PARAMETER", "int n"), "E0234");
+}
+
+/// The overload that a typed parameter picks is one that it may enter, also for
+/// the value that a function returns from it.
+#[test]
+fn the_choice_of_an_overload_agrees_with_the_limit() {
+    let pair = "f(simple int x) => 1\nf(series int x) => 2\n";
+    for body in [
+        "pass(int n) => n\nplot(f(pass(3)))",
+        "h(int n) => f(n)\nplot(h(3))",
+        "h(int n) => f(n) + ta.ema(close, n)\nplot(h(3))",
+        "method h(int n) => f(n)\nplot((3).h())",
+    ] {
+        accepts(&format!("{pair}{body}"));
+    }
+    // The chosen overload makes the parameter `simple`.
+    let fixed = "f(const int x) => 1\nf(simple int x) => 2\n";
+    accepts(&format!(
+        "{fixed}h(int n) => f(n)\nsimple int s = h(3)\nplot(s)"
+    ));
+    rejects(
+        &format!("{fixed}pass(int n) => n\nplot(f(pass(3)))"),
+        "E0224",
+    );
 }

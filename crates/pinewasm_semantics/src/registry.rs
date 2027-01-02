@@ -1781,17 +1781,6 @@ impl BuiltinRegistry {
         self.functions.get(name)
     }
 
-    /// Whether `name` without parentheses is a variable of the `ta` namespace,
-    /// such as `ta.obv`. `ta.tr` and `ta.vwap` are functions as well.
-    pub(crate) fn is_ta_variable(&self, name: &str) -> bool {
-        self.lookup_function(name).is_some_and(|function| {
-            matches!(
-                function.kind,
-                BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap)
-            ) || function.ta_engine.as_ref().is_some_and(Vec::is_empty)
-        })
-    }
-
     pub fn lookup_constant(&self, name: &str) -> Option<&BuiltinConstant> {
         self.constants.get(name)
     }

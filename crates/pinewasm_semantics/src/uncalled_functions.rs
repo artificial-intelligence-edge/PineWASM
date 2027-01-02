@@ -18,8 +18,9 @@
 //! arguments and declared types. Where a name could be legal the walk is
 //! silent, so it refuses no body that a call could accept. It is silent too
 //! where a call refuses a name that is legal in Pine. That is a method that calls
-//! the built-in one of its own name, and `m(x)`, which a call reads as the
-//! function or the output `m` where a method `m` can be meant.
+//! the built-in one of its own name with the same parameters, and `m(x)`, which
+//! a call reads as the function or the output `m` where a method `m` can be
+//! meant.
 //!
 //! The walk only reads the analysis and adds errors to it, so it changes nothing
 //! in a script that compiles. No list of the script or of a library is searched

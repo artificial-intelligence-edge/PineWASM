@@ -326,6 +326,7 @@ fn ema_rejects_forwarded_series_lengths_before_folding_or_binding_inputs() {
         "f(series int l) => ta.ema(length = l, source = close)\nplot(f(l = n))",
         "f(series int l = 2) => ta.ema(close, l)\nplot(f())",
         "g(x) => ta.ema(close, x)\nf(series int l) => g(l)\nplot(f(2))",
+        "method avg(series int l) => ta.ema(close, l)\nplot(n.avg())",
         "f(series int l) => ta.ema(close, l)\nplot(request.security(syminfo.tickerid, \"D\", f(2)))",
     ] {
         let source = format!("{}{body}\n", header(2));

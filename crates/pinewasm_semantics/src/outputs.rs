@@ -1257,12 +1257,12 @@ impl<'r> Analyzer<'r> {
     /// the `var` that it is read from. That one can also be below the `fill`: a `:=` to
     /// another ID there is an error of its own.
     fn may_be_cleared(&self, id: SymbolId) -> bool {
-        let writes = &self.persistent_write_plan;
+        let reassigned = &self.persistent_write_plan.reassigned;
         self.cleared_plot_ids.contains(&id)
             || self
                 .plot_handle_persistent_roots(id)
                 .iter()
-                .any(|root| writes.can_write(self.symbols[root.0 as usize].decl_span))
+                .any(|root| reassigned.contains(&self.symbols[root.0 as usize].decl_span))
     }
 
     /// The colors of a `fill` between IDs that may be `na`: each is `na` on the bars

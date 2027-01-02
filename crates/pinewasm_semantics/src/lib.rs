@@ -456,8 +456,8 @@ struct Analyzer<'r> {
     /// Number of chained method-call receivers bound so far; used to mint the
     /// non-colliding `%recvN` synthetic names (method chaining).
     method_recv_counter: u32,
-    /// Stores for computed method arguments run on the first read of
-    /// their generated names in bound parameter order.
+    /// Stores for computed arguments of an overloaded function or method run
+    /// on the first read of their generated names in bound parameter order.
     method_arg_stmts: HashMap<String, Vec<HirStmt>>,
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
@@ -3666,24 +3666,70 @@ fn fmt_field_type_key(ty: &ast::FieldType) -> String {
 /// Whether two definitions share a signature, which makes the second one a
 /// redefinition rather than an overload: the same parameter count and, at
 /// each position, the same declared type (an untyped parameter matches only
-/// another untyped one). The compiler applies the same rule to each imported
-/// library's functions.
+/// another untyped one) and, where both definitions require the argument, the
+/// same qualifier of a scalar or color. The compiler applies the same rule to
+/// each imported library's functions.
 pub fn same_signature(a: &ast::FuncDef, b: &ast::FuncDef) -> bool {
     a.params.len() == b.params.len()
-        && a.params.iter().zip(&b.params).all(|(x, y)| {
-            x.ty.as_ref().map(fmt_field_type_key) == y.ty.as_ref().map(fmt_field_type_key)
-        })
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .enumerate()
+            .all(|(index, (x, y))| {
+                x.ty.as_ref().map(fmt_field_type_key) == y.ty.as_ref().map(fmt_field_type_key)
+                    && (x.default.is_some()
+                        || y.default.is_some()
+                        || declared_value_qualifier(a, index) == declared_value_qualifier(b, index))
+            })
+}
+
+/// The declared type of a parameter. A method keeps that of its first one as
+/// the receiver type.
+fn declared_param_type(def: &ast::FuncDef, index: usize) -> Option<&ast::FieldType> {
+    let ty = def.params.get(index)?.ty.as_ref();
+    ty.or(def.receiver.as_ref().filter(|_| index == 0))
+}
+
+/// The qualifier that tells a scalar or color parameter from one of the same
+/// type in another overload. It is series where the source writes none. Other
+/// parameters have none: a qualifier has no effect on a reference, and an enum
+/// looks like an object type here.
+fn declared_value_qualifier(def: &ast::FuncDef, index: usize) -> Option<Qualifier> {
+    match declared_param_type(def, index)?.kind {
+        ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color => {
+            let written = def.params[index].qualifier;
+            Some(written.map_or(Qualifier::Series, param_qualifier))
+        }
+        _ => None,
+    }
+}
+
+fn param_qualifier(written: ast::ParamQualifier) -> Qualifier {
+    match written {
+        ast::ParamQualifier::Const => Qualifier::Const,
+        ast::ParamQualifier::Input => Qualifier::Input,
+        ast::ParamQualifier::Simple => Qualifier::Simple,
+        ast::ParamQualifier::Series => Qualifier::Series,
+    }
 }
 
 /// Why [`Analyzer::select_overload`] found no single overload for a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OverloadMiss {
     /// No overload can bind the arguments, or every one that can declares a
-    /// type that a known argument type does not match.
+    /// type or a qualifier that a known argument does not match.
     NoneFits,
     /// Several overloads remain, and the argument types known before analysis
     /// do not single one out.
     Ambiguous,
+    /// Several overloads declare the same for every argument of the call.
+    SameParameters,
+    /// Each of several overloads is the closest by qualifier for one argument,
+    /// and none is for all of them.
+    CrossedQualifiers,
+    /// Several overloads remain that differ only in qualifiers, and those of
+    /// the arguments at these positions are not known before analysis.
+    UnknownQualifiers(Vec<usize>),
 }
 
 /// The index of the parameter of `def` that the argument at `index` binds to:

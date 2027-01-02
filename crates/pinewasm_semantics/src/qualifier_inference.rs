@@ -164,6 +164,19 @@ impl Analyzer<'_> {
         }
     }
 
+    /// The least qualifier with which a variable that depends on typed parameters
+    /// without a written qualifier chooses an overload. It agrees with
+    /// [`Self::limited_qualifier`]: `simple` in the function of the parameter, and
+    /// `series` once a function has returned the value.
+    pub(super) fn parameter_overload_qualifier(&self, symbol: SymbolId) -> Qualifier {
+        let mut inference = self.inference.borrow_mut();
+        match inference.origins.get(&symbol).copied() {
+            None => Qualifier::Const,
+            Some(origin) if inference.reaches_series(&[origin]) => Qualifier::Series,
+            Some(_) => Qualifier::Simple,
+        }
+    }
+
     pub(super) fn parameter_tuple_sources<'e>(
         &self,
         elements: &[HirExpr],
