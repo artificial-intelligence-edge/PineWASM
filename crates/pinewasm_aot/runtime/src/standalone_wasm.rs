@@ -1964,6 +1964,10 @@ fn fill_calendar_pass(
             Some(exchange) => exchange,
             None => *exchange.insert(request_exchange(text, zones)?),
         };
+        if exchange.matches_chart(Period::Calendar(calendar)) {
+            check_nominal_closes(exchange.chart.seconds, fill, &lane_addr).map_err(|_| ())?;
+            continue;
+        }
         let cell = u32::from(u16::from_le_bytes([entry.cell[6], entry.cell[7]]));
         let out = BUILTIN_LANE_COUNT
             .checked_add(entry.index)
@@ -1997,9 +2001,11 @@ fn calendar_buckets(
     let zone = exchange.calendar_grouping(calendar)?;
     let chart_seconds = exchange.chart.seconds;
     // What dates a bar (`BarDates` in the interpreter's resampler).
-    let by_day = chart_seconds == 86_400 && matches!(calendar, Calendar::Months(_));
+    let by_day = chart_seconds == 86_400
+        && (matches!(calendar, Calendar::Months(_)) || exchange.session.has_explicit_week());
     let covered = exchange.session.daily_hours().filter(|_| by_day);
     let period = exchange.calendar_period();
+    let week = exchange.session.week_calendar();
     for bar in 0..bars {
         let open = load_f64(lane_addr(LANE_TIME, bar)) as i64;
         let dated = |day: i64| (day.saturating_mul(86_400_000), 0);
@@ -2007,21 +2013,21 @@ fn calendar_buckets(
             dated(hours.date_of(&zone, open))
         } else {
             let width = chart_seconds.saturating_mul(1000);
-            let Some(close) = exchange.session.chart_close(&zone, open, width, period) else {
+            let Some(close) = exchange.session.span_end(&zone, open, width, period) else {
                 set_err(&[b"timeframe close time exceeds the i64 timestamp range"]);
                 return Err(SecurityError::Request);
             };
             if let Some(period) = period {
                 dated(exchange.session.last_date(&zone, open, period))
             } else {
-                // The exchange's offset at the bar's close.
+                // The exchange's offset where the bar ends (`MarketData::span_end_at`).
                 let close = close.saturating_sub(1);
                 (close, i64::from(zone.offset_at(close.div_euclid(1000))))
             }
         };
         store_i64(
             lane_addr(out, bar),
-            calendar_bucket_id(instant, offset, calendar),
+            calendar_bucket_id(instant, offset, calendar, week),
         );
     }
     Ok(())
@@ -2033,10 +2039,10 @@ fn calendar_buckets(
 /// (`calendar::ChartTimeframe`). Returns 0, or −1 with the error slot set.
 ///
 /// The emitted entry point calls it after [`standalone_wasm_fill_lanes`],
-/// and only in a module whose program reads the chart timeframe. Such a
-/// program requires the request's `timeframe` string: the interpreter's
-/// `1D` default would silently mismeasure an intraday feed. Every other
-/// module ignores the field like any unknown key, and carries none of this.
+/// and only in a module whose program reads the chart timeframe. When
+/// `required` is zero, only `isticks` needs this data and a missing field
+/// gives the daily default. All other timeframe reads need an explicit
+/// value to avoid silently mismeasuring an intraday feed.
 ///
 /// The interpreter refuses market data whose timeframe has no millisecond
 /// length, or puts some bar's nominal close (`open + length`) outside `i64`,
@@ -2054,6 +2060,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
     json_len: usize,
     slice_end: u32,
     cell: u32,
+    required: u32,
 ) -> i32 {
     if linear_memory_range(json_ptr, json_len).is_none() {
         set_err(&[b"lane input range is outside linear memory"]);
@@ -2068,7 +2075,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
         Ok(text)
     };
     match metadata
-        .and_then(request_timeframe)
+        .and_then(|text| request_timeframe(text, required != 0))
         .and_then(|timeframe| fill_chart_timeframe(cell, timeframe, slice_end))
     {
         Ok(()) => 0,
@@ -2079,7 +2086,7 @@ pub unsafe extern "C" fn standalone_wasm_fill_timeframe(
 /// The request's `timeframe`, from a walk of its top-level keys. Structure
 /// was validated by [`scan_pass`], but every shape check is repeated, as in
 /// [`fill_pass`].
-fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()> {
+fn request_timeframe(text: &[u8], required: bool) -> Result<crate::calendar::ChartTimeframe, ()> {
     let s = &mut Scan { b: text, pos: 0 };
     let mut timeframe = None;
     s.skip_ws();
@@ -2118,6 +2125,11 @@ fn request_timeframe(text: &[u8]) -> Result<crate::calendar::ChartTimeframe, ()>
             break;
         }
     }
+    // Only a module that reads isticks alone can omit the field. Invalid
+    // supplied metadata has already failed the ordinary checks above.
+    if !required && timeframe.is_none() {
+        timeframe = crate::calendar::chart_timeframe(b"1D");
+    }
     timeframe.ok_or_else(|| set_err(&[b"missing required field: ", b"timeframe"]))
 }
 
@@ -2145,6 +2157,26 @@ impl Exchange {
             Some(CalendarPeriod::Weeks(self.chart.multiplier))
         } else {
             None
+        }
+    }
+
+    /// Whether `period` is the chart's own timeframe. A chart whose text names
+    /// no timeframe, such as a tick chart, matches only a chart-relative one.
+    fn matches_chart(self, period: Period) -> bool {
+        match period {
+            Period::Own => true,
+            _ if !self.chart.exact => false,
+            Period::Fixed(seconds) => {
+                self.calendar_period().is_none() && self.chart.seconds == seconds
+            }
+            Period::Calendar(Calendar::Weeks(weeks)) => matches!(
+                self.calendar_period(),
+                Some(pinewasm_tz::CalendarPeriod::Weeks(count)) if count == i64::from(weeks)
+            ),
+            Period::Calendar(Calendar::Months(months)) => matches!(
+                self.calendar_period(),
+                Some(pinewasm_tz::CalendarPeriod::Months(count)) if count == i64::from(months)
+            ),
         }
     }
 
@@ -2313,7 +2345,7 @@ fn request_exchange(text: &[u8], zones: &'static [u8]) -> Result<Exchange, ()> {
 }
 
 fn read_exchange(text: &[u8], zones: &'static [u8], required: bool) -> Result<Exchange, ()> {
-    let chart = request_timeframe(text)?;
+    let chart = request_timeframe(text, true)?;
     let field = |name: &[u8], default: &'static [u8]| match request_string_field(text, name)? {
         Some(value) => Ok(value),
         None if required => {
@@ -2346,11 +2378,18 @@ fn read_exchange(text: &[u8], zones: &'static [u8], required: bool) -> Result<Ex
 /// regard to ASCII case after surrounding whitespace is removed, as
 /// `pinewasm_tz::resolve` matches it: a fixed offset when the zone has only
 /// ever kept one. `None` for a name the table does not hold.
-///
+fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZone<'static>> {
+    let zone = pinewasm_tz::Zone::from_tzif(carried_zone_bytes(zones, name)?)?;
+    Some(match zone.constant_offset() {
+        Some(offset) => pinewasm_tz::TimeZone::Fixed(offset),
+        None => pinewasm_tz::TimeZone::Rules(zone),
+    })
+}
+
 /// The table (`pinewasm_aot::zones`): a little-endian `u32` count, then per
 /// entry a `u8` name length, the lowercase ASCII name, and the `u32` offset
 /// and `u32` length of its TZif bytes from the table's start.
-fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZone<'static>> {
+fn carried_zone_bytes<'a>(zones: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let name = name.trim().as_bytes();
     let read_u32 = |at: usize| -> Option<usize> {
         let bytes = zones.get(at..at.checked_add(4)?)?;
@@ -2365,12 +2404,7 @@ fn carried_zone(zones: &'static [u8], name: &str) -> Option<pinewasm_tz::TimeZon
         let data_len = read_u32(at + 5 + len)?;
         at += 9 + len;
         if entry.eq_ignore_ascii_case(name) {
-            let tzif = zones.get(data_at..data_at.checked_add(data_len)?)?;
-            let zone = pinewasm_tz::Zone::from_tzif(tzif)?;
-            return Some(match zone.constant_offset() {
-                Some(offset) => pinewasm_tz::TimeZone::Fixed(offset),
-                None => pinewasm_tz::TimeZone::Rules(zone),
-            });
+            return zones.get(data_at..data_at.checked_add(data_len)?);
         }
     }
     None
@@ -2462,6 +2496,56 @@ fn fill_chart_timeframe(
     Ok(())
 }
 
+/// Resolve the exchange timezone for numeric timestamps once per request.
+/// The low word is a signed offset or an address in the module's static
+/// table, the high word is 1 (fixed) or the TZif length. Zero means error.
+/// No chart timeframe or session is required to interpret calendar fields.
+///
+/// # Safety
+///
+/// `json_ptr` must refer to `json_len` readable bytes of the scanned request.
+/// The module's zone table at `zones_ptr` must be readable for `zones_len`
+/// bytes for the instance's life. Only a bounded slice of that table can
+/// supply an address to `standalone_wasm_timestamp`.
+#[no_mangle]
+pub unsafe extern "C" fn standalone_wasm_timestamp_zone(
+    json_ptr: *const u8,
+    json_len: usize,
+    zones_ptr: *const u8,
+    zones_len: usize,
+) -> u64 {
+    // SAFETY: the evaluator supplies the scanned request and the module's
+    // static zone table after relocation, as for chart closes.
+    let (Some(text), zones) = (unsafe {
+        (
+            request_text(json_ptr, json_len),
+            zone_table(zones_ptr, zones_len),
+        )
+    }) else {
+        return 0;
+    };
+    let Ok(name) = request_string_field(text, b"timezone")
+        .and_then(|value| utf8_field(value.unwrap_or(b"UTC"), b"timezone"))
+    else {
+        return 0;
+    };
+    if let Some(offset) = pinewasm_tz::parse_fixed(name) {
+        return (1_u64 << 32) | u64::from(u32::from_ne_bytes(offset.to_ne_bytes()));
+    }
+    if let Some(bytes) = carried_zone_bytes(zones, name) {
+        if let (Ok(ptr), Ok(len)) = (
+            u32::try_from(bytes.as_ptr().addr()),
+            u32::try_from(bytes.len()),
+        ) {
+            if len > 1 {
+                return (u64::from(len) << 32) | u64::from(ptr);
+            }
+        }
+    }
+    set_err(&[b"timestamp needs a fixed offset or a time zone the module carries"]);
+    0
+}
+
 /// Fill the private `time_close` lane. Modules without grouped requests have
 /// always accepted just the timeframe. Their optional exchange fields default
 /// to UTC with no declared hours, as in the interpreter.
@@ -2494,16 +2578,20 @@ pub unsafe extern "C" fn standalone_wasm_fill_chart_close(
         return -1;
     };
     let period = exchange.calendar_period();
-    // A fixed bar outside a single intraday session only needs its width.
-    // A missing zone must never turn an exchange date into a UTC date.
+    // A bar that follows no session only needs its width. A missing zone must never
+    // turn an exchange date into a UTC date.
+    // The bars of a tick chart have the nominal length of a day, but cover no session.
+    let ticks = exchange.chart.flags & timeframe_flag::TICKS != 0;
+    let follows_session = match exchange.session {
+        _ if ticks => false,
+        pinewasm_tz::SessionShape::SinglePeriod(_) => exchange.chart.seconds <= 86_400,
+        pinewasm_tz::SessionShape::SeveralPeriods(_)
+        | pinewasm_tz::SessionShape::Overnight(Some(_)) => exchange.chart.seconds == 86_400,
+        _ => false,
+    };
     let zone = match exchange.zone {
         Some(zone) => zone,
-        None if period.is_none()
-            && (exchange.chart.seconds >= 86_400
-                || !matches!(exchange.session, pinewasm_tz::SessionShape::SinglePeriod(_))) =>
-        {
-            pinewasm_tz::TimeZone::Fixed(0)
-        }
+        None if period.is_none() && !follows_session => pinewasm_tz::TimeZone::Fixed(0),
         None => {
             set_err(&[b"time_close needs a fixed offset or a time zone the module carries"]);
             return -1;
@@ -2512,9 +2600,20 @@ pub unsafe extern "C" fn standalone_wasm_fill_chart_close(
     let bars = load_u32(OFF_BARS);
     let time_lane = load_u32(OFF_BUILTIN_BASE) + LANE_TIME * 8 * bars;
     let width = exchange.chart.seconds.saturating_mul(1000);
-    for bar in 0..slice_end.min(bars) {
-        let open = load_f64(time_lane + bar * 8) as i64;
-        let Some(close) = exchange.session.chart_close(&zone, open, width, period) else {
+    let filled = slice_end.min(bars);
+    let open_of = |bar: u32| load_f64(time_lane + bar * 8) as i64;
+    for bar in 0..filled {
+        let open = open_of(bar);
+        // A direct call each: this runtime has no table for a function pointer.
+        let close = if ticks {
+            exchange.session.span_end(&zone, open, width, period)
+        } else {
+            let next = (bar + 1 < filled).then(|| open_of(bar + 1));
+            exchange
+                .session
+                .chart_close_before(&zone, open, next, width, period)
+        };
+        let Some(close) = close else {
             set_err(&[b"timeframe close time exceeds the i64 timestamp range"]);
             return -1;
         };
@@ -3293,10 +3392,7 @@ fn fill_security_lane(
     };
     let charge = i64::try_from(u64::from(bars).saturating_mul(per_bar).saturating_add(once))
         .unwrap_or(i64::MAX);
-    // The chart's own period: every bar is its own bucket. The module is
-    // not told the period, so it cannot walk period-wide buckets from the
-    // first bar. It also has no lower-than-chart check: such a request
-    // resamples into its own, narrower buckets.
+    // A request for the chart's period uses each chart bar as its own bucket.
     //
     // Fixed buckets follow the exchange's clock: each bar's open on that
     // clock, for a session whose bucket starts are settled, or walked from
@@ -3305,6 +3401,7 @@ fn fill_security_lane(
     let time_at = |bar: u32| load_f64(lane_addr(LANE_TIME, bar)) as i64;
     let rule = match period {
         Period::Own => Rule::Own,
+        _ if source != security_source::TIME_OPEN && exchange.matches_chart(period) => Rule::Own,
         Period::Fixed(seconds) => exchange.grouping(seconds, bars, &time_at)?,
         Period::Calendar(_) if written => Rule::Written,
         Period::Calendar(_) => return Err(SecurityError::Calendar),

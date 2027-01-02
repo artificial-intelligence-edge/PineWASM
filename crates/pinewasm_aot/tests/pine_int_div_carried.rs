@@ -155,7 +155,7 @@ fn kept_integer_division_matches_interpreter_in_the_standalone_module() {
         }
     }
     // Compares every accepted kept-division shape, including the added ones, at 8 input values.
-    assert_eq!(compared + failed, (45 + 13) * 8);
+    assert_eq!(compared + failed, (45 + 14) * 8);
     // The comparison is only meaningful if uneven quotients reached the plot.
     assert!(
         fractional > 400,
@@ -165,6 +165,35 @@ fn kept_integer_division_matches_interpreter_in_the_standalone_module() {
     eprintln!(
         "{compared} scripts compared, {fractional} fractional samples, {failed} failed in both"
     );
+}
+
+/// The offset repeats -1, -0.5, 0, 0.5, 1. It rounds down, so the first two
+/// name a bar that does not exist.
+#[test]
+fn a_carried_history_offset_rounds_down() {
+    let data = synthetic_data(20);
+    let doubled: Vec<f64> = data.close.iter().map(|close| close * 2.0).collect();
+    for (target, series) in [("close", &data.close), ("doubled", &doubled)] {
+        let program = csil(&format!(
+            "//@version=6\nindicator(\"down\")\ndoubled = close * 2\nback = (bar_index % 5 - 2) / 2\nplot({target}[back])\n"
+        ));
+        let expected: Vec<u64> = (0..20)
+            .map(|bar| match bar % 5 {
+                0 | 1 => f64::NAN,
+                2 | 3 => series[bar],
+                _ => series[bar - 1],
+            })
+            .map(f64::to_bits)
+            .collect();
+        let reference = run(&program, &data, &RunOptions::default());
+        assert_eq!(plot_bits(&reference, 0), expected, "{target}: interpreter");
+        let wasm = compile_standalone_wasm_program(&program, &INDICATOR).expect("carried");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        host.evaluate(&standalone_wasm_wire(&data, None))
+            .expect("evaluates");
+        let lane: Vec<u64> = host.plot_lane(0).iter().map(|x| x.to_bits()).collect();
+        assert_eq!(lane, expected, "{target}: module");
+    }
 }
 
 /// A designated strategy-type module compiles the signal slice first, so the
