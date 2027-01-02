@@ -204,8 +204,7 @@ unusual or where the v5 code almost certainly meant the v6 behavior:
 
 - The migrator reads source through PineWASM's parser. Scripts using syntax
   the parser does not accept yet are reported as `parseError` and left
-  unchanged; the largest remaining gap is several statements on one line
-  separated by commas. The parser's input limits apply as well: a script over
+  unchanged. The parser's input limits apply as well: a script over
   1 MiB is `parseError`, and so is one whose v6 text would pass that limit,
   because the migrator returns a whole migration or none.
 - Built-in type words such as `int`, `float`, `bool`, `string`, and `type` are
@@ -216,7 +215,7 @@ unusual or where the v5 code almost certainly meant the v6 behavior:
   It does not infer a receiver type from hash-map iteration order.
 - Version 4 and earlier scripts must first be brought to v5.
 - The output is valid v6, but it can use constructs PineWASM does not yet
-  compile (for example, stateful calls inside loop bodies). `pinewasm check`
+  compile (for example, `ta.ema` inside a loop body). `pinewasm check`
   on the output reports those as ordinary compiler diagnostics.
 
 ## Repeatable validation
