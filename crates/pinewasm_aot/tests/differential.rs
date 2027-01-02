@@ -10995,6 +10995,26 @@ fn per_bar_string_formats_execute_through_compiled_wasm() {
 }
 
 #[test]
+fn str_match_patterns_agree_on_the_hosted_routes() {
+    let source = r#"//@version=6
+indicator("Patterns")
+pattern = bar_index % 2 == 0 ? "\\w{8}" : "(?U)\\w+"
+log.info(str.match("abcdéfghijklm", pattern))
+log.info(str.match("AAPL 150\n", "\\w+\\h\\d+$"))
+plot(str.length(str.match("Café 12", pattern)))
+"#;
+    let data = synthetic_data(4);
+    let outcome = differential_with_outcome(source, &data, "str.match patterns");
+    let messages: Vec<_> = outcome.logs.iter().map(|log| &*log.message).collect();
+    assert_eq!(
+        messages[..4],
+        ["fghijklm", "AAPL 150", "abcdéfghijklm", "AAPL 150"]
+    );
+    let lengths: Vec<_> = outcome.plots[0].values.clone();
+    assert_eq!(lengths[..2], [Value::Float(0.0), Value::Float(4.0)]);
+}
+
+#[test]
 fn per_bar_time_formats_execute_through_compiled_wasm() {
     let program = compile_csil("indicator(\"Time format\")\nf = bar_index == 0 ? \"yyyy-MM-dd HH:mm\" : \"HH:mm\"\nz = bar_index == 0 ? \"UTC\" : \"UTC+1\"\nlog.info(str.format_time(0, f, z))\nplot(close)\n");
     let artifact = compile_program_to_wasm(&program).expect("series time formatting compiles");

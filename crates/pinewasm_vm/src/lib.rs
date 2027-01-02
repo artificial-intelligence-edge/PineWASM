@@ -26,7 +26,6 @@
 //! tick and committing on `is_bar_close` (see [`run`] and docs/runtime.md).
 #![forbid(unsafe_code)]
 
-use fancy_regex::{Regex, RegexBuilder};
 use pinewasm_csil::{
     CalendarField, CsilInstr, CsilProgram, DisplayStyle, OrderKind, PlotColorRole, PureFunc,
     TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
@@ -3686,13 +3685,8 @@ struct Vm {
     /// How far the feed has been checked against its day session, for a chart
     /// bar past its end ([`Vm::session_bar_open`]).
     session_scan: resample::SessionScan,
-    /// Memoized compiled regex patterns for `str.match`. Most patterns are
-    /// const strings; caching keeps the per-bar pure-call path cheap while
-    /// still allowing dynamic series string patterns.
-    regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
-    /// UTF-8 bytes held by keys and cached compile-error strings in
-    /// `regex_memo`. Compiled automata have separate builder size limits.
-    regex_memo_bytes: usize,
+    /// Memoized compiled regex patterns for `str.match`.
+    regex_memo: regex_pattern::RegexMemo,
     /// Cumulative runtime string bytes reserved during this run. This is an
     /// allocation-churn bound, so bytes are intentionally never returned.
     string_bytes_allocated: usize,
@@ -3742,7 +3736,8 @@ const REGISTERED_DRAW_KINDS: usize = 6;
 /// Regex limits are intentionally independent of host input. Patterns remain
 /// expressive enough for Pine-style lookaround while malformed or adversarial
 /// dynamic patterns cannot grow an unbounded compile cache or backtrack
-/// indefinitely.
+/// indefinitely. The pattern limit applies again after the translation in
+/// [`regex_pattern`].
 const MAX_REGEX_PATTERN_BYTES: usize = 16 * 1024;
 const MAX_REGEX_MEMO_ENTRIES: usize = 64;
 const MAX_REGEX_MEMO_BYTES: usize = 256 * 1024;
@@ -6612,8 +6607,7 @@ impl Vm {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
-            regex_memo: HashMap::new(),
-            regex_memo_bytes: 0,
+            regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: state_bytes,
             transient_vm_bytes: 0,
@@ -14411,58 +14405,12 @@ impl Vm {
                 self.pure_str(func, &args[1], pc)?,
             ) {
                 // Regex match: the first matched substring, or "" if absent.
-                // `fancy-regex` supports lookaround in patterns while keeping
-                // invalid/evaluation failures structured.
                 (Some(hay), Some(pat)) => {
-                    if pat.len() > MAX_REGEX_PATTERN_BYTES {
-                        return Err(self.fail(
-                            RuntimeErrorKind::StringLimitExceeded,
-                            format!(
-                                "`str.match` pattern is {} bytes; maximum is {MAX_REGEX_PATTERN_BYTES}",
-                                pat.len()
-                            ),
-                            pc,
-                        ));
-                    }
-                    let compiled = if let Some(cached) = self.regex_memo.get(pat) {
-                        cached.clone()
-                    } else {
-                        // RegexBuilder owns one pattern string and build()
-                        // clones it into the compiled representation. Charge
-                        // both before either allocation.
-                        let translated = self.regex_pattern(pat, pc)?;
-                        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
-                        let mut builder = RegexBuilder::new(&translated);
-                        builder
-                            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-                            .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                            .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT);
-                        let compiled = builder.build().map(Arc::new).map_err(|err| err.to_string());
-                        let memo_bytes = pat
-                            .len()
-                            .saturating_add(compiled.as_ref().err().map_or(0, String::len));
-                        if self.regex_memo.len() < MAX_REGEX_MEMO_ENTRIES
-                            && self.regex_memo_bytes.saturating_add(memo_bytes)
-                                <= MAX_REGEX_MEMO_BYTES
-                        {
-                            self.reserve_string_bytes(memo_bytes, pc)?;
-                            self.regex_memo_bytes =
-                                self.regex_memo_bytes.saturating_add(memo_bytes);
-                            self.regex_memo.insert(pat.to_string(), compiled.clone());
-                        }
-                        compiled
-                    };
-                    let regex = compiled.map_err(|err| {
-                        self.fail(
-                            RuntimeErrorKind::Unsupported,
-                            format!("`str.match` invalid regex pattern: {err}"),
-                            pc,
-                        )
-                    })?;
+                    let regex = self.regex(pat, hay, pc)?;
                     let matched = regex.find(hay).map_err(|err| {
                         self.fail(
                             RuntimeErrorKind::Unsupported,
-                            format!("`str.match` regex evaluation failed: {err}"),
+                            regex_pattern::search_error_message(&err),
                             pc,
                         )
                     })?;
@@ -18495,8 +18443,7 @@ pub(crate) struct AotVmState {
     pivot_states: HashMap<usize, PivotPointState>,
     time_func_memo: HashMap<String, resample::BucketOpens>,
     session_scan: resample::SessionScan,
-    regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
-    regex_memo_bytes: usize,
+    regex_memo: regex_pattern::RegexMemo,
     string_bytes_allocated: usize,
     bytes_reserved: usize,
     /// Empty vectors recycled across calls so per-call Vm assembly never
@@ -18720,8 +18667,7 @@ impl AotVmState {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
-            regex_memo: HashMap::new(),
-            regex_memo_bytes: 0,
+            regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: 0,
             user_slots: Vec::new(),
@@ -18967,7 +18913,6 @@ impl Vm {
             time_func_memo: std::mem::take(&mut st.time_func_memo),
             session_scan: st.session_scan,
             regex_memo: std::mem::take(&mut st.regex_memo),
-            regex_memo_bytes: st.regex_memo_bytes,
             string_bytes_allocated: st.string_bytes_allocated,
             bytes_reserved: st.bytes_reserved,
             transient_vm_bytes: 0,
@@ -19023,7 +18968,6 @@ impl Vm {
         st.time_func_memo = std::mem::take(&mut self.time_func_memo);
         st.session_scan = self.session_scan;
         st.regex_memo = std::mem::take(&mut self.regex_memo);
-        st.regex_memo_bytes = self.regex_memo_bytes;
         st.string_bytes_allocated = self.string_bytes_allocated;
         st.bytes_reserved = self.bytes_reserved;
     }
