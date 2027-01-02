@@ -644,12 +644,25 @@ impl VmHost {
         self.core.state.take_alerts()
     }
 
+    /// The interpreter's message when it rejects this run's market data
+    /// ([`MarketData::validate`]), or `None` for data it accepts. The run
+    /// must then use the interpreter, for an indicator as for a strategy.
+    /// The module's first host call returns `ABI_MISMATCH` with this message
+    /// and [`VmHost::drain_strategy`] refuses with it, but a module that
+    /// makes no host call reads its lanes unchecked, so the loader should
+    /// check this before the run.
+    pub fn data_refusal(&self) -> Option<&str> {
+        self.core.state.data_refusal()
+    }
+
     /// Why this run's `strategy()` must rerun on the interpreter
     /// (a declaration setting, or a bar among the host's `bars` that the
     /// native bar loop cannot follow), or `None` when it can run natively.
     /// A strategy module's first host call returns `ABI_MISMATCH` with this
     /// reason, and [`VmHost::drain_strategy`] refuses, so the loader may
-    /// check it first and skip the run.
+    /// check it first and skip the run. Market data the interpreter rejects
+    /// are a reason here too, but both calls then give the message of
+    /// [`VmHost::data_refusal`] instead of this one.
     pub fn strategy_refusal(&self) -> Option<&'static str> {
         self.core.state.strategy_refusal(self.core.bars)
     }
@@ -662,13 +675,17 @@ impl VmHost {
     /// stream, so drain this before [`VmHost::drain_alerts`]. `Ok(None)` for
     /// an indicator, an already-drained run, or a run that stopped before its
     /// first bar ([`pre_bar_status`]), which the interpreter reports with no
-    /// strategy results; `Err` with the [`VmHost::strategy_refusal`] reason
-    /// when the run must use the interpreter.
+    /// strategy results; `Err` with the [`VmHost::data_refusal`] or
+    /// [`VmHost::strategy_refusal`] reason when the run must use the
+    /// interpreter.
     pub fn drain_strategy(
         &mut self,
         status: i32,
         bars_executed: u32,
     ) -> Result<Option<StrategyOutcome>, String> {
+        if let Some(why) = self.data_refusal() {
+            return Err(why.to_string());
+        }
         if let Some(why) = self.strategy_refusal() {
             return Err(why.to_string());
         }
@@ -710,6 +727,11 @@ impl VmHost {
             gc_site::COLLECT => return self.gc_collect(bar, cells, false),
             gc_site::COLLECT_IF_DUE => return self.gc_collect(bar, cells, true),
             _ => {}
+        }
+        // Data the interpreter rejects reroutes the run before any effect.
+        if let Some(why) = self.core.state.data_refusal() {
+            self.core.mismatch = Some(why.to_string());
+            return vm_status::ABI_MISMATCH;
         }
         // A strategy module's broker follows the module's bars; one this run
         // cannot follow, or a call for a bar the broker has already closed,

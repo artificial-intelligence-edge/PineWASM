@@ -2239,7 +2239,10 @@ impl AotHost {
     /// and before `drainAlerts`, which then carries the order-fill alerts
     /// too. Throws the reason this request must rerun on the PineWASM
     /// interpreter instead (a strategy setting or bar data the native
-    /// broker path does not reproduce).
+    /// broker path does not reproduce). For market data that `runProgram`
+    /// refuses it throws the message of `runProgram`, for an indicator too.
+    /// Only a module that needs nothing from this host, with no host site
+    /// and no display style, still gets null for such data.
     #[wasm_bindgen(
         js_name = drainStrategy,
         unchecked_return_type = "StrategyOutcome | null"

@@ -15824,12 +15824,9 @@ fn a_chart_strategy_host_refuses_malformed_market_data() {
     short_time.time.truncate(120);
     for (data, lane) in [(short_high, "high"), (short_time, "time")] {
         let mut vm = vm_host_for_bars(&aot, &program, &data, &options, 200);
-        let why = vm.strategy_refusal().expect(lane);
-        assert_eq!(
-            vm.drain_strategy(status::OK, 200),
-            Err(why.to_string()),
-            "{lane}"
-        );
+        assert!(vm.strategy_refusal().is_some(), "{lane}");
+        let why = vm.data_refusal().expect(lane).to_string();
+        assert_eq!(vm.drain_strategy(status::OK, 200), Err(why), "{lane}");
         let mut cells = vec![0i64; aot.layout.scratch_cells as usize];
         assert_eq!(
             vm.vm_call(0, 0, &mut cells),
@@ -15845,6 +15842,59 @@ fn a_chart_strategy_host_refuses_malformed_market_data() {
             "{lane}: {:?}",
             expected.errors
         );
+    }
+}
+
+/// An indicator's host refuses the data the interpreter refuses, as a
+/// strategy's does: its first call hands the run back with the interpreter's
+/// message, and it does so again after a reset.
+#[test]
+fn a_chart_indicator_host_refuses_malformed_market_data() {
+    let options = RunOptions::default();
+    let valid = walk_data(60, 4);
+    let mut unknown_zone = valid.clone();
+    unknown_zone.syminfo.timezone = "America/New_Yrk".into();
+    let mut short_high = valid.clone();
+    short_high.high.truncate(12);
+    let mut unordered = valid.clone();
+    unordered.time[7] = unordered.time[6];
+    for (source, strategy) in [
+        (
+            "//@version=6\nindicator(\"Text\")\nif bar_index % 5 == 0\n    log.info(str.tostring(high))\nplot(high)\n",
+            false,
+        ),
+        (CHART_GETTERS, true),
+    ] {
+        let program = compile_csil(source);
+        let aot = compile_program(&program).expect("lowers natively");
+        assert_eq!(aot.layout.host_broker, strategy);
+        assert!(!aot.layout.host_sites.is_empty());
+        for data in [&unknown_zone, &short_high, &unordered] {
+            let expected = run(&program, data, &options);
+            let message = expected.errors[0].message.as_str();
+            assert_eq!(
+                expected.errors[0].kind,
+                pinewasm_vm::RuntimeErrorKind::MalformedMarketData
+            );
+            let mut vm = vm_host_for_bars(&aot, &program, data, &options, 60);
+            for _ in 0..2 {
+                assert_eq!(vm.data_refusal(), Some(message));
+                assert_eq!(vm.strategy_refusal().is_some(), strategy, "{message}");
+                assert_eq!(vm.drain_strategy(status::OK, 60), Err(message.to_string()));
+                let mut cells = vec![0i64; aot.layout.scratch_cells as usize];
+                assert_eq!(
+                    vm.vm_call(0, 0, &mut cells),
+                    pinewasm_vm::aot_host::vm_status::ABI_MISMATCH,
+                    "{message}"
+                );
+                assert_eq!(vm.abi_mismatch(), Some(message));
+                assert!(vm.drain_logs().is_empty(), "no effect before the refusal");
+                vm.reset();
+            }
+        }
+        let mut vm = vm_host_for_bars(&aot, &program, &valid, &options, 60);
+        assert_eq!((vm.data_refusal(), vm.strategy_refusal()), (None, None));
+        assert_eq!(vm.drain_strategy(status::OK, 60).unwrap().is_some(), strategy);
     }
 }
 
