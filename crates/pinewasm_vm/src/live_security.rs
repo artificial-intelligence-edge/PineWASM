@@ -4,6 +4,7 @@
 //! bars are final, including when the script skipped a read on some ticks.
 
 use super::{
+    requested_value,
     resample::{FeedScan, LiveBuckets},
     HtfExpr, HtfLanes, RuntimeError, SecurityExprMemoKey, SecurityMemoKey, SecurityTimeframe,
     Value, Vm, RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES, RESAMPLE_CACHE_RESERVATION_BYTES_PER_BAR,
@@ -262,15 +263,8 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
-        let value = |v: Option<f64>| {
-            v.map_or(Value::Na, |v| {
-                if expr.is_some_and(HtfExpr::result_is_bool) {
-                    Value::Bool(v != 0.0)
-                } else {
-                    Value::from_f64(v)
-                }
-            })
-        };
+        let is_bool = expr.is_some_and(HtfExpr::result_is_bool);
+        let value = |v: Option<f64>| requested_value(v, is_bool);
         if let Some(run) = self.live_security.runs.get(&site) {
             if run.tick == self.live_security.tick {
                 return Ok(value(run.value));

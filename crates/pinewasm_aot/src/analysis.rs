@@ -3194,7 +3194,9 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
             let allocates = |instr: &CsilInstr| {
                 matches!(
                     instr,
+                    // The levels of a pivot are a new array as well.
                     CsilInstr::CallCollection { .. }
+                        | CsilInstr::CallPivotPointLevels { .. }
                         | CsilInstr::NewObject { .. }
                         | CsilInstr::CopyObject { .. }
                 )
@@ -5195,6 +5197,12 @@ impl<'p> TypeInference<'p> {
                     .ta_states
                     .get(*state as usize)
                     .ok_or_else(|| AotError::InvalidProgram(format!("ta state {state}")))?;
+                // The linked runtime allocates every window before the run.
+                if decl.sizes_window_on_call() {
+                    return Err(AotError::UnsupportedOpcode(
+                        crate::WINDOW_SIZED_ON_CALL.into(),
+                    ));
+                }
                 // The parameters read on each call lie on top.
                 let parameters = decl.runtime_params.count_ones();
                 for _ in 0..parameters {
@@ -6011,7 +6019,7 @@ impl<'p> TypeInference<'p> {
                 ops.push(VTy::Str);
             }
             // The host restores the tree's result type after merging the
-            // requested bars. A gap needs the missing Bool3 cell as well.
+            // requested bars. A gap is false.
             I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Bool3), pc, stack, &mut results);
@@ -6928,6 +6936,10 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
 fn a_request_program_with_collections_keeps_the_heap_on_the_host() {
     for (requested, alloc) in [
         ("array.from(close, open).max()", HostedAlloc::Unbounded),
+        (
+            "na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2",
+            HostedAlloc::Unbounded,
+        ),
         ("math.max(close, open)", HostedAlloc::None),
     ] {
         let source = format!("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(5, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", {requested}) + own.sum())\n");

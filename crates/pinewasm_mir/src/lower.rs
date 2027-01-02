@@ -1794,6 +1794,31 @@ fn loop_step_error_value() -> Value {
     Value::String(pinewasm_hir::LOOP_STEP_ERROR.into())
 }
 
+/// The field of a line that names what its x-coordinates are.
+fn line_xloc_field() -> u32 {
+    pinewasm_hir::DrawKind::Line
+        .field_index("xloc")
+        .expect("a line has an xloc field")
+}
+
+/// The two texts that a drawing takes for `xloc.bar_time`.
+fn bar_time_value() -> Value {
+    Value::String("xloc.bar_time".into())
+}
+
+fn bar_time_short_value() -> Value {
+    Value::String(
+        pinewasm_hir::drawing_options::pine_drawing_string("xloc.bar_time")
+            .expect("a drawing constant")
+            .into(),
+    )
+}
+
+/// The message of the runtime error of `line.get_price` for a line with times.
+fn line_price_anchor_error_value() -> Value {
+    Value::String(pinewasm_hir::LINE_PRICE_ANCHOR_ERROR.into())
+}
+
 #[cfg(test)]
 mod alloc_kernel_tests {
     use super::*;

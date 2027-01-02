@@ -598,6 +598,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     json(domain::<pinewasm_vm::StrategyOutcome>()),
                 ),
                 (
+                    "BarMagnifierReport",
+                    json(domain::<pinewasm_vm::BarMagnifierReport>()),
+                ),
+                (
                     "StrategyTrade",
                     json(domain::<pinewasm_vm::StrategyTrade>()),
                 ),
@@ -742,6 +746,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "taRuntimeParameters",
                     json(pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION),
+                ),
+                (
+                    "taRuntimeLengths",
+                    json(pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION),
                 ),
             ]),
         ),
@@ -1205,6 +1213,18 @@ mod tests {
             .into_iter()
             .collect()
         );
+        assert!(fields("StrategyOutcome").contains("barMagnifier"));
+        assert_eq!(
+            fields("BarMagnifierReport"),
+            [
+                "barsMagnified",
+                "barsNotMatching",
+                "barsWithoutData",
+                "timeframe"
+            ]
+            .into_iter()
+            .collect()
+        );
         assert!(!fields("StrategyTrade").contains("entryOrderOrdinal"));
         assert!(!fields("StrategyTrade").contains("exitOrderOrdinal"));
         assert_eq!(
@@ -1326,7 +1346,8 @@ mod tests {
                 "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION,
                 "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION,
                 "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
-                "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION
+                "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
+                "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION
             })
         );
         assert_eq!(

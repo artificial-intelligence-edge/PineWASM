@@ -6,8 +6,8 @@
 
 use crate::inputs::input_kind_type;
 use pinewasm_hir::{
-    BuiltinSeries, CalendarField, CollectionFunc, InputKind, LogLevel, OrderKind, PureFunc,
-    Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
+    BuiltinSeries, CalendarField, ChartType, CollectionFunc, InputKind, LogLevel, OrderKind,
+    PureFunc, Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
     STRATEGY_DIRECTION_TYPE, STR_FORMAT_MAX_ARGS,
 };
 use std::collections::HashMap;
@@ -37,10 +37,11 @@ pub enum TaParamKind {
     SourceDefaulted(BuiltinSeries),
     /// `series bool` condition (`ta.barssince`, `ta.valuewhen`).
     Condition,
-    /// An int within `min..=max`, baked as-is; optional when `default` is
-    /// set. A literal, an input, or a calculation of them is baked; a
-    /// parameter whose [`TaParam::max_qualifier`] is weaker than `input` is
-    /// lowered onto a run-time window instead (`ta.ema`, `ta.wma`, ...).
+    /// An int within `min..=max`; optional when `default` is set. A literal,
+    /// an input, or a calculation of them that the program can carry is
+    /// baked. The call reads any other `simple` value when it runs. A length
+    /// whose [`TaParam::max_qualifier`] is `series` also has a run-time
+    /// window (`ta.wma`, `ta.highest`, ...).
     ConstInt {
         min: i64,
         max: i64,
@@ -67,16 +68,16 @@ pub enum TaParamKind {
 
 impl TaParamKind {
     /// The strongest qualifier this kind takes unless its parameter says
-    /// otherwise: runtime operands take `series`, an int fixed before the first
-    /// bar takes `input`, a float that is not a length takes `simple`, and a
-    /// bool must be a `true`/`false` literal.
+    /// otherwise: runtime operands take `series`, a number takes `simple`, and
+    /// a bool must be a `true`/`false` literal.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
                 Qualifier::Series
             }
-            TaParamKind::ConstFloat { .. } | TaParamKind::ConstPercent => Qualifier::Simple,
-            TaParamKind::ConstInt { .. } => Qualifier::Input,
+            TaParamKind::ConstInt { .. }
+            | TaParamKind::ConstFloat { .. }
+            | TaParamKind::ConstPercent => Qualifier::Simple,
             TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
         }
     }
@@ -345,11 +346,11 @@ pub enum BuiltinFunctionKind {
     Plot,
     /// `indicator(title)` — script metadata declaration.
     Indicator,
-    /// `max_bars_back(series, length)` — requests a history ceiling of
-    /// `length` bars: the depth a history offset computed at run time may
+    /// `max_bars_back(var, num)` — requests a history ceiling of
+    /// `num` bars: the depth a history offset computed at run time may
     /// reach. The call itself has no runtime effect and lowers to nothing; it
     /// only raises the ceiling carried in the program's metadata. Callable at
-    /// any statement position.
+    /// any statement position, also in a function body.
     MaxBarsBack,
     /// A stateful `ta.*` function (`ta.change`, `ta.sma`, ...).
     Ta(TaFunc),
@@ -600,7 +601,7 @@ pub enum PureResult {
     /// Always int, numeric argument kept as given (`math.floor`,
     /// `math.ceil` — identity on int input).
     Int,
-    /// Same numeric type as the argument (`math.abs`, `math.sign`).
+    /// Same numeric type as the argument (`math.abs`).
     Preserve,
     /// Int when every argument is int, else float with ints coerced
     /// (`math.min`, `math.max`).
@@ -750,18 +751,20 @@ impl BuiltinFunction {
     }
 }
 
-// Chart-type context variables are stored as literals by the headless host,
-// but this catalog classifies them as Simple and permits their direct history. Keep
-// registration, qualification and history capability on this exact catalog;
-// neither the `chart.` prefix nor a non-Const qualifier grants that capability.
-const CHART_TYPE_PREDICATES: [(&str, bool); 7] = [
-    ("chart.is_standard", true),
-    ("chart.is_heikinashi", false),
-    ("chart.is_kagi", false),
-    ("chart.is_linebreak", false),
-    ("chart.is_pnf", false),
-    ("chart.is_range", false),
-    ("chart.is_renko", false),
+// The chart-type context variables, each with the one chart type for which it
+// is true. They all follow from one type, so they cannot contradict each other.
+// They are stored as literals, but this catalog classifies them as Simple and
+// permits their direct history. Keep registration, qualification and history
+// capability on this exact catalog; neither the `chart.` prefix nor a non-Const
+// qualifier grants that capability.
+const CHART_TYPE_PREDICATES: [(&str, ChartType); 7] = [
+    ("chart.is_standard", ChartType::Standard),
+    ("chart.is_heikinashi", ChartType::HeikinAshi),
+    ("chart.is_kagi", ChartType::Kagi),
+    ("chart.is_linebreak", ChartType::LineBreak),
+    ("chart.is_pnf", ChartType::PointFigure),
+    ("chart.is_range", ChartType::Range),
+    ("chart.is_renko", ChartType::Renko),
 ];
 
 /// A namespaced built-in constant (`math.pi`, `format.percent`, ...). Most
@@ -838,6 +841,16 @@ impl BuiltinRegistry {
         registry
     }
 
+    /// Set all seven chart-type predicates from the chart type of the host's bars.
+    pub fn with_chart_type(mut self, chart_type: ChartType) -> Self {
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            if let Some(constant) = self.constants.get_mut(name) {
+                constant.bool_value = Some(true_for == chart_type);
+            }
+        }
+        self
+    }
+
     /// Process-wide immutable standard registry.
     ///
     /// Constructing the implemented builtin surface
@@ -873,7 +886,7 @@ impl BuiltinRegistry {
                     declared_param("title", Type::String, Qualifier::Const, false),
                     declared_param("color", Type::Color, Qualifier::Series, false),
                     declared_param("linewidth", Type::Int, Qualifier::Input, false),
-                    declared_param("style", Type::String, Qualifier::Input, false),
+                    declared_param("style", Type::PlotStyle, Qualifier::Input, false),
                     declared_param("trackprice", Type::Bool, Qualifier::Input, false),
                     declared_param("histbase", Type::Float, Qualifier::Input, false),
                     declared_param("offset", Type::Int, Qualifier::Simple, false),
@@ -936,7 +949,13 @@ impl BuiltinRegistry {
             BuiltinFunction {
                 name: "max_bars_back",
                 params: vec![
-                    declared_param("var", Type::Float, Qualifier::Series, true),
+                    ruled_param(
+                        "var",
+                        Type::Float,
+                        ParamTypeRule::AnyValue,
+                        Qualifier::Series,
+                        true,
+                    ),
                     declared_param("num", Type::Int, Qualifier::Const, true),
                 ],
                 ret: Type::Void,
@@ -1283,10 +1302,8 @@ impl BuiltinRegistry {
             bool_value: None,
         };
         // Bool-valued constants (`chart.is_*`). The chart type is a host
-        // property, not a script value; each `chart.is_*` is a
-        // `const bool`. This headless VM has one feed and no chart-type host
-        // input, so we model the default: a standard chart
-        // (`chart.is_standard == true`, every other predicate `false`).
+        // property, not a script value. The default is a standard chart; a
+        // host with other bars sets the type through `with_chart_type`.
         let bool_const = |name: &'static str, value: bool| BuiltinConstant {
             name,
             value: 0.0,
@@ -1366,13 +1383,10 @@ impl BuiltinRegistry {
             constants.insert(c.name, c);
         }
         // `chart.is_*` — Simple chart-type context predicates with history.
-        // The chart type is a host property; this headless VM models only the
-        // default of a standard chart, so `chart.is_standard` folds
-        // to `true` and every other predicate to `false`. A script referencing
-        // any of them compiles and evaluates the constant bool; branches that
-        // depend on a non-standard chart type are statically dead here.
-        for (name, value) in CHART_TYPE_PREDICATES {
-            let c = bool_const(name, value);
+        // On the default standard chart `chart.is_standard` folds to `true` and
+        // every other predicate to `false`.
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            let c = bool_const(name, true_for == ChartType::default());
             constants.insert(c.name, c);
         }
         for c in [
@@ -1414,6 +1428,10 @@ impl BuiltinRegistry {
                 Type::PlotSimpleDisplay
             } else if name.starts_with("display.") {
                 Type::PlotDisplay
+            } else if name.starts_with("plot.style_") {
+                Type::PlotStyle
+            } else if name.starts_with("hline.style_") {
+                Type::HlineStyle
             } else {
                 Type::String
             },
@@ -1738,6 +1756,17 @@ impl BuiltinRegistry {
         self.functions.get(name)
     }
 
+    /// Whether `name` without parentheses is a variable of the `ta` namespace,
+    /// such as `ta.obv`. `ta.tr` and `ta.vwap` are functions as well.
+    pub(crate) fn is_ta_variable(&self, name: &str) -> bool {
+        self.lookup_function(name).is_some_and(|function| {
+            matches!(
+                function.kind,
+                BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap)
+            ) || function.ta_engine.as_ref().is_some_and(Vec::is_empty)
+        })
+    }
+
     pub fn lookup_constant(&self, name: &str) -> Option<&BuiltinConstant> {
         self.constants.get(name)
     }
@@ -1932,8 +1961,11 @@ fn display_params(kind: DisplayKind) -> Vec<ParamSpec> {
                 "color" | "colorup" | "colordown" | "textcolor" | "wickcolor" | "bordercolor" => {
                     declared_param(name, Type::Color, qualifier, required)
                 }
-                "title" | "text" | "style" | "char" | "location" | "size" | "format"
-                | "linestyle" => declared_param(name, Type::String, qualifier, required),
+                "title" | "text" | "style" | "char" | "location" | "size" | "format" => {
+                    declared_param(name, Type::String, qualifier, required)
+                }
+                // Only `hline` has this parameter here; `plot` is declared above.
+                "linestyle" => declared_param(name, Type::HlineStyle, qualifier, required),
                 "display" => {
                     declared_param(name, display_destination_type(kind), qualifier, required)
                 }
@@ -2464,13 +2496,13 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "ta.highestbars",
             TaFunc::HighestBars,
             BuiltinSeries::High,
-            Qualifier::Input,
+            Qualifier::Simple,
         ),
         src_len_defaulted(
             "ta.lowestbars",
             TaFunc::LowestBars,
             BuiltinSeries::Low,
-            Qualifier::Input,
+            Qualifier::Simple,
         ),
         src_runtime_len("ta.mom", TaFunc::Mom, Qualifier::Series),
         src_runtime_len("ta.roc", TaFunc::Roc, Qualifier::Series),
@@ -2522,8 +2554,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                         max: 100_000,
                         default: None,
                     },
-                )
-                .accepting(Qualifier::Simple),
+                ),
             ],
         ),
         src_len("ta.rising", TaFunc::Rising),
@@ -2707,7 +2738,7 @@ fn float_unary(name: &'static str, param: &'static str, func: PureFunc) -> Built
 }
 
 /// One-numeric-argument pure function with a non-`Float` result rule
-/// (`math.abs`/`math.sign` preserve, `math.floor`/`math.ceil` return int).
+/// (`math.abs` preserves the type, `math.floor` and `math.ceil` return int).
 fn numeric_unary(
     name: &'static str,
     param: &'static str,
@@ -2798,12 +2829,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             PureFunc::MathAbs,
             PureResult::Preserve,
         ),
-        numeric_unary(
-            "math.sign",
-            "number",
-            PureFunc::MathSign,
-            PureResult::Preserve,
-        ),
+        float_unary("math.sign", "number", PureFunc::MathSign),
         numeric_unary("math.floor", "number", PureFunc::MathFloor, PureResult::Int),
         numeric_unary("math.ceil", "number", PureFunc::MathCeil, PureResult::Int),
         BuiltinFunction {
