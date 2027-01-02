@@ -161,6 +161,11 @@
 //! `docs/rust-api.md`.
 #![recursion_limit = "256"]
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
@@ -174,6 +179,7 @@ pub use pinewasm_csil::CsilProgram as Program;
 mod builtin_catalog;
 mod indexed_search;
 mod rendering_contract;
+mod unused_code;
 
 /// Return the versioned rendering domains, DTO fields, and ownership metadata
 /// consumed by first-party rendering hosts. The record is derived from the
@@ -202,7 +208,7 @@ use pinewasm_csil::{
 };
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
-    BuiltinSeries, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
+    BuiltinSeries, ChartType, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
 };
 #[doc(inline)]
 pub use pinewasm_hir::{
@@ -224,13 +230,13 @@ use pinewasm_span::{codes, has_errors, Diagnostics};
 pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 #[doc(inline)]
 pub use pinewasm_vm::{
-    AlertEvent, DrawingObject, Drawings, ExternalSourceLane, FillSeries, HostFootprint,
-    HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries, PlotTickSample, PolyPointDto,
-    RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions, RuntimeError, RuntimeErrorKind,
-    StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto, Tick, UpcomingEvents,
-    VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN,
-    DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN,
-    MAX_INCREMENTAL_BARS,
+    AlertEvent, BarMagnifierReport, DrawingObject, Drawings, ExternalSourceLane, FillSeries,
+    HostFootprint, HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries,
+    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions,
+    RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto,
+    Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
+    DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -243,6 +249,9 @@ pub struct CompileOptions {
     pub chart_background: Option<[u8; 3]>,
     /// Host chart foreground RGB; omitted uses the headless black default.
     pub chart_foreground: Option<[u8; 3]>,
+    /// Chart type of the bars the host supplies; omitted means a standard
+    /// chart. It sets all seven `chart.is_*` values and converts no bars.
+    pub chart_type: Option<ChartType>,
     /// Include a textual abstract-syntax-tree dump in [`CompileResult::ast_debug`].
     pub emit_ast: bool,
     /// Include a textual high-level-IR dump in [`CompileResult::hir_debug`].
@@ -272,6 +281,7 @@ impl CompileOptions {
         CompileOptions {
             chart_background: None,
             chart_foreground: None,
+            chart_type: None,
             emit_ast: true,
             emit_hir: true,
             emit_mir: true,
@@ -556,6 +566,16 @@ fn compile_stages(
     if has_errors(&result.diagnostics) {
         return result;
     }
+    // Said here, before the stages that can stop on old code.
+    if parsed.program.version.is_none() {
+        result.diagnostics.push(
+            Diagnostic::warning(
+                codes::W0013,
+                "script has no version line; treating as version 6",
+            )
+            .with_note("Add `//@version=6` on a line of its own. If the script was written for an earlier version, state that version instead and migrate the script: some of its code can mean something else in version 6."),
+        );
+    }
 
     // Resolve each `import` against the provided source map (no network) into a
     // flat library arena, compiling each library as an INDEPENDENT unit in its
@@ -585,15 +605,18 @@ fn compile_stages(
         }
     };
 
-    let themed_registry =
-        (options.chart_background.is_some() || options.chart_foreground.is_some()).then(|| {
-            pinewasm_semantics::BuiltinRegistry::standard_ref()
-                .with_chart_colors(options.chart_background, options.chart_foreground)
-        });
+    let chart_registry = (options.chart_background.is_some()
+        || options.chart_foreground.is_some()
+        || options.chart_type.is_some())
+    .then(|| {
+        pinewasm_semantics::BuiltinRegistry::standard_ref()
+            .with_chart_colors(options.chart_background, options.chart_foreground)
+            .with_chart_type(options.chart_type.unwrap_or_default())
+    });
     // Resolve + typecheck (with the resolved libraries linked in).
     let analysis = pinewasm_semantics::analyze_with_libraries(
         &parsed.program,
-        themed_registry
+        chart_registry
             .as_ref()
             .unwrap_or_else(|| pinewasm_semantics::BuiltinRegistry::standard_ref()),
         libs,
@@ -615,14 +638,19 @@ fn compile_stages(
         return result;
     }
 
-    // Lower to MIR.
-    let optimized_hir = if options.disable_distance_scan_optimization {
-        std::borrow::Cow::Borrowed(&hir)
+    // Lower to MIR. The distance scan matches whole loop bodies, so it comes
+    // before the removal of unused statements.
+    let optimized = if options.disable_distance_scan_optimization {
+        None
     } else {
-        indexed_search::optimize(&hir)
+        match indexed_search::optimize(&hir) {
+            std::borrow::Cow::Owned(optimized) => Some(optimized),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
     };
-    let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&optimized_hir);
-    drop(optimized_hir);
+    let mut hir = optimized.unwrap_or(hir);
+    unused_code::remove(&mut hir);
+    let (mir, mir_diagnostics) = pinewasm_mir::lower_with_diagnostics(&hir);
     drop(hir);
     sw.timings.mir_ms = sw.lap();
     result.diagnostics.extend(mir_diagnostics);
@@ -782,7 +810,8 @@ fn resolve_imports(
     // position, so it is stable and host-predictable regardless of arena order.
     let mut map: HashMap<&str, &str> = HashMap::new();
     let mut src_ids: HashMap<&str, SourceId> = HashMap::new();
-    for (i, (path, src)) in libraries.iter().enumerate() {
+    // The payload check already caps this slice at MAX_LIBRARY_COUNT.
+    for ((path, src), source_id) in libraries.iter().zip(1..=u32::MAX) {
         if map.insert(path.as_str(), src.as_str()).is_some() {
             errors.push(
                 Diagnostic::error(
@@ -794,9 +823,7 @@ fn resolve_imports(
         }
         // Reserve the id from the *first* occurrence so it is deterministic even
         // when a later duplicate is rejected.
-        src_ids
-            .entry(path.as_str())
-            .or_insert_with(|| SourceId((i + 1) as u32));
+        src_ids.entry(path.as_str()).or_insert(SourceId(source_id));
     }
     if !errors.is_empty() {
         return Err(errors.finish());
@@ -840,6 +867,10 @@ fn resolve_import_items(
 ) -> HashMap<String, usize> {
     use pinewasm_syntax::Item;
     let mut aliases: HashMap<String, usize> = HashMap::new();
+    // One arena index per exact publisher/name/version. Only repeated
+    // imports in the same source conflict. A dependency may be shared by
+    // several importers, each with its own alias.
+    let mut first_import = HashMap::new();
 
     for item in items {
         let Item::Import(decl) = item else {
@@ -864,6 +895,21 @@ fn resolve_import_items(
             &path, lib_source, source_id, decl.span, map, src_ids, arena, by_path, errors,
         ) {
             Some(idx) => {
+                if let Some(&first) = first_import.get(&idx) {
+                    errors.push(
+                        Diagnostic::error(
+                            codes::E0243,
+                            format!("library `{path}` is already imported"),
+                        )
+                        .with_label(decl.span, "this version is imported again here")
+                        .with_label(first, "first imported here")
+                        .with_note(
+                            "use the first import's namespace for all references to this version",
+                        ),
+                    );
+                    continue;
+                }
+                first_import.insert(idx, decl.span);
                 // Duplicate alias among these imports: the analyzer reports it
                 // (`E0243`); keep the first binding so resolution is stable.
                 aliases.entry(decl.alias.name.clone()).or_insert(idx);
@@ -934,8 +980,11 @@ fn resolve_library(
         return None;
     }
 
-    // Only warnings are left, such as one for a repeated version directive.
-    errors.extend(parsed.diagnostics);
+    // Only warnings are left, which are about a repeated version directive. Lines
+    // in another spelling can be comments about the release of the library.
+    if parsed.program.version.as_ref().is_some_and(|v| v.exact) {
+        errors.extend(parsed.diagnostics);
+    }
     if let Some(diagnostic) =
         pinewasm_semantics::check_version_directive(&parsed.program, Some(path))
     {
@@ -1019,6 +1068,14 @@ fn resolve_library(
     // Resolve this library's own imports (transitive), mapping each alias to an
     // arena index.
     let imports = resolve_import_items(&parsed.program.items, map, src_ids, arena, by_path, errors);
+    let aliases = parsed.program.items.iter().filter_map(|item| match item {
+        Item::Import(import) => Some(&import.alias.name),
+        _ => None,
+    });
+    let unresolved_imports = aliases
+        .filter(|alias| !imports.contains_key(*alias))
+        .cloned()
+        .collect();
 
     let bodies: Vec<&pinewasm_syntax::FuncDef> =
         functions.values().flatten().chain(&methods).collect();
@@ -1033,6 +1090,7 @@ fn resolve_library(
         enums,
         globals,
         imports,
+        unresolved_imports,
     };
     Some(idx)
 }
@@ -1056,6 +1114,15 @@ fn prune_library_globals(
     fn root(name: &pinewasm_syntax::Ident) -> &str {
         name.name.split('.').next().unwrap_or(&name.name)
     }
+    // A field write such as `p.value := x` needs the object in `p`, so it also
+    // needs the statements that assign `p`.
+    fn needed(name: &pinewasm_syntax::Ident, usage: NameUse) -> NameUse {
+        if name.name.contains('.') {
+            NameUse::Read
+        } else {
+            usage
+        }
+    }
     for (i, stmt) in globals.iter().enumerate() {
         stmt.for_each_outer_name(&mut |name, usage| {
             let key = root(name);
@@ -1063,7 +1130,7 @@ fn prune_library_globals(
                 NameUse::Declare => declarations.entry(key).or_default().push(i),
                 NameUse::Reassign => {
                     writers.entry(key).or_default().push(i);
-                    dependencies[i].push((key, usage));
+                    dependencies[i].push((key, needed(name, usage)));
                 }
                 NameUse::Read => dependencies[i].push((key, usage)),
             }
@@ -1072,7 +1139,7 @@ fn prune_library_globals(
 
     let mut pending = Vec::new();
     for def in bodies {
-        def.for_each_outer_name(&mut |name, usage| pending.push((root(name), usage)));
+        def.for_each_outer_name(&mut |name, usage| pending.push((root(name), needed(name, usage))));
     }
     let mut keep = vec![false; globals.len()];
     while let Some((name, usage)) = pending.pop() {

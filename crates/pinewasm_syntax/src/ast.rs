@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub version: Option<VersionDirective>,
-    /// The message text from a `//@strategy_alert_message=...` compiler
+    /// The message text from a `//@strategy_alert_message ...` compiler
     /// annotation, if present (the last one wins). Stored as strategy metadata.
     pub strategy_alert_message: Option<String>,
     pub items: Vec<Item>,
@@ -23,6 +23,9 @@ pub struct Program {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionDirective {
     pub version: u32,
+    /// The line starts with exactly `//@version=`. In another spelling it can
+    /// also be a comment about the release of the script itself.
+    pub exact: bool,
     pub span: Span,
 }
 
@@ -751,6 +754,8 @@ pub enum NameUse {
 
 enum NameEvent<'a> {
     Use(&'a Ident, NameUse),
+    /// The name of a call. Its `Use` as a read follows.
+    Call(&'a Ident),
     Binding(&'a Ident),
     EnterBlock,
     LeaveBlock,
@@ -781,6 +786,7 @@ where
 {
     let mut locals = Vec::<HashSet<&str>>::new();
     move |event| match event {
+        NameEvent::Call(_) => {}
         NameEvent::EnterBlock => locals.push(HashSet::new()),
         NameEvent::LeaveBlock => {
             locals.pop();
@@ -802,6 +808,24 @@ where
 }
 
 impl FuncDef {
+    /// Named calls in defaults and the body, including nested expressions.
+    /// A read of a variable with the same spelling is not a call.
+    pub fn for_each_named_call(&self, f: &mut dyn FnMut(&Ident)) {
+        let mut visit = |event: NameEvent<'_>| {
+            if let NameEvent::Call(name) = event {
+                f(name);
+            }
+        };
+        for param in &self.params {
+            if let Some(default) = &param.default {
+                default.walk_names(&mut visit);
+            }
+        }
+        for statement in &self.body {
+            statement.walk_names(&mut visit);
+        }
+    }
+
     /// Visit the names used outside this function's parameters and locals.
     pub fn for_each_outer_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident, NameUse)) {
         let mut visit = outside_blocks(f);
@@ -851,6 +875,7 @@ impl Expr {
                 else_e.walk_names(visit);
             }
             Expr::Call { callee, args, .. } => {
+                visit(NameEvent::Call(callee));
                 visit(NameEvent::Use(callee, NameUse::Read));
                 for arg in args {
                     arg.value.walk_names(visit);
@@ -1565,7 +1590,13 @@ pub fn serialize_transparency<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     if value.is_finite() && (0.0..=100.0).contains(value) && value.fract() == 0.0 {
-        serializer.serialize_u8(*value as u8)
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "The branch requires a finite integral percentage in 0..=100."
+        )]
+        let percent = *value as u8;
+        serializer.serialize_u8(percent)
     } else {
         serializer.serialize_f64(*value)
     }
