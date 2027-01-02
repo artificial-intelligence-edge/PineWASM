@@ -783,7 +783,9 @@ lookbehind patterns. It treats text between `\Q` and `\E` literally. Double
 the backslashes in Pine string literals. The original and translated patterns
 each have a 16 KiB limit. See the `str.match` tests.
 
-`str.tonumber` accepts sign + digits + one `.` (no exponents). `str.split(source,
+`str.tonumber` accepts ASCII digits, an optional leading sign and at most
+one decimal point. Padding and exponents give `na`. Call `str.trim` first
+when surrounding whitespace is expected. `str.split(source,
 separator) → array<string>` builds a fresh heap `array<string>` (an empty
 separator splits into characters; consecutive/trailing separators yield
 empty-string elements — assumed, pinned by test), riding `CALL_COLLECTION` like
