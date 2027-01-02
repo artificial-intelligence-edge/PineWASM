@@ -28,12 +28,11 @@ array.unshift(moves, 0.0)
 removed = array.remove(moves, 0)
 plot(removed + array.size(moves), "insert/remove/shift")
 
-// Shallow copies: slice and copy produce independent arrays; mutating a copy
-// leaves the source untouched.
+// Writes through a slice reach the selected range of its parent.
 source = array.from(5.0, 6.0, 7.0, 8.0)
 window = array.slice(source, 1, 3)
 array.set(window, 0, 99.0)
-plot(array.get(source, 1) + array.size(window), "slice is a copy")
+plot(array.get(source, 1) + array.size(window), "slice writes through")
 
 // Search + reverse + fill over a fresh array each bar.
 search = array.from(4.0, 9.0, 4.0)

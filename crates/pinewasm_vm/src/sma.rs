@@ -207,21 +207,6 @@ impl States {
         }
     }
 
-    /// Record the source of a bar on which the call has no length. A missing
-    /// one takes a place only where the site `counts_missing` observations.
-    pub(crate) fn record(
-        &mut self,
-        slot: u32,
-        bar: usize,
-        source: Option<f64>,
-        counts_missing: bool,
-    ) {
-        if let Some(state) = self.0.get_mut(slot as usize).and_then(Option::as_mut) {
-            let missing = counts_missing.then_some(f64::NAN);
-            state.observe(bar, source.filter(|x| !x.is_nan()).or(missing));
-        }
-    }
-
     /// Record the current source even during warm-up. Supply the newest
     /// present observations in chronological order to the VM's shared
     /// scratch buffer, leaving the ring intact while the caller sorts.

@@ -8,7 +8,7 @@
 //!
 //! The source is a pure function of its [`LargeStrategy`] size: no clock and
 //! no randomness. It spreads its declarations over helper functions, so no
-//! scope comes near the 1,000-variables-per-scope limit, and it always emits
+//! scope comes near the 1,200-variables-per-scope limit, and it always emits
 //! exactly [`PLOTS`] top-level plots, well under the 64-plot limit, whatever
 //! the size. The default sizes vary the helpers and statements per helper.
 //!

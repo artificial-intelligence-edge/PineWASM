@@ -2,7 +2,7 @@
 //! bar history: the fixed and run-time-length `ta.sma`, and the
 //! run-time-length `ta.wma`, `ta.highest`, `ta.lowest`, `ta.mom` and `ta.roc`.
 //! Dynamic `ta.change` shares their length check and reads bar history.
-use super::{mem_f64, mem_u32_at, BodyEmitter, VTy, NA_I64};
+use super::{mem_f64, mem_u32_at, BodyEmitter, VTy};
 use crate::emit::{self, SmaLayout, SMA_META_BYTES};
 use wasm_encoder::{BlockType, Instruction as I, MemArg, ValType};
 
@@ -12,11 +12,6 @@ fn float_at(offset: u32) -> MemArg {
         ..mem_f64()
     }
 }
-
-/// The length in ti0 when the script's is `na`. Read as an unsigned i32 it is
-/// more than a run can have bars or observations, so every window below finds
-/// too few of them and gives `na`, after it has recorded its source.
-const MISSING_LENGTH: i64 = u32::MAX as i64;
 
 impl BodyEmitter<'_, '_> {
     /// Push a cell address and return the offset for its load or store.
@@ -68,8 +63,7 @@ impl BodyEmitter<'_, '_> {
 
     /// Pop a run-time length into ti0. The dispatch unit was charged by the
     /// caller. Validate the length, then charge its remaining cost before
-    /// touching the observations, in the same order as the interpreter. A
-    /// missing length costs no more than the dispatch.
+    /// touching the observations, in the same order as the interpreter.
     pub(super) fn emit_window_length(&mut self, pc: u32) {
         self.check_window_length(pc);
         let l = self.ctx.locals;
@@ -77,42 +71,21 @@ impl BodyEmitter<'_, '_> {
             .instruction(&I::LocalGet(l.ti0))
             .instruction(&I::I64Const(1))
             .instruction(&I::I64Sub)
-            .instruction(&I::I64Const(0))
-            .instruction(&I::LocalGet(l.ti0))
-            .instruction(&I::I64Const(MISSING_LENGTH))
-            .instruction(&I::I64Ne)
-            .instruction(&I::Select)
             .instruction(&I::LocalSet(l.ti3));
         self.emit_budget_charge_local(pc);
     }
 
-    /// Pop a run-time length into ti0. An `na` becomes [`MISSING_LENGTH`], and
-    /// any other length outside the range stops the run. A lag needs only the
-    /// dispatch charge, independent of its length.
+    /// A lag needs only the dispatch charge, independent of its length.
     fn check_window_length(&mut self, pc: u32) {
         let l = self.ctx.locals;
         self.want(1);
         if self.consumed() == VTy::F64 {
-            // Truncate toward zero. Saturation maps outlying values to an
-            // endpoint outside the legal range, and only NaN is missing.
-            self.f
-                .instruction(&I::LocalTee(l.tf0))
-                .instruction(&I::I64TruncSatF64S)
-                .instruction(&I::LocalSet(l.ti0))
-                .instruction(&I::LocalGet(l.tf0))
-                .instruction(&I::LocalGet(l.tf0))
-                .instruction(&I::F64Ne);
-        } else {
-            self.f
-                .instruction(&I::LocalTee(l.ti0))
-                .instruction(&I::I64Const(NA_I64))
-                .instruction(&I::I64Eq);
+            // Truncate toward zero. Saturation maps NaN to zero and outlying
+            // values to an endpoint, all outside the legal positive range.
+            self.f.instruction(&I::I64TruncSatF64S);
         }
-        self.f
-            .instruction(&I::If(BlockType::Empty))
-            .instruction(&I::I64Const(MISSING_LENGTH))
-            .instruction(&I::LocalSet(l.ti0))
-            .instruction(&I::Else);
+        self.f.instruction(&I::LocalSet(l.ti0));
+        // An integer na is the minimum, below the range.
         emit::emit_ta_integer_out_of_range(
             self.f,
             l.ti0,
@@ -121,7 +94,7 @@ impl BodyEmitter<'_, '_> {
         );
         self.f.instruction(&I::If(BlockType::Empty));
         self.reached_ta_length_stop(pc);
-        self.f.instruction(&I::End).instruction(&I::End);
+        self.f.instruction(&I::End);
     }
 
     /// Read the two endpoints in the same order as the interpreter. For

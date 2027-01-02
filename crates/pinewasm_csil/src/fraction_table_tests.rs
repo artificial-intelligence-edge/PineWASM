@@ -61,9 +61,9 @@ fn every_pure_function_has_a_decision() {
         seen += 1;
         func = next_purefunc(func);
     }
-    // Four float accessors are added to the 69 pure-function families.
+    // Four float accessors are added to the 70 pure-function families.
     // Enumeration and the decision match must still cover every variant.
-    assert_eq!(seen, 75);
+    assert_eq!(seen, 79);
 }
 
 #[test]
@@ -83,7 +83,8 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    assert_eq!(seen, 116);
+    // 116, 10 `IntAggregate` overloads, `ArrayAbsInt` and `ArrayView`.
+    assert_eq!(seen, 128);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -115,6 +116,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
             target: 0,
         },
         I::PlotF64 { plot_slot: 0 },
+        I::LimitRequest { expression: 0 },
         I::RuntimeError,
         I::PlotStyledF64 {
             plot_slot: 0,
@@ -171,6 +173,10 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
                 lookahead_on: false,
             },
         },
+        I::ReadDynamicRequest {
+            func: pinewasm_hir::RequestFunc::Financial,
+            currency: pinewasm_hir::CurrencyOperand::Absent,
+        },
         I::CallPivotPointLevels { argc: 3 },
         I::BuildFootprintRequest,
         I::CallCollection {
@@ -210,7 +216,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
 
 /// The number of `CsilInstr` variants that pop at least one value: the arms
 /// of `expected_instr` other than its last one. Raise it with a new arm.
-const OPERAND_TAKING_VARIANTS: usize = 62;
+const OPERAND_TAKING_VARIANTS: usize = 64;
 
 /// The expected description of each opcode. Exhaustive: a new opcode needs
 /// an arm, and one that pops a value needs a sample above.
@@ -221,6 +227,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::WindowMeanDynamic { .. }
         | I::WindowExtremumDynamic { .. }
         | I::WindowStatisticDynamic { .. } => "1:Other[0]",
+        I::LimitRequest { .. } => "1:Other[0]",
         I::EmaSimpleDynamic { .. } => "2:Other[1]",
         // Both pivot lengths are whole.
         I::WindowPivotDynamic { .. } => "2:Other[0,1]",
@@ -231,7 +238,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::PlotF64 { .. } | I::RuntimeError => "1:Other[]",
         I::PlotStyledF64 { .. } => "2:Other[]",
         I::VisualColor { .. } | I::FillColor { .. } => "1:Other[]",
-        // A history offset truncates in the interpreter.
+        // A history offset rounds down in the interpreter.
         I::ReadBuiltinDynamic { .. } | I::ReadUserSlotDynamic { .. } => "1:Offset[]",
         I::IntNeg => "1:Arithmetic[]",
         I::IntToF64 => "1:Numeric[]",
@@ -247,6 +254,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::CallPure { .. } => "1:Numeric[]",
         I::CallCollection { .. } => "2:Other[1]",
         I::ReadDynamicSecurity { .. } => "2:Other[]",
+        I::ReadDynamicRequest { .. } => "4:Other[]",
         I::CallPivotPointLevels { .. } => "3:Other[]",
         // (ticks per row, value area, imbalance).
         I::BuildFootprintRequest => "3:Other[0]",
@@ -282,6 +290,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         | I::BuildFootprint { .. }
         | I::BuildFootprintRows { .. }
         | I::ReadSecurityLowerTf { .. }
+        | I::ReadLowerTfProgram { .. }
         | I::ReadPivotLevels { .. }
         | I::ReadTimeTf { .. }
         | I::WindowMean { .. }
@@ -360,19 +369,20 @@ fn every_ticker_function_has_a_decision_per_operand() {
         TickerFunc::Standard,
         TickerFunc::Inherit,
     ] {
-        let actual = arities(func)
-            .map(|argc| {
-                describe(
-                    &CsilInstr::CallPure {
-                        func: PureFunc::Ticker(func),
-                        argc,
-                    },
-                    usize::from(argc),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(actual, decided(func), "{func:?}");
+        for constructor in [PureFunc::Ticker, PureFunc::StructuredTicker] {
+            let op = constructor(func);
+            let (argc, expected) = if op == PureFunc::StructuredTicker(TickerFunc::Standard) {
+                (1..=1, "1:Other[]")
+            } else {
+                (arities(func), decided(func))
+            };
+            assert_eq!(op.argc_bounds(), (*argc.start(), *argc.end()), "{op:?}");
+            let actual = argc
+                .map(|argc| describe(&CsilInstr::CallPure { func: op, argc }, usize::from(argc)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(actual, expected, "{op:?}");
+        }
     }
 }
 
@@ -505,7 +515,11 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
         Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
         Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
-        Some(PureFunc::TimestampString) => return None,
+        Some(PureFunc::TimestampString) => PureFunc::TimestampSeriesString,
+        Some(PureFunc::TimestampSeriesString) => PureFunc::StructuredTicker(TickerFunc::New),
+        Some(PureFunc::StructuredTicker(_)) => PureFunc::TickerPrefix,
+        Some(PureFunc::TickerPrefix) => PureFunc::TickerSymbol,
+        Some(PureFunc::TickerSymbol) => return None,
     })
 }
 
@@ -537,7 +551,8 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::ArrayFirst) => CollectionFunc::ArrayLast,
         Some(CollectionFunc::ArrayLast) => CollectionFunc::ArrayConcat,
         Some(CollectionFunc::ArrayConcat) => CollectionFunc::ArraySlice,
-        Some(CollectionFunc::ArraySlice) => CollectionFunc::ArrayCopy,
+        Some(CollectionFunc::ArraySlice) => CollectionFunc::ArrayView,
+        Some(CollectionFunc::ArrayView) => CollectionFunc::ArrayCopy,
         Some(CollectionFunc::ArrayCopy) => CollectionFunc::ArrayFill,
         Some(CollectionFunc::ArrayFill) => CollectionFunc::ArrayJoin,
         Some(CollectionFunc::ArrayJoin) => CollectionFunc::ArraySum,
@@ -633,6 +648,39 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::MatrixMultVectorInt,
         Some(CollectionFunc::MatrixMultVectorInt) => CollectionFunc::MatrixMultVectorFloat,
         Some(CollectionFunc::MatrixMultVectorFloat) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank)
+        }
+        Some(CollectionFunc::IntAggregate(
+            pinewasm_hir::IntAggregate::ArrayPercentileNearestRank,
+        )) => CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin),
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax)) => {
+            CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)
+        }
+        Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum)) => {
+            CollectionFunc::ArrayAbsInt
+        }
+        Some(CollectionFunc::ArrayAbsInt) => {
             CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int)
         }
         Some(CollectionFunc::ArrayFromTyped(_)) => return None,
@@ -710,7 +758,7 @@ fn expected_purefunc(func: PureFunc) -> &'static str {
         PureFunc::TimeOpen => "5:Other[3,4]",
         PureFunc::TimeClose => "5:Other[3,4]",
         PureFunc::Timestamp | PureFunc::TimestampExchange => "6:Other[0,1,2,3,4,5]",
-        PureFunc::TimestampString => "1:Other[]",
+        PureFunc::TimestampString | PureFunc::TimestampSeriesString => "1:Other[]",
         PureFunc::TimestampTz => "7:Other[1,2,3,4,5,6]",
         PureFunc::CastInt => "1:Numeric[]",
         PureFunc::CastFloat => "1:Numeric[]",
@@ -718,9 +766,11 @@ fn expected_purefunc(func: PureFunc) -> &'static str {
         PureFunc::CastColor => "1:Other[]",
         PureFunc::WeekOfYear => "1:Other[0] 2:Other[0]",
         PureFunc::Calendar(_) => "1:Other[0] 2:Other[0]",
-        PureFunc::Ticker(_) => "2:Other[] 3:Other[] 4:Other[] 5:Other[] 6:Other[]",
-        PureFunc::SyminfoPrefix => "1:Other[]",
-        PureFunc::SyminfoTicker => "1:Other[]",
+        PureFunc::Ticker(_) | PureFunc::StructuredTicker(_) => {
+            "2:Other[] 3:Other[] 4:Other[] 5:Other[] 6:Other[]"
+        }
+        PureFunc::SyminfoPrefix | PureFunc::TickerPrefix => "1:Other[]",
+        PureFunc::SyminfoTicker | PureFunc::TickerSymbol => "1:Other[]",
     }
 }
 
@@ -754,29 +804,29 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::ArrayFirst => "1:Other[]",
         CollectionFunc::ArrayLast => "1:Other[]",
         CollectionFunc::ArrayConcat => "2:Other[]",
-        CollectionFunc::ArraySlice => "3:Other[1,2]",
+        CollectionFunc::ArraySlice | CollectionFunc::ArrayView => "3:Other[1,2]",
         CollectionFunc::ArrayCopy => "1:Other[]",
         CollectionFunc::ArrayFill => "2:Other[1] 3:Other[1,2] 4:Other[1,2,3]",
         CollectionFunc::ArrayJoin => "1:Other[] 2:Other[]",
-        CollectionFunc::ArraySum => "1:Other[]",
+        CollectionFunc::ArraySum | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum) => "1:Other[]",
         CollectionFunc::ArrayAvg => "1:Other[]",
-        CollectionFunc::ArrayMin => "2:Other[1]",
-        CollectionFunc::ArrayMax => "2:Other[1]",
+        CollectionFunc::ArrayMin | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin) => "2:Other[1]",
+        CollectionFunc::ArrayMax | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax) => "2:Other[1]",
         CollectionFunc::ArrayMedian => "1:Other[]",
-        CollectionFunc::ArrayRange => "1:Other[]",
-        CollectionFunc::ArrayMode => "1:Other[]",
+        CollectionFunc::ArrayRange | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayRange) => "1:Other[]",
+        CollectionFunc::ArrayMode | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode) => "1:Other[]",
         CollectionFunc::ArrayVariance => "2:Other[]",
         CollectionFunc::ArrayStdev => "2:Other[]",
         CollectionFunc::ArrayCovariance => "3:Other[]",
         CollectionFunc::ArrayEvery => "1:Other[]",
         CollectionFunc::ArraySome => "1:Other[]",
         CollectionFunc::ArrayPercentRank => "2:Other[1]",
-        CollectionFunc::ArrayPercentileNearestRank => "2:Other[]",
+        CollectionFunc::ArrayPercentileNearestRank | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank) => "2:Other[]",
         CollectionFunc::ArrayPercentileLinearInterpolation => "2:Other[]",
         CollectionFunc::ArrayBinarySearch => "2:Other[1] 3:Other[1,2]",
         CollectionFunc::ArrayBinarySearchLeftmost => "2:Other[1] 3:Other[1,2]",
         CollectionFunc::ArrayBinarySearchRightmost => "2:Other[1] 3:Other[1,2]",
-        CollectionFunc::ArrayAbs => "1:Other[]",
+        CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt => "1:Other[]",
         CollectionFunc::ArrayStandardize => "1:Other[]",
         CollectionFunc::ArraySort => "2:Other[1] 3:Other[1,2]",
         CollectionFunc::ArraySortIndices => "2:Other[1] 3:Other[1,2]",
@@ -815,14 +865,14 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::MatrixMult | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat => "2:Other[]",
         CollectionFunc::MatrixDet => "1:Other[]",
         CollectionFunc::MatrixInv => "1:Other[]",
-        CollectionFunc::MatrixTrace => "1:Other[]",
+        CollectionFunc::MatrixTrace | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace) => "1:Other[]",
         CollectionFunc::MatrixPow => "2:Other[1]",
         CollectionFunc::MatrixKron => "2:Other[]",
         CollectionFunc::MatrixAvg => "1:Other[]",
-        CollectionFunc::MatrixMin => "1:Other[]",
-        CollectionFunc::MatrixMax => "1:Other[]",
+        CollectionFunc::MatrixMin | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMin) => "1:Other[]",
+        CollectionFunc::MatrixMax | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMax) => "1:Other[]",
         CollectionFunc::MatrixMedian => "1:Other[]",
-        CollectionFunc::MatrixMode => "1:Other[]",
+        CollectionFunc::MatrixMode | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixMode) => "1:Other[]",
         CollectionFunc::MatrixIsSquare => "1:Other[]",
         CollectionFunc::MatrixIsIdentity => "1:Other[]",
         CollectionFunc::MatrixIsDiagonal => "1:Other[]",

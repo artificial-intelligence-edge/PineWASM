@@ -4,7 +4,7 @@
 use super::{pine_dayofweek_from_days, TimeSession, TimeSessionPeriod};
 use crate::session_flags::{Calendar, Kept};
 use crate::{BuiltinSeries, MarketData, Value};
-use pinewasm_tz::TimeZone;
+use pinewasm_tz::{plain_sessions, TimeZone};
 use std::cell::Cell;
 
 /// Exchange-local periods relative to the day the session ends. An
@@ -14,6 +14,8 @@ pub(crate) struct MarketHours {
     chart: std::sync::Arc<[TimeSessionPeriod]>,
     regular: TimeSessionPeriod,
     days: [bool; 8],
+    /// The weekdays from a dated change on, with its first day.
+    change: Option<(i64, [bool; 8])>,
     /// Where a bar opens in the session.
     place: Cell<Option<Kept<Option<Place>>>>,
 }
@@ -91,8 +93,22 @@ impl MarketHours {
     }
 
     pub(crate) fn parse(chart: &str, regular: &str) -> Option<Self> {
+        let (chart, chart_change) = plain_sessions(chart)?;
+        let (regular, regular_change) = plain_sessions(regular)?;
         let full = Self::schedule(chart)?;
         let core = Self::schedule(regular)?;
+        // The hours stay the same, so only the weekdays have to match again.
+        let change = match (chart_change, regular_change) {
+            (None, None) => None,
+            (Some((day, chart)), Some((regular_day, regular))) if day == regular_day => {
+                let days = Self::schedule(chart)?.days;
+                if days != Self::schedule(regular)?.days {
+                    return None;
+                }
+                Some((day, days))
+            }
+            _ => return None,
+        };
         let regular = TimeSessionPeriod {
             start_minute: core.periods.first()?.start_minute,
             end_minute: core.periods.last()?.end_minute,
@@ -115,6 +131,7 @@ impl MarketHours {
             chart: full.periods.into(),
             regular,
             days: full.days,
+            change,
             place: Cell::new(None),
         })
     }
@@ -157,7 +174,11 @@ impl MarketHours {
             day += 1;
         }
         let weekday = usize::try_from(pine_dayofweek_from_days(day)).unwrap_or(0);
-        if !self.days[weekday] {
+        let days = match &self.change {
+            Some((first, days)) if day >= *first => days,
+            _ => &self.days,
+        };
+        if !days[weekday] {
             return None;
         }
         let at = |minute| instant(zone, day, minute);

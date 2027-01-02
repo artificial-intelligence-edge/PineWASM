@@ -1,6 +1,7 @@
-//! A window length that is `na` on a bar gives `na` on that bar. A pivot width
-//! that is `na` counts as 0. The run goes on, and the source of the bar stays
-//! in the window.
+//! A length of `ta.median` or `ta.mode` that is `na` on a bar gives `na` on
+//! that bar. A pivot width that is `na` counts as 0. The run goes on, and the
+//! source of the bar stays in the window. Every other function that reads its
+//! length on each bar stops the run there.
 //!
 //! The expected values come from the definitions of the functions, worked out
 //! here over plain lists of observations.
@@ -49,7 +50,18 @@ fn runs(bar: usize) -> bool {
     bar % 5 != 2
 }
 
-const CALLS: [&str; 17] = [
+/// The calls that accept a missing length or width.
+const CALLS: [&str; 6] = [
+    "ta.median(x, n)",
+    "ta.mode(x, n)",
+    "ta.pivothigh(x, n, 1)",
+    "ta.pivotlow(x, 1, n)",
+    "ta.pivothigh(n, n)",
+    "ta.pivotlow(n, n)",
+];
+
+/// The calls that stop the run on a bar without a length.
+const STOPPING: [&str; 13] = [
     "ta.sma(x, n)",
     "ta.wma(x, n)",
     "ta.vwma(x, n)",
@@ -57,21 +69,13 @@ const CALLS: [&str; 17] = [
     "ta.lowest(x, n)",
     "ta.highest(n)",
     "ta.lowest(n)",
-    "ta.median(x, n)",
-    "ta.mode(x, n)",
     "ta.range(x, n)",
     "ta.change(x, n)",
+    "ta.change(bar_index, n)",
+    "(ta.change(bar_index % 3 == 0, n) ? 1 : 0)",
     "ta.mom(x, n)",
     "ta.roc(x, n)",
-    "ta.pivothigh(x, n, 1)",
-    "ta.pivotlow(x, 1, n)",
-    "ta.pivothigh(n, n)",
-    "ta.pivotlow(n, n)",
 ];
-
-fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
-}
 
 /// What `call` gives on every bar. With `guarded`, it runs on some bars only.
 fn expected(
@@ -80,19 +84,19 @@ fn expected(
     guarded: bool,
     length: impl Fn(usize) -> Option<usize>,
 ) -> Vec<Option<f64>> {
-    // One entry for each bar the call ran on: the bar, the source, the volume.
-    let mut ran: Vec<(usize, Option<f64>, f64)> = Vec::new();
+    // The bars the call ran on that have a source.
+    let mut present: Vec<(usize, f64)> = Vec::new();
     (0..BARS)
         .map(|bar| {
             if guarded && !runs(bar) {
                 return None;
             }
             let lane = match call {
-                "ta.highest(n)" | "ta.pivothigh(n, n)" => Some(data.high[bar]),
-                "ta.lowest(n)" | "ta.pivotlow(n, n)" => Some(data.low[bar]),
+                "ta.pivothigh(n, n)" => Some(data.high[bar]),
+                "ta.pivotlow(n, n)" => Some(data.low[bar]),
                 _ => (bar % 9 != 4).then_some(data.close[bar]),
             };
-            ran.push((bar, lane, data.volume[bar]));
+            present.extend(lane.map(|value| (bar, value)));
             let n = if call.contains("pivot") {
                 length(bar).unwrap_or(0)
             } else {
@@ -103,10 +107,6 @@ fn expected(
                 "ta.pivotlow(x, 1, n)" => (1, n),
                 _ => (n, n),
             };
-            let present: Vec<(usize, f64)> = ran
-                .iter()
-                .filter_map(|(bar, value, _)| value.map(|value| (*bar, value)))
-                .collect();
             let newest = |count: usize| -> Option<Vec<f64>> {
                 let start = present.len().checked_sub(count)?;
                 Some(present[start..].iter().map(|(_, value)| *value).collect())
@@ -119,29 +119,6 @@ fn expected(
             };
             let name = &call[3..call.find('(').unwrap()];
             match name {
-                "sma" => newest(n).map(|window| mean(&window)),
-                "wma" => newest(n).map(|window| {
-                    let sum: f64 = (1..).zip(&window).map(|(w, x)| f64::from(w) * x).sum();
-                    sum / (n * (n + 1) / 2) as f64
-                }),
-                "vwma" => {
-                    let weighted: Vec<f64> = ran
-                        .iter()
-                        .filter_map(|(_, value, volume)| value.map(|value| value * volume))
-                        .collect();
-                    let volumes: Vec<f64> = ran.iter().map(|(.., volume)| *volume).collect();
-                    let tail = |values: &[f64]| {
-                        let start = values.len().checked_sub(n)?;
-                        Some(mean(&values[start..]))
-                    };
-                    Some(tail(&weighted)? / tail(&volumes)?)
-                }
-                "highest" | "lowest" => {
-                    if bar + 1 < n {
-                        return None;
-                    }
-                    most(&newest(n.min(present.len()))?, name == "highest")
-                }
                 "median" => newest(n).map(|mut window| {
                     window.sort_by(f64::total_cmp);
                     f64::midpoint(window[(n - 1) / 2], window[n / 2])
@@ -156,23 +133,6 @@ fn expected(
                         .reduce(f64::min)
                         .unwrap()
                 }),
-                "range" => newest(n)
-                    .map(|window| most(&window, true).unwrap() - most(&window, false).unwrap()),
-                "change" => {
-                    // Chart bars. A bar on which the call did not run is a gap.
-                    let past = bar.checked_sub(n)?;
-                    let (_, past, _) = ran.iter().find(|(bar, ..)| *bar == past)?;
-                    Some(lane? - (*past)?)
-                }
-                "mom" | "roc" => {
-                    let past = ran[(ran.len() - 1).checked_sub(n)?].1?;
-                    let delta = lane? - past;
-                    Some(if name == "roc" {
-                        100.0 * delta / past
-                    } else {
-                        delta
-                    })
-                }
                 _ => {
                     let high = name == "pivothigh";
                     if bar < left + right {
@@ -369,58 +329,60 @@ fn a_missing_length_is_read_the_same_way_everywhere() {
     }
 }
 
-/// An int and a bool source of `ta.change` keep their types: `na` for an int,
-/// `false` for a bool.
+/// The int forms give `na` too, and their window keeps the source of the bar.
 #[test]
-fn a_typed_change_without_a_length_is_na_or_false() {
+fn an_int_median_or_mode_without_a_length_is_na() {
     let source = format!(
-        "//@version=6\nindicator(\"T\")\n{LENGTH}int d = ta.change(bar_index * bar_index, n)\n\
-         bool b = ta.change(bar_index % 3 == 0, n)\nplot(d)\nplot(b ? 1 : 0)\n"
+        "//@version=6\nindicator(\"T\")\n{LENGTH}int a = ta.median(bar_index * 2, n)\n\
+         int b = ta.mode(bar_index * 2, n)\nplot(a)\nplot(b)\n"
     );
     let result = completed(&source, &market());
-    let (ints, bools) = (
+    let (medians, modes) = (
         numbers(&result.plots[0].values),
         numbers(&result.plots[1].values),
     );
     for bar in 0..BARS {
-        let past = length(bar).and_then(|n| bar.checked_sub(n));
-        let delta = past.map(|past| (bar * bar - past * past) as f64);
-        assert_eq!(ints[bar], delta, "bar {bar}");
-        let changed = past.is_some_and(|past| (bar % 3 == 0) != (past % 3 == 0));
-        assert_eq!(bools[bar], Some(f64::from(u8::from(changed))), "bar {bar}");
+        let n = length(bar).filter(|n| bar + 1 >= *n);
+        // The middle of the newest n even numbers, and the smallest of them.
+        let median = n.map(|n| (2 * bar + 1 - n) as f64);
+        assert_eq!(medians[bar], median, "bar {bar}");
+        assert_eq!(modes[bar], n.map(|n| (2 * (bar + 1 - n)) as f64));
     }
 }
 
-/// Each iteration replaces the bar's observation, also one without a length.
+/// The other functions stop on the first bar where the call runs without a
+/// length, also where the length is missing because a calculation overflows.
 #[test]
-fn a_missing_length_in_a_loop_records_the_bar_once() {
+fn the_other_functions_stop_on_the_first_bar_without_a_length() {
     let data = market();
-    for (call, last) in [
-        ("ta.sma(close + i, n)", "ta.sma(close + 2, 3)"),
-        ("ta.wma(close + i, n)", "ta.wma(close + 2, 3)"),
-        ("ta.highest(close + i, n)", "ta.highest(close + 2, 3)"),
-        ("ta.lowest(close + i, n)", "ta.lowest(close + 2, 3)"),
-        ("ta.change(close + i, n)", "ta.change(close + 2, 3)"),
-    ] {
-        // The length is missing in the iteration `gone`, and on every fourth
-        // bar in the last one.
-        for gone in 0..3 {
+    for call in STOPPING {
+        for (length, plot, stop) in [
+            ("bar_index == 6 ? na : 2", "plot(CALL)", 6),
+            (
+                "bar_index >= 7 ? bar_index * 9223372036854775807 : 2",
+                "plot(CALL)",
+                7,
+            ),
+            // Bar 7 skips the call.
+            (
+                "bar_index >= 7 ? na : 2",
+                "plot(bar_index % 5 != 2 ? CALL : na)",
+                8,
+            ),
+            ("timeframe.isdaily ? 5 : na", "plot(CALL)", 0),
+        ] {
             let source = format!(
-                "//@version=6\nindicator(\"T\")\nfloat y = na\nfor i = 0 to 2\n    \
-                 int n = i == {gone} or (i == 2 and bar_index % 4 == 1) ? na : 3\n    \
-                 y := {call}\nplot(y)\nplot({last})\n"
+                "//@version=6\nindicator(\"T\")\n{SOURCE}int n = {length}\n{}\n",
+                plot.replace("CALL", call)
             );
-            let result = completed(&source, &data);
-            let (got, mut want) = (
-                numbers(&result.plots[0].values),
-                numbers(&result.plots[1].values),
+            let errors = run(&source, &data, &RunOptions::default()).runtime_errors;
+            assert_eq!(errors.len(), 1, "{source}");
+            assert_eq!(
+                errors[0].kind,
+                RuntimeErrorKind::InvalidTaLength,
+                "{source}"
             );
-            for (bar, want) in want.iter_mut().enumerate() {
-                if gone == 2 || bar % 4 == 1 {
-                    *want = None;
-                }
-            }
-            assert_close(&got, &want, &source);
+            assert_eq!(errors[0].bar_index, Some(stop), "{source}");
         }
     }
 }
@@ -478,6 +440,7 @@ fn live_ticks_replace_a_bar_without_a_length() {
                 time: data.time[bar],
                 trading_day: None,
                 is_bar_close,
+                time_now: None,
             }]);
             assert!(live.runtime_errors.is_empty(), "{:?}", live.runtime_errors);
             for (index, call) in CALLS.iter().enumerate() {
@@ -504,10 +467,9 @@ fn live_ticks_replace_a_bar_without_a_length() {
     }
 }
 
-/// A `simple` value can be missing for the whole run. The functions that take
-/// a length of each bar give `na` on every bar, and the widths of a pivot count
-/// as 0 on every bar. `ta.ema` needs one length for
-/// the run, so it stops, as for 0.
+/// A `simple` value can be missing for the whole run. `ta.median` and `ta.mode`
+/// give `na` on every bar, and the widths of a pivot count as 0 on every bar.
+/// `ta.ema` needs one length for the run, so it stops, as for 0.
 #[test]
 fn a_simple_length_can_be_missing_for_the_whole_run() {
     let data = market();
@@ -564,7 +526,7 @@ fn a_length_outside_the_range_still_stops_the_run() {
     }
     // A selected input makes the length 0 on the first bar that has one.
     let source = format!(
-        "//@version=6\nindicator(\"T\")\n{LENGTH}k = input.int(1)\nplot(ta.sma(close, n * k))\n"
+        "//@version=6\nindicator(\"T\")\n{LENGTH}k = input.int(1)\nplot(ta.median(close, n * k))\n"
     );
     let zero = RunOptions {
         inputs: HashMap::from([(0, InputValue::Int(0))]),
@@ -612,7 +574,7 @@ fn a_selected_input_without_a_length_still_stops_the_run() {
         inputs: HashMap::from([(0, InputValue::Int(0))]),
         ..RunOptions::default()
     };
-    for call in ["ta.sma(close, 5 % m)", "ta.highest(5 % m)"] {
+    for call in ["ta.median(close, 5 % m)", "ta.mode(close, 5 % m)"] {
         for body in [
             format!("plot({call})\n"),
             format!("plot(bar_index > 2 ? {call} : na)\n"),

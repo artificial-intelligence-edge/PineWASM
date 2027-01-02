@@ -34,9 +34,9 @@ fn bits(values: &[Value]) -> Vec<Option<u64>> {
         .collect()
 }
 
-/// A periodic source and guard from a `TradingView` comparison. Counting
-/// executions instead of bars for the final offset would give 593 pivots
-/// on the first plot. Evaluating the call on skipped bars would give 394.
+/// A periodic source and guard. Counting executions instead of bars for the
+/// final offset would give 593 pivots on the first plot. Evaluating the call on
+/// skipped bars would give 394.
 #[test]
 fn sparse_pivots_confirm_at_a_bar_distance() {
     let program = compile(

@@ -2,7 +2,12 @@
 //! resolution, user-function and library-call inlining, and the cast /
 //! pure-builtin / `timestamp` call families.
 
+use crate::drawings::drawing_list;
+use crate::exprs::{declared_below_note, head_segment};
 use crate::*;
+use pinewasm_hir::footprint::{
+    FpField, FOOTPRINT_FIELDS, FOOTPRINT_TYPE, VOLUME_ROW_FIELDS, VOLUME_ROW_TYPE,
+};
 use pinewasm_hir::TickerFunc;
 
 /// Resolve the fast path for a user-function call with exactly one collected
@@ -22,6 +27,27 @@ enum BuiltinOverload {
     /// A built-in method has the name, and no user's method fits. This is
     /// the analyzed built-in call.
     Builtin(HirExpr),
+}
+
+/// Whether the built-in object type `name` has the functions of its namespace
+/// as methods (`fp.poc()`).
+fn is_footprint_type(name: &str) -> bool {
+    matches!(name, FOOTPRINT_TYPE | VOLUME_ROW_TYPE)
+}
+
+/// The accessors of a footprint object type: those that read a field, and the
+/// one that looks for a row.
+fn footprint_accessors(type_name: &str) -> (&'static [FpField], Option<&'static str>) {
+    match type_name {
+        FOOTPRINT_TYPE => (FOOTPRINT_FIELDS, Some("get_row_by_price")),
+        VOLUME_ROW_TYPE => (VOLUME_ROW_FIELDS, None),
+        _ => (&[], None),
+    }
+}
+
+fn is_footprint_accessor(type_name: &str, method: &str) -> bool {
+    let (fields, row_scan) = footprint_accessors(type_name);
+    row_scan == Some(method) || fields.iter().any(|field| field.name == method)
 }
 
 impl<'r> Analyzer<'r> {
@@ -53,7 +79,13 @@ impl<'r> Analyzer<'r> {
         // identifier through expansion so its normal read checks still run.
         let head = prefix.split('.').next()?;
         let binding = self.lookup_variable(head);
-        if binding.is_none() && self.resolve_alias(head).is_none() {
+        // Under an alias `math`, `math.pi.f()` still has the built-in as its receiver,
+        // unless the library exports an enum with that member.
+        let receiver_in_library = || match prefix.rsplit_once('.') {
+            Some((owner, _)) => self.enum_type_name(owner).is_some(),
+            None => true,
+        };
+        if binding.is_none() && !(self.resolve_alias(head).is_some() && receiver_in_library()) {
             if let Some(ty) = self.builtin_receiver_type(prefix) {
                 if self.builtin_receiver_type(&callee.name).is_some() {
                     return None;
@@ -66,7 +98,9 @@ impl<'r> Analyzer<'r> {
         // A field chain on a value, or an enum member (`Side.up.label()`), is
         // an expression receiver, not a namespace.
         if prefix.contains('.') {
-            if binding.is_none() {
+            // A drawing list (`line.all.size()`) is a receiver too. An import
+            // named `line` changes nothing: `line.all` still reads the list.
+            if binding.is_none() && drawing_list(prefix).is_none() {
                 // The receiver is an enum member: everything before its last
                 // segment names the enum, possibly through an import alias
                 // (`lib.Trend.up.sign()`).
@@ -216,7 +250,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// A method on an object receiver with no user-defined method of that
-    /// name. `obj.copy()` is the method form of `Type.copy(obj)`; any
+    /// name. `obj.copy()` is the method form of `Type.copy(obj)`, and a
+    /// `footprint` or `volume_row` accessor called on its object is the method
+    /// form of the namespace call (`fp.poc()` is `footprint.poc(fp)`). Any
     /// other name is an unknown method.
     fn object_method_fallback(
         &mut self,
@@ -227,23 +263,36 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         span: Span,
     ) -> HirExpr {
+        let receiver = ast::CallArg {
+            name: None,
+            value: ast::Expr::Ident(ast::Ident {
+                name: receiver.to_string(),
+                span: callee.span,
+            }),
+            span: callee.span,
+        };
         if method == "copy" && args.is_empty() {
-            let receiver = ast::CallArg {
-                name: None,
-                value: ast::Expr::Ident(ast::Ident {
-                    name: receiver.to_string(),
-                    span: callee.span,
-                }),
+            return self.analyze_object_copy(type_name, &[receiver], span);
+        }
+        if is_footprint_type(type_name) {
+            let accessor = ast::Ident {
+                name: format!("{type_name}.{method}"),
                 span: callee.span,
             };
-            return self.analyze_object_copy(type_name, &[receiver], span);
+            let mut full_args = Vec::with_capacity(args.len() + 1);
+            full_args.push(receiver);
+            full_args.extend_from_slice(args);
+            if let Some(result) = self.analyze_footprint_call(&accessor, &full_args, span) {
+                return result;
+            }
         }
         self.unknown_object_method(type_name, method, args, callee, span)
     }
 
     /// Report an unknown method on an object receiver (`E0237`), analyzing the
     /// argument expressions for their own errors and offering a did-you-mean
-    /// over the methods declared for this receiver type.
+    /// over the methods declared for this receiver type and, for a footprint
+    /// object, its built-in accessors.
     pub(crate) fn unknown_object_method(
         &mut self,
         type_name: &str,
@@ -254,14 +303,20 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         let mut diag = Diagnostic::error(
             codes::E0237,
-            format!("type `{type_name}` has no method `{method}`"),
+            format!(
+                "type `{}` has no method `{method}`",
+                ObjectTypeDecl::display_name(type_name)
+            ),
         )
         .with_label(callee.span, "unknown method on this object type");
         let methods = &self.methods;
+        let (accessors, row_scan) = footprint_accessors(type_name);
         if let Some(suggestion) = self.suggestions.among(method, || {
             methods
                 .keys()
                 .map(|(ty, name)| (ty == type_name).then_some(name.as_str()))
+                .chain(accessors.iter().map(|accessor| Some(accessor.name)))
+                .chain(row_scan.map(Some))
         }) {
             diag = diag.with_note(format!("did you mean `{suggestion}`?"));
         }
@@ -288,9 +343,16 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         args: &[ast::CallArg],
         type_args: &[ast::Ident],
+        generic: bool,
         span: Span,
         allow_tuple: bool,
     ) -> HirExpr {
+        if let Some(name) = callee.name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return self.analyze_compiler_built_call(name, callee.span, args, span, allow_tuple);
+        }
+        if self.library_call(&callee.name, generic).is_some() {
+            return self.analyze_library_call(callee, args, span);
+        }
         if matches!(
             self.registry.lookup_function(&callee.name).map(|f| f.kind),
             Some(BuiltinFunctionKind::Ta(_))
@@ -330,6 +392,20 @@ impl<'r> Analyzer<'r> {
                 .type_id;
             return self.analyze_object_array_constructor(type_id, type_name, args, span);
         }
+        // A record can shadow a built-in namespace. Only resolve the
+        // written constructor and copy here. A method on an actual drawing
+        // still dispatches by its receiver's type, even across imports.
+        if let Some((name, member @ ("new" | "copy"))) = callee.name.rsplit_once('.') {
+            if ObjectTypeDecl::is_builtin_name(name) {
+                if let Some(record) = self.object_type_name(name).filter(|ty| ty != name) {
+                    return if member == "new" {
+                        self.analyze_object_new(&record, args, span)
+                    } else {
+                        self.analyze_object_copy(&record, args, span)
+                    };
+                }
+            }
+        }
         // Stateful drawing namespaces (`chart.point.*`, `line.*`, `label.*`,
         // `box.*`): intercepted before the user-defined-type path and the registry lookup so
         // the drawing member forms (`new`/setters/getters/`delete`/`copy`) win
@@ -355,8 +431,8 @@ impl<'r> Analyzer<'r> {
         if is_cast_name(&callee.name) {
             return self.analyze_cast_call(&callee.name, args, span);
         }
-        if callee.name == "ta.vwap" && !args.is_empty() {
-            if allow_tuple && args.len() == 3 {
+        if callee.name == "ta.vwap" {
+            if allow_tuple && Self::ta_vwap_bands(args) {
                 let call = self.analyze_ta_vwap_tuple_call(args, span);
                 return self.forward_ta_tuple(call, span);
             }
@@ -371,18 +447,7 @@ impl<'r> Analyzer<'r> {
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
-                    _ => {
-                        self.error(
-                            codes::E0237,
-                            format!("type `{type_name}` has no method `{method}`"),
-                            callee.span,
-                            "a user-defined type supports `.new(...)` and `.copy(obj)`",
-                        );
-                        for arg in args {
-                            let _ = self.analyze_expr(&arg.value);
-                        }
-                        return self.error_expr(span);
-                    }
+                    _ => return self.analyze_type_member_call(type_name, callee, args, span),
                 }
             }
         }
@@ -402,12 +467,7 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::AlertCondition | BuiltinFunctionKind::Display(_)
                         if self.in_local_scope() =>
                     {
-                        self.error(
-                            codes::E0254,
-                            format!("Cannot use \"{}\" in local scope", func.name),
-                            span,
-                            "plot-family calls are only allowed in global scope",
-                        );
+                        self.report_global_only_call(func.name, span);
                         for arg in args {
                             let _ = self.analyze_expr(&arg.value);
                         }
@@ -474,6 +534,11 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::Request(func) => {
                         self.analyze_request_call(func, args, span)
                     }
+                    BuiltinFunctionKind::SecurityLowerTf
+                        if allow_tuple && self.discarded_call != Some(span) =>
+                    {
+                        self.analyze_security_lower_tf_tail_call(args, span)
+                    }
                     BuiltinFunctionKind::SecurityLowerTf => {
                         self.analyze_security_lower_tf_call(args, span)
                     }
@@ -498,8 +563,8 @@ impl<'r> Analyzer<'r> {
                 // variable). It desugars to the namespace form with the
                 // receiver as the first argument (`a.push(x)` ≡
                 // `array.push(a, x)`). Detected here (after the registry miss)
-                // so the namespace form always wins for a dotted name that is
-                // itself a registered builtin.
+                // so the namespace form wins for a dotted name that is itself a
+                // registered builtin.
                 if let Some(result) = self.try_method_call(callee, args, span) {
                     return result;
                 }
@@ -557,22 +622,10 @@ impl<'r> Analyzer<'r> {
                         "this name is a value, not a function",
                     );
                 } else {
-                    let mut diag = Diagnostic::error(
-                        codes::E0202,
-                        format!("unknown function `{}`", callee.name),
-                    )
-                    .with_label(callee.span, "not a known built-in function");
-                    if let Some(suggestion) = self.suggestions.builtin(self.registry, &callee.name)
-                    {
-                        diag = diag.with_note(format!("did you mean `{suggestion}`?"));
-                    }
-                    let head = callee.name.split('.').next().unwrap_or(&callee.name);
-                    if self.global_declared_below_function(head).is_some() {
-                        diag = diag.with_note(crate::exprs::declared_below_note(head));
-                    } else if callee.name.contains('.') {
-                        diag = diag.with_note(NAMESPACE_NOTE);
-                    }
-                    self.diagnostics.push(diag);
+                    let declared_below = self
+                        .global_declared_below_function(head_segment(&callee.name))
+                        .is_some();
+                    self.report_unknown_function(callee, declared_below);
                 }
                 for arg in args {
                     let _ = self.analyze_expr(&arg.value);
@@ -580,6 +633,156 @@ impl<'r> Analyzer<'r> {
                 self.error_expr(span)
             }
         }
+    }
+
+    /// Analyze `Type.member(...)` with a member other than `new` and `copy`: a method
+    /// call on a variable with the name of the type, or an error. Not part of
+    /// `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_type_member_call(
+        &mut self,
+        type_name: &str,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let (prefix, member) = callee.name.rsplit_once('.').unwrap_or_default();
+        if self.type_called_by(prefix, member).is_none() {
+            if let Some(result) = self.try_method_call(callee, args, span) {
+                return result;
+            }
+        }
+        let in_namespace = self.lookup_variable(prefix).is_some()
+            && self.registry.is_builtin_type_or_namespace(prefix);
+        self.report_unknown_type_member(
+            type_name,
+            member,
+            callee.span,
+            in_namespace.then_some(prefix),
+        );
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
+    }
+
+    /// Report a call of a name that no function has (`E0202`). `declared_below`
+    /// tells that a global of that name is declared below the calling function.
+    pub(crate) fn report_unknown_function(&mut self, callee: &ast::Ident, declared_below: bool) {
+        let mut diag =
+            Diagnostic::error(codes::E0202, format!("unknown function `{}`", callee.name))
+                .with_label(callee.span, "not a known built-in function");
+        if let Some(suggestion) = self.suggestions.builtin(self.registry, &callee.name) {
+            diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        if declared_below {
+            diag = diag.with_note(declared_below_note(head_segment(&callee.name)));
+        } else if callee.name.contains('.') {
+            diag = diag.with_note(NAMESPACE_NOTE);
+        }
+        self.diagnostics.push(diag);
+    }
+
+    /// Report a call `Type.member(...)` other than `new` and `copy` (`E0237`).
+    /// `namespace` is the name of a variable and of a built-in namespace, if the
+    /// type has such a name.
+    pub(crate) fn report_unknown_type_member(
+        &mut self,
+        type_name: &str,
+        member: &str,
+        span: Span,
+        namespace: Option<&str>,
+    ) {
+        let mut diag = Diagnostic::error(
+            codes::E0237,
+            format!(
+                "type `{}` has no method `{member}`",
+                ObjectTypeDecl::display_name(type_name)
+            ),
+        )
+        .with_label(
+            span,
+            "a user-defined type supports `.new(...)` and `.copy(obj)`",
+        );
+        if let Some(name) = namespace {
+            diag = diag.with_note(format!(
+                "`{name}` is also the name of a built-in namespace; rename the variable to call its methods"
+            ));
+        }
+        self.diagnostics.push(diag);
+    }
+
+    /// Report an output call outside the global scope (`E0254`).
+    pub(crate) fn report_global_only_call(&mut self, name: &str, span: Span) {
+        self.error(
+            codes::E0254,
+            format!("Cannot use \"{name}\" in local scope"),
+            span,
+            if name == "alertcondition" {
+                "alertcondition() is only allowed in global scope"
+            } else {
+                "plot-family calls are only allowed in global scope"
+            },
+        );
+    }
+
+    /// Report a call through an import alias of a function that the library
+    /// does not export, or does not define at all (`E0243`).
+    pub(crate) fn report_missing_export(
+        &mut self,
+        alias: &str,
+        fname: &str,
+        defined: bool,
+        span: Span,
+    ) {
+        if defined {
+            self.error(
+                codes::E0243,
+                format!("`{fname}` is not exported by library `{alias}`"),
+                span,
+                "only functions declared with `export` are callable through an import alias",
+            );
+        } else {
+            self.error(
+                codes::E0243,
+                format!("library `{alias}` has no exported function `{fname}`"),
+                span,
+                "the library does not define a function of this name",
+            );
+        }
+    }
+
+    /// Report a call that makes the function `name` recursive (`E0224`).
+    pub(crate) fn report_recursion(&mut self, name: &str, span: Span) {
+        self.error(
+            codes::E0224,
+            format!("function `{name}` is recursive"),
+            span,
+            "recursion (direct or mutual) is not supported",
+        );
+    }
+
+    /// Report a method that a value of the type `desc` does not have (`E0237`).
+    /// `namespace` holds the built-in functions that the type has as methods, if
+    /// it has any.
+    pub(crate) fn report_unknown_method(
+        &mut self,
+        desc: &str,
+        namespace: &str,
+        method: &str,
+        span: Span,
+    ) {
+        let mut diag = Diagnostic::error(
+            codes::E0237,
+            format!("type `{desc}` has no method `{method}`"),
+        )
+        .with_label(span, "unknown method on this value");
+        if !namespace.is_empty() {
+            if let Some(suggestion) = self.suggest_method(namespace, method) {
+                diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+            }
+        }
+        self.diagnostics.push(diag);
     }
 
     /// Analyze a chained method call `receiver.method(args)`, where the
@@ -649,12 +852,7 @@ impl<'r> Analyzer<'r> {
             }
             other => {
                 let desc = other.describe();
-                self.error(
-                    codes::E0237,
-                    format!("type `{desc}` has no method `{}`", method.name),
-                    method.span,
-                    "unknown method on this value",
-                );
+                self.report_unknown_method(&desc, namespace, &method.name, method.span);
                 for arg in args {
                     let _ = self.analyze_expr(&arg.value);
                 }
@@ -731,6 +929,156 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The library function or method that the call `name(...)` means although
+    /// `name` is also a built-in: an import alias may be the name of a built-in
+    /// namespace (`import me/M/1 as math`), and what the library exports then takes
+    /// the place of the built-in with that name. Gives the library's unit, the alias
+    /// and the name in the library.
+    ///
+    /// `None` for any other name, which the usual order resolves: a built-in that the
+    /// library does not replace, and a library function that is no built-in too. Code
+    /// that asks the registry about a call in a script must ask this first, or use
+    /// [`Self::builtin_function`].
+    ///
+    /// `generic` tells that the call has type arguments: `array.new<float>()` is no
+    /// call of `new_float`, although the parser gives it that name.
+    pub(crate) fn library_call<'n>(
+        &self,
+        name: &'n str,
+        generic: bool,
+    ) -> Option<(usize, &'n str, &'n str)> {
+        let (alias, function) = name.split_once('.').filter(|_| !generic)?;
+        let unit = self.resolve_alias(alias)?;
+        (self.libs.units[unit].exported.contains(function)
+            && self.names_builtin_call(name)
+            // As with any alias, `new` and `copy` of a type with that name come first.
+            && !(matches!(function, "new" | "copy") && self.declared_type(alias).is_some()))
+        .then_some((unit, alias, function))
+    }
+
+    /// Analyze a call of the built-in `name` that the compiler built, under the name
+    /// that messages show. Like [`Self::analyze_library_call`], this is not part of
+    /// `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_compiler_built_call(
+        &mut self,
+        name: &str,
+        name_span: Span,
+        args: &[ast::CallArg],
+        span: Span,
+        allow_tuple: bool,
+    ) -> HirExpr {
+        let callee = ast::Ident {
+            name: name.to_string(),
+            span: name_span,
+        };
+        // As for a call with type arguments, no library function takes its place.
+        self.analyze_call_expr(&callee, args, &[], true, span, allow_tuple)
+    }
+
+    /// Analyze a call that [`Self::library_call`] accepts.
+    #[inline(never)]
+    fn analyze_library_call(
+        &mut self,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        // As with any alias, a value of that name comes first.
+        if let Some(result) = self.try_method_call(callee, args, span) {
+            return result;
+        }
+        match self.library_call(&callee.name, false) {
+            // As with any alias, a type of that name has no other function here.
+            Some((_, alias, fname)) if self.declared_type(alias).is_some() => {
+                self.unknown_type_function(alias, fname, args, callee, span)
+            }
+            Some((unit, alias, fname)) => {
+                self.expand_lib_call(unit, alias, fname, callee, args, span)
+            }
+            None => self.error_expr(span),
+        }
+    }
+
+    /// Report the call `Type.function(...)` of a function that types do not have.
+    /// Like [`Self::analyze_library_call`], this is not part of `analyze_call_expr`.
+    #[inline(never)]
+    fn unknown_type_function(
+        &mut self,
+        type_name: &str,
+        function: &str,
+        args: &[ast::CallArg],
+        callee: &ast::Ident,
+        span: Span,
+    ) -> HirExpr {
+        self.report_unknown_type_member(type_name, function, callee.span, None);
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
+    }
+
+    /// The object type `name` that the current source declares.
+    pub(crate) fn declared_type(&self, name: &str) -> Option<String> {
+        self.object_type_name(name).filter(|name| {
+            let info = self.types.get(name);
+            info.is_some_and(|info| info.name_span != Span::dummy())
+        })
+    }
+
+    /// Whether the call `value.method(...)` with this name is a method call on a
+    /// variable. The variable then hides an import alias with its name.
+    pub(crate) fn names_method_receiver(&self, name: &str) -> bool {
+        let Some((receiver, method)) = name.split_once('.') else {
+            return false;
+        };
+        let Some(id) = self.lookup_variable(receiver) else {
+            return false;
+        };
+        let ty = &self.symbols[id.0 as usize].ty;
+        matches!(
+            ty,
+            Type::Array(_) | Type::Matrix(_) | Type::Map(..) | Type::Object(_)
+        ) || self
+            .find_method(&(Self::value_type_key(ty), method.to_string()))
+            .is_some()
+    }
+
+    /// Whether a call of `name` is taken for a built-in, or for a wrong use of a
+    /// built-in namespace, before import aliases are looked at.
+    pub(crate) fn names_builtin_call(&self, name: &str) -> bool {
+        const NAMESPACES: [&str; 4] = ["request.", "input.", "footprint.", "volume_row."];
+        self.registry.lookup_function(name).is_some()
+            || self.split_drawing_callee(name).is_some()
+            || DrawKind::from_array_constructor_name(name).is_some()
+            || NAMESPACES.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    /// The registered built-in that the call `name(...)` means here: none where a
+    /// library function takes its place ([`Self::library_call`]). A name that the
+    /// compiler built (`builtin_ident`) always means the built-in.
+    pub(crate) fn builtin_function(
+        &self,
+        name: &str,
+        generic: bool,
+    ) -> Option<&'r BuiltinFunction> {
+        if let Some(name) = name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return self.registry.lookup_function(name);
+        }
+        if self.library_call(name, generic).is_some() {
+            return None;
+        }
+        self.registry.lookup_function(name)
+    }
+
+    /// What the writes in `body`, code of the *current* namespace, tell about its
+    /// variables.
+    fn scan_body_writes(&self, body: &[ast::Stmt]) -> persistent_writes::BodyScan {
+        persistent_writes::scan_body(body, self.registry, &|name| {
+            self.library_call(name, false).is_some()
+        })
+    }
+
     /// Expand an imported `alias.fn(...)` call. The exported function's
     /// body is inlined with the callee library's namespace active — its own
     /// function table, its own imports, and its own global scope — so free names
@@ -769,21 +1117,8 @@ impl<'r> Analyzer<'r> {
             return self.expand_lib_method_as_function(unit, alias, fname, callee, args, span);
         }
         if candidates.is_empty() {
-            if functions.is_empty() && methods.is_empty() {
-                self.error(
-                    codes::E0243,
-                    format!("library `{alias}` has no exported function `{fname}`"),
-                    callee.span,
-                    "the library does not define a function of this name",
-                );
-            } else {
-                self.error(
-                    codes::E0243,
-                    format!("`{fname}` is not exported by library `{alias}`"),
-                    callee.span,
-                    "only functions declared with `export` are callable through an import alias",
-                );
-            }
+            let defined = !(functions.is_empty() && methods.is_empty());
+            self.report_missing_export(alias, fname, defined, callee.span);
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -886,9 +1221,10 @@ impl<'r> Analyzer<'r> {
         let globals = self.libs.units[unit].globals.clone();
         // A library initializes its own persistent bindings before the
         // script. Their earlier reads can still observe a later bar's write.
-        self.persistent_write_plan.potential_carried_reads.extend(
-            persistent_writes::function_potential_reads(&globals, self.registry),
-        );
+        self.lib_ctx.push(LibFrame { unit });
+        let scan = self.scan_body_writes(&globals);
+        self.lib_ctx.pop();
+        self.persistent_write_plan.include(scan);
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
@@ -1102,7 +1438,16 @@ impl<'r> Analyzer<'r> {
         // normally sequence argument effects. Restore the builtin frame.
         let result = self.with_ordered_call_args(args, |this| match collection {
             Some(func) => Some(this.analyze_collection_call(func, args, span)),
-            None => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+            None => match &ty {
+                Type::Object(name) if is_footprint_type(name) => {
+                    let accessor = ast::Ident {
+                        name: format!("{name}.{}", key.1),
+                        span,
+                    };
+                    this.analyze_footprint_call(&accessor, args, span)
+                }
+                _ => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+            },
         });
         result.map_or(BuiltinOverload::User(first), BuiltinOverload::Builtin)
     }
@@ -1143,8 +1488,8 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The type of the receiver `recv` when it has a built-in method called
-    /// `method`, with the collection function behind it. A drawing's method
-    /// has none.
+    /// `method`, with the collection function behind it. A method of a drawing
+    /// or a footprint object has none.
     fn builtin_method(&self, recv: &str, method: &str) -> Option<(Type, Option<CollectionFunc>)> {
         let id = self.lookup_variable(recv)?;
         let ty = self.symbols[id.0 as usize].ty.clone();
@@ -1156,6 +1501,9 @@ impl<'r> Analyzer<'r> {
             _ => return None,
         };
         let name = format!("{namespace}.{method}");
+        if is_footprint_type(namespace) {
+            return is_footprint_accessor(namespace, method).then_some((ty, None));
+        }
         if matches!(ty, Type::Object(_)) {
             pinewasm_hir::drawing::drawing_function_spec(&name)?;
             return Some((ty, None));
@@ -1163,20 +1511,6 @@ impl<'r> Analyzer<'r> {
         match self.registry.lookup_function(&name)?.kind {
             BuiltinFunctionKind::Collection(func) => Some((ty, Some(func))),
             _ => None,
-        }
-    }
-
-    /// A bare `na` or a ternary with two `na` arms needs the selected
-    /// parameter's type. Staging it as an untyped assignment loses that
-    /// context. A single missing arm instead takes its sibling's type, so
-    /// the argument can still distinguish overloads.
-    fn method_arg_needs_context(expr: &ast::Expr) -> bool {
-        match Self::ungroup_expr(expr) {
-            ast::Expr::Na { .. } => true,
-            ast::Expr::Ternary { then_e, else_e, .. } => {
-                Self::na_literal_span(then_e).is_some() && Self::na_literal_span(else_e).is_some()
-            }
-            _ => false,
         }
     }
 
@@ -1191,9 +1525,11 @@ impl<'r> Analyzer<'r> {
         let mark = self.diagnostics.mark();
         let mut ok = true;
         for arg in args {
-            if self.inferred_arg_type(&arg.value).is_some()
-                || Self::method_arg_needs_context(&arg.value)
-            {
+            // A bare `na` or a ternary with only `na` arms needs the selected
+            // parameter's type. Staging it as an untyped assignment loses that
+            // context. A single missing arm instead takes its sibling's type, so
+            // the argument can still distinguish overloads.
+            if self.inferred_arg_type(&arg.value).is_some() || Self::is_only_na(&arg.value) {
                 continue;
             }
             let span = arg.value.span();
@@ -1255,7 +1591,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The arena units the current namespace imports, ascending and distinct.
-    fn imported_units(&self) -> Vec<usize> {
+    pub(crate) fn imported_units(&self) -> Vec<usize> {
         let mut units: Vec<usize> = match self.lib_ctx.last() {
             Some(frame) => self.libs.units[frame.unit]
                 .imports
@@ -1454,7 +1790,7 @@ impl<'r> Analyzer<'r> {
                 if let Some(ty) = cast_result_type(&callee.name) {
                     return Some(ty);
                 }
-                let function = self.registry.lookup_function(&callee.name)?;
+                let function = self.builtin_function(&callee.name, false)?;
                 match function.pure_result? {
                     PureResult::Float => Some(Type::Float),
                     PureResult::Bool => Some(Type::Bool),
@@ -1502,6 +1838,38 @@ impl<'r> Analyzer<'r> {
                 .collect()
         });
         self.lib_functions = tables.collect();
+    }
+
+    /// Report each library export that calls an input directly, or a request
+    /// although the library turns dynamic requests off, once, whether or not
+    /// the script uses the export. This runs during analysis, where the imports of
+    /// the library are known, and so that a bad input default still receives its
+    /// own diagnostic.
+    pub(crate) fn check_library_exports(&mut self) {
+        // Function tables have no source order.
+        let mut errors = Vec::new();
+        for index in 0..self.libs.units.len() {
+            self.lib_ctx.push(LibFrame { unit: index });
+            let unit = &self.libs.units[index];
+            let mut exports: Vec<_> = unit
+                .functions
+                .values()
+                .flatten()
+                .chain(&unit.methods)
+                .filter(|def| def.exported)
+                .collect();
+            exports.sort_unstable_by_key(|def| def.span.start);
+            let declaration = unit.declaration.as_ref();
+            let no_requests = declaration.is_some_and(|library| !library.dynamic_requests);
+            for def in exports {
+                errors.extend(self.validate_exported_inputs(def));
+                if no_requests {
+                    errors.extend(self.library_request_errors(def));
+                }
+            }
+            self.lib_ctx.pop();
+        }
+        self.diagnostics.extend(errors);
     }
 
     /// Build [`Self::lib_methods`] from every library unit's methods, keyed by
@@ -1703,8 +2071,8 @@ impl<'r> Analyzer<'r> {
             codes::E0205,
             format!(
                 "`{function}` default for parameter `{param}` must be {}, found {}",
-                expected.describe(),
-                found.describe()
+                expected.describe_beside(found),
+                found.describe_beside(expected)
             ),
             default,
             format!("expected {}", expected.describe()),
@@ -2239,8 +2607,8 @@ impl<'r> Analyzer<'r> {
                             format!(
                                 "`{name}` argument `{}` must be {}, found {}",
                                 param.name.name,
-                                expected.describe(),
-                                value.ty.describe()
+                                expected.describe_beside(&value.ty),
+                                value.ty.describe_beside(&expected)
                             ),
                             arg_expr.span(),
                             format!("expected {}", expected.describe()),
@@ -2254,6 +2622,7 @@ impl<'r> Analyzer<'r> {
             // strengthens the argument's qualifier. Host-valued literals are
             // not source-closed even when their binding has no input leaves.
             let source_closed_active_origin = self.source_closed_active_expr_is_proven(&value);
+            let const_text = self.is_const_text(&value);
             // Keep the caller's direct integer input even when a series
             // parameter strengthens its qualifier. This also covers an
             // inline input.int(...) with no caller-side name.
@@ -2268,7 +2637,7 @@ impl<'r> Analyzer<'r> {
             // Reference parameters retain reference qualification regardless
             // of a written qualifier. Only scalar/color/enum declarations enter
             // this value-type branch.
-            let qualified_value_parameter = param.ty.as_ref().is_some_and(|ty| {
+            let value_parameter = param.ty.as_ref().is_some_and(|ty| {
                 matches!(
                     &ty.kind,
                     ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color
@@ -2282,7 +2651,7 @@ impl<'r> Analyzer<'r> {
             } else {
                 None
             };
-            if qualified_value_parameter {
+            if value_parameter {
                 if let Some(declared) = param.qualifier {
                     let qualifier = match declared {
                         ast::ParamQualifier::Const => Qualifier::Const,
@@ -2290,6 +2659,7 @@ impl<'r> Analyzer<'r> {
                         ast::ParamQualifier::Simple => Qualifier::Simple,
                         ast::ParamQualifier::Series => Qualifier::Series,
                     };
+                    let found = self.limited_qualifier(&value, qualifier);
                     if qualifier < Qualifier::Series {
                         self.defer_temporal_fixedness_at(
                             &value,
@@ -2298,14 +2668,14 @@ impl<'r> Analyzer<'r> {
                             arg_expr.span(),
                         );
                     }
-                    if value.qualifier > qualifier {
+                    if found > qualifier {
                         self.error(
                             codes::E0206,
                             format!(
                                 "`{name}` argument `{}` must be {} or weaker, found {}",
                                 param.name.name,
                                 qualifier.describe(),
-                                value.qualifier.describe()
+                                found.describe()
                             ),
                             arg_expr.span(),
                             format!("expected a {} value", qualifier.describe()),
@@ -2316,7 +2686,9 @@ impl<'r> Analyzer<'r> {
                     value.qualifier = qualifier;
                 }
             }
-            let current_feed_symbol = self.current_feed_symbol_for_expr(&value);
+            let current_feed_symbol = self
+                .chart_symbol_origin_for_expr(&value)
+                .filter(|series| *series != BuiltinSeries::SyminfoBasecurrency);
             let current_chart_timeframe = self.current_chart_timeframe_for_expr(&value);
             let input_origin = if matches!(&value.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent)
@@ -2333,10 +2705,11 @@ impl<'r> Analyzer<'r> {
             self.note_sources(temp_id, names);
             self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths
-                .insert(temp_id, self.assignment_controls.len());
+                .insert(temp_id, (self.assignment_controls.len(), self.branch_depth));
             self.arrow_inline_parameters.insert(temp_id);
-            // The temp adopts the argument's qualifier (parameters take the
-            // join of their argument qualifiers).
+            if value_parameter && param.qualifier.is_none() {
+                self.infer_parameter(&value, temp_id);
+            }
             self.symbols[temp_id.0 as usize].qualifier = value.qualifier;
             // An int-literal argument (or one forwarded through another
             // literal-bound parameter) stamps its value on the temp, so
@@ -2379,6 +2752,9 @@ impl<'r> Analyzer<'r> {
             let persistent_argument = matches!(&value.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent);
             if !persistent_argument {
+                if const_text && value.qualifier != Qualifier::Const {
+                    self.widened_const_texts.insert(temp_id);
+                }
                 if self.const_accessor_expr_is_stable(&value) {
                     self.const_accessor_stable_symbols.insert(temp_id);
                 }
@@ -2433,6 +2809,9 @@ impl<'r> Analyzer<'r> {
             bindings.push((param.name.name.clone(), temp_id));
         }
         if !ok {
+            for (_, id) in bindings {
+                self.inference.get_mut().close(id);
+            }
             return self.error_expr(span);
         }
 
@@ -2452,10 +2831,9 @@ impl<'r> Analyzer<'r> {
             self.function_parameters.insert(*id);
         }
         self.call_stack.push(frame);
-        if self.temporal_summarized_functions.insert(def.span) {
-            self.persistent_write_plan.potential_carried_reads.extend(
-                persistent_writes::function_potential_reads(&def.body, self.registry),
-            );
+        if self.analyzed_functions.insert(def.span) {
+            let scan = self.scan_body_writes(&def.body);
+            self.persistent_write_plan.include(scan);
         }
         let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // A function body's trailing statement may be a tuple expression
@@ -2499,7 +2877,10 @@ impl<'r> Analyzer<'r> {
             ))
         } else {
             self.allow_tuple_expr = true;
-            self.analyze_value_block(&def.body, def.span, None)
+            // Nothing reads the result of a call written as a statement, so a
+            // bare `na` that no other branch gives a type may have any type.
+            let unread = discard_result.then_some(&Type::Float);
+            self.analyze_value_block(&def.body, def.span, unread)
         };
         if imported {
             self.check_exported_globals(def, body_names, span);
@@ -2507,6 +2888,7 @@ impl<'r> Analyzer<'r> {
         self.call_stack.pop();
         self.leave_definition_scope(caller_scopes);
         for (_, id) in &bindings {
+            self.inference.get_mut().close(*id);
             self.function_parameters.remove(id);
         }
 
@@ -2527,25 +2909,37 @@ impl<'r> Analyzer<'r> {
     /// chart runs. Run this in the library's global scope, before restoring
     /// the caller. A bare mutation in the library's demonstration code does
     /// not run when the library is imported.
-    fn check_exported_globals(&mut self, def: &ast::FuncDef, since: usize, call: Span) {
+    fn check_exported_globals(
+        &mut self,
+        def: &ast::FuncDef,
+        since: request_names::NameMark,
+        call: Span,
+    ) {
         if !def.exported {
             return;
         }
-        if let Some(id) = self.export_global_object_since(since) {
-            let object = &self.symbols[id.0 as usize];
-            self.diagnostics.push(
-                Diagnostic::error(
-                    codes::E0243,
-                    format!(
-                        "library export `{}` cannot depend on global object `{}`",
-                        def.name.name, object.name
-                    ),
-                )
-                .with_label(call, "called here")
-                .with_label(def.name.span, "exported here")
-                .with_label(object.decl_span, "global object declared here")
-                .with_note("pass the object as a parameter or create it inside the function"),
-            );
+        match self.export_dependency_since(since, def.span) {
+            None => {}
+            Some(request_names::ExportDependency::Input(span)) => {
+                self.diagnostics
+                    .push(export_input_error(def, span).with_label(call, "called here"));
+            }
+            Some(request_names::ExportDependency::Object(id)) => {
+                let object = &self.symbols[id.0 as usize];
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0243,
+                        format!(
+                            "library export `{}` cannot depend on global object `{}`",
+                            def.name.name, object.name
+                        ),
+                    )
+                    .with_label(call, "called here")
+                    .with_label(def.name.span, "exported here")
+                    .with_label(object.decl_span, "global object declared here")
+                    .with_note("pass the object as a parameter or create it inside the function"),
+                );
+            }
         }
     }
 
@@ -2609,10 +3003,10 @@ impl<'r> Analyzer<'r> {
     /// Whether a helper called as a statement runs its body as statements:
     /// its tail is a loop (nothing uses its value, so its body needs none),
     /// a `once` structure, a declaration of `_`, a call to a void runtime
-    /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders), a call
-    /// to a user function, method or library function, or an `if`/`switch`
-    /// with such a tail. A helper called as a statement may return void; its effects still
-    /// run in the function's local scope. A helper's result is discarded
+    /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders) or to
+    /// `max_bars_back`, a call to a user function, method or library function,
+    /// or an `if`/`switch` with such a tail. A helper called as a statement may
+    /// return void; its effects still run in the function's local scope. A helper's result is discarded
     /// here, so a called helper is analyzed as a statement call too and
     /// decides its own tail when it is expanded: the check never follows
     /// another helper, and its cost is the size of this body's tail.
@@ -2628,15 +3022,17 @@ impl<'r> Analyzer<'r> {
                 ..
             }) => true,
             Some(ast::Stmt::Expr {
-                expr: ast::Expr::Call { callee, .. },
+                expr: ast::Expr::Call {
+                    callee, generic, ..
+                },
                 ..
             }) => self
-                .registry
-                .lookup_function(&callee.name)
+                .builtin_function(&callee.name, *generic)
                 .is_none_or(|func| {
                     matches!(
                         func.kind,
-                        BuiltinFunctionKind::Log(_)
+                        BuiltinFunctionKind::MaxBarsBack
+                            | BuiltinFunctionKind::Log(_)
                             | BuiltinFunctionKind::Alert
                             | BuiltinFunctionKind::RuntimeErrorFn
                             | BuiltinFunctionKind::Order(_)
@@ -2706,7 +3102,9 @@ impl<'r> Analyzer<'r> {
     /// expression or an assignment must end in a tuple of the same size, with
     /// elements of matching types. The branches of `body` have just been
     /// analyzed one by one, as statements; this compares what they returned. A
-    /// branch that ends in a loop is left out, and so is a missing `else`.
+    /// branch that ends in a loop is left out, and so is a missing `else`. A
+    /// branch that ends in a tuple declaration is not compared either, but it can
+    /// give an `na` element its type.
     ///
     /// Returns what the body ends in, or `None` when that is no tuple.
     fn check_discarded_branches(&mut self, body: &[ast::Stmt]) -> Option<DiscardedTuple> {
@@ -2719,12 +3117,20 @@ impl<'r> Analyzer<'r> {
         if returned.contains(&Some(DiscardedTuple::Failed)) {
             return Some(DiscardedTuple::Failed);
         }
-        let mut types = returned.iter().find_map(|tuple| match tuple {
+        let (declared, compared): (Vec<_>, Vec<_>) = tails
+            .into_iter()
+            .zip(returned)
+            .partition(|(_, tuple)| matches!(tuple, Some(DiscardedTuple::Declared(_))));
+        let mut declared = declared.into_iter().filter_map(|(_, tuple)| tuple);
+        let Some(mut types) = compared.iter().find_map(|(_, tuple)| match tuple {
             Some(DiscardedTuple::Elements(types)) => Some(types.clone()),
             _ => None,
-        })?;
-        let conditional = tails.len() > 1;
-        for (&tail, tuple) in tails.iter().zip(returned) {
+        }) else {
+            return declared.next();
+        };
+        let conditional = compared.len() > 1;
+        let first = compared[0].0;
+        for (tail, tuple) in compared {
             let (code, message, label) = match tuple {
                 Some(DiscardedTuple::Elements(elements)) if elements.len() == types.len() => {
                     if Self::join_element_types(&mut types, elements) {
@@ -2750,11 +3156,24 @@ impl<'r> Analyzer<'r> {
             self.error(code, message, tail, label);
             return Some(DiscardedTuple::Failed);
         }
+        for tuple in declared {
+            match tuple {
+                DiscardedTuple::Declared(other) if other.len() == types.len() => {
+                    for (ty, other) in types.iter_mut().zip(other) {
+                        // An `na` is no `bool`.
+                        if ty.is_none() && other != Type::Bool {
+                            *ty = Some(other);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if conditional && types.contains(&None) {
             self.error(
                 codes::E0220,
                 "conditional tuple component has no type; every branch is `na`",
-                tails[0],
+                first,
                 "give at least one branch a typed value",
             );
             return Some(DiscardedTuple::Failed);
@@ -2780,14 +3199,16 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// The last expression or assignment of `stmts`, or of each branch of the
-    /// `if` or `switch` that `stmts` ends in.
+    /// The last expression, assignment or tuple declaration of `stmts`, or of
+    /// each branch of the `if` or `switch` that `stmts` ends in.
     fn branch_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
         match stmts.last() {
             Some(ast::Stmt::Expr { expr, .. }) => tails.push(expr.span()),
-            Some(ast::Stmt::Assign { span, .. } | ast::Stmt::Reassign { span, .. }) => {
-                tails.push(*span);
-            }
+            Some(
+                ast::Stmt::Assign { span, .. }
+                | ast::Stmt::Reassign { span, .. }
+                | ast::Stmt::Destructure { span, .. },
+            ) => tails.push(*span),
             Some(ast::Stmt::If(branch)) => {
                 Self::branch_tails(&branch.then_branch, tails);
                 if let Some(otherwise) = &branch.else_branch {
@@ -3052,9 +3473,10 @@ impl<'r> Analyzer<'r> {
         // The literal missing operand has the constant string-cast value "".
         if name == "string" {
             let h = self.analyze_expr_expecting(arg, Some(&Type::Float));
-            if !h.ty.is_error()
-                && !matches!(h.ty, Type::Int | Type::Float | Type::Bool | Type::String)
-            {
+            if h.ty.is_error() {
+                return self.error_expr(span);
+            }
+            if !matches!(h.ty, Type::Int | Type::Float | Type::Bool | Type::String) {
                 self.error(
                     codes::E0205,
                     format!("`string` expects a scalar value, found {}", h.ty.describe()),
@@ -3178,7 +3600,7 @@ impl<'r> Analyzer<'r> {
         // treating these names as aliases would incorrectly accept `param`
         // without a style or `reversal` with one.
         let kagi_style_signature;
-        let func = if pure == PureFunc::Ticker(TickerFunc::Kagi)
+        let func = if pure == PureFunc::StructuredTicker(TickerFunc::Kagi)
             && (args.len() >= 3
                 || args.iter().any(|arg| {
                     arg.name
@@ -3206,16 +3628,12 @@ impl<'r> Analyzer<'r> {
             .map(|p| gap_default_expr(p, span))
             .collect();
         let gap_refs: Vec<Option<&ast::Expr>> = gap_defaults.iter().map(Option::as_ref).collect();
-        let bound = match self.bind_positional_with_defaults(
-            func.name,
-            &param_names,
-            &gap_refs,
-            args,
-            span,
-        ) {
-            Some(a) => a,
-            None => return self.error_expr(span),
+        // `choices` holds where each operand came from.
+        let Some(choices) = self.bind_arg_choices(func.name, &param_names, &gap_refs, args, span)
+        else {
+            return self.error_expr(span);
         };
+        let bound = Self::dense_exprs(args, &gap_refs, &choices);
         let args = bound.as_slice();
         // Arity (E0204): variadic functions repeat their last parameter up
         // to `variadic_max` total arguments.
@@ -3251,6 +3669,7 @@ impl<'r> Analyzer<'r> {
             let param = &func.params[i.min(func.params.len() - 1)];
             let expected = param.expected_type();
             let hir = self.analyze_expr_expecting(arg, Some(&expected));
+            let found = self.limited_qualifier(&hir, param.max_qualifier);
             if param.max_qualifier < Qualifier::Series {
                 self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
             }
@@ -3265,7 +3684,13 @@ impl<'r> Analyzer<'r> {
                 Type::Array(elem) | Type::Matrix(elem) => elems.contains(elem.as_ref()),
                 _ => false,
             };
-            let type_ok = if pure == PureFunc::StrTostring && args.len() == 2 && i == 0 {
+            let type_ok = if param.ty.is_ticker_option()
+                && matches!(choices.get(i), Some(binder::Choice::Default(_)))
+            {
+                // Only the binder can emit the empty interior slot in a ticker
+                // id. Even a literal "" is invalid as an explicit selector.
+                true
+            } else if pure == PureFunc::StrTostring && args.len() == 2 && i == 0 {
                 // The formatted overload accepts numeric values only.
                 is_numeric(&hir.ty) || collection_of(&hir.ty, &[Type::Int, Type::Float])
             } else {
@@ -3278,9 +3703,17 @@ impl<'r> Analyzer<'r> {
                     ParamTypeRule::NumericOrColor => is_numeric(&hir.ty) || hir.ty == Type::Color,
                     ParamTypeRule::AnyValue => hir.ty != Type::Void,
                     ParamTypeRule::NonBooleanValue => {
-                        !matches!(hir.ty, Type::Void | Type::Bool) && !hir.ty.is_text_format()
+                        !matches!(hir.ty, Type::Void | Type::Bool)
+                            && !hir.ty.is_text_format()
+                            && !hir.ty.is_ticker_option()
+                            && !hir.ty.is_merge_mode()
                     }
-                    ParamTypeRule::StringOnly => hir.ty == Type::String,
+                    ParamTypeRule::StringOnly => {
+                        // Keep str.length on built-in option names for compatibility.
+                        hir.ty == Type::String
+                            || (pure == PureFunc::StrLength
+                                && (hir.ty.is_ticker_option() || hir.ty.is_merge_mode()))
+                    }
                     ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
                         format_substitution(&hir.ty)
                     }
@@ -3296,6 +3729,13 @@ impl<'r> Analyzer<'r> {
                                     )))
                     }
                 }
+            };
+            let type_ok = match pure {
+                // A style is never `na`.
+                PureFunc::Na if hir.ty.is_output_style() => false,
+                // Keep str.length on built-in style names for compatibility.
+                PureFunc::StrLength if hir.ty.is_output_style() => true,
+                _ => type_ok,
             };
             if !type_ok {
                 let expected_desc = if pure == PureFunc::StrTostring && args.len() == 2 && i == 0 {
@@ -3327,7 +3767,7 @@ impl<'r> Analyzer<'r> {
                 );
                 ok = false;
             }
-            if hir.qualifier > param.max_qualifier {
+            if found > param.max_qualifier {
                 self.error(
                     codes::E0206,
                     format!(
@@ -3335,7 +3775,7 @@ impl<'r> Analyzer<'r> {
                         func.name,
                         param.name,
                         param.max_qualifier.describe(),
-                        hir.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     format!("expected a {} value", param.max_qualifier.describe()),
@@ -3393,12 +3833,23 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        if pure == PureFunc::TimeframeInSeconds
-            && checked
+        if pure == PureFunc::TimeframeInSeconds {
+            if checked
                 .first()
                 .is_some_and(|arg| !self.check_const_timeframe(func.name, arg))
-        {
-            return self.error_expr(span);
+            {
+                return self.error_expr(span);
+            }
+            // A constant "" is the omitted timeframe, whose default is filled
+            // in below. The VM reads any other string that turns out empty
+            // the same way.
+            if checked
+                .first()
+                .and_then(|arg| self.const_timeframe(arg))
+                .is_some_and(|text| text.trim().is_empty())
+            {
+                checked.clear();
+            }
         }
 
         // Result rule: decide the result type, coerce int arguments where
@@ -3540,7 +3991,7 @@ impl<'r> Analyzer<'r> {
             // result.
             qualifier = Qualifier::Simple;
         }
-        if pure == PureFunc::Ticker(TickerFunc::Kagi) {
+        if pure == PureFunc::StructuredTicker(TickerFunc::Kagi) {
             // Both `ticker.kagi` forms return at least simple. The style
             // argument accepts series in both forms; the first two arguments
             // set the result qualifier.
@@ -3549,7 +4000,7 @@ impl<'r> Analyzer<'r> {
                 .fold(Qualifier::Simple, |q, a| q.join(a.qualifier));
         } else if matches!(
             pure,
-            PureFunc::Ticker(_) | PureFunc::SyminfoPrefix | PureFunc::SyminfoTicker
+            PureFunc::StructuredTicker(_) | PureFunc::TickerPrefix | PureFunc::TickerSymbol
         ) {
             // `ticker.*`, `syminfo.prefix` and `syminfo.ticker` take string
             // arguments. Const or input arguments still give at least a simple
@@ -3732,20 +4183,17 @@ impl<'r> Analyzer<'r> {
                     && Self::literal_date_choices(&first)
                 {
                     let mut choice = first;
-                    if Self::fold_timestamp_choices(&mut choice).is_none() {
-                        self.error(
-                            codes::E0204,
-                            "invalid calendar date in timestamp choice",
-                            values[0].span(),
-                            "use valid date literals",
-                        );
-                        return self.error_expr(span);
-                    }
+                    Self::fold_timestamp_choices(&mut choice);
                     choice.qualifier = Qualifier::Series;
                     choice.span = span;
                     return choice;
                 }
-                return Self::runtime_date_string(first, Qualifier::Series, span);
+                let func = if self.is_const_text(&first) {
+                    PureFunc::TimestampString
+                } else {
+                    PureFunc::TimestampSeriesString
+                };
+                return Self::runtime_date_string(func, first, Qualifier::Series, span);
             }
             let Some(InputValue::String(text)) = self.const_input_value_from_hir(&first) else {
                 if self.report_long_const_string(&first, values[0].span()) {
@@ -3755,7 +4203,12 @@ impl<'r> Analyzer<'r> {
                 // a call that the compiler does not fold or a missing string.
                 // The result keeps the qualifier, like other pure calls. A
                 // place that needs the value itself still refuses it.
-                return Self::runtime_date_string(first, Qualifier::Const, span);
+                return Self::runtime_date_string(
+                    PureFunc::TimestampString,
+                    first,
+                    Qualifier::Const,
+                    span,
+                );
             };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
             return match pinewasm_tz::parse_date_string(&text) {
@@ -3770,7 +4223,7 @@ impl<'r> Analyzer<'r> {
                         codes::E0204,
                         "`timestamp` date string is not a recognized calendar date",
                         values[0].span(),
-                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                        Self::DATE_STRING_FORMS,
                     );
                     self.error_expr(span)
                 }
@@ -3874,11 +4327,20 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// One valid date for each family of accepted date strings.
+    const DATE_STRING_FORMS: &'static str = "use a date such as \"2025-01-31\", \
+         \"2025-01-31 09:30 +0000\" or \"31 Jan 2025 09:30 UTC\"";
+
     /// Parse the text on the executing bar.
-    fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
+    fn runtime_date_string(
+        func: PureFunc,
+        text: HirExpr,
+        qualifier: Qualifier,
+        span: Span,
+    ) -> HirExpr {
         HirExpr {
             kind: HirExprKind::CallPure {
-                func: PureFunc::TimestampString,
+                func,
                 args: vec![text],
             },
             ty: Type::Int,
@@ -3888,10 +4350,13 @@ impl<'r> Analyzer<'r> {
     }
 
     // Check the entire tree before mutating it. A mixed literal and input
-    // selection must still supply the runtime parser with a string.
+    // selection must still supply the runtime parser with a string, and so
+    // must a text that stops the run.
     fn literal_date_choices(choice: &HirExpr) -> bool {
         match &choice.kind {
-            HirExprKind::ConstString(_) => true,
+            HirExprKind::ConstString(text) => {
+                pinewasm_tz::parse_series_date_string(text.as_str()).is_ok()
+            }
             HirExprKind::Ternary { then_e, else_e, .. } => {
                 Self::literal_date_choices(then_e) && Self::literal_date_choices(else_e)
             }
@@ -3901,19 +4366,21 @@ impl<'r> Analyzer<'r> {
 
     /// Keep each selector and its evaluation order. Only literal leaves
     /// can be replaced without changing when effects or errors occur.
-    fn fold_timestamp_choices(choice: &mut HirExpr) -> Option<()> {
+    fn fold_timestamp_choices(choice: &mut HirExpr) {
         match &mut choice.kind {
             HirExprKind::ConstString(text) => {
-                choice.kind = HirExprKind::ConstInt(pinewasm_tz::parse_date_string(text.as_str())?);
+                choice.kind = match pinewasm_tz::parse_series_date_string(text.as_str()) {
+                    Ok(Some(time)) => HirExprKind::ConstInt(time),
+                    _ => HirExprKind::ConstNa,
+                };
             }
             HirExprKind::Ternary { then_e, else_e, .. } => {
-                Self::fold_timestamp_choices(then_e)?;
-                Self::fold_timestamp_choices(else_e)?;
+                Self::fold_timestamp_choices(then_e);
+                Self::fold_timestamp_choices(else_e);
             }
-            _ => return None,
+            _ => {}
         }
         choice.ty = Type::Int;
-        Some(())
     }
 }
 
@@ -4002,13 +4469,7 @@ impl binder::ExpandHost for ExpandCtx<'_, '_, '_> {
     }
 
     fn report_recursive(&mut self, dense: &[binder::Choice]) {
-        let name = self.name;
-        self.an.error(
-            codes::E0224,
-            format!("function `{name}` is recursive"),
-            self.span,
-            "recursion (direct or mutual) is not supported",
-        );
+        self.an.report_recursion(self.name, self.span);
         self.analyze_dense(dense);
     }
 

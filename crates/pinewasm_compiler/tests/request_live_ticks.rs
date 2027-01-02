@@ -6,8 +6,8 @@
 //! the script reads the request on.
 
 use pinewasm_compiler::{
-    compile, run_program, CompileOptions, IncrementalSession, MarketData, Program, RunOptions,
-    RunResult, RuntimeErrorKind, Tick, Value,
+    compile, run_program, BuiltinSeries, CompileOptions, IncrementalSession, InputValue,
+    MarketData, Program, RunOptions, RunResult, RuntimeErrorKind, Tick, Value,
 };
 
 const FIVE_MINUTES: i64 = 300_000;
@@ -73,6 +73,7 @@ fn ticks(data: &MarketData, bars: std::ops::Range<usize>) -> Vec<Tick> {
             volume,
             time: data.time[bar],
             trading_day: None,
+            time_now: None,
             is_bar_close,
         };
         let close = data.close[bar];
@@ -102,6 +103,7 @@ fn requested_chart(
         volume: feed.volume[first..].iter().sum(),
         time: feed.time[first],
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
     };
     let mut requested = chart(0);
@@ -257,6 +259,82 @@ fn a_live_request_is_a_live_chart_of_its_timeframe() {
             }
         }
     }
+}
+
+/// The period of `ta.pivot_point_levels` in a request goes back with the requested bar
+/// that runs again on each tick.
+#[test]
+fn live_pivot_levels_are_those_of_a_live_chart() {
+    let data = chart(90);
+    let function = "f() =>\n    done = ta.pivot_point_levels(\"DM\", bar_index % 3 == 0)\n    grows = ta.pivot_point_levels(\"Fibonacci\", bar_index % 3 == 0, true)\n    [done.get(0), done.get(1), grows.get(1)]\n";
+    let source = |values: &str| {
+        program(&format!(
+            "//@version=6\nindicator(\"t\")\n{function}[a, b, c] = {values}\nplot(a)\nplot(b)\nplot(c)\n"
+        ))
+    };
+    let direct = source("f()");
+    for width in [2, 3, 4] {
+        let requesting = source(&format!(
+            "request.security(syminfo.tickerid, \"{}\", f(), lookahead = barmerge.lookahead_on)",
+            5 * width
+        ));
+        for history in 36..36 + 2 * width {
+            for (first, only_closing) in [(1, false), (0, false), (0, true)] {
+                let first = history - first;
+                let mut ticks = ticks(&data, first..history + 14);
+                ticks.retain(|tick| tick.is_bar_close || !only_closing);
+                let live = session(&requesting, &truncated(&data, history), &ticks);
+                let (requested, requested_ticks) = requested_chart(&data, history, &ticks, width);
+                let expected = session(&direct, &requested, &requested_ticks);
+                assert!(expected.iter().flatten().all(Option::is_some));
+                assert_eq!(
+                    live, expected,
+                    "from bar {first}, {history} bars of history, {width} to a bar"
+                );
+            }
+        }
+    }
+}
+
+/// Three days of history, then two ticks of the day whose anchor closes their period. The
+/// second tick must not close a period that the first one began.
+#[test]
+fn a_tick_does_not_close_the_period_that_the_tick_before_it_began() {
+    const HALF_DAY: i64 = 43_200_000;
+    let mut history = MarketData {
+        open: vec![10.0, 11.0, 12.0, 13.5, 15.0, 15.5],
+        high: vec![14.0, 12.0, 16.0, 15.0, 18.0, 15.5],
+        low: vec![10.0, 8.0, 12.0, 11.0, 15.0, 13.0],
+        close: vec![11.0, 12.0, 13.5, 15.0, 15.5, 14.0],
+        volume: vec![1.0; 6],
+        time: (0..6).map(|bar| START + bar * HALF_DAY).collect(),
+        timeframe: "720".into(),
+        ..MarketData::default()
+    };
+    history.syminfo.session_hours = "24x7".into();
+    let program = program(
+        "//@version=6\nindicator(\"t\")\nf(grows) =>\n    p = ta.pivot_point_levels(\"DM\", bar_index % 3 == 0, grows)\n    [p.get(0), p.get(1), p.get(2)]\n[a, b, c] = request.security(syminfo.tickerid, \"1D\", f(false), lookahead = barmerge.lookahead_on)\n[d, e, g] = request.security(syminfo.tickerid, \"1D\", f(true), lookahead = barmerge.lookahead_on)\nplot(a)\nplot(b)\nplot(c)\nplot(d)\nplot(e)\nplot(g)\n",
+    );
+    let tick = |high: f64, low: f64, close: f64| Tick {
+        bar_index: 6,
+        open: 14.0,
+        high,
+        low,
+        close,
+        volume: 1.0,
+        time: START + 6 * HALF_DAY,
+        trading_day: None,
+        is_bar_close: false,
+        time_now: None,
+    };
+    let live = session(
+        &program,
+        &history,
+        &[tick(14.5, 13.5, 14.0), tick(16.0, 13.0, 15.0)],
+    );
+    // The finished period has the prices 10, 18, 8 and 14.
+    assert_eq!(live[0], [14.5, 21.0, 11.0, 14.0, 14.5, 13.5].map(Some));
+    assert_eq!(live[1], [14.5, 21.0, 11.0, 15.0, 17.0, 14.0].map(Some));
 }
 
 /// A script can skip ticks and bars between two reads. What it then reads is
@@ -554,6 +632,235 @@ fn a_closed_requested_bar_keeps_its_timenow() {
     }
 }
 
+/// The plotted values after each tick of a session with `options`, or `None` where a
+/// tick or the history stops it.
+fn session_with(
+    program: &Program,
+    data: &MarketData,
+    ticks: &[Tick],
+    options: &RunOptions,
+) -> Option<Vec<Vec<Option<f64>>>> {
+    let mut session = IncrementalSession::new(program, data, options).ok()?;
+    let values = ticks.iter().map(|tick| {
+        let live = session.advance(std::slice::from_ref(tick));
+        live.runtime_errors.is_empty().then(|| last_values(&live))
+    });
+    values.collect()
+}
+
+/// Search the least memory with which `run` still succeeds, and check that every run
+/// that succeeds gives `expected`.
+fn with_the_least_memory(
+    expected: &[Vec<Option<f64>>],
+    run: impl Fn(usize) -> Option<Vec<Vec<Option<f64>>>>,
+) {
+    let (mut fails, mut least) = (0, RunOptions::default().max_vm_bytes_per_run);
+    while least - fails > 16 {
+        let middle = fails + (least - fails) / 2;
+        match run(middle) {
+            Some(values) => {
+                assert_eq!(values, expected, "{middle} bytes");
+                least = middle;
+            }
+            None => fails = middle,
+        }
+    }
+}
+
+const DAY: i64 = 86_400_000;
+/// 2020-01-01 UTC, the first bar of a chart without times.
+const FIRST_DAY: i64 = 1_577_836_800_000;
+
+fn daily(bars: usize) -> MarketData {
+    MarketData {
+        open: vec![10.0; bars],
+        high: vec![10.0; bars],
+        low: vec![10.0; bars],
+        close: vec![10.0; bars],
+        volume: vec![1.0; bars],
+        ..MarketData::default()
+    }
+}
+
+fn daily_tick(bar_index: usize, time_now: Option<i64>, is_bar_close: bool) -> Tick {
+    Tick {
+        bar_index,
+        open: 10.0,
+        high: 10.0,
+        low: 10.0,
+        close: 10.0,
+        volume: 1.0,
+        time: FIRST_DAY + bar_index as i64 * DAY,
+        trading_day: None,
+        time_now,
+        is_bar_close,
+    }
+}
+
+/// The history of a request's `timenow` counts requested bars. The offset can be fixed
+/// or change on every bar.
+#[test]
+fn a_request_reads_the_supplied_clock() {
+    let source = |timeframe: &str| {
+        program(&format!("//@version=6\nindicator(\"t\")\nf() =>\n    var int kept = 0\n    kept := timenow\n    offset = bar_index - bar_index + 2\n    [kept, timenow[1], timenow[2], timenow[offset], kept[1]]\n[a, b, c, d, e] = request.security(syminfo.tickerid, {timeframe}, f(), lookahead = barmerge.lookahead_on)\nplot(a)\nplot(b)\nplot(c)\nplot(d)\nplot(e)\nplot(timenow)\nplot(timenow[1])\nplot(timenow[2])\n"))
+    };
+    let end = FIRST_DAY + 4 * DAY;
+    let [a, b, c, d] = [
+        end + 1_000,
+        end + 2_000,
+        end + DAY + 2_000,
+        end + 2 * DAY + 2_000,
+    ];
+    let ticks = [
+        daily_tick(4, Some(a), false),
+        daily_tick(4, Some(b), true),
+        daily_tick(5, Some(c), true),
+        daily_tick(6, Some(d), false),
+    ];
+    for time_now in [None, Some(1_600_000_000_123)] {
+        let h = time_now.unwrap_or(end);
+        let options = RunOptions {
+            time_now,
+            ..RunOptions::default()
+        };
+        // Requested bars of days 0-1, 2-3, 4-5 and 6-7.
+        let live = session_with(&source("\"2D\""), &daily(4), &ticks, &options).expect("room");
+        for (at, [now, before]) in [[a, h], [b, h], [c, h], [d, c]].into_iter().enumerate() {
+            let expected = [now, before, h, h, before].map(|value| Some(value as f64));
+            assert_eq!(live[at][..5], expected, "{time_now:?}: tick {at}");
+        }
+        // The chart's own timeframe.
+        let live = session_with(&source("timeframe.period"), &daily(4), &ticks, &options);
+        let live = live.expect("room");
+        let clocks = [[a, h, h], [b, h, h], [c, b, h], [d, c, b]];
+        for (at, [now, before, second]) in clocks.into_iter().enumerate() {
+            let expected = [now, before, second, second, before, now, before, second]
+                .map(|value| Some(value as f64));
+            assert_eq!(live[at], expected, "{time_now:?}: tick {at}");
+        }
+    }
+}
+
+/// The first clock can be equal to the close that `timenow` read before. `timenow[1]`
+/// then changes, although nothing else does. The kept engine, one that starts anew and a
+/// request that is first read on that tick give the same, and so does the chart.
+#[test]
+fn the_first_clock_counts_when_it_equals_the_close_of_the_bar() {
+    let source = |timeframe: &str, condition: &str| {
+        program(&format!("//@version=6\nindicator(\"t\")\nf() =>\n    var int kept = 0\n    kept := timenow\n    [kept, timenow[1]]\nint a = na\nint b = na\nif {condition}\n    [x, y] = request.security(syminfo.tickerid, {timeframe}, f(), lookahead = barmerge.lookahead_on)\n    a := x\n    b := y\nplot(a)\nplot(b)\nplot(timenow)\nplot(timenow[1])\n"))
+    };
+    let history = FIRST_DAY + 4 * DAY;
+    let close = history + DAY;
+    let ticks = [
+        daily_tick(4, None, false),
+        daily_tick(4, None, false),
+        daily_tick(4, None, false),
+        daily_tick(4, Some(close), true),
+    ];
+    let run = |program: &Program, bytes: usize| {
+        let options = RunOptions {
+            max_vm_bytes_per_run: bytes,
+            ..RunOptions::default()
+        };
+        session_with(program, &daily(4), &ticks, &options)
+    };
+    let default = RunOptions::default().max_vm_bytes_per_run;
+    let now = [Some(close as f64); 2];
+    let last = [close, history].map(|value| Some(value as f64));
+    for timeframe in ["\"2D\"", "timeframe.period"] {
+        let every = source(timeframe, "true");
+        let kept = run(&every, default).expect("room");
+        for tick in &kept[..3] {
+            assert_eq!([&tick[..2], &tick[2..]], [now, now], "{timeframe}");
+        }
+        assert_eq!([&kept[3][..2], &kept[3][2..]], [last, last], "{timeframe}");
+        with_the_least_memory(&kept, |bytes| run(&every, bytes));
+        // No tick before the closing one reads the request.
+        let late = source(timeframe, "barstate.isrealtime and barstate.isconfirmed");
+        let late = run(&late, default).expect("room");
+        assert_eq!(late[2][..2], [None, None], "{timeframe}");
+        assert_eq!(late[3], kept[3], "{timeframe}");
+    }
+}
+
+/// [`a_closed_requested_bar_keeps_its_timenow`] with clocks on some of the ticks. The
+/// state adds up `timenow` and `timenow[1]` of every requested bar, also of those that
+/// were over before the first clock.
+#[test]
+fn a_closed_requested_bar_keeps_its_supplied_clock() {
+    let data = chart(100);
+    let source = |condition: &str| {
+        let code = "f() =>\n    var float seen = 0\n    seen += (timenow - time) * (bar_index % 7 + 1) + (timenow - nz(timenow[1])) % 1000003\n    [seen, timenow, seen[1]]\nfloat a = na\nfloat b = na\nfloat c = na\n";
+        let request = "[x, y, z] = request.security(syminfo.tickerid, \"15\", f(), lookahead = barmerge.lookahead_on)";
+        program(&format!("//@version=6\nindicator(\"t\")\n{code}if {condition}\n    {request}\n    a := x\n    b := y\n    c := z\nplot(a)\nplot(b)\nplot(c)\n"))
+    };
+    let every = source("true");
+    for (history, first) in [(60, 60), (61, 61), (62, 63)] {
+        for (time_now, clocks_from) in [(None, 0), (None, 40), (Some(START + 17), 40)] {
+            let mut feed_ticks = ticks(&data, first..90);
+            for (at, tick) in feed_ticks.iter_mut().enumerate() {
+                tick.bar_index -= first - history;
+                // Two ticks of three bring a clock.
+                let clock = tick.time + 60_000 * (at as i64 % 3) + at as i64 + 7;
+                tick.time_now = (at >= clocks_from && at % 3 != 1).then_some(clock);
+            }
+            let run = |program: &Program, bytes: usize| {
+                let options = RunOptions {
+                    time_now,
+                    max_vm_bytes_per_run: bytes,
+                    ..RunOptions::default()
+                };
+                session_with(program, &truncated(&data, history), &feed_ticks, &options)
+            };
+            let default = RunOptions::default().max_vm_bytes_per_run;
+            let whole = run(&every, default).expect("room for all");
+            let what = format!("{history}, {time_now:?}, {clocks_from}");
+
+            // By hand: the clock of each requested bar is that of the last tick in it.
+            let known = time_now.unwrap_or(data.time[history - 1] + FIVE_MINUTES);
+            let bar = |time: i64| ((time - START) / (3 * FIVE_MINUTES)) as usize;
+            // For each requested bar its clock, and whether a tick supplied it.
+            let mut bars = vec![(known, false); bar(feed_ticks[0].time)];
+            let mut supplied = None;
+            for (at, (tick, values)) in feed_ticks.iter().zip(&whole).enumerate() {
+                supplied = tick.time_now.or(supplied);
+                let own = time_now.unwrap_or(tick.time + FIVE_MINUTES);
+                bars.resize(bar(tick.time) + 1, (0, false));
+                *bars.last_mut().expect("a bar") = (supplied.unwrap_or(own), supplied.is_some());
+                let sum = |bars: &[(i64, bool)]| -> i64 {
+                    let of = |index: usize| {
+                        let (clock, supplied) = bars[index];
+                        let before = match index.checked_sub(1) {
+                            None => 0,
+                            Some(before) if supplied => bars[before].0,
+                            Some(_) => clock,
+                        };
+                        let opens = START + index as i64 * 3 * FIVE_MINUTES;
+                        (clock - opens) * (index as i64 % 7 + 1) + (clock - before) % 1_000_003
+                    };
+                    (0..bars.len()).map(of).sum()
+                };
+                let now = bars[bars.len() - 1].0;
+                let expected = [sum(&bars), now, sum(&bars[..bars.len() - 1])];
+                let expected = expected.map(|value| Some(value as f64));
+                assert_eq!(values[..], expected, "{what}: tick {at}");
+            }
+            for condition in ["bar_index % 4 == 1", "bar_index > 80", "close % 2 == 0"] {
+                let some = run(&source(condition), default).expect("room");
+                let mut reads = 0;
+                for (some, whole) in some.iter().zip(&whole) {
+                    if some[0].is_some() {
+                        assert_eq!(some, whole, "{what}: {condition}");
+                        reads += 1;
+                    }
+                }
+                assert!(reads > 0, "{condition}");
+            }
+            with_the_least_memory(&whole, |bytes| run(&every, bytes));
+        }
+    }
+}
+
 /// `timenow` is one clock: a request reads the chart's, also on a tick that
 /// changes nothing else.
 #[test]
@@ -668,6 +975,60 @@ fn a_tree_and_a_program_take_the_same_bar_for_a_live_one() {
     }
 }
 
+/// A requested bool is false on each tick on which the request has no value. The
+/// number that the same request gives decides what it must be.
+#[test]
+fn a_requested_bool_without_a_value_is_false_on_a_tick() {
+    let data = chart(60);
+    let mut source = String::from(
+        "//@version=6\nindicator(\"t\")\nf() =>\n    var float kept = na\n    kept := close\n    kept > 115\n",
+    );
+    for mode in ["", ", barmerge.gaps_on"] {
+        for value in ["close > 115", "f()"] {
+            source += &format!(
+                "plot(request.security(syminfo.tickerid, \"20\", close{mode}))\nb{0} = request.security(syminfo.tickerid, \"20\", {value}{mode})\nplot(b{0} ? 1 : not b{0} ? 2 : 3)\n",
+                source.len()
+            );
+        }
+    }
+    let program = program(&source);
+    assert_eq!(program.request_programs.len(), 2);
+    let mut seen = [0; 3];
+    for history in [2, 3, 33, 34, 35, 36] {
+        let ticks = ticks(&data, history..history + 10);
+        let mut session =
+            IncrementalSession::new(&program, &truncated(&data, history), &RunOptions::default())
+                .expect("a session");
+        for tick in &ticks {
+            let live = plotted(&session.advance(std::slice::from_ref(tick)));
+            for pair in live.chunks(2) {
+                for (number, shown) in pair[0].iter().zip(&pair[1]) {
+                    let expected = match number {
+                        Some(number) if *number > 115.0 => 1.0,
+                        _ => 2.0,
+                    };
+                    seen[number.map_or(0, |_| expected as usize)] += 1;
+                    assert_eq!(*shown, Some(expected), "{history}: {tick:?}");
+                }
+            }
+        }
+        // What a run over the same bars gives.
+        let bars = history + 10;
+        let whole = plotted(&run_program(
+            &program,
+            &truncated(&data, bars),
+            &RunOptions::default(),
+        ));
+        for pair in whole.chunks(2) {
+            for (number, shown) in pair[0].iter().zip(&pair[1]) {
+                let above = number.is_some_and(|number| number > 115.0);
+                assert_eq!(*shown, Some(if above { 1.0 } else { 2.0 }));
+            }
+        }
+    }
+    assert!(seen.iter().all(|&seen| seen > 20), "{seen:?}");
+}
+
 /// The bars of `data` but those with a number in `gone`.
 fn without(data: &MarketData, gone: &[usize]) -> MarketData {
     let kept = |bar: &usize| !gone.contains(bar);
@@ -778,4 +1139,46 @@ fn a_live_error_names_the_requested_bar() {
     // Chart bar 42 opens requested bar 14.
     let message = "`request.security` on timeframe `15`, bar 14: fourteen".to_owned();
     assert_eq!(stopped, Some((42, false, message)));
+}
+
+/// A source input that is `volume`, by its default or by the choice of the host,
+/// follows the volume of the open bar on each tick, on the chart and on the
+/// requested bars.
+#[test]
+fn a_volume_source_follows_live_ticks() {
+    const HISTORY: usize = 8;
+    let data = chart(14);
+    let ticks = ticks(&data, HISTORY..14);
+    let chosen = RunOptions {
+        inputs: [(0, InputValue::Source(BuiltinSeries::Volume))].into(),
+        ..RunOptions::default()
+    };
+    for (default, options) in [("volume", RunOptions::default()), ("close", chosen)] {
+        let program = program(&format!(
+            "//@version=6\nindicator(\"t\")\nsrc = input.source({default})\nplot(src)\nplot(src - src[1])\nplot(ta.cum(src))\nplot(request.security(syminfo.tickerid, \"10\", src, lookahead = barmerge.lookahead_on))\n"
+        ));
+        let mut session = IncrementalSession::new(&program, &truncated(&data, HISTORY), &options)
+            .expect("a session");
+        for tick in &ticks {
+            let bar = tick.bar_index;
+            let before: f64 = data.volume[..bar].iter().sum();
+            // Two chart bars make a requested bar.
+            let first_half = if bar % 2 == 1 {
+                data.volume[bar - 1]
+            } else {
+                0.0
+            };
+            let live = session.advance(std::slice::from_ref(tick));
+            assert_eq!(
+                last_values(&live),
+                [
+                    Some(tick.volume),
+                    Some(tick.volume - data.volume[bar - 1]),
+                    Some(before + tick.volume),
+                    Some(first_half + tick.volume),
+                ],
+                "{default}: {tick:?}"
+            );
+        }
+    }
 }

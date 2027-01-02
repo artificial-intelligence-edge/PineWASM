@@ -441,10 +441,26 @@ fn invalid_named_bars_are_rejected_before_any_execution() {
 #[test]
 fn discovery_is_bounded_with_a_new_symbol_on_every_bar() {
     let data = super::data_from_close(&vec![1.0; 4097]);
-    let program = request("'X:' + str.tostring(bar_index)", "'1D'", "close");
-    let outcome = run(&program, &data, &RunOptions::default());
+    let symbol = "'X:' + str.tostring(bar_index)";
+    let observed = request(symbol, "'1D'", "close");
+    let outcome = run(&observed, &data, &RunOptions::default());
+    assert_eq!(outcome.requested_feeds.len(), 64);
+    assert_eq!(outcome.errors.len(), 1);
+    assert!(outcome.errors[0].message.contains("64 unique"));
+    assert_eq!(outcome.errors[0].bar_index, Some(64));
+
+    // A discarded value is still reported to the host. The independent
+    // discovery bound must remain in force even without a plotted price.
+    let discarded = compile(&format!(
+        "{HEAD}unused = request.security({symbol}, '1D', close)\nplot(close)\n"
+    ));
+    let outcome = run(&discarded, &data, &RunOptions::default());
     assert_eq!(outcome.requested_feeds.len(), 4096);
+    assert_eq!(outcome.errors.len(), 1);
     assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::Unsupported);
+    assert!(outcome.errors[0]
+        .message
+        .contains("4096 distinct feed contexts"));
     assert_eq!(outcome.errors[0].bar_index, Some(4096));
 }
 
@@ -613,5 +629,41 @@ fn merge_modes_need_the_charts_own_symbol() {
             }
             assert!(validate(&program).is_err(), "{mode} {symbol:?}");
         }
+    }
+}
+
+/// Another symbol's bar is read once it has closed by the close of the chart bar. A
+/// daily chart bar closes with its session, whether or not the host says so. So a
+/// close 24 hours after the open comes too late for the chart bar of its day.
+#[test]
+fn a_daily_chart_reads_the_bars_that_closed_by_the_end_of_its_session() {
+    const HOUR: i64 = 3_600_000;
+    let monday = 1_709_562_600_000; // 2024-03-04, 09:30 in New York
+    let mut data = super::data_from_close(&[1.0; 5]);
+    data.timeframe = "1D".into();
+    data.time = (0..5).map(|day| monday + day * 24 * HOUR).collect();
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "0930-1600:23456".into();
+    let session_ends: Vec<i64> = data.time.iter().map(|open| open + 390 * 60_000).collect();
+    let program = request(SYMBOL, "'1D'", "close");
+    let same: Vec<_> = (1..=5).map(|day| Some(f64::from(day))).collect();
+    let before = [None, Some(1.0), Some(2.0), Some(3.0), Some(4.0)];
+    for (after_open, expected) in [
+        (390 * 60_000, &same[..]),
+        (570 * 60_000, &before[..]),
+        (24 * HOUR, &before[..]),
+    ] {
+        let mut bars = daily(&data);
+        bars.time_close = data.time.iter().map(|open| open + after_open).collect();
+        bars.close = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        for symbol in ["NASDAQ:AAPL", "NAS/DAQ:MSFT"] {
+            let feeds = data.request_feeds.entry(symbol.into()).or_default();
+            feeds.insert("1D".into(), bars.clone());
+        }
+        for closes in [Vec::new(), session_ends.clone()] {
+            data.time_close = closes;
+            assert_eq!(plot(&program, &data), expected, "{after_open}");
+        }
+        data.time_close.clear();
     }
 }
