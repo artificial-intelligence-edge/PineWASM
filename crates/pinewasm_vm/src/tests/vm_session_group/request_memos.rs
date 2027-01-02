@@ -47,7 +47,9 @@ fn update(price: f64, volume: f64) -> Tick {
         volume,
         time: T0 + HISTORY as i64 * HOUR,
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
+        standard_ohlc: None,
     }
 }
 
@@ -307,7 +309,9 @@ plot(r)
                 volume: (i + 1) as f64 * 10.,
                 time: data.time[3],
                 trading_day: None,
+                time_now: None,
                 is_bar_close: i == 3,
+                standard_ohlc: None,
             };
             let live = session.advance(&[tick]);
             assert_eq!(
@@ -405,39 +409,67 @@ plot(request.security({symbol}, "240", close))
     );
 }
 
-/// A fill on the second vertex sees the final close. The regular execution
-/// on that very same vertex must see the low again.
+/// The prices each run of one bar sees, on the path 100, 95, 110, 108. A fill
+/// at a tick shares the tick's run, which sees the path so far. A fill between
+/// two ticks has its own run before the next tick. That run sees the whole
+/// bar, and the tick's run must see the path so far again.
 #[test]
-fn fill_and_regular_history_ticks_do_not_share_a_request_snapshot() {
+fn a_fill_on_a_history_tick_shares_that_ticks_request_snapshot() {
     let mut data = hourly(1);
     data.open[0] = 100.;
     data.high[0] = 110.;
     data.low[0] = 95.;
     data.close[0] = 108.;
-    let program = compile(
-        r#"//@version=6
+    for (order, close, high) in [
+        // Fills at the tick at 95.
+        (
+            "",
+            vec![100., 95., 110., 108.],
+            vec![100., 100., 110., 110.],
+        ),
+        // Fills at 97, before the tick at 95.
+        (
+            ", limit=97",
+            vec![100., 108., 95., 110., 108.],
+            vec![100., 110., 100., 110., 110.],
+        ),
+    ] {
+        for run_index in 0..close.len() {
+            let program = compile(&format!(
+                r#"//@version=6
 strategy("Fill and tick", calc_on_every_history_tick=true, calc_on_order_fills=true)
 varip int executions = 0
-varip float afterFill = na
-varip float regular = na
-executions += 1
+varip float seenClose = na
+varip float seenHigh = na
+varip float requested = na
 price = request.security(syminfo.tickerid, "", close)
-if executions == 1
-    strategy.entry("L", strategy.long)
-if executions == 2
-    afterFill := price
-if executions == 3
-    regular := price
+if executions == 0
+    strategy.entry("L", strategy.long{order})
+if executions == {run_index}
+    seenClose := close
+    seenHigh := high
+    requested := price
+executions += 1
 plot(executions)
-plot(afterFill)
-plot(regular)
-"#,
-    );
-    let result = run(&program, &data, &RunOptions::default());
-    assert_eq!(
-        plots(&result),
-        vec![vec![Some(5.)], vec![Some(108.)], vec![Some(95.)]]
-    );
+plot(seenClose)
+plot(seenHigh)
+plot(requested)
+"#
+            ));
+            let result = run(&program, &data, &RunOptions::default());
+            let expected = [
+                close.len() as f64,
+                close[run_index],
+                high[run_index],
+                close[run_index],
+            ];
+            assert_eq!(
+                plots(&result),
+                expected.map(|value| vec![Some(value)]),
+                "run {run_index} with an entry{order}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -549,7 +581,9 @@ plot(r)
                     volume: (i + 1) as f64 * 10.,
                     time: feed.time[bar_index],
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: i == 3,
+                    standard_ohlc: None,
                 });
             }
         }

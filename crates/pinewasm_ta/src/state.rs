@@ -54,8 +54,8 @@ pub(crate) fn canon_zero(a: f64) -> f64 {
 /// is the target's choice when one operand is `+0.0` and the other `-0.0`
 /// (native arm64 and the wasm runtime differ), so this is only for sites
 /// where that sign cannot reach an output: the window folds, whose zero
-/// extreme is canonicalized afterwards ([`canon_zero`]), and `ta.rsi`,
-/// `ta.cmo` and `ta.wad`, whose outputs do not depend on it.
+/// extreme is canonicalized afterwards ([`canon_zero`]), and `ta.rsi`
+/// and `ta.wad`, whose outputs do not depend on it.
 #[inline]
 pub(crate) fn fmax_raw(a: f64, b: f64) -> f64 {
     #[cfg(test)]
@@ -467,7 +467,7 @@ macro_rules! generic_op {
     // sound for the sites that use them. The plain `f64` result and the
     // deterministic one differ at most in the sign of a zero, and each such
     // site either removes that sign afterwards (`canon_zero` on the window
-    // folds) or has outputs that do not depend on it (`ta.rsi`, `ta.cmo`,
+    // folds) or has outputs that do not depend on it (`ta.rsi`,
     // `ta.wad`, the uncanonicalized operand of `ta.stoch`/`ta.wpr`/
     // `ta.range`), which the engine differential checks under every
     // tie-break model.
@@ -1147,8 +1147,9 @@ pub enum State {
     ValueWhen { vals: Ring },
     /// `ta.correlation`: (source1, source2) pairs.
     Corr { ring: PairRing },
-    /// `ta.stoch`: windows of the high and low operands.
-    Stoch { highs: Ring, lows: Ring },
+    /// `ta.stoch`: windows of the high and low operands plus the last
+    /// present result.
+    Stoch { highs: Ring, lows: Ring, last: f64 },
     /// `ta.mfi`: the previous source plus (up-flow, down-flow) pairs.
     Mfi { prev: f64, ring: PairRing },
     /// `ta.wpr`: windows of market-data highs and lows.
@@ -1225,6 +1226,12 @@ pub enum State {
     /// Highest/lowest and their offsets, with a bounded candidate deque.
     /// Append new states so existing hot state discriminants remain stable.
     WindowExtremum { window: ExtremumWindow },
+    /// `ta.cmo`: the previous source plus the windows of gains and losses.
+    Cmo {
+        prev: f64,
+        gains: Ring,
+        losses: Ring,
+    },
 }
 
 /// A declaration's window length: const param 0, defensively clamped.
@@ -1294,17 +1301,14 @@ pub fn cells_for(decl: &Decl) -> u32 {
         | TaFunc::Rci
         | TaFunc::Bbw
         | TaFunc::Bb => length,
-        TaFunc::Mom
-        | TaFunc::Roc
-        | TaFunc::Rising
-        | TaFunc::Falling
-        | TaFunc::Cmo
-        | TaFunc::PercentRank => length.saturating_add(1),
+        TaFunc::Mom | TaFunc::Roc | TaFunc::Rising | TaFunc::Falling | TaFunc::PercentRank => {
+            length.saturating_add(1)
+        }
         TaFunc::Highest | TaFunc::Lowest => length,
         // Offsets and pivots need the bar index of each retained observation.
         TaFunc::HighestBars | TaFunc::LowestBars => length.saturating_mul(2),
         TaFunc::Swma => 4,
-        TaFunc::Vwma | TaFunc::Correlation | TaFunc::Stoch | TaFunc::Mfi => {
+        TaFunc::Vwma | TaFunc::Correlation | TaFunc::Cmo | TaFunc::Stoch | TaFunc::Mfi => {
             length.saturating_mul(2)
         }
         TaFunc::Hma => {
@@ -1510,6 +1514,8 @@ pub enum Shape {
     Pivot { ring: Ring },
     /// [`State::Bb`].
     Bb { ring: Ring },
+    /// [`State::Cmo`].
+    Cmo { gains: Ring, losses: Ring },
     /// A state that owns no cells; [`scalar_state`] builds it.
     Scalar { ta_func: TaFunc },
 }
@@ -1558,15 +1564,12 @@ pub(crate) fn init_shape(decl: &Decl, base: u32) -> Shape {
             }
         }
         // mom/roc need the value `length` bars back plus the current one;
-        // percentrank/rising/falling/cmo the same shape.
-        TaFunc::Mom
-        | TaFunc::Roc
-        | TaFunc::Rising
-        | TaFunc::Falling
-        | TaFunc::Cmo
-        | TaFunc::PercentRank => Shape::Window {
-            ring: Ring::new(base, length.saturating_add(1)),
-        },
+        // percentrank/rising/falling the same shape.
+        TaFunc::Mom | TaFunc::Roc | TaFunc::Rising | TaFunc::Falling | TaFunc::PercentRank => {
+            Shape::Window {
+                ring: Ring::new(base, length.saturating_add(1)),
+            }
+        }
         TaFunc::Swma => Shape::Window {
             ring: Ring::new(base, 4),
         },
@@ -1598,6 +1601,10 @@ pub(crate) fn init_shape(decl: &Decl, base: u32) -> Shape {
         TaFunc::Stoch => Shape::Stoch {
             highs: Ring::new(base, length),
             lows: Ring::new(base + length, length),
+        },
+        TaFunc::Cmo => Shape::Cmo {
+            gains: Ring::new(base, length),
+            losses: Ring::new(base + length, length),
         },
         TaFunc::Mfi => Shape::Mfi {
             ring: PairRing::new(base, length),
@@ -1727,7 +1734,16 @@ fn state_of(shape: Shape) -> State {
         Shape::Hma { src, inter } => State::Hma { src, inter },
         Shape::ValueWhen { vals } => State::ValueWhen { vals },
         Shape::Corr { ring } => State::Corr { ring },
-        Shape::Stoch { highs, lows } => State::Stoch { highs, lows },
+        Shape::Stoch { highs, lows } => State::Stoch {
+            highs,
+            lows,
+            last: f64::NAN,
+        },
+        Shape::Cmo { gains, losses } => State::Cmo {
+            prev: f64::NAN,
+            gains,
+            losses,
+        },
         Shape::Mfi { ring } => State::Mfi {
             prev: f64::NAN,
             ring,

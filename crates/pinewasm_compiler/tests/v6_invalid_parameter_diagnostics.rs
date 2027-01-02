@@ -285,8 +285,8 @@ fn wrong_type_is_e0205() {
             span_text: "\"x\"",
             anchor: "",
             code: "E0219",
-            message: "invalid `ta.linreg` argument `offset`: must be an int literal",
-            label: "this argument is fixed at compile time",
+            message: "invalid `ta.linreg` argument `offset`: must be an int, found string",
+            label: "this argument is fixed for the run",
         },
         // Any int can be a pivot width.
         Case {
@@ -694,7 +694,9 @@ fn timeframe_change_with_an_input_timeframe_matches_the_literal_on_realtime_tick
                     volume: 10.0,
                     time: START_MS + bar as i64 * HOUR_MS,
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: tick == 2,
+                    standard_ohlc: None,
                 };
                 let sample = session
                     .advance_samples(std::slice::from_ref(&forming))

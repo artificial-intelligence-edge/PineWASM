@@ -93,6 +93,17 @@ fn standalone_bodies_and_defaults_resolve_at_the_definition() {
 }
 
 #[test]
+fn standalone_functions_may_have_the_name_of_a_built_in_variable() {
+    assert_standalone(
+        "function named like a built-in variable",
+        "high() =>\n    var float top = high\n    top := math.max(top, high)\n    top\n\
+         hh() =>\n    var float top = high\n    top := math.max(top, high)\n    top\n\
+         low() => low - 1\nplot(high() - hh())\nplot(low - low())",
+        &[0.0, 1.0],
+    );
+}
+
+#[test]
 fn standalone_controls_keep_their_results() {
     for (case, body, expected) in [
         (
@@ -114,6 +125,31 @@ fn standalone_controls_keep_their_results() {
             "call to a function defined below",
             "g() => f() + 1.0\nf() => 2.0\nplot(g())",
             &[3.0],
+        ),
+    ] {
+        assert_standalone(case, body, expected);
+    }
+}
+
+/// A calculated argument and a qualifier each choose an overload. The other
+/// overload would plot another value.
+#[test]
+fn standalone_calls_keep_the_chosen_overload() {
+    for (case, body, expected) in [
+        (
+            "calculated argument",
+            "g() => 2\nf(int x) => x + 0.5\nf(string x) => 9.0\nplot(f(g()))",
+            &[2.5][..],
+        ),
+        (
+            "calculated arguments by name",
+            "xs = array.from(1.0, 2.0)\nnx() => xs.pop()\nf(float a, float b) => a * 10 + b\nf(string a, string b) => 9.0\nplot(f(b = nx(), a = nx()))",
+            &[21.0],
+        ),
+        (
+            "qualifier",
+            "f(simple int x) => x + 1.0\nf(series int x) => x - bar_index + 4.0\nplot(f(1))\nplot(f(bar_index))\nplot(f(bar_index + 2))",
+            &[2.0, 4.0, 6.0],
         ),
     ] {
         assert_standalone(case, body, expected);

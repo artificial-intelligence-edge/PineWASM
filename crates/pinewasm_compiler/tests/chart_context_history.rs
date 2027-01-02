@@ -286,9 +286,9 @@ plot(value == Choice.first ? 1 : 0)
     },
 ];
 
-// Expected values for the standard chart context.
-// There is no compiler option to change chart type; theme options change only
-// colors. In the default chart context, chart.is_standard is true and the other predicates are false.
+// Expected values for the default chart type, which is the standard chart:
+// chart.is_standard is true and the other predicates are false. `chart_type.rs`
+// covers the other chart types. Theme options change only colors.
 const PREDICATES: &[(&str, bool)] = &[
     ("chart.is_standard", true),
     ("chart.is_heikinashi", false),
@@ -675,6 +675,15 @@ fn context_history_keeps_literal_ceilings_and_dynamic_buffer_errors() {
     options
         .inputs
         .insert(program.inputs[0].id, InputValue::Int(2));
+    let result = run_program(&program, &market(), &options);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "a built-in value needs no buffer: {:?}",
+        result.runtime_errors
+    );
+    options
+        .inputs
+        .insert(program.inputs[0].id, InputValue::Int(5001));
     let result = run_program(&program, &market(), &options);
     assert_eq!(result.bars_executed, 0);
     assert_eq!(result.runtime_errors.len(), 1);

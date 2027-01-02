@@ -424,7 +424,9 @@ fn a_live_session_refuses_buckets_once_appended_bars_cross_a_clock_change() {
             volume: 1.0,
             time: NOV_3_4H + bar as i64 * 30 * 60_000,
             trading_day: None,
+            time_now: None,
             is_bar_close: true,
+            standard_ohlc: None,
         };
         let outcome = session.advance(std::slice::from_ref(&tick));
         if let Some(error) = outcome.errors.first() {
@@ -492,7 +494,9 @@ fn tick(bar: usize, time: i64) -> Tick {
         volume: 1.0,
         time,
         trading_day: None,
+        time_now: None,
         is_bar_close: true,
+        standard_ohlc: None,
     }
 }
 

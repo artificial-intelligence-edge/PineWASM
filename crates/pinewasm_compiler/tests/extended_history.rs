@@ -93,7 +93,7 @@ fn literal_offsets_reach_ten_thousand_bars_on_the_named_series_only() {
             format!("plot(time_close[{offset}])"),
             format!("plot((close * 2)[{offset}])"),
             format!("plot((+close)[{offset}])"),
-            format!("plot(close[0][{offset}])"),
+            format!("plot((close[0])[{offset}])"),
             format!("x = close\nplot(x[{offset}])"),
             format!("close = open\nplot(close[{offset}])"),
             format!("f(src) => src[{offset}]\nplot(f(close))"),
@@ -164,8 +164,8 @@ fn deep_literals_read_the_right_bar_with_fewer_and_more_bars() {
     }
 }
 
-/// An offset known only while the script runs. The script says that it needs
-/// the most history there is; the named series then answer up to 10,000 bars.
+/// An offset known only while the script runs. The named series answer up to
+/// 10,000 bars and every other one up to 5,000, without a declaration.
 #[test]
 fn changing_offsets_reach_ten_thousand_bars_on_the_named_series_only() {
     const COUNT: usize = 10_050;
@@ -180,11 +180,7 @@ fn changing_offsets_reach_ten_thousand_bars_on_the_named_series_only() {
             let body = format!(
                 "copy = close\noffset = bar_index < 10040 ? bar_index % 3 : {offset}\nplot({target}[offset])"
             );
-            let run = execute(
-                &script(", max_bars_back = 5000", &body),
-                &data,
-                &RunOptions::default(),
-            );
+            let run = execute(&script("", &body), &data, &RunOptions::default());
             if offset > limit {
                 let error = &run.runtime_errors[0];
                 assert_eq!(error.kind, RuntimeErrorKind::HistoryBufferLimitExceeded);
@@ -209,29 +205,65 @@ fn changing_offsets_reach_ten_thousand_bars_on_the_named_series_only() {
     }
 }
 
-/// What a script declares still bounds a changing offset below the most a
-/// script may declare, and a deep literal is such a request.
+/// A fraction rounds down before the depth is checked, so 10,000.5 bars back is
+/// still the deepest bar there is, and -0.5 is -1, a bar that does not exist.
 #[test]
-fn a_changing_offset_keeps_the_ceiling_that_the_script_sets() {
-    let data = bars(6_100);
-    let read = "plot(close[bar_index < 6050 ? 0 : 6000])";
-    for (arguments, extra, limit) in [
-        ("", "", Some(500)),
-        (", max_bars_back = 0", "", Some(500)),
-        (", max_bars_back = 4999", "", Some(4_999)),
-        (", max_bars_back = 5000", "", None),
-        ("", "max_bars_back(close, 5000)\n", None),
-        ("", "plot(open[10000])\n", None),
+fn a_fractional_offset_rounds_down_on_the_named_series() {
+    const COUNT: usize = 10_050;
+    let data = bars(COUNT);
+    for (offset, bars_back) in [
+        ("9999.5", Some(9_999)),
+        ("10000.5", Some(10_000)),
+        ("-0.5", None),
     ] {
-        let source = script(arguments, &format!("{extra}{read}"));
-        let run = execute(&source, &data, &RunOptions::default());
-        match limit {
-            Some(limit) => assert_eq!(
-                run.runtime_errors[0].message,
-                format!("history offset 6000 exceeds the max_bars_back limit of {limit}"),
-                "{source}"
-            ),
-            None => assert!(run.runtime_errors.is_empty(), "{source}"),
+        for target in EXTENDED {
+            for read in [
+                format!("plot({target}[bar_index < 10040 ? 0 : {offset}])"),
+                format!(
+                    "n = input.float({offset})\nplot(request.security(syminfo.tickerid, \"1\", {target}[n]))"
+                ),
+            ] {
+                let source = script(", max_bars_back = 5000", &read);
+                let run = execute(&source, &data, &RunOptions::default());
+                assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+                assert_eq!(
+                    number(run.plots[0].values.last().unwrap()),
+                    bars_back.map(|back| value(target, COUNT - 1 - back)),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+/// What a script declares is the least it keeps. It does not bound a changing
+/// offset, and it does not add to the most history that a series can have.
+#[test]
+fn a_declaration_does_not_change_how_far_a_changing_offset_reaches() {
+    let data = bars(6_100);
+    for (arguments, extra) in [
+        ("", ""),
+        (", max_bars_back = 0", ""),
+        (", max_bars_back = 4999", ""),
+        (", max_bars_back = 5000", ""),
+        ("", "max_bars_back(close, 5000)\n"),
+        ("", "plot(open[10000])\n"),
+    ] {
+        for (target, limit) in [("close", 10_000), ("copy", 5_000)] {
+            let source = script(
+                arguments,
+                &format!("{extra}copy = close\nplot({target}[bar_index < 6050 ? 0 : 6000])"),
+            );
+            let run = execute(&source, &data, &RunOptions::default());
+            if limit < 6_000 {
+                assert_eq!(
+                    run.runtime_errors[0].message,
+                    format!("history offset 6000 exceeds the max_bars_back limit of {limit}"),
+                    "{source}"
+                );
+            } else {
+                assert!(run.runtime_errors.is_empty(), "{source}");
+            }
         }
     }
 }
@@ -264,7 +296,7 @@ fn a_request_reads_the_same_depth() {
         // An offset from an input.
         for (target, limit) in [("close", 10_000), ("volume", 5_000), ("(close * 2)", 5_000)] {
             let source = script(
-                ", max_bars_back = 5000",
+                "",
                 &format!(
                     "n = input.int({offset})\n{}",
                     request(&format!("{target}[n]"))
@@ -298,7 +330,9 @@ fn realtime_ticks_read_committed_bars_at_full_depth() {
         close,
         volume: 1.0,
         trading_day: None,
+        time_now: None,
         is_bar_close: last,
+        standard_ohlc: None,
     };
     let mut ticks = Vec::new();
     for bar in HISTORY..HISTORY + 3 {
@@ -311,7 +345,7 @@ fn realtime_ticks_read_committed_bars_at_full_depth() {
         ..RunOptions::default()
     };
     let source = script(
-        ", max_bars_back = 5000",
+        "",
         "n = barstate.isrealtime ? 10000 : 0\nplot(close[10000])\nplot(close[n])\nif barstate.isrealtime\n    log.info(str.tostring(close[n]))",
     );
     let run = execute(&source, &bars(HISTORY), &options);

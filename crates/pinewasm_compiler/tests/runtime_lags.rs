@@ -1,4 +1,4 @@
-//! Numeric offsets use chart bars for change and observed values for momentum and ROC.
+//! `ta.change`, `ta.mom` and `ta.roc` with an offset that is read on each bar.
 use pinewasm_compiler::{
     compile, compile_and_run, CompileOptions, MarketData, RunOptions, RuntimeErrorKind, Value,
 };

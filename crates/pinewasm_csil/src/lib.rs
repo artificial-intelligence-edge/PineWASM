@@ -20,6 +20,7 @@ mod plot_table;
 mod proof_branch_view;
 mod proof_literal;
 mod proof_scalar_view;
+mod request_limits;
 mod request_selectors;
 mod ta_inputs;
 mod text;
@@ -52,10 +53,10 @@ pub use validate::{
 
 use pinewasm_hir::{default_max_bars_back, BuiltinSeries, HtfExpr};
 pub use pinewasm_hir::{
-    CalendarField, CellAttr, CollectionFunc, DisplayKind, DisplayStyle, DrawKind, DrawingCaps,
-    ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect, InputActiveExpr,
-    InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind, InputValue,
-    InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
+    CalendarField, CellAttr, CollectionFunc, CurrencyOperand, DisplayKind, DisplayStyle, DrawKind,
+    DrawingCaps, ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect,
+    InputActiveExpr, InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind,
+    InputValue, InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
     PlotDisplay, PlotLineStyle, PlotStyleKind, PureFunc, RequestFunc, RequestProgram, StrategyInfo,
     TaFunc, TaStateDecl, TickerFunc, TradeAccessor,
 };
@@ -118,12 +119,34 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
+/// Per-field rollback for user-defined objects. It includes everything the
+/// lower ones allow.
+pub const VARIP_FIELDS_ABI_VERSION: u32 = 13;
 
-/// A TA call that reads a numeric parameter each time it runs
+/// A TA call that reads a number or a flag each time it runs
 /// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
 /// the lower versions allow. Readers without it reject such programs instead
 /// of leaving the values on the stack and running the placeholders.
 pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
+
+/// A TA call that reads a length, or the occurrence of `ta.valuewhen`, when it
+/// runs ([`TaStateDecl::reads_length_on_call`]) requires this ABI. It includes
+/// everything the lower versions allow. Readers of version 8 accept only the
+/// other parameters there.
+pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
+
+/// A scalar `request.*` call that reads its identifiers or its currency from the
+/// stack, or whose selector names a currency, and a run that lists the host series it
+/// asked for. It includes everything the lower versions allow.
+pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
+
+/// Positive declaration windows start the script on logical bar zero.
+/// Earlier readers skip strategy executions without fencing chart history
+/// and ignore indicator counts. They must refuse these programs.
+pub const CALCULATED_BARS_ABI_VERSION: u32 = 11;
+
+/// Changing the source and publication schedule requires a period-aware runtime.
+pub const INDICATOR_TIMEFRAME_ABI_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -414,12 +437,17 @@ pub struct ProgramMetadata {
     /// when the field is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<StrategyInfo>,
+    /// Distinguish a rebased declaration window from the absolute bar
+    /// numbers of a cached strategy. Requires runtime ABI 11 or later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebase_calculated_bars: bool,
     /// The `indicator(max_*_count=)` per-kind drawing GC caps. Consumed
     /// by the VM's `DrawingRegistry`. Defaults to all-`None`.
     #[serde(default, skip_serializing_if = "DrawingCaps::is_empty")]
     pub drawing_caps: DrawingCaps,
-    /// Effective history-buffer ceiling used by runtime dynamic history-offset
-    /// checks. Defaults to `default_max_bars_back()` when the field is absent.
+    /// The history buffer that slots read at a dynamic offset start with. A
+    /// historical run that needs more starts again with a larger one. Defaults
+    /// to `default_max_bars_back()` when the field is absent.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
 }
@@ -486,7 +514,8 @@ pub struct CsilProgram {
     #[serde(default)]
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by the
-    /// `program` operand of `READ_REQUEST_PROGRAM`. Requires runtime ABI 5.
+    /// `program` operand of `READ_REQUEST_PROGRAM` and `READ_LOWER_TF_PROGRAM`.
+    /// Requires runtime ABI 5.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<CsilProgram>>,
     /// `functions[0]` is `main`, executed once per bar. User functions are
@@ -495,6 +524,142 @@ pub struct CsilProgram {
     pub functions: Vec<CsilFunction>,
     /// Script declaration and runtime sizing metadata.
     pub metadata: ProgramMetadata,
+}
+
+/// Whether the rollback of `program` follows the fields of user-defined
+/// objects: a field is marked, or a `varip` slot can hold such an object.
+pub fn rolls_back_fields(program: &CsilProgram) -> bool {
+    program.series_slots.iter().any(|slot| slot.user_objects)
+        || program
+            .object_types
+            .iter()
+            .any(|ty| !ty.varip_fields.is_empty())
+}
+
+/// Validate the persistence masks and the marked slots before considering them
+/// as rollback roots.
+/// The VM also applies this check when a host borrows a program directly.
+pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> {
+    let has_user_type = program
+        .object_types
+        .iter()
+        .any(ObjectTypeDecl::is_user_defined);
+    if program
+        .series_slots
+        .iter()
+        .any(|slot| slot.user_objects && !(slot.varip && has_user_type))
+    {
+        return Err("invalid user object slot");
+    }
+    for ty in &program.object_types {
+        if ty.varip_fields.is_empty() {
+            continue;
+        }
+        if !ty.is_user_defined()
+            || usize::try_from(ty.field_count) != Ok(ty.varip_fields.len())
+            || !ty.varip_fields.contains(&true)
+        {
+            return Err("invalid varip field mask");
+        }
+    }
+    let abi = program.header.runtime_abi_version;
+    // Another feature can need a higher ABI, which includes this one.
+    let agrees = if rolls_back_fields(program) {
+        abi >= VARIP_FIELDS_ABI_VERSION
+    } else {
+        abi != VARIP_FIELDS_ABI_VERSION
+    };
+    if !agrees {
+        return Err("varip fields and runtime ABI do not agree");
+    }
+    Ok(())
+}
+
+/// Check the declaration capability independently of code validation. The
+/// low-level VM also uses this gate when called with a borrowed program.
+///
+/// # Errors
+///
+/// Returns an error for an unsupported or inconsistent declaration marker.
+/// Before ABI 11 a strategy count skipped executions but kept absolute indices.
+/// Old indicators did not carry a count at all.
+pub fn validate_calculated_bars(program: &CsilProgram) -> Result<(), &'static str> {
+    let meta = &program.metadata;
+    let abi = program.header.runtime_abi_version;
+    let count = meta
+        .indicator
+        .as_ref()
+        .and_then(|info| info.calc_bars_count);
+    let strategy = meta.strategy.as_ref().map(|info| info.calc_bars_count);
+    let valid = if meta.rebase_calculated_bars {
+        abi >= CALCULATED_BARS_ABI_VERSION
+            && match (&meta.indicator, strategy) {
+                (Some(_), None) => matches!(count, Some(1..)),
+                (None, Some(count)) => count > 0,
+                _ => false,
+            }
+    } else {
+        // Only an older strategy can have a count without the marker. A later
+        // feature alone can ask for a higher version, but not for this one.
+        count.is_none()
+            && (abi < CALCULATED_BARS_ABI_VERSION
+                || (abi > CALCULATED_BARS_ABI_VERSION && strategy.unwrap_or(0) == 0))
+    };
+    if valid {
+        return Ok(());
+    }
+    Err("a rebased positive calc_bars_count requires a single chart declaration and runtime ABI 11 or later")
+}
+
+/// Validate declaration settings before choosing a data source, including
+/// when a host passes a borrowed program directly to the interpreter.
+///
+/// # Errors
+///
+/// Reject an inconsistent runtime version, period or side effect.
+pub fn validate_indicator_timeframe(program: &CsilProgram) -> Result<(), &'static str> {
+    let declared = program.metadata.indicator.as_ref();
+    let period = declared.and_then(|info| info.timeframe.as_deref());
+    let gaps = declared.and_then(|info| info.timeframe_gaps);
+    let abi = program.header.runtime_abi_version;
+    // Another feature can need a higher ABI, which includes this one.
+    let agrees = if period.is_some() {
+        abi >= INDICATOR_TIMEFRAME_ABI_VERSION
+    } else {
+        abi != INDICATOR_TIMEFRAME_ABI_VERSION
+    };
+    if period.is_some() != gaps.is_some()
+        || !agrees
+        || period.is_some_and(|tf| {
+            pinewasm_hir::indicator_period(tf).as_deref() != Some(tf)
+                || program.metadata.strategy.is_some()
+        })
+    {
+        return Err("an indicator calculation timeframe requires a canonical period, a gaps mode and runtime ABI 12 or later");
+    }
+    if period.is_some()
+        && program
+            .functions
+            .iter()
+            .flat_map(|function| &function.code)
+            .any(|i| {
+                matches!(
+                    i,
+                    CsilInstr::RegisterDrawing { .. }
+                        | CsilInstr::DeleteDrawing { .. }
+                        | CsilInstr::SetCell { .. }
+                        | CsilInstr::ClearCells
+                        | CsilInstr::MergeCells
+                        | CsilInstr::Alert
+                        | CsilInstr::Order { .. }
+                )
+            })
+    {
+        return Err(
+            "an indicator calculation timeframe cannot contain drawing effects, alert() or orders",
+        );
+    }
+    Ok(())
 }
 
 impl CsilProgram {
@@ -527,11 +692,12 @@ impl CsilProgram {
     /// Four things set the bound, and it is the largest of them:
     ///
     /// * `max_bars_back`, but only when the program reads a slot at a
-    ///   *dynamic* offset (`ReadUserSlotDynamic`). It caps every such read,
-    ///   and reads past it abort with `HistoryBufferLimitExceeded`, so
-    ///   nothing beyond it is observable. A program with no dynamic slot read
-    ///   cannot observe `max_bars_back` through slot history at all, so it
-    ///   does not pay for it: slots of such programs keep only the minimum ring.
+    ///   *dynamic* offset (`ReadUserSlotDynamic`). It caps every such read:
+    ///   one past it stops the bars, and a historical run starts again with a
+    ///   larger value, so nothing beyond it is observable. A program with no
+    ///   dynamic slot read cannot observe `max_bars_back` through slot history
+    ///   at all, so it does not pay for it: slots of such programs keep only
+    ///   the minimum ring.
     /// * literal `ReadUserSlot { offset }`, which is not checked at runtime
     ///   because the offset is a compile-time constant.
     /// * `WindowMean { length }` reserves `length - 1` past cells. Runtime
@@ -723,19 +889,18 @@ pub enum CsilInstr {
         slot: u32,
         offset: u32,
     },
-    /// Pop an int-typed `offset` from the stack and push builtin `source`
-    /// read at `current_bar - offset`. A fractional runtime value produced
-    /// by Pine int division is truncated toward zero. A non-numeric (or `na`)
-    /// offset, a negative truncated offset, or unavailable history pushes
-    /// `na`.
+    /// Pop a numeric `offset` from the stack and push builtin `source`
+    /// read at `current_bar - offset`. A fractional runtime value rounds
+    /// down, so `-0.5` is `-1`. A non-numeric (or `na`) offset, an offset
+    /// that is negative after rounding, or unavailable history pushes `na`.
     /// The literal-offset form stays [`CsilInstr::ReadBuiltin`]. Stack effect
     /// `(1, 1)`.
     ReadBuiltinDynamic {
         source: BuiltinSeries,
     },
-    /// Pop an int-typed `offset` from the stack and push user `slot` read at
-    /// `current_bar - offset`; fractional runtime values truncate toward
-    /// zero (out-of-range / `na` offset → `na`). The
+    /// Pop a numeric `offset` from the stack and push user `slot` read at
+    /// `current_bar - offset`; fractional runtime values round down, so
+    /// `-0.5` is `-1` (out-of-range / `na` offset → `na`). The
     /// literal-offset form stays [`CsilInstr::ReadUserSlot`]. Stack effect
     /// `(1, 1)`.
     ReadUserSlotDynamic {
@@ -795,7 +960,8 @@ pub enum CsilInstr {
     /// `pinewasm_vm::resample` and docs/runtime.md, "secondary contexts").
     /// Metering: costs 1 unit (the VM memoizes the whole back-mapped series per
     /// site per run). Pushes **bool** when the tree has an `HtfExpr::BoolResult`
-    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`.
+    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`, or
+    /// false for a bool.
     ///
     /// A `selector` names the host's series for a symbol that is worked out in
     /// the run. The tree then runs when that symbol is the chart's.
@@ -965,7 +1131,8 @@ pub enum CsilInstr {
     /// `ta.mom` and `ta.roc` use a per-site ring for the endpoints `length`
     /// executions apart, missing ones included. The `ta.valuewhen` tags
     /// ([`reads_past_cell`]) push the cell `length` bars back as it is, for
-    /// a `ta.change` whose int or bool source must not pass through a float.
+    /// a `ta.change` whose int or bool source must not pass through a float,
+    /// and for a `ta.roc` that some bars can skip.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,
@@ -988,9 +1155,8 @@ pub enum CsilInstr {
     /// function's value. Most numeric functions are stateless and O(1);
     /// `MathRandom` advances the deterministic per-run PRNG, time/calendar
     /// functions read run context, and string functions may scan or allocate
-    /// proportional to their UTF-8 inputs/results. Functions propagate `na`
-    /// except where their contract inspects or replaces it (`Na`/`Nz`). The
-    /// validator enforces per-function argument bounds and operand types.
+    /// proportional to their UTF-8 inputs/results. Most functions propagate
+    /// `na`; docs/runtime.md describes the exceptions. The validator enforces per-function argument bounds and operand types.
     /// Metering charges the dispatch unit plus string bytes inspected or
     /// projected, and string-producing calls reserve the run-wide string-byte
     /// budget (see docs/ir.md and docs/runtime.md).
@@ -1066,8 +1232,8 @@ pub enum CsilInstr {
     /// Metering: costs 1 unit.
     Select,
 
-    // Comparison (na-propagating; push bool). Numeric-polymorphic: int-int
-    // compares exactly, float-float as f64, mixed promotes the int side.
+    // Comparison (push bool; false with an na operand). Numeric-polymorphic:
+    // int-int compares exactly, float-float as f64, mixed promotes the int side.
     CmpGt,
     CmpGe,
     CmpLt,
@@ -1151,8 +1317,10 @@ pub enum CsilInstr {
         field_count: u32,
     },
     /// Pop an object handle and push a NEW handle whose field values are copied
-    /// (shallow copy). An `na` source is a structured runtime error. Metering:
-    /// costs the source object's field count.
+    /// (shallow copy). An `na` source gives `na` for a drawing type and is a
+    /// structured runtime error for any other type. A deleted or evicted
+    /// drawing is copied like a live one. Metering: costs the source object's
+    /// field count.
     CopyObject {
         type_id: u32,
     },
@@ -1185,8 +1353,8 @@ pub enum CsilInstr {
         kind: DrawKind,
     },
     /// Pop a drawing-object handle and remove it from `kind`'s live registry
-    /// (push nothing). An `na` receiver is a structured runtime error; deleting
-    /// an already-absent handle is a no-op. Metering: 1 unit.
+    /// (push nothing). Deleting an `na` handle, or one that is already absent,
+    /// is a no-op. Metering: 1 unit.
     DeleteDrawing {
         kind: DrawKind,
     },
@@ -1194,9 +1362,13 @@ pub enum CsilInstr {
     // ---- table cells -----------------------------------------------------
     /// Pop `attrs.len()` attribute values (last attr on top), then `row`, then
     /// `column`, then the table object handle, and write each attribute of the
-    /// cell at (`column`, `row`). Pushes nothing. An `na` receiver or an
-    /// out-of-range coordinate (against the table's declared `columns`×`rows`)
-    /// is a structured runtime error. Metering: `attrs.len()` units (min 1).
+    /// cell at (`column`, `row`). Pushes nothing. An out-of-range coordinate
+    /// (against the table's declared `columns`×`rows`) is a structured runtime
+    /// error, and so is an `na` receiver when `attrs` is every attribute
+    /// (`table.cell`). With one attribute an `na` or deleted table is a no-op.
+    /// With every attribute a deleted table only checks the coordinates. On a
+    /// table that another table replaced, this and the next two instructions do
+    /// nothing. Metering: `attrs.len()` units (min 1).
     /// See docs/ir.md (table cells).
     SetCell {
         #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]
@@ -1204,12 +1376,13 @@ pub enum CsilInstr {
     },
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
     /// handle (table lowest), and clear every cell in the inclusive range.
-    /// Pushes nothing. `na` receiver / out-of-range = structured error.
+    /// Pushes nothing. Out-of-range = structured error, also for a deleted
+    /// table, which has no cells to clear. An `na` receiver is a no-op.
     /// Metering: 1 unit.
     ClearCells,
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
-    /// handle, and mark the span merged. Pushes nothing. `na` receiver /
-    /// out-of-range = structured error. Metering: 1 unit.
+    /// handle, and mark the span merged. Pushes nothing. Out-of-range =
+    /// structured error. An `na` or deleted table is a no-op. Metering: 1 unit.
     MergeCells,
 
     // ---- event streams ---------------------------------------------------
@@ -1253,6 +1426,39 @@ pub enum CsilInstr {
     /// Each supplied row costs one extra unit before allocation.
     BuildFootprintRows {
         selector: String,
+    },
+
+    /// Build and push an array of the `request.security_lower_tf` values for an
+    /// `expression` that is a program of its own: entry `program` of
+    /// [`CsilProgram::request_programs`] runs over the lower-timeframe bars that the
+    /// host supplies ([`pinewasm_hir::RequestProgram::intrabars`]), and the array has
+    /// the values of its plot number `output` on those in the current chart bar.
+    /// The elements have the output's declared type. Without the bars the array is
+    /// empty. Metering: 1 unit and one for each element, plus what the run itself
+    /// cost when it is first read.
+    ReadLowerTfProgram {
+        program: u32,
+        output: u32,
+    },
+
+    /// Pop an int, the `calc_bars_count` of a request. The next instruction is the
+    /// `ReadRequestProgram` or `ReadLowerTfProgram` that it applies to: the program runs
+    /// over at most that many of the last requested bars of the history, and zero is all
+    /// of them. Of the reads that name the same `expression` and timeframe, the first one
+    /// to run with a count above zero decides for all. `expression` is the lowest-numbered
+    /// request program behind this instruction that has the same code. A count that is negative or `na` stops the run.
+    /// Metering: 1 unit.
+    LimitRequest {
+        expression: u32,
+    },
+
+    /// Pop the currency if there is one, a bool, then the strings of
+    /// [`RequestFunc::identifiers`], last one first. Push the current bar's value of
+    /// the host series that they name.
+    ReadDynamicRequest {
+        func: RequestFunc,
+        #[serde(default, skip_serializing_if = "CurrencyOperand::is_absent")]
+        currency: CurrencyOperand,
     },
 }
 
@@ -1335,6 +1541,7 @@ impl CsilInstr {
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::BuildFootprintRows { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadLowerTfProgram { .. }
             | CsilInstr::ReadPivotLevels { .. }
             | CsilInstr::ReadTimeTf { .. }
             | CsilInstr::WindowMean { .. } => Fixed { pops: 0, pushes: 1 },
@@ -1344,12 +1551,17 @@ impl CsilInstr {
             CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::EmaSimpleDynamic { .. }
             | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
+            CsilInstr::ReadDynamicRequest { func, currency } => Fixed {
+                pops: func.identifiers().len() as u32 + 1 + u32::from(currency.is_given()),
+                pushes: 1,
+            },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },
             CsilInstr::Pop
             | CsilInstr::StoreUserSlotCurrent { .. }
             | CsilInstr::JumpIfFalse { .. }
             | CsilInstr::JumpIfExact { .. }
             | CsilInstr::PlotF64 { .. }
+            | CsilInstr::LimitRequest { .. }
             | CsilInstr::RuntimeError => Fixed { pops: 1, pushes: 0 },
             CsilInstr::PlotStyledF64 { color_count, .. } => Payload {
                 pops: 1 + usize::from(*color_count),

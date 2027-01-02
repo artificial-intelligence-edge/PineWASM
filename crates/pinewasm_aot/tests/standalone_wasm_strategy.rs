@@ -31,6 +31,8 @@ use pinewasm_compiler::{compile, CompileOptions};
 use pinewasm_mir::Value;
 use pinewasm_vm::{run, MarketData, RunOptions};
 
+#[path = "support/tick_levels.rs"]
+mod tick_levels;
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 
@@ -614,17 +616,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "e264fbf69d31e4369147873dd6aaf05f47af84bf5d6449453dacf0f3312bba98",
+        "4821214023b3e9df2392f8973b89523a97064504b55e8a244de4e3fb88878c39",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "8f50e81b17c0a3181e4e3be75ffaa307841ec4f2eb2a9dc0622a7d215afbb732",
+        "87877145c1e6da2540c958562745c1bb3d442266de5e91731989e574b29ee093",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "3df7449a3ca2a0f2e6d92942aaadd7f30f1e68805401b5554a48ceb3e7d64f9f",
+        "a45d091354ab4c5b0be2adc90fc4111e577b3f265ed6add8958c57bed1c67bd6",
     ),
 ];
 
@@ -658,14 +660,14 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-base", sha256_hex(&standalone.wasm)));
     expected_identities.push((
         "standalone-base",
-        "1472b9eef67b2f29767c0e81516ec457ead52b0d0c7104a0279457831c7fca10".to_owned(),
+        "0b0a1ab77667b32a26a3dd2c198cc11394f7605d1d4808b4a24600fff1957996".to_owned(),
     ));
     let ta = compile_csil("indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n");
     let ta_standalone = pinewasm_aot::compile_standalone_program(&ta).expect("ta standalone");
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "cbaf27c5d7af10725ad7e266e9907bac6b39a710b9f6dfcfb748711e83fe68c2".to_owned(),
+        "33212ce65a6ef3994c4ecb13e5aec139d4a112b469275ef60aea6a65b984fb16".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -763,6 +765,90 @@ if c[1] != a
         let signals = posture_signals(&out, bars, bars.len());
         assert_eq!(posture_lane(&signals, bars), expected);
     }
+}
+
+/// Bar 2 opens at 105, above the best price of 102, and falls at once. Its
+/// open moves the trailing stop to 103, so the position closes on that bar. A
+/// stop still at 100 would leave it open.
+#[test]
+fn a_favorable_gap_moves_a_trailing_stop_in_a_standalone_module() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 102.0, 100.0, 102.0),
+        (105.0, 105.0, 102.5, 102.5),
+        (102.5, 102.5, 102.5, 102.5),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"L\", strategy.long)\n    \
+        strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=200)\nplot(close)\n";
+    let out = StandaloneWasm::new(&compile_strategy_sliced(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluates");
+    let signals = posture_signals(&out, &bars, bars.len());
+    assert_eq!(posture_lane(&signals, &bars), [0, 1, 0, 0]);
+    assert_eq!(
+        interpreter_posture(source, &market_data(&bars)),
+        [0, 1, 0, 0]
+    );
+}
+
+/// A request carries no lower bars, so a module fills on the default price path,
+/// as the interpreter does without them. The path of bar 1 reaches the limit
+/// before the stop.
+#[test]
+fn a_standalone_strategy_with_the_bar_magnifier_fills_on_the_default_path() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 110.0, 89.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let mut results = Vec::new();
+    for setting in ["true", "false"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", use_bar_magnifier = {setting})\nif bar_index == 0\n    \
+             strategy.entry(\"L\", strategy.long)\n    \
+             strategy.exit(\"X\", \"L\", limit=108, stop=92)\nplot(strategy.netprofit)\n"
+        );
+        let interpreted = run(
+            &compile_csil(&source),
+            &market_data(&bars),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            interpreted.plots[0].values,
+            [0.0, 8.0, 8.0].map(Value::Float)
+        );
+        let request = request(&bars, "\"include_results\":true,");
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate(&request)
+            .expect("evaluates");
+        let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+        assert_eq!(out["plots"][0], serde_json::json!([0.0, 8.0, 8.0]));
+        results.push(out);
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 /// A strategy's standalone artifact links the broker runtime, which carries
@@ -876,12 +962,12 @@ p = bar_index + 1.0
 x = bar_index == 2 ? na : p
 d = ta.stdev(x, 2)
 v = ta.variance(x, 2)
-r = ta.percentile_nearest_rank(x, 2, 50)
-c = ta.cmo(x, 1)
+c = ta.cmo(bar_index == 1 ? 0.0 : x, 1)
 k = ta.stoch(p, x + 1, x - 1, 2)
-if bar_index == 2 and d == 0.5 and v == 0.25 and r == 1 and c == 100 and k == 100
+s = ta.stoch(x, p + 2, p - 2, 2)
+if bar_index == 2 and d == 0.5 and v == 0.25 and c == -100 and k == 100 and s == 60
     strategy.entry("L", strategy.long)
-if bar_index == 3 and d == 1 and v == 1 and r == 2 and c == 100 and k == 75
+if bar_index == 3 and d == 1 and v == 1 and c == -100 and k == 75 and s == 60
     strategy.entry("S", strategy.short)
 "#;
     let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
@@ -1890,6 +1976,22 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         "array.median"
     );
+    // The typed selector has the same unsupported surface as its float sibling.
+    assert_eq!(
+        feature_of(&gated("xs = array.from(2, 3, 2)\nx = array.mode(xs)\n")),
+        "array.mode"
+    );
+    assert_eq!(
+        feature_of(&gated("xs = array.from(-2, 3)\nx = array.abs(xs).get(0)\n")),
+        "array.abs"
+    );
+    // The count of a request is named beside the request that it limits.
+    assert_eq!(
+        feature_of(&gated(
+            "x = request.security(syminfo.tickerid, \"1W\", close, calc_bars_count = 5)\n"
+        )),
+        "a request with calc_bars_count, request.security"
+    );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(
         feature_of(&gated(
@@ -1903,7 +2005,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         "line, user-defined type fields"
     );
-    // Only the getter's implicit guard is suppressed. An explicit test of
+    // A setter names itself through its field write, not through its guard.
+    assert_eq!(
+        feature_of(&gated(
+            "var label t = na\nlabel.set_y(t, close)\nx = label.get_y(t)\n"
+        )),
+        feature_of(&gated("var label t = na\nx = label.get_y(t)\n"))
+    );
+    // Only the implicit guards of getters, setters and copies are
+    // suppressed. An explicit test of
     // a possibly retired drawing id still needs the host.
     assert_eq!(
         feature_of(&gated(
@@ -3222,9 +3332,37 @@ fn line_field_count(program: &pinewasm_csil::CsilProgram) -> u32 {
 
 #[test]
 fn erased_drawings_match_the_interpreter_bar_for_bar() {
+    assert_erased_drawings_match(DRAWING_STRATEGY, compile_strategy_standalone_wasm);
+
+    let program = compile_csil(DRAWING_STRATEGY);
+    let wasm = compile_strategy_standalone_wasm(DRAWING_STRATEGY);
+    // One line per bar at most, `field_count` elements each, against the
+    // default 4,000,000-element budget and the 1,000,000-object cap.
+    let fields = u64::from(line_field_count(&program));
+    assert_eq!(
+        capabilities(&wasm)["max_bars"].as_u64(),
+        Some((4_000_000 / fields).min(1_000_000))
+    );
+}
+
+/// Setters on every bar, also before the first line exists, and copies are
+/// erased like the line itself when the module keeps only what its orders and
+/// plots need.
+#[test]
+fn erased_setters_on_na_drawings_match_the_interpreter() {
+    let source = format!(
+        "{DRAWING_STRATEGY}line.set_x2(x, bar_index)\nx.set_xy1(bar_index - 1, close)\n\
+         line.set_color(x, bull ? color.green : color.red)\n\
+         x.set_second_point(chart.point.from_index(bar_index, high))\n\
+         var table t = na\nt.set_bgcolor(color.red)\nc = x.copy()\nc.set_y1(low)\n"
+    );
+    assert_erased_drawings_match(&source, compile_strategy_sliced);
+}
+
+fn assert_erased_drawings_match(source: &str, emit: fn(&str) -> Vec<u8>) {
     let bars = synthetic_bars();
     let data = market_data(&bars);
-    let program = compile_csil(DRAWING_STRATEGY);
+    let program = compile_csil(source);
     let expected = run(&program, &data, &RunOptions::default());
     assert!(expected.errors.is_empty(), "{:?}", expected.errors);
     let strategy = expected.strategy.as_ref().expect("strategy outcome");
@@ -3237,23 +3375,15 @@ fn erased_drawings_match_the_interpreter_bar_for_bar() {
     // output has no alert field, so nothing is compared or lost there.
     assert!(!expected.alerts.is_empty(), "the fixture must fire alerts");
 
-    let wasm = compile_strategy_standalone_wasm(DRAWING_STRATEGY);
+    let wasm = emit(source);
     pinewasm_aot::audit_standalone_wasm(&wasm).expect("standalone audit");
-    // One line per bar at most, `field_count` elements each, against the
-    // default 4,000,000-element budget and the 1,000,000-object cap.
-    let fields = u64::from(line_field_count(&program));
-    assert_eq!(
-        capabilities(&wasm)["max_bars"].as_u64(),
-        Some((4_000_000 / fields).min(1_000_000))
-    );
-
     // Posture, from the OUT signal document.
     let out = StandaloneWasm::new(&wasm)
         .evaluate(&wire(&bars))
         .expect("evaluate");
     let signals = posture_signals(&out, &bars, bars.len());
     let aot = posture_lane(&signals, &bars);
-    let reference = interpreter_posture(DRAWING_STRATEGY, &data);
+    let reference = interpreter_posture(source, &data);
     for (bar, (a, e)) in aot.iter().zip(&reference).enumerate() {
         assert_eq!(a, e, "posture diverges at bar {bar}");
     }
@@ -3579,6 +3709,79 @@ fn whole_lots_close_like_the_interpreters() {
     let wasm = compile_strategy_standalone_wasm(whole_lot::SOURCE);
     let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
     assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+}
+
+/// The linked broker runtime puts tick distances on the tick grid too.
+#[test]
+fn tick_distances_fill_on_an_exact_touch_like_the_interpreters() {
+    for case in &tick_levels::CASES {
+        let source = case.source();
+        let bars: Vec<Bar> = (0..)
+            .zip(&case.bars)
+            .map(|(index, &[open, high, low, close])| bar(index, open, high, low, close))
+            .collect();
+        let expected = run(
+            &compile_csil(&source),
+            &case.data(&market_data(&bars)),
+            &RunOptions::default(),
+        );
+        case.assert_filled(&expected);
+        let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+        input["currency"] = "USD".into();
+        input["mintick"] = case.mintick.into();
+        input["include_results"] = true.into();
+        let wasm = compile_strategy_standalone_wasm(&source);
+        let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
+        assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+    }
+}
+
+/// Orders whose price is already reached on the closing tick fill at the next
+/// open in the linked broker runtime too, or at that close with
+/// `process_orders_on_close`.
+#[test]
+fn reached_orders_of_a_closing_run_fill_like_the_interpreters() {
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    for (settings, at_close) in [("", false), (", process_orders_on_close=true", true)] {
+        for (entry, exit) in [
+            ("limit=1000000", "limit=0.01"),
+            ("stop=0.01", "stop=1000000"),
+            (
+                "stop=0.01, limit=1000000",
+                "trail_price=0.01, trail_offset=0",
+            ),
+        ] {
+            let source = format!(
+                "//@version=6
+strategy('Reached'{settings})
+if bar_index % 4 == 0
+    strategy.entry('L', strategy.long, {entry})
+if bar_index % 4 == 2
+    strategy.exit('X', 'L', {exit})
+"
+            );
+            let expected = run(&compile_csil(&source), &data, &RunOptions::default());
+            let strategy = expected.strategy.as_ref().expect("strategy");
+            assert!(strategy.trades.len() > 5, "{entry}");
+            let first = &strategy.trades[0];
+            // The nearest hundredth, the feed's price step.
+            let price = |bar: usize| {
+                let price = if at_close {
+                    bars[bar].close
+                } else {
+                    bars[bar + 1].open
+                };
+                (price * 100.0).round() / 100.0
+            };
+            assert_eq!((first.entry_price, first.exit_price), (price(0), price(2)));
+            let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+            input["include_results"] = true.into();
+            let wasm = compile_strategy_standalone_wasm(&source);
+            let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
+            assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+        }
+    }
 }
 
 /// A native heap guard inside an outlined region must abort immediately
@@ -3936,7 +4139,8 @@ const PINNED_CLOSE_PASS: &str = concat!(
 /// account drawdown sums every open lot's adverse move, a `strategy.close` or
 /// `close_all` exit carries its order name (`exitOrderName`), and a closed
 /// quantity is a whole number of steps without the rounding of a sum (21.521,
-/// not 21.520999999999997).
+/// not 21.520999999999997). A run that ends flat reports its position size,
+/// open profit and open entry commission as `0.0`, not `-0.0`.
 const PINNED_OUTPUTS: [(&str, &str); 12] = [
     (
         "brackets/signals",
@@ -3944,15 +4148,15 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "brackets/full",
-        "7dc4e035cbd1262342252cac92cfc5676db88114f96eb5946767ce56acdb94ac",
+        "690851b6171c57e95272f0e2019293898b7257bc4e78ae26f30b877c4a263908",
     ),
     (
         "brackets/binary",
-        "0ba3c484ea136ae32eb32a2f7f1af6d94a00d91d423548146d06c3d020a13758",
+        "dbc52225b4cb3cd84cd1c371300939309b554c56649c4e9fd8c376e7a8ee8da5",
     ),
     (
         "brackets/objectives",
-        "5160357a593d8f85f3b462caeb59f5cabd61fdb283493af565d5d3ba1637edb1",
+        "eaad988b6167ec3625483edbe87a6ddef4eec13897bd09f33ca3a8987ec33de6",
     ),
     (
         "close-pass/signals",
@@ -3960,15 +4164,15 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "close-pass/full",
-        "a84e9dbbfe8dab81d82269f5dc0680ed52eab413bf45f9a2167a83c161a68ed5",
+        "b9705ab4f07954a6b78b14e288ea58b32490de85d65a19f666dc27503471522f",
     ),
     (
         "close-pass/binary",
-        "8b302ba4082e9f857c918fc04f359432599e7c93d79d9102a433732236d92f32",
+        "52116f77f4bb4f3db10d62b384c6627206c8d21f056c08e2b616623ef311988a",
     ),
     (
         "close-pass/objectives",
-        "b2a339befa98d0037e72c780a8af374da77c2989c19fede95735ab5cbab5ce10",
+        "2e987ed1aadb28eb56c41e41c2ff4e2204ea8224c705e0c5c8d5ec04756241bb",
     ),
     (
         "idle/signals",
@@ -3976,15 +4180,15 @@ const PINNED_OUTPUTS: [(&str, &str); 12] = [
     ),
     (
         "idle/full",
-        "26058a78a6d43853a0316fe2e396fd531809693ea275b1bb776bd9dd01dc61fe",
+        "848422cf1d26e1b31b72d45032472044ebae2507f234ef1584a11369326b89e3",
     ),
     (
         "idle/binary",
-        "fb57e491fbc88524ce6d491ce53b86b1a2df08fcfc5cdf727462040a3ac1f91d",
+        "f4b24344fee4ce34ef39267d0dccc52afe01f2cf17f8cb3301e4463608428a25",
     ),
     (
         "idle/objectives",
-        "223cca0c44930eb94cc1b9a579a62305b3d8f6f50edb7560b1e8a7350f4770dd",
+        "a21fc58b60d6c001acd0b6e8ebd1575acef2f06c72aced701c80c66438e12d77",
     ),
 ];
 
@@ -4921,6 +5125,104 @@ fn a_position_opened_and_stopped_inside_one_bar_is_a_closed_trade() {
 }
 
 #[test]
+fn an_entry_that_every_bar_cancels_and_places_again_fills() {
+    // Every flat bar moves the limit to two points under its close. Bars 1 to
+    // 3 do not reach it. Bar 4 falls to the limit of bar 3, 101, and the
+    // script closes the trade at the next open.
+    for cancel in ["strategy.cancel_all()", "strategy.cancel(\"L\")"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Moved limit\", initial_capital=10000)\n\
+             if strategy.position_size == 0\n    {cancel}\n    \
+             strategy.entry(\"L\", strategy.long, limit = close - 2.0)\n\
+             else\n    strategy.close_all()\nplot(close)\n"
+        );
+        let bars = [
+            bar(0, 100.0, 100.0, 100.0, 100.0),
+            bar(1, 100.0, 101.0, 99.0, 101.0),
+            bar(2, 101.0, 102.0, 100.0, 102.0),
+            bar(3, 102.0, 103.0, 101.0, 103.0),
+            bar(4, 103.0, 103.0, 100.5, 102.0),
+            bar(5, 104.0, 104.0, 104.0, 104.0),
+        ];
+        let document = assert_trade_results("moved limit", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{cancel}");
+        assert_eq!(
+            (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+            (4, 101.0),
+            "{cancel}"
+        );
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (5, 104.0),
+            "{cancel}"
+        );
+    }
+}
+
+#[test]
+fn repeated_calls_keep_the_state_of_waiting_orders() {
+    // Both calls repeat on every bar. The entry stop of 105 is reached on bar
+    // 1 and the limit of 103 on bar 2. The trail starts at 104 and has its
+    // best price of 110 on bar 3, so its stop is 107.
+    let source = concat!(
+        "//@version=6\n",
+        "strategy(\"Waiting\", initial_capital=10000)\n",
+        "if strategy.position_size == 0 and strategy.closedtrades == 0\n",
+        "    strategy.entry(\"L\", strategy.long, stop = 105, limit = 103)\n",
+        "strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n",
+        "plot(close)\n",
+    );
+    let bars = [
+        bar(0, 100.0, 100.0, 100.0, 100.0),
+        bar(1, 104.0, 106.0, 104.0, 104.5),
+        bar(2, 104.5, 104.8, 102.2, 102.5),
+        bar(3, 103.0, 110.0, 103.0, 109.0),
+        bar(4, 108.0, 108.0, 101.0, 102.0),
+        bar(5, 102.0, 102.0, 102.0, 102.0),
+    ];
+    let document = assert_trade_results("waiting orders", source, &bars, DEFAULT_ECONOMICS);
+    let rows = rows(&document);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+        (2, 103.0)
+    );
+    assert_eq!(
+        (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+        (4, 107.0)
+    );
+}
+
+#[test]
+fn one_exit_id_serves_both_sides() {
+    // The long from 100 reaches its stop of 95 on bar 2. The call for the
+    // short entry has the same exit id and changes nothing.
+    let long = "strategy.exit(\"X\", \"Long\", stop = 95)\n";
+    let short = "strategy.exit(\"X\", \"Short\", stop = 105)\n";
+    let bars = [
+        bar(0, 100.0, 100.0, 100.0, 100.0),
+        bar(1, 100.0, 101.0, 99.0, 100.0),
+        bar(2, 100.0, 100.5, 94.0, 94.5),
+        bar(3, 94.5, 95.0, 90.0, 91.0),
+        bar(4, 91.0, 92.0, 90.0, 91.0),
+    ];
+    for calls in [format!("{long}{short}"), format!("{short}{long}")] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Shared\", initial_capital=10000)\nif bar_index == 0\n    strategy.entry(\"Long\", strategy.long)\n{calls}plot(close)\n"
+        );
+        let document = assert_trade_results("shared exit id", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{calls}");
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (2, 95.0),
+            "{calls}"
+        );
+    }
+}
+
+#[test]
 fn a_stop_out_and_same_direction_reentry_inside_one_bar_are_two_trades() {
     // The stop fills during the bar and the script, seeing a flat position
     // at the close, re-enters on that bar's close pass. The bar-close posture
@@ -5496,9 +5798,9 @@ fn commission_paid_matches_the_interpreter_with_lots_open_and_partly_closed() {
 
 #[test]
 fn a_break_even_short_reports_zero_without_a_sign() {
-    // `(10 - 10) * 1 * -1` is negative zero, and with no commission so is the
-    // P&L the broker stores. The document writes `0.0`: a JSON reader need
-    // not keep a zero's sign, so none is put on the wire.
+    // `(10 - 10) * 1 * -1` is negative zero. The broker stores a plain zero,
+    // and the document writes `0.0`: a JSON reader need not keep a zero's
+    // sign, so none is put on the wire.
     let source = concat!(
         "//@version=6\n",
         "strategy(\"Break even\", initial_capital=1000, process_orders_on_close=true)\n",
@@ -5516,7 +5818,7 @@ fn a_break_even_short_reports_zero_without_a_sign() {
     let program = compile_csil(source);
     let reference = run(&program, &market_data(&bars), &RunOptions::default());
     let trade = &reference.strategy.as_ref().unwrap().trades[0];
-    assert!(trade.pnl == 0.0 && trade.pnl.is_sign_negative());
+    assert_eq!(trade.pnl.to_bits(), 0.0f64.to_bits());
 
     let text = String::from_utf8(trade_document(source, &bars, "")).unwrap();
     assert!(!text.contains("-0"), "{text}");
@@ -5959,6 +6261,63 @@ fn trade_results_are_the_same_document_over_every_input_transport() {
     assert_eq!(int(&serde_json::from_slice(&half).unwrap(), "bars"), 120);
 }
 
+/// A standalone module keeps orders waiting over missing prices as the
+/// interpreter does. A bar whose position changes needs a close, so the orders
+/// here fill on bars that have one.
+#[test]
+fn orders_wait_for_a_price_in_a_standalone_module() {
+    let na = f64::NAN;
+    let gap = (na, na, na, na);
+    let first = (10.0, 11.0, 9.5, 10.0);
+    let bound_exit = "if bar_index == 2\n    strategy.entry('L', strategy.long)\n    \
+                      strategy.exit('X', 'L', limit = 10)\n";
+    let close = "if bar_index == 0\n    strategy.entry('L', strategy.long)\n\
+                 if bar_index == 2\n    strategy.close('L')\n";
+    for (body, bar, expected) in [
+        (close, gap, (1, 10.0, 4, 11.0)),
+        (close, (na, 12.0, 8.5, 9.0), (1, 10.0, 3, 8.5)),
+        (bound_exit, (na, 12.0, 8.5, 9.0), (3, 8.5, 3, 10.0)),
+        (bound_exit, gap, (4, 11.0, 4, 11.0)),
+    ] {
+        let source = format!(
+            "//@version=6\nstrategy('G', initial_capital = 1000)\n{body}\
+             plot(strategy.equity)\n"
+        );
+        let bars: Vec<Bar> = [first, first, first, bar, (11.0, 12.0, 8.5, 11.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (open, high, low, close))| Bar {
+                time: BAR0_TIME + i as i64 * MS_PER_DAY,
+                open,
+                high,
+                low,
+                close,
+                volume: 1.0,
+            })
+            .collect();
+        let mut data = market_data(&bars);
+        data.mintick = 0.01;
+        let expected_run = run(&compile_csil(&source), &data, &RunOptions::default());
+        assert!(expected_run.errors.is_empty(), "{:?}", expected_run.errors);
+        let trades: Vec<_> = expected_run
+            .strategy
+            .as_ref()
+            .expect("strategy")
+            .trades
+            .iter()
+            .map(|t| (t.entry_bar, t.entry_price, t.exit_bar, t.exit_price))
+            .collect();
+        assert_eq!(trades, [expected], "{body}");
+        let metadata = "{\"version\":1,\"params\":{},\"mintick\":0.01,\"mincontract\":1,\
+                        \"pointvalue\":1,\"include_results\":true}";
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate_bytes(&binary_packet(&bars, metadata))
+            .expect("full results");
+        let actual: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_full_strategy_results(&actual, &expected_run);
+    }
+}
+
 #[test]
 fn trade_results_name_the_request_and_account_currencies() {
     let bars = synthetic_bars();
@@ -6208,4 +6567,99 @@ fn mixing_result_formats_on_one_instance_leaks_nothing() {
             assert_eq!(host.memory_bytes(), settled, "round {round}");
         }
     }
+}
+
+/// A strategy that is compiled whole erases its drawings, but not the range check
+/// of a drawing's coordinates. It compiles whatever the coordinates are, and stops on
+/// the interpreter's bar and instruction, or gives the interpreter's results.
+#[test]
+fn an_erased_drawing_still_checks_its_index_coordinates() {
+    let bars = &synthetic_bars()[..64];
+    let data = market_data(bars);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(bars)).unwrap();
+    input["include_results"] = true.into();
+    for (drawing, stops) in [
+        ("label.new(bar_index, high)", None),
+        ("line.new(bar_index - 10000, low, bar_index + 500, high)", None),
+        ("box.new(time, high, time + 1000000, low, xloc=xloc.bar_time)", None),
+        ("label.new(bar_index + input.int(1), high)", None),
+        ("var int start = bar_index\nlabel.new(start, high)", None),
+        ("var int start = na\nif bar_index % 7 == 3\n    start := bar_index\nbox.new(start, high, bar_index, low)", None),
+        ("label.new(bar_index % 2 == 0 ? na : bar_index, high)", None),
+        ("t = bar_index % 2 == 0\nlabel.new(t ? time : bar_index, high, xloc=t ? xloc.bar_time : xloc.bar_index)", None),
+        // The interpreter drops the fraction that an int division keeps.
+        ("label.new(bar_index + 1001 / 2, high)", None),
+        ("label.new(bar_index + 1003 / 2, high)", Some(0)),
+        ("line.new(bar_index - 10001, low, bar_index, high)", Some(0)),
+        ("line.new(bar_index, low, bar_index + 501, high)", Some(0)),
+        ("label.new(501, high)", Some(0)),
+        ("label.new(505, high)\nplot(close)", Some(0)),
+        ("if bar_index == 9\n    label.new(510, high)", Some(9)),
+        ("box.new(time, high, time + 1, low)", Some(0)),
+        ("label.new(bar_index < 20 ? bar_index : bar_index + 501, high)", Some(20)),
+        ("label.new(bar_index < 20 ? bar_index : 9223372036854775807, high)", Some(20)),
+        ("label.new(bar_index < 20 ? bar_index : -9223372036854775807, high)", Some(20)),
+        ("t = bar_index < 20\nlabel.new(time, high, xloc=t ? xloc.bar_time : xloc.bar_index)", Some(20)),
+        ("t = bar_index < 20\nlabel.new(time, high, xloc=t ? xloc.bar_time : na)", Some(20)),
+    ] {
+        let program = compile_csil(&format!(
+            "strategy(\"Coordinates\")\n{drawing}\nif close > open\n    strategy.entry(\"L\", strategy.long)\nelse\n    strategy.close(\"L\")\n"
+        ));
+        let expected = run(&program, &data, &RunOptions::default());
+        let error = expected.errors.first();
+        assert_eq!(error.and_then(|error| error.bar_index), stops, "{drawing}: {error:?}");
+        let wasm = compile_standalone_wasm_program(&program, &strategy_options())
+            .unwrap_or_else(|error| panic!("{drawing}: {error:?}"));
+        let mut instance = StandaloneWasm::new(&wasm);
+        let result = instance.evaluate(&input.to_string());
+        if let Some(error) = error {
+            assert_eq!(error.kind, pinewasm_vm::RuntimeErrorKind::Unsupported);
+            assert_eq!(result.expect_err(drawing), "Indicator failure: native heap error");
+            let header = |offset: u32| {
+                let memory = instance.memory.data(&instance.store);
+                let cell = &memory[offset as usize..offset as usize + 4];
+                u32::from_le_bytes(cell.try_into().unwrap())
+            };
+            assert_eq!(Some(header(pinewasm_aot::header::OFF_ERR_BAR)), error.bar_index);
+            // A module that carries a fraction has more instructions.
+            if !drawing.contains(" / ") {
+                assert_eq!(
+                    Some(header(pinewasm_aot::header::OFF_ERR_PC)),
+                    error.instruction_offset,
+                    "{drawing}"
+                );
+            }
+        } else {
+            let out = result.unwrap_or_else(|error| panic!("{drawing}: {error}"));
+            assert_full_strategy_results(&serde_json::from_slice(&out).unwrap(), &expected);
+        }
+        // A signal slice intentionally discards display-only failures.
+        compile_standalone_wasm_program_with_config(&program, &strategy_options(), &sliced())
+            .unwrap_or_else(|error| panic!("sliced {drawing}: {error:?}"));
+    }
+}
+
+#[test]
+fn an_erased_drawing_stops_when_a_fixed_coordinate_falls_out_of_range() {
+    let bars: Vec<Bar> = (0..10_003)
+        .map(|i| Bar {
+            time: BAR0_TIME + i * MS_PER_DAY,
+            open: 10.0,
+            high: 12.0,
+            low: 9.0,
+            close: 11.0,
+            volume: 1.0,
+        })
+        .collect();
+    let program = compile_csil(
+        "strategy(\"Old\")\nvar int start = bar_index\nlabel.new(start, high)\nif close > open\n    strategy.entry(\"L\", strategy.long)\n",
+    );
+    let expected = run(&program, &market_data(&bars), &RunOptions::default());
+    assert_eq!(expected.errors[0].bar_index, Some(10_001));
+    let wasm = compile_standalone_wasm_program(&program, &strategy_options()).unwrap();
+    let mut instance = StandaloneWasm::new(&wasm);
+    instance
+        .evaluate(&wire(&bars[..10_001]))
+        .expect("every coordinate fits");
+    assert!(instance.evaluate(&wire(&bars)).is_err());
 }

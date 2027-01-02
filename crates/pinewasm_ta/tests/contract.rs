@@ -350,7 +350,6 @@ fn deviations_keep_the_last_present_observations_across_a_gap() {
 /// without the missing bars.
 #[test]
 fn gapped_statistics_equal_the_statistics_of_the_present_values() {
-    let half = 50.0f64.to_bits() as i64;
     let source: Vec<f64> = (0..90u32)
         .map(|bar| {
             if bar % 5 == 1 || bar % 17 < 4 || (40..60).contains(&bar) {
@@ -367,8 +366,6 @@ fn gapped_statistics_equal_the_statistics_of_the_present_values() {
             (TaFunc::Stdev, vec![length, 0]),
             (TaFunc::Variance, vec![length, 1]),
             (TaFunc::Variance, vec![length, 0]),
-            (TaFunc::Cmo, vec![length]),
-            (TaFunc::PercentileNearestRank, vec![length, half]),
         ] {
             let dense = run(func, &params, &present);
             let mut seen = 0;
@@ -385,10 +382,104 @@ fn gapped_statistics_equal_the_statistics_of_the_present_values() {
     }
 }
 
-/// `ta.stoch` and `ta.wpr` have two windows each. They must stay inside
+/// `ta.cmo` against a direct scan of its two series: a missing change is a
+/// zero gain and no loss.
+#[test]
+fn momentum_sums_count_gains_on_every_bar_and_only_known_losses() {
+    let dense: Vec<f64> = (0..90u32)
+        .map(|bar| f64::from((bar * bar * 13) % 37) * 0.1)
+        .collect();
+    let gapped: Vec<f64> = (0..90)
+        .map(|bar| {
+            if bar < 2 || bar % 5 == 1 || bar % 17 == 4 || (40..60).contains(&bar) {
+                f64::NAN
+            } else {
+                dense[bar]
+            }
+        })
+        .collect();
+    for source in [&dense, &gapped] {
+        for length in [1usize, 2, 3, 14] {
+            let out = run(TaFunc::Cmo, &[length as i64], source);
+            let (mut gains, mut losses) = (Vec::new(), Vec::new());
+            let (mut previous, mut values) = (f64::NAN, 0);
+            for (bar, &x) in source.iter().enumerate() {
+                let change = x - previous;
+                previous = x;
+                gains.push(if change >= 0.0 { change } else { 0.0 });
+                losses.extend(
+                    Some(if change >= 0.0 { 0.0 } else { -change }).filter(|loss| !loss.is_nan()),
+                );
+                let expected = if gains.len() < length || losses.len() < length {
+                    f64::NAN
+                } else {
+                    let up: f64 = gains[gains.len() - length..].iter().sum();
+                    let down: f64 = losses[losses.len() - length..].iter().sum();
+                    100.0 * (up - down) / (up + down)
+                };
+                assert!(
+                    out[bar].to_bits() == expected.to_bits()
+                        || (out[bar].is_nan() && expected.is_nan()),
+                    "length {length} bar {bar}: {} != {expected}",
+                    out[bar]
+                );
+                values += usize::from(!expected.is_nan());
+            }
+            assert!(values > 40, "length {length}: {values}");
+        }
+    }
+    // Without gaps, the first result needs `length + 1` values.
+    let first = run(TaFunc::Cmo, &[14], &dense);
+    assert_eq!(first.iter().position(|v| !v.is_nan()), Some(14));
+}
+
+/// A missing source of `ta.stoch` repeats the last present result. The na of
+/// a flat window is not a result to repeat.
+#[test]
+fn a_missing_stoch_source_holds_the_last_present_result() {
+    let na = f64::NAN;
+    let bars = [
+        // (source, high, low)
+        [na, 4.0, 0.0],
+        [1.0, 4.0, 0.0],
+        [na, 9.0, -9.0],
+        [5.0, 5.0, 5.0],
+        [5.0, 5.0, 5.0],
+        [na, 5.0, 5.0],
+        [3.0, 7.0, 3.0],
+    ];
+    let decls = [Decl::new(TaFunc::Stoch, &[2]).unwrap()];
+    let layout = Layout::plan(&decls);
+    let mut states = vec![State::Invalid; 1];
+    let mut cells = vec![na; layout.cells as usize];
+    let mut engine = Engine::init(&decls, &mut states, &mut cells, &mut []);
+    let lanes = Flat {
+        open: na,
+        high: na,
+        low: na,
+        close: na,
+        volume: na,
+    };
+    for _ in 0..2 {
+        let out: Vec<Option<f64>> = (0u32..)
+            .zip(bars)
+            .map(|(bar, args)| engine.advance(0, args, &lanes, bar).unwrap().value)
+            .map(|value| (!value.is_nan()).then_some(value))
+            .collect();
+        let wide = Some(100.0 * 14.0 / 18.0);
+        assert_eq!(
+            out,
+            [None, Some(25.0), Some(25.0), wide, None, wide, Some(0.0)]
+        );
+        // The held result belongs to one run.
+        engine.reset();
+    }
+}
+
+/// `ta.cmo`, `ta.stoch` and `ta.wpr` have two windows each. They must stay inside
 /// their own cells, and a reset must clear both.
 #[test]
-fn separate_high_and_low_windows_stay_inside_their_site() {
+fn paired_windows_stay_inside_their_site() {
     let bar_at = |bar: u32| {
         let price = f64::from((bar * bar * 7) % 31);
         let high = if bar % 3 == 1 { f64::NAN } else { price + 2.0 };
@@ -421,18 +512,20 @@ fn separate_high_and_low_windows_stay_inside_their_site() {
         Decl::new(TaFunc::MathSum, &[4]).unwrap(),
         Decl::new(TaFunc::Wpr, &[5]).unwrap(),
         Decl::new(TaFunc::MathSum, &[4]).unwrap(),
+        Decl::new(TaFunc::Cmo, &[5]).unwrap(),
+        Decl::new(TaFunc::MathSum, &[4]).unwrap(),
     ];
     let layout = Layout::plan(&decls);
-    assert_eq!(layout.cells, 3 * 4 + 2 * 10);
+    assert_eq!(layout.cells, 4 * 4 + 3 * 10);
     let mut states = vec![State::Invalid; decls.len()];
     let mut cells = vec![f64::NAN; layout.cells as usize];
     let mut scratch = vec![f64::NAN; layout.scratch as usize];
     let mut engine = Engine::init(&decls, &mut states, &mut cells, &mut scratch);
-    let first = drive(&mut engine, 5);
+    let first = drive(&mut engine, 7);
     engine.reset();
     assert_eq!(
         first,
-        drive(&mut engine, 5),
+        drive(&mut engine, 7),
         "a reset run repeats the first"
     );
 
@@ -446,7 +539,8 @@ fn separate_high_and_low_windows_stay_inside_their_site() {
         lows.extend(Some(low).filter(|x| !x.is_nan()));
         if prices.len() >= 4 {
             let sum: f64 = prices[prices.len() - 4..].iter().sum();
-            assert_eq!([row[0], row[2], row[4]], [sum.to_bits(); 3], "bar {bar}");
+            let sums = [row[0], row[2], row[4], row[6]];
+            assert_eq!(sums, [sum.to_bits(); 4], "bar {bar}");
         }
         let (stoch, wpr) = (f64::from_bits(row[1]), f64::from_bits(row[3]));
         if highs.len() < 5 || lows.len() < 5 {

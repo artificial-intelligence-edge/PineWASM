@@ -463,13 +463,13 @@ fn an_illegal_value_stops_the_run_where_the_call_runs() {
         ),
         (
             "a = ta.linreg(close, 5, {})",
-            "-1",
-            "ta.linreg offset must be between 0 and 100000, found -1",
+            "-100001",
+            "ta.linreg offset must be between -100000 and 100000, found -100001",
         ),
         (
             "a = ta.linreg(close, 5, {})",
             "int(na)",
-            "ta.linreg offset must be between 0 and 100000, found na",
+            "ta.linreg offset must be between -100000 and 100000, found na",
         ),
     ];
     for (call, value, message) in cases {
@@ -648,7 +648,9 @@ fn a_tick_reads_its_own_factor_and_is_rolled_back() {
             volume: 1.0,
             time: whole.time[bar],
             trading_day: None,
+            time_now: None,
             is_bar_close: last,
+            standard_ohlc: None,
         })
         .collect();
     let options = RunOptions {
@@ -675,8 +677,7 @@ fn a_damaged_program_is_refused() {
         let run = run_program(&damaged, &market(), &RunOptions::default());
         assert_eq!(run.runtime_errors[0].kind, RuntimeErrorKind::InvalidProgram);
     };
-    // A length sizes the state, so it is never read on each call.
-    refused(&|program| program.ta_states[0].runtime_params = 0b01);
+    // The stack holds one number for this call.
     refused(&|program| program.ta_states[0].runtime_params = 0b11);
     refused(&|program| program.ta_states[0].runtime_params = 0b1000_0000);
     refused(&|program| program.ta_states[0].runtime_params = 0);

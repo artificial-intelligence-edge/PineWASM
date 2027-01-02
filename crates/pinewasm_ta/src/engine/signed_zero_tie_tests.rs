@@ -243,7 +243,7 @@ fn zero_tie_check(
 /// every output of every function. They are also the bits of the engine
 /// with IEEE `maximum`/`minimum` at every site, so the places that use plain
 /// `f64::max`/`f64::min` (the first fold of the window functions, the folds
-/// whose zero sign is left undecided, and `ta.rsi`, `ta.cmo`, `ta.wad`) lose
+/// whose zero sign is left undecided, and `ta.rsi`, `ta.wad`) lose
 /// nothing. The set of functions that ever meet a mixed-zero tie is pinned,
 /// so the check cannot pass vacuously.
 #[test]
@@ -355,7 +355,6 @@ fn engine_outputs_are_independent_of_the_signed_zero_tie_break() {
         tally.tied.iter().copied().collect::<Vec<_>>(),
         [
             "ta.atr",
-            "ta.cmo",
             "ta.dmi",
             "ta.kc",
             "ta.kcw",
@@ -374,13 +373,13 @@ fn engine_outputs_are_independent_of_the_signed_zero_tie_break() {
     );
 }
 
-/// `ta.rsi`, `ta.cmo` and `ta.wad` keep plain `f64::max`/`f64::min`.
+/// `ta.rsi` and `ta.wad` keep plain `f64::max`/`f64::min`.
 /// They meet the mixed-zero tie constantly (`max(-change, 0.0)` on every
 /// flat bar), so the claim that the tie never reaches an output is
 /// checked exhaustively on small cases rather than on feeds that happen
 /// to tie: every input sequence over signed zeros, subnormals of both
-/// signs, `±1e300`, `+∞` and na, for lengths 1 to 4 (`ta.rsi`,
-/// `ta.cmo`: `length + 2` bars) and for three bars of high/low/close
+/// signs, `±1e300`, `+∞` and na, for lengths 1 to 4 (`ta.rsi`:
+/// `length + 2` bars) and for three bars of high/low/close
 /// (`ta.wad`). Under all four tie-break models the outputs are the same
 /// bits, and they are the bits of the engine with IEEE
 /// `maximum`/`minimum` at every site.
@@ -444,13 +443,10 @@ fn raw_max_min_sites_are_exhaustively_independent_of_the_tie_break() {
         close: Vec::new(),
         volume: Vec::new(),
     };
-    let mut ties = [0u64; 2];
+    let mut ties = [0u64; 1];
     let mut outputs = 0usize;
     for length in 1..=4usize {
-        let decls = [
-            Decl::new(TaFunc::Rsi, &[length as i64]).unwrap(),
-            Decl::new(TaFunc::Cmo, &[length as i64]).unwrap(),
-        ];
+        let decls = [Decl::new(TaFunc::Rsi, &[length as i64]).unwrap()];
         let n = length + 2;
         let mut digits = vec![0usize; n];
         loop {

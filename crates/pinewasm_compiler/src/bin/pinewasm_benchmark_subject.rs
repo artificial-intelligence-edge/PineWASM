@@ -341,7 +341,9 @@ fn lane_incremental(
         volume: full.volume[last],
         time: full.time[last],
         trading_day: None,
+        time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     };
     let (elapsed_ms, _) = timed(request.warmups, request.iterations, || {
         let samples = session
