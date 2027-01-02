@@ -334,6 +334,15 @@ fn ta_parameter_qualifiers_are_the_ones_the_checker_accepts() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The symbol can change between bars, and the timeframe is fixed.
+#[test]
+fn lower_tf_rows_report_a_series_symbol() {
+    let catalog = builtin_catalog();
+    let rows = &entry(&catalog, "functions", "request.security_lower_tf")["tables"]["registry"];
+    let qualifiers = [0, 1].map(|row| rows[row]["maxQualifier"].as_str());
+    assert_eq!(qualifiers, [Some("series"), Some("const")]);
+}
+
 #[test]
 fn ta_length_rows_report_the_run_time_routes() {
     let catalog = builtin_catalog();
@@ -350,7 +359,7 @@ fn ta_length_rows_report_the_run_time_routes() {
             .clone()
     };
     assert_eq!(registry_length("ta.sma"), "series");
-    assert_eq!(registry_length("ta.change"), "input");
+    assert_eq!(registry_length("ta.change"), "series");
     assert_eq!(engine_length("ta.ema"), "simple");
     for name in [
         "ta.wma",
@@ -360,10 +369,14 @@ fn ta_length_rows_report_the_run_time_routes() {
         "ta.median",
         "ta.mode",
         "ta.range",
+        "ta.mom",
+        "ta.roc",
     ] {
         assert_eq!(engine_length(name), "series", "{name}");
     }
-    assert_eq!(engine_length("ta.rma"), "input");
+    for name in ["ta.rma", "ta.highestbars", "math.sum"] {
+        assert_eq!(engine_length(name), "simple", "{name}");
+    }
     let stdev = &entry(&catalog, "functions", "ta.stdev")["tables"]["taEngine"];
     assert_eq!(stdev[2]["name"], "biased");
     assert_eq!(stdev[2]["maxQualifier"], "const");

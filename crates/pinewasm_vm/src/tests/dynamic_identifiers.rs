@@ -5,6 +5,7 @@ use crate::{
 };
 use pinewasm_csil::{
     validate, CsilInstr, CsilProgram, DYNAMIC_REQUEST_ABI_VERSION, DYNAMIC_SECURITY_ABI_VERSION,
+    TA_RUNTIME_LENGTH_ABI_VERSION, TA_RUNTIME_PARAMETER_ABI_VERSION,
 };
 
 const HEAD: &str = "//@version=6\nindicator('Identifiers')\n";
@@ -325,7 +326,13 @@ fn a_missing_identifier_stops_the_run_unless_invalid_requests_are_ignored() {
         ("seed('s', x, close", "ignore_invalid_symbol"),
         ("currency_rate(x, 'USD'", "ignore_invalid_currency"),
     ] {
-        for flag in ["true", "bar_index == 2"] {
+        // `ignore_invalid_symbol` is an input bool or weaker.
+        let other = if arg == "ignore_invalid_currency" {
+            "bar_index == 2"
+        } else {
+            "input.bool(true)"
+        };
+        for flag in ["true", other] {
             let body = format!("{id}plot(request.{call}, {arg} = {flag}))");
             let outcome = executed(&body, &data);
             assert_eq!(floats(&outcome.plots[0].values)[2], None, "{body}");
@@ -478,9 +485,12 @@ fn the_number_and_the_length_of_names_are_limited() {
     let outcome = at("request.economic('x' + str.tostring(bar_index), 'GDP')");
     assert!(outcome.errors[0].message.contains("4096 distinct"));
 
+    // A string has at most 40,960 characters, so most of these take two bytes each.
     let long = |bytes: usize| {
-        let body =
-            format!("s = str.repeat('x', bar_index + {bytes})\nplot(request.economic(s, 'GDP'))");
+        let body = format!(
+            "s = str.repeat('é', 32000) + str.repeat('x', bar_index + {})\nplot(request.economic(s, 'GDP'))",
+            bytes - 64_000
+        );
         let options = RunOptions::default();
         run(&script(&body), &market(&[]), &options)
     };
@@ -510,6 +520,30 @@ fn the_number_and_the_length_of_names_are_limited() {
     let error = with(short).remove(0);
     assert_eq!(error.kind, RuntimeErrorKind::VmMemoryLimitExceeded);
     assert_eq!(error.bar_index, Some(BARS as u32 - 1));
+}
+
+/// The operand of an `and`, an `or`, a ternary or a `switch` that hoists statements stays
+/// in a slot of its own. That slot has a new value on each pass too.
+#[test]
+fn a_loop_changes_an_identifier_behind_a_stored_operand() {
+    let data = market(&[("financial/AAA/R/FQ", 0.1), ("financial/BBB/R/FQ", 1.0)]);
+    let f = "f(b) =>\n    label.new(bar_index, 0)\n    b\n";
+    for id in [
+        "c or f(false) ? 'AAA' : 'BBB'",
+        "not c and f(true) ? 'BBB' : 'AAA'",
+        "c ? (f(true) ? 'AAA' : 'AAA') : 'BBB'",
+        "switch c\n        true => 'AAA'\n        => f(true) ? 'BBB' : 'BBB'",
+    ] {
+        let body = format!(
+            "{f}c = false\nfloat t = 0\nfor i = 0 to 1\n    s = {id}\n    t += request.financial(s, 'R', 'FQ')\n    c := true\nplot(t)"
+        );
+        assert_eq!(plotted(&body, &data)[0], Some(11.0), "{id}");
+    }
+    // Written in the call itself.
+    let body = format!(
+        "{f}c = false\nfloat t = 0\nfor i = 0 to 1\n    t += request.financial(c or f(false) ? 'AAA' : 'BBB', 'R', 'FQ')\n    c := true\nplot(t)"
+    );
+    assert_eq!(plotted(&body, &data)[0], Some(11.0));
 }
 
 #[test]
@@ -558,6 +592,26 @@ fn the_instruction_requires_its_runtime_version() {
     validate(&both).unwrap();
     both.header.runtime_abi_version = DYNAMIC_SECURITY_ABI_VERSION;
     assert!(validate(&both).is_err());
+
+    // It covers what the two versions below it allow.
+    for (call, lower) in [
+        (
+            "plot(ta.alma(close, 3, float(timeframe.multiplier) / 30.0, 6))",
+            TA_RUNTIME_PARAMETER_ABI_VERSION,
+        ),
+        (
+            "plot(ta.rsi(close, timeframe.multiplier + 1))",
+            TA_RUNTIME_LENGTH_ABI_VERSION,
+        ),
+    ] {
+        let alone = script(call);
+        assert_eq!(alone.header.runtime_abi_version, lower, "{call}");
+        let mut both = script(&format!("{body}\n{call}"));
+        assert_eq!(both.header.runtime_abi_version, DYNAMIC_REQUEST_ABI_VERSION);
+        validate(&both).unwrap();
+        both.header.runtime_abi_version = lower;
+        assert!(validate(&both).is_err(), "{call}");
+    }
 
     let mut fixed = script("plot(close)");
     fixed.header.runtime_abi_version = DYNAMIC_REQUEST_ABI_VERSION;

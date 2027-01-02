@@ -91,6 +91,8 @@ pub(crate) struct StandaloneWasmProjection {
     pub canonical_string_cmp: BTreeSet<usize>,
     /// Host sites whose values/effects are proven chart-only.
     pub chart_only: BTreeSet<usize>,
+    /// The coordinate range check of each erased drawing constructor.
+    pub drawing_checks: BTreeMap<usize, DrawingCheck>,
     /// Signal-slice placeholders that carry no instruction-budget charge
     /// (see `slice::Sliced::budget_free`).
     pub budget_free: BTreeSet<usize>,
@@ -255,7 +257,10 @@ fn runs_every_bar(analysis: &Analysis, on_cycle: &[bool], block: usize) -> bool 
 /// How a standalone module converts the wall clock of a `timestamp` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimestampZone {
+    /// Old six-field CSIL, always UTC.
     Utc,
+    /// The request's exchange timezone, defaulting to UTC.
+    Exchange,
     Fixed(i32),
     /// A literal's transitions from the same database as the interpreter.
     Rules(&'static [u8]),
@@ -306,7 +311,8 @@ pub(crate) enum ChartSite {
         /// (`charge_pure_string_work`).
         extra: u64,
     },
-    /// `timestamp(year, month, day, hour, minute, second)` in UTC, or
+    /// `timestamp(year, month, day, hour, minute, second)` on the exchange
+    /// clock (UTC in legacy programs), or
     /// `timestamp(timezone, ...)` with a fixed-offset or IANA timezone literal.
     Timestamp {
         zone: TimestampZone,
@@ -316,14 +322,25 @@ pub(crate) enum ChartSite {
     },
 }
 
+/// The result of a served `timeframe.in_seconds` call for one string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeframeLength {
+    /// The string's own length ([`string_timeframe_seconds`]).
+    Seconds(i64),
+    /// The string trims to nothing: the length of the request's chart
+    /// timeframe, as [`ChartSite::PeriodSeconds`] reads it.
+    Chart,
+    /// The string is malformed: the call stops the run.
+    Malformed,
+}
+
 /// What a served `timeframe.in_seconds` call returns for one string its
 /// operand can hold, and what the interpreter charges for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimeframeSeconds {
     /// The string's canonical constant-pool handle.
     pub handle: u32,
-    /// The call's result, or None for a malformed string ([`string_timeframe_seconds`]).
-    pub seconds: Option<i64>,
+    pub length: TimeframeLength,
     /// What the call costs the interpreter beyond its dispatch unit: a unit
     /// per byte of the string after the first (`charge_pure_string_work`).
     pub extra: u64,
@@ -607,7 +624,8 @@ pub(crate) const PINE_MONTH_SECONDS: i64 = 2_628_003;
 /// `D` days, `W` weeks, `M` months of `PINE_MONTH_SECONDS` and any other
 /// letter one day;
 /// a count that does not parse is one, and a count below one is one. Text
-/// that trims to nothing is one day.
+/// that trims to nothing is one day here, but the call reads the chart's
+/// timeframe for it ([`TimeframeLength::Chart`]).
 pub(crate) fn string_timeframe_seconds(timeframe: &str) -> i64 {
     let bytes = timeframe.trim().as_bytes();
     let Some((&last, head)) = bytes.split_last() else {
@@ -766,21 +784,31 @@ fn pushed_literal(
     pc: usize,
     argc: usize,
 ) -> Option<usize> {
-    if leaders.contains(&pc) {
+    let at = operand_push(analysis, pc, argc, |at| leaders.contains(&at))?;
+    match &code[at] {
+        CsilInstr::PushStr(handle) => Some(*handle as usize),
+        _ => None,
+    }
+}
+
+/// Find a single-result producer in this basic block. Depth 1 is the top
+/// of the stack before the consuming instruction.
+fn operand_push(
+    analysis: &Analysis,
+    pc: usize,
+    mut depth: usize,
+    leader: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if depth == 0 || leader(pc) {
         return None;
     }
-    // The operand's position from the top of the stack, 1 for the top.
-    let mut depth = argc;
     for at in (0..pc).rev() {
         let pushed = analysis.result_tys.get(at)?.len();
         let popped = analysis.operand_tys.get(at)?.len();
         if depth <= pushed {
-            return match &code[at] {
-                CsilInstr::PushStr(handle) if pushed == 1 => Some(*handle as usize),
-                _ => None,
-            };
+            return (pushed == 1).then_some(at);
         }
-        if leaders.contains(&at) {
+        if leader(at) {
             return None;
         }
         depth = depth - pushed + popped;
@@ -810,6 +838,8 @@ pub(crate) enum SecurityRefusal {
     Shape(HtfShapeError),
     /// Its expression is a program of its own.
     Program,
+    /// Its `calc_bars_count` makes its expression a program of its own.
+    Limited,
 }
 
 impl SecurityRefusal {
@@ -889,6 +919,10 @@ impl std::fmt::Display for SecurityRefusal {
             Self::Shape(error) => write!(f, "{error}"),
             Self::Program => f.write_str(
                 "its expression runs as a program of its own, which the module does not carry",
+            ),
+            Self::Limited => f.write_str(
+                "its `calc_bars_count` makes it run as a program of its own, which the module \
+                 does not carry",
             ),
         }
     }
@@ -1274,6 +1308,7 @@ impl StandaloneWasmProjection {
         // error into a completed standalone run.
         let certified = certify(program, analysis, budget);
         self.finish_with(program, analysis, certified.classes)?;
+        self.drawing_checks = certified.drawing_checks;
         let code = &program.main().code;
         let erases_constructor = self
             .chart_only
@@ -1289,20 +1324,33 @@ impl StandaloneWasmProjection {
         Ok(())
     }
 
-    /// Whether a served site reads the request's chart timeframe, which the
-    /// request must then carry: the module's entry point then calls the
-    /// runtime's `standalone_wasm_fill_timeframe`.
+    /// A read may need the chart scratch cells even when the host is
+    /// allowed to omit the timeframe field.
     pub fn reads_timeframe(&self) -> bool {
+        self.requires_timeframe()
+            || self
+                .chart_site
+                .values()
+                .any(|site| matches!(site, ChartSite::Builtin(BuiltinSeries::TimeframeIsticks)))
+    }
+
+    /// An `isticks` read alone historically needed no timeframe. Keep
+    /// the interpreter's daily default for callers that omit it.
+    pub fn requires_timeframe(&self) -> bool {
         // A served `time(timeframe)` compares its timeframe with the chart's.
         self.time_open_site.values().any(|seconds| *seconds > 0)
-            || self.chart_site.values().any(|site| match site {
+            || self.chart_site.iter().any(|(pc, site)| match site {
                 ChartSite::Builtin(source) => *source != BuiltinSeries::TimeframeIsticks,
                 ChartSite::PeriodArgument | ChartSite::PeriodSeconds | ChartSite::PeriodHandle => {
                     true
                 }
-                ChartSite::StringSeconds
-                | ChartSite::Calendar { .. }
-                | ChartSite::Timestamp { .. } => false,
+                ChartSite::StringSeconds => self
+                    .timeframe_seconds
+                    .get(pc)
+                    .into_iter()
+                    .flatten()
+                    .any(|result| result.length == TimeframeLength::Chart),
+                ChartSite::Calendar { .. } | ChartSite::Timestamp { .. } => false,
             })
     }
 
@@ -1321,6 +1369,19 @@ impl StandaloneWasmProjection {
         self.chart_site
             .values()
             .any(|site| matches!(site, ChartSite::Calendar { .. }))
+    }
+
+    /// Only numeric timestamps without a timezone need a per-request zone.
+    pub fn reads_timestamp_zone(&self) -> bool {
+        self.chart_site.values().any(|site| {
+            matches!(
+                site,
+                ChartSite::Timestamp {
+                    zone: TimestampZone::Exchange,
+                    ..
+                }
+            )
+        })
     }
 
     /// Whether a served site calls the runtime's `timestamp` function.
@@ -1343,7 +1404,7 @@ impl StandaloneWasmProjection {
     /// built ([`ChartSite::StringSeconds`]); and `year`, `month`, `dayofmonth`,
     /// `dayofweek`, `hour`, `minute`, `second` and `weekofyear` of a time
     /// with a string literal right before the call as the timezone; and
-    /// `timestamp` of six integer fields, in UTC or with a string literal as
+    /// `timestamp` of six integer fields, on the exchange clock or with a string literal as
     /// the timezone, wherever in the same block that literal was pushed. A
     /// `timeframe.period` used any other way stays a host site: the module
     /// has the request's timeframe as numbers, not as the string the
@@ -1428,13 +1489,17 @@ impl StandaloneWasmProjection {
                     }
                 }
                 CsilInstr::CallPure {
-                    func: PureFunc::Timestamp,
+                    func: func @ (PureFunc::Timestamp | PureFunc::TimestampExchange),
                     argc: 6,
                 } if typed(pc, &[VTy::I64; 6], VTy::I64, analysis) => {
                     served.push((
                         pc,
                         ChartSite::Timestamp {
-                            zone: TimestampZone::Utc,
+                            zone: if *func == PureFunc::TimestampExchange {
+                                TimestampZone::Exchange
+                            } else {
+                                TimestampZone::Utc
+                            },
                             extra: 0,
                         },
                     ));
@@ -1524,9 +1589,7 @@ impl StandaloneWasmProjection {
     }
 
     /// Whether a lane can group bars, by a timeframe other than the chart's own
-    /// period: a fixed one, a calendar one, or an option of its input. Only
-    /// such a module reads the exchange's clock, and carries the zone table
-    /// (`zones.rs`).
+    /// period: a fixed one, a calendar one, or an option of its input.
     pub fn groups_bars(&self) -> bool {
         let own = ServableTimeframe::Fixed(0);
         self.security_specs
@@ -1547,6 +1610,23 @@ impl StandaloneWasmProjection {
         self.chart_site
             .values()
             .any(|site| *site == ChartSite::PeriodHandle)
+    }
+
+    /// Whether a run can count more requests than the interpreter allows
+    /// (`docs/runtime.md`, "Counting distinct requests"). It counts the prices and
+    /// expressions of one timeframe and one pair of merge modes once.
+    pub fn exceeds_request_limit(&self) -> bool {
+        let mut counted: Vec<(&SecurityTimeframe, bool, bool)> = Vec::new();
+        for spec in &self.security_specs {
+            let call = (&spec.timeframe, spec.gaps_on, spec.lookahead_on);
+            if spec.time_open.is_none() && !counted.contains(&call) {
+                counted.push(call);
+                if counted.len() > pinewasm_hir::MAX_UNIQUE_REQUESTS {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Same-symbol requests read a lane the runtime fills, so they stop being
@@ -1575,7 +1655,11 @@ impl StandaloneWasmProjection {
                     {
                         Ok(spec) => (spec, false),
                         Err(SecurityRefusal::NotARequest) => continue,
-                        Err(refusal) => {
+                        Err(mut refusal) => {
+                            let before = pc.checked_sub(1).map(|at| &program.main().code[at]);
+                            if let Some(CsilInstr::LimitRequest { .. }) = before {
+                                refusal = SecurityRefusal::Limited;
+                            }
                             self.security_refusals.insert(pc, refusal);
                             continue;
                         }
@@ -1669,9 +1753,13 @@ impl StandaloneWasmProjection {
                             handle,
                             // Keep the handle so only a call that actually reads
                             // this option fails. Never lower a bad unit as daily.
-                            seconds: pinewasm_hir::check_script_timeframe(text)
-                                .ok()
-                                .map(|()| string_timeframe_seconds(text)),
+                            length: if text.trim().is_empty() {
+                                TimeframeLength::Chart
+                            } else if pinewasm_hir::check_script_timeframe(text).is_ok() {
+                                TimeframeLength::Seconds(string_timeframe_seconds(text))
+                            } else {
+                                TimeframeLength::Malformed
+                            },
                             extra: text.len().saturating_sub(1) as u64,
                         })
                     })
@@ -1730,6 +1818,8 @@ pub(crate) struct Certified {
     /// The bar bound under which the `NewObject` certificates hold; `None`
     /// when no `NewObject` is certified.
     pub max_bars: Option<u32>,
+    /// The range check of each certified `NewObject`.
+    pub drawing_checks: BTreeMap<usize, DrawingCheck>,
 }
 
 /// No-failure certificates for erasure.
@@ -1751,10 +1841,11 @@ pub(crate) struct Certified {
 ///   receiver that is neither `na` nor a reference. The analysis types the
 ///   operand `Ref`, whose producers yield only references or `na`; registry
 ///   removal is infallible, and a kind without a registry slot is a no-op.
-/// * `RegisterDrawing`: fails only on a non-reference receiver or on its
-///   push. Certified only right after a certified drawing `NewObject` in the
-///   same basic block (the `*.new` lowering), so its operand is the fresh
-///   reference that `NewObject` pushed; pop-then-push cannot overflow.
+/// * `RegisterDrawing`: certify only after a matching `NewObject` in the
+///   same basic block. Its operand is a fresh reference and pop-then-push
+///   cannot overflow. It also fails on an index coordinate out of range.
+///   Where [`drawing_check`] cannot rule that out, the erased `NewObject`
+///   makes the comparison and stops the run at the same bar and pc.
 /// * `NewObject` (that constructor pattern only) fails on fuel, on its push,
 ///   or on the heap caps. The erased site charges the same fuel extra
 ///   (`field_count - 1`, see `emit_projected_chart_site`), so fuel runs out
@@ -1801,6 +1892,14 @@ pub(crate) fn certify(program: &CsilProgram, analysis: &Analysis, budget: HeapBu
     } else {
         drawing_heap_bound(code, &candidates, budget)
     };
+    let drawing_checks = max_bars.and_then(|bars| {
+        let checked = candidates.iter().map(|&pc| {
+            let check = drawing_check(program, analysis, &block_start, pc, bars)?;
+            Some((pc, check))
+        });
+        checked.collect::<Option<BTreeMap<_, _>>>()
+    });
+    let max_bars = max_bars.filter(|_| drawing_checks.is_some());
 
     let classes = (0..n)
         .map(|pc| {
@@ -1822,7 +1921,128 @@ pub(crate) fn certify(program: &CsilProgram, analysis: &Analysis, budget: HeapBu
             }
         })
         .collect();
-    Certified { classes, max_bars }
+    Certified {
+        classes,
+        max_bars,
+        drawing_checks: drawing_checks.unwrap_or_default(),
+    }
+}
+
+/// What an erased drawing constructor still checks: the range that the VM
+/// requires of an index coordinate when it registers the drawing. Depth 1 is
+/// the top of the stack before the constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DrawingCheck {
+    /// The `xloc` operand, when it is not a literal, and the constant-pool
+    /// handles that name the time anchor, which needs no check.
+    pub anchor: Option<(u32, Vec<u32>)>,
+    /// The coordinates that are not known to fit on every admitted bar.
+    pub coordinates: Vec<u32>,
+}
+
+/// The range check that the constructor at `pc` needs on a run of at most
+/// `bars` bars, or `None` when it cannot be erased. A literal time anchor
+/// and coordinates known to fit need none. A polyline reads heap points, so
+/// one with points needs the host.
+fn drawing_check(
+    program: &CsilProgram,
+    analysis: &Analysis,
+    block_start: &[bool],
+    pc: usize,
+    bars: u32,
+) -> Option<DrawingCheck> {
+    use pinewasm_hir::drawing_options::DrawingOptionDomain;
+    use pinewasm_hir::DrawKind;
+    use CsilInstr::{
+        IntAdd, IntSub, NewObject, PushI64, PushNa, PushStr, ReadBuiltin, RegisterDrawing,
+    };
+
+    let mut check = DrawingCheck {
+        anchor: None,
+        coordinates: Vec::new(),
+    };
+    let code = &program.main().code;
+    let (
+        NewObject {
+            type_id,
+            field_count,
+        },
+        RegisterDrawing { kind },
+    ) = (&code[pc], &code[pc + 1])
+    else {
+        return None;
+    };
+    let ty = program.object_types.get(*type_id as usize)?;
+    if ty.name != kind.type_name() || *field_count as usize != kind.fields().len() {
+        return None;
+    }
+    let depth = |name: &str| field_count.checked_sub(kind.field_index(name)?);
+    let producer =
+        |name: &str| operand_push(analysis, pc, depth(name)? as usize, |at| block_start[at]);
+    let axes: &[&str] = match kind {
+        DrawKind::Label => &["x"],
+        DrawKind::Line => &["x1", "x2"],
+        DrawKind::Box => &["left", "right"],
+        DrawKind::Polyline => {
+            return matches!(code[producer("points")?], PushNa).then_some(check);
+        }
+        _ => return Some(check),
+    };
+    let time_anchor =
+        |text: &String| DrawingOptionDomain::XLoc.canonical_value(text) == Some("xloc.bar_time");
+    match producer("xloc").map(|at| &code[at]) {
+        Some(PushStr(handle)) => {
+            if program
+                .constants
+                .get(*handle as usize)
+                .is_some_and(time_anchor)
+            {
+                return Some(check);
+            }
+        }
+        Some(PushNa) => {}
+        _ => {
+            let time = (0_u32..).zip(&program.constants);
+            let time = time.filter(|(_, text)| time_anchor(text));
+            check.anchor = Some((depth("xloc")?, time.map(|(handle, _)| handle).collect()));
+        }
+    }
+    let fits = |name: &str| {
+        let Some(at) = producer(name) else {
+            return false;
+        };
+        match code[at] {
+            PushNa => true,
+            ReadBuiltin {
+                source: BuiltinSeries::BarIndex,
+                offset,
+            } => offset <= 10_000,
+            PushI64(x) => (i64::from(bars) - 1 - 10_000..=500).contains(&x),
+            // The two adjacent producers and the operation must be on
+            // the same path. Never infer a bound across a jump target.
+            IntAdd | IntSub if at >= 2 && !block_start[at] && !block_start[at - 1] => {
+                let (
+                    ReadBuiltin {
+                        source: BuiltinSeries::BarIndex,
+                        offset: 0,
+                    },
+                    PushI64(delta),
+                ) = (&code[at - 2], &code[at - 1])
+                else {
+                    return false;
+                };
+                match code[at] {
+                    IntAdd => (-10_000..=500).contains(delta),
+                    _ => (-500..=10_000).contains(delta),
+                }
+            }
+            _ => false,
+        }
+    };
+    for name in axes.iter().filter(|name| !fits(name)) {
+        check.coordinates.push(depth(name)?);
+    }
+    Some(check)
 }
 
 /// The most bars a request may execute while the certified drawing
@@ -1873,10 +2093,13 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::ReadSecurity { .. }
             | CsilInstr::ReadSecurityExpr { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadLowerTfProgram { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
+            | CsilInstr::BuildFootprintRows { .. }
             | CsilInstr::FootprintRowByPrice
             | CsilInstr::ReadPivotLevels { .. }
+            | CsilInstr::BuildFootprintRequest
             | CsilInstr::CallPivotPointLevels { .. }
     )
 }

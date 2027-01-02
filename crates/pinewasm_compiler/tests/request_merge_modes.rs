@@ -672,10 +672,15 @@ fn na_cannot_stand_for_a_setting() {
             "[x, y] = switch\n    b => [ON, 1]",
             "f(c) =>\n    if c\n        ON\nx = f(b)",
             "x = ON\nx := na",
-            "x = ON == na",
-            "x = na != ON",
+            // A loop can have no pass.
+            "x = for i = 0 to 1\n    i == 1 ? ON : OFF",
+            "i = 0\nx = while i < 2\n    i += 1\n    ON",
         ] {
             rejected(&family.fill(body), "E0220");
+        }
+        // No value compares with `na`.
+        for body in ["x = ON == na", "x = na != ON"] {
+            rejected(&family.fill(body), "E0207");
         }
         // Nothing takes the value of this `if`.
         accepted(&family.fill("if b\n    ON"));
@@ -720,32 +725,50 @@ fn a_setting_is_not_a_string() {
     }
 }
 
+/// Calls with an option in the place of a string.
+const NAME_USES: [&str; 14] = [
+    "request.security(VALUE, \"D\", close)",
+    "request.security(syminfo.tickerid, VALUE, close)",
+    "request.security(syminfo.tickerid, \"D\", close, currency = VALUE)",
+    "request.security_lower_tf(syminfo.tickerid, VALUE, close)",
+    "request.dividends(VALUE)",
+    "request.dividends(\"A\", VALUE)",
+    "request.dividends(\"A\", currency = VALUE)",
+    "request.splits(\"A\", VALUE)",
+    "request.earnings(VALUE)",
+    "request.financial(\"A\", VALUE, \"FQ\")",
+    "request.economic(\"US\", VALUE)",
+    "request.currency_rate(VALUE, \"USD\")",
+    "request.seed(VALUE, \"A\", close)",
+    "request.quandl(VALUE, barmerge.gaps_off, 0)",
+];
+
 /// `request.dividends("A", barmerge.gaps_on)` leaves the field out by mistake.
 #[test]
 fn a_setting_is_not_the_name_of_data() {
     for family in [&GAPS, &LOOKAHEAD] {
         for value in ["ON", "g", "b ? ON : OFF"] {
-            for call in [
-                "request.security(VALUE, \"D\", close)",
-                "request.security(syminfo.tickerid, VALUE, close)",
-                "request.security(syminfo.tickerid, \"D\", close, currency = VALUE)",
-                "request.security_lower_tf(syminfo.tickerid, VALUE, close)",
-                "request.dividends(VALUE)",
-                "request.dividends(\"A\", VALUE)",
-                "request.dividends(\"A\", currency = VALUE)",
-                "request.splits(\"A\", VALUE)",
-                "request.earnings(VALUE)",
-                "request.financial(\"A\", VALUE, \"FQ\")",
-                "request.economic(\"US\", VALUE)",
-                "request.currency_rate(VALUE, \"USD\")",
-                "request.seed(VALUE, \"A\", close)",
-                "request.quandl(VALUE, barmerge.gaps_off, 0)",
-            ] {
+            for call in NAME_USES {
                 let body = family.fill(&format!("g = ON\nx = {}", call.replace("VALUE", value)));
                 let message = rejected(&body, "E0205");
                 let end = format!("must be string, found {}", family.ty);
                 assert!(message.ends_with(&end), "{body}\n{message}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_ticker_option_is_not_the_name_of_data() {
+    for (value, ty) in [
+        ("backadjustment.on", "backadjustment"),
+        ("settlement_as_close.off", "settlement"),
+    ] {
+        for call in NAME_USES {
+            let body = format!("x = {}", call.replace("VALUE", value));
+            let message = rejected(&body, "E0205");
+            let end = format!("must be string, found {ty}");
+            assert!(message.ends_with(&end), "{body}\n{message}");
         }
     }
 }
