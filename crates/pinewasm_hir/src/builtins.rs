@@ -432,20 +432,12 @@ pub enum BuiltinSeries {
 impl BuiltinSeries {
     /// Whether Pine Script allows this builtin as an `input.source` default or
     /// host selection. The public surface is intentionally narrower than the
-    /// full numeric-series registry: volume, time, bar index, strategy state,
-    /// and context series are not source-input choices.
+    /// full numeric-series registry: time, bar index, strategy state, and
+    /// context series are not source-input choices. The choices are the series
+    /// that `request.security` can resample, so a selected source also works
+    /// on requested bars.
     pub fn is_input_source(self) -> bool {
-        matches!(
-            self,
-            BuiltinSeries::Open
-                | BuiltinSeries::High
-                | BuiltinSeries::Low
-                | BuiltinSeries::Close
-                | BuiltinSeries::Hl2
-                | BuiltinSeries::Hlc3
-                | BuiltinSeries::Ohlc4
-                | BuiltinSeries::Hlcc4
-        )
+        self.is_price_source()
     }
 
     /// Canonical Pine source name for this built-in series.

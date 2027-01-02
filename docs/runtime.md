@@ -3156,7 +3156,8 @@ plot(request.security(syminfo.tickerid, period, close))
 
 The interpreter supports one unmodified price source here — `open`, `high`,
 `low`, `close`, `volume`, `hl2`, `hlc3`, `ohlc4` or `hlcc4`. Tuples, history
-reads such as `close[1]` and calculations such as `close + 1` are `E0244`. Only a
+reads such as `close[1]` and calculations such as `close + 1` are `E0244`, and so
+is a source input (`input.source`), whatever its default is. Only a
 symbol known at compile time to mean the chart can use `barmerge.gaps_on` or
 `barmerge.lookahead_on`. Other symbols give `E0242` with either mode on.
 Setting `dynamic_requests = false` also makes a changing selector `E0242`.

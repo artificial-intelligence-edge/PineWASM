@@ -416,12 +416,24 @@ fn an_input_decides_which_entry_is_read() {
             "src = input.source(close)\nx = L({expression})\n{}",
             shown("x")
         );
-        let mut options = RunOptions::default();
-        assert_eq!(arrays(&run(&code, &chart, &options), 0), [vec![], vec![]]);
-        let chosen = pinewasm_compiler::BuiltinSeries::Hl2;
-        options.inputs.insert(0, InputValue::Source(chosen));
+        let volume = chart_with(&[("Volume", &[&[7.0], &[8.0, 9.0]])]);
+        for (chosen, chart) in [
+            (pinewasm_compiler::BuiltinSeries::Hl2, &chart),
+            (pinewasm_compiler::BuiltinSeries::Volume, &volume),
+        ] {
+            let mut options = RunOptions::default();
+            assert_eq!(arrays(&run(&code, chart, &options), 0), [vec![], vec![]]);
+            options.inputs.insert(0, InputValue::Source(chosen));
+            assert_eq!(
+                arrays(&run(&code, chart, &options), 0),
+                expected,
+                "{expression} {chosen:?}"
+            );
+        }
+        // The default of the input can be the volume too.
+        let code = code.replace("(close)", "(volume)");
         assert_eq!(
-            arrays(&run(&code, &chart, &options), 0),
+            arrays(&run(&code, &volume, &RunOptions::default()), 0),
             expected,
             "{expression}"
         );

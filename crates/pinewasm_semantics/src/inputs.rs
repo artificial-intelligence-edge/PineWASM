@@ -410,7 +410,7 @@ impl<'r> Analyzer<'r> {
                     codes::E0230,
                     "`input` could not infer the input type from its `defval`",
                     defval_arg.span(),
-                    "use a const int/float/bool/string/color expression, one of the eight price source series, or a namespaced form like input.enum(...)",
+                    "use a const int/float/bool/string/color expression, a source series such as close, hl2 or volume, or a namespaced form like input.enum(...)",
                 );
             }
             return self.error_expr(span);
@@ -2971,14 +2971,14 @@ impl<'r> Analyzer<'r> {
                         self.input_type_error(
                             callee,
                             field,
-                            "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4",
+                            "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4/volume",
                             expr,
                         )
                     }),
                 _ => self.input_type_error(
                     callee,
                     field,
-                    "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4",
+                    "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4/volume",
                     expr,
                 ),
             };
@@ -3038,9 +3038,10 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Resolve an `input.source` default/override name to a [`BuiltinSeries`].
-    /// Exactly eight price series are eligible builtins. Compound sources are
-    /// first-class [`BuiltinSeries`] variants; no source is approximated by a
-    /// different lane, and `volume`/time/bool/context series are rejected.
+    /// The eight price series and `volume` are the eligible builtins. Compound
+    /// sources are first-class [`BuiltinSeries`] variants; no source is
+    /// approximated by a different lane, and time/bool/context series are
+    /// rejected.
     pub(crate) fn resolve_input_source(&self, name: &str) -> Option<BuiltinSeries> {
         self.registry
             .lookup_series(name)

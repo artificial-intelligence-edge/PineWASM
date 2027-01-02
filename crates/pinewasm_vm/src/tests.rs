@@ -9689,7 +9689,7 @@ fn input_source_override_selects_series() {
 }
 
 #[test]
-fn input_source_derived_override_uses_first_class_series_and_rejects_volume() {
+fn input_source_derived_override_uses_first_class_series_and_rejects_time() {
     use pinewasm_hir::{BuiltinSeries, InputValue};
 
     let program = compile("indicator(\"I\")\nsrc = input.source(close)\nplot(src)\n");
@@ -9712,7 +9712,7 @@ fn input_source_derived_override_uses_first_class_series_and_rejects_volume() {
     let mut invalid = RunOptions::default();
     invalid
         .inputs
-        .insert(0, InputValue::Source(BuiltinSeries::Volume));
+        .insert(0, InputValue::Source(BuiltinSeries::Time));
     let fallback = run(&program, &data, &invalid);
     assert!(fallback.errors.is_empty(), "{:?}", fallback.errors);
     assert_eq!(
@@ -31038,6 +31038,48 @@ fn security_helper_history_preserves_input_source_overrides_and_constant_offsets
         }
         assert_eq!(floats(&outcome.plots[0].values)[18], Some(expected));
         assert_eq!(floats(&outcome.plots[2].values)[18], Some(expected - 7.0));
+    }
+}
+
+/// A source input set to `volume` reads the requested bar's volume: the sum of
+/// the volumes of its chart bars.
+#[test]
+fn security_reads_a_volume_selection_on_the_requested_bars() {
+    use pinewasm_hir::{BuiltinSeries, InputValue};
+    let mut data = nineteen_daily_closes();
+    data.volume = (1..=19).map(f64::from).collect();
+    // The weeks end on bars 6, 13 and 18.
+    let week = |bars: std::ops::Range<usize>| data.volume[bars].iter().sum::<f64>();
+    let weeks = [week(0..7), week(7..14), week(14..19)];
+    for (default, chosen) in [("volume", None), ("close", Some(BuiltinSeries::Volume))] {
+        let program = compile(&format!(
+            "//@version=6\nindicator(\"S\")\nsrc = input.source({default})\nplot(request.security(syminfo.tickerid, \"1W\", src))\nplot(request.security(syminfo.tickerid, \"1W\", ta.sma(src, 2)))\nplot(request.security(syminfo.tickerid, \"1W\", src[1]))\n"
+        ));
+        let mut options = RunOptions::default();
+        if let Some(series) = chosen {
+            options.inputs.insert(0, InputValue::Source(series));
+        }
+        let outcome = run(&program, &data, &options);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let at_week_ends = |plot: usize| {
+            let values = floats(&outcome.plots[plot].values);
+            [values[6], values[13], values[18]]
+        };
+        assert_eq!(at_week_ends(0), weeks.map(Some), "{default}");
+        assert_eq!(
+            at_week_ends(1),
+            [
+                None,
+                Some(f64::midpoint(weeks[0], weeks[1])),
+                Some(f64::midpoint(weeks[1], weeks[2]))
+            ],
+            "{default}"
+        );
+        assert_eq!(
+            at_week_ends(2),
+            [None, Some(weeks[0]), Some(weeks[1])],
+            "{default}"
+        );
     }
 }
 

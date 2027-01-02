@@ -1534,6 +1534,45 @@ fn requests_in_a_currency_match_the_interpreter_on_each_run() {
     assert_eq!(agreement, Agreement::Stopped);
 }
 
+/// One linked module reads the volume through a source input, as its default or
+/// as the choice of the host, on the chart's bars and on requested ones. A
+/// choice that is no source keeps the default.
+#[test]
+fn a_volume_source_matches_the_interpreter_in_linked_charts() {
+    use pinewasm_hir::BuiltinSeries;
+
+    let mut data = synthetic_data(80);
+    data.volume[30] = f64::NAN;
+    for default in [BuiltinSeries::Volume, BuiltinSeries::Close] {
+        let script = |declared: &str| {
+            format!(
+                "//@version=6\nindicator(\"V\")\nsrc = {declared}\nplot(src)\nplot(src[2])\nplot(ta.sma(src, 4))\nplot(request.security(syminfo.tickerid, \"1W\", src))\nplot(request.security(syminfo.tickerid, \"1W\", ta.sma(src, 2)))\n"
+            )
+        };
+        let program = compile_csil(&script(&format!("input.source({})", default.name())));
+        let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+        for (chosen, read) in [
+            (None, default),
+            (Some(BuiltinSeries::Volume), BuiltinSeries::Volume),
+            (Some(BuiltinSeries::Hl2), BuiltinSeries::Hl2),
+            (Some(BuiltinSeries::Time), default),
+        ] {
+            let mut options = RunOptions::default();
+            if let Some(series) = chosen {
+                options.inputs.insert(0, InputValue::Source(series));
+            }
+            let context = format!("{} set to {chosen:?}", default.name());
+            let chart = run_chart(&module, &program, &data, &options);
+            let reference = run(&program, &data, &options);
+            assert_run_matches(&reference, &chart, data.bars(), &context);
+            // The same script without an input.
+            let plain = compile_csil(&script(read.name()));
+            let plain = run(&plain, &data, &RunOptions::default());
+            assert_run_matches(&plain, &chart, data.bars(), &context);
+        }
+    }
+}
+
 /// One linked module, whose runs work the symbol and the timeframe of its
 /// requests out: the chart's own symbol, which reads the chart's bars, another
 /// one, which reads the host's series, and strings that stop the run.

@@ -2232,9 +2232,9 @@ pub struct FillInfo {
 ///   `input string`), while [`InputDecl::widget`] preserves their distinct
 ///   Settings controls;
 /// - `input.source` → [`InputKind::Source`]: its compiler-authored default is
-///   one of eight price [`BuiltinSeries`] values (normally `close`); a host can
-///   select another builtin or attach another script's plot lane, and its
-///   qualifier is `series`, not `input`.
+///   one of eight price [`BuiltinSeries`] values (normally `close`) or
+///   [`BuiltinSeries::Volume`]; a host can select another of them or attach
+///   another script's plot lane, and its qualifier is `series`, not `input`.
 ///
 /// - `input.time` and `input.price` preserve their integer/float defaults for
 ///   host controls (interactive chart placement is a host concern);
