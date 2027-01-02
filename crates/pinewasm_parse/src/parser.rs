@@ -515,7 +515,15 @@ impl<'s> Parser<'s> {
     // -- grammar ------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
-        let mut directives = std::mem::take(&mut self.directives).into_iter().peekable();
+        let mut directives = std::mem::take(&mut self.directives);
+        // With an exact version line in the script, the other spellings are
+        // comments. They can state the release number of the script itself.
+        if directives.iter().any(|d| self.is_exact_version_line(*d)) {
+            directives.retain(|d| {
+                d.kind != TokenKind::VersionDirective || self.is_exact_version_line(*d)
+            });
+        }
+        let mut directives = directives.into_iter().peekable();
         let first = self.peek().span;
         let start_span = directives
             .peek()
@@ -566,7 +574,9 @@ impl<'s> Parser<'s> {
             }
         }
 
-        if version.as_ref().is_some_and(|v| v.version < 6) {
+        // A version line in another spelling is no reason to refuse the block
+        // here: the number can be the release of the script or library itself.
+        if version.as_ref().is_some_and(|v| v.exact && v.version < 6) {
             if let Some(span) = self.once_keyword_spans.first().copied() {
                 self.error(span, "`once` blocks require version 6");
             }
@@ -578,6 +588,10 @@ impl<'s> Parser<'s> {
             items,
             span: start_span.to(end_span),
         }
+    }
+
+    fn is_exact_version_line(&self, directive: Token) -> bool {
+        self.text(directive).starts_with("//@version=")
     }
 
     /// Take the version or the alert message from a directive line. The first
@@ -609,7 +623,7 @@ impl<'s> Parser<'s> {
 
     fn parse_version_directive(&mut self, token: Token) -> Option<VersionDirective> {
         let text = self.text(token);
-        let value = text.strip_prefix("//@version=").and_then(|rest| {
+        let value = text.split_once('=').and_then(|(_, rest)| {
             let digits: String = rest
                 .trim()
                 .chars()
@@ -624,6 +638,7 @@ impl<'s> Parser<'s> {
         match value {
             Some(version) => Some(VersionDirective {
                 version,
+                exact: self.is_exact_version_line(token),
                 span: token.span,
             }),
             None => {
@@ -1298,11 +1313,12 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Parse one field of a type declaration: `TYPE IDENT [= default]` on its
+    /// Parse one field of a type declaration: `[varip] TYPE IDENT [= default]` on its
     /// own line. `TYPE` is a scalar keyword (`int`/`float`/`bool`/`string`),
     /// `color`, `array<T>`, `matrix<T>`, `map<K, V>`, or a bare identifier naming another type. On error
     /// resynchronizes past the line and returns `None`.
     fn parse_type_field(&mut self) -> Option<TypeField> {
+        let varip = self.eat(TokenKind::KwVarip);
         let ty = self.parse_field_type()?;
         let name_token = match self.expect(TokenKind::Ident) {
             Some(t) => t,
@@ -1315,7 +1331,9 @@ impl<'s> Parser<'s> {
             name: self.text(name_token).to_string(),
             span: name_token.span,
         };
-        let mut span = ty.span.to(name_token.span);
+        let mut span = varip
+            .map_or(ty.span, |token| token.span)
+            .to(name_token.span);
         let default = if self.eat(TokenKind::Eq).is_some() {
             match self.parse_expr() {
                 Some(e) => {
@@ -1340,6 +1358,7 @@ impl<'s> Parser<'s> {
             self.expect_end_of_line();
         }
         Some(TypeField {
+            varip: varip.is_some(),
             ty,
             name,
             default,
@@ -1506,7 +1525,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = name_token.span.to(close.span);
-        self.expect_end_of_line();
+        self.expect_separator_or_end_of_line();
         Some(IndicatorDecl { args, span })
     }
 
@@ -1528,7 +1547,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = name_token.span.to(close.span);
-        self.expect_end_of_line();
+        self.expect_separator_or_end_of_line();
         Some(StrategyDecl { args, span })
     }
 
@@ -1551,7 +1570,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = name_token.span.to(close.span);
-        self.expect_end_of_line();
+        self.expect_separator_or_end_of_line();
         Some(LibraryDecl { args, span })
     }
 
@@ -2376,9 +2395,15 @@ impl<'s> Parser<'s> {
             self.expect_line_end_after_bracket();
             return;
         }
-        // Several one-line statements may share a line, separated by a
-        // comma (`a = 1, b = 2`). The parser also accepts a trailing comma
-        // before the line end; it simply ends the statement (`x := 1,`).
+        self.expect_separator_or_end_of_line();
+    }
+
+    /// End a one-line statement, or the `indicator`, `strategy` or `library`
+    /// declaration, at a `,` or at the line end. Several of them may share a
+    /// line, separated by a comma (`a = 1, b = 2`). A trailing comma before
+    /// the line end is accepted too; it simply ends the statement
+    /// (`x := 1,`).
+    fn expect_separator_or_end_of_line(&mut self) {
         if self.eat(TokenKind::Comma).is_some()
             && !matches!(
                 self.peek_kind(),
@@ -2419,8 +2444,9 @@ impl<'s> Parser<'s> {
     }
 
     /// Consume the Newline that ends a line-oriented construct (a statement,
-    /// a declaration, a type field, an enum member), diagnosing trailing
-    /// garbage. Unlike [`Self::expect_end_of_stmt`], a `,` is not accepted.
+    /// an import, a type field, an enum member), diagnosing trailing garbage.
+    /// Unlike [`Self::expect_separator_or_end_of_line`], a `,` is not
+    /// accepted.
     fn expect_end_of_line(&mut self) {
         match self.peek_kind() {
             TokenKind::Newline => {
@@ -3244,6 +3270,9 @@ impl<'s> Parser<'s> {
 
     fn parse_postfix_chain(&mut self, outer_reach: u32) -> Option<Expr> {
         let mut expr = self.parse_primary()?;
+        // Keep parsing the chain so its normal depth guard and error recovery
+        // still apply. Report only the first repeated history operator.
+        let mut repeated_history = None;
         // Postfix chaining is a loop, not recursion, so it never grows the
         // parser stack — but each `[...]`, `(...)`, `.method(...)` and
         // `.field` wraps `expr` in another AST node, and a long chain like
@@ -3267,7 +3296,11 @@ impl<'s> Parser<'s> {
             }
             match self.peek_kind() {
                 TokenKind::LBracket => {
-                    self.bump();
+                    let open = self.bump();
+                    // A group, field or method produces a new target.
+                    if matches!(expr, Expr::History { .. }) && repeated_history.is_none() {
+                        repeated_history = Some(open.span);
+                    }
                     let offset = self.parse_expr()?;
                     // An offset that ends in a block with no `]` after it is
                     // reported at the offset, and the history ends there:
@@ -3308,6 +3341,7 @@ impl<'s> Parser<'s> {
                         callee,
                         args,
                         type_args: Vec::new(),
+                        generic: false,
                         span,
                     };
                 }
@@ -3361,6 +3395,12 @@ impl<'s> Parser<'s> {
                 self.report_too_deep();
                 return None;
             }
+        }
+        if let Some(span) = repeated_history {
+            self.error(
+                span,
+                "history operators cannot be chained directly. Group the first read, e.g. `(close[1])[2]`",
+            );
         }
         self.spine_end(outer_reach, height);
         Some(expr)
@@ -3599,17 +3639,9 @@ impl<'s> Parser<'s> {
                     if let Some((rewritten, type_args, gen_span)) =
                         self.parse_generic_constructor(&name, span)
                     {
-                        if type_args.is_empty() {
-                            // All-scalar: the rewritten name IS a registry
-                            // constructor; the postfix loop wraps the call.
-                            return Some(Expr::Ident(Ident {
-                                name: rewritten,
-                                span: gen_span,
-                            }));
-                        }
-                        // A UDT element type: build the call here so the type
-                        // arguments live on the node itself (a generic
-                        // constructor is only meaningful when called).
+                        // Build the call here so that the node itself says that
+                        // it has type arguments (a generic constructor is only
+                        // meaningful when called).
                         if self.at(TokenKind::LParen) {
                             self.bump();
                             let args = self.parse_call_args()?;
@@ -3622,8 +3654,15 @@ impl<'s> Parser<'s> {
                                 },
                                 args,
                                 type_args,
+                                generic: true,
                                 span: call_span,
                             });
+                        }
+                        if type_args.is_empty() {
+                            return Some(Expr::Ident(Ident {
+                                name: rewritten,
+                                span: gen_span,
+                            }));
                         }
                         self.generic_type_arg_error(
                             &name,
@@ -3896,23 +3935,18 @@ impl<'s> Parser<'s> {
                 value.push(' ');
                 continue;
             }
-            if c != '\\' {
+            // Physical line breaks in triple-quoted strings stay on the
+            // newline path above, including the CRLF normalization.
+            if c != '\\' || (triple.is_some() && matches!(chars.peek(), Some('\n' | '\r'))) {
                 value.push(c);
                 continue;
             }
             match chars.next() {
                 Some('n') => value.push('\n'),
                 Some('t') => value.push('\t'),
-                Some('"') => value.push('"'),
-                Some('\'') => value.push('\''),
-                Some('\\') => value.push('\\'),
-                // Only the escapes matched above have special meaning.
-                // Other backslash-prefixed characters retain both characters
-                // literally (e.g. `"\\s"` contains a backslash and `s`).
-                Some(other) => {
-                    value.push('\\');
-                    value.push(other);
-                }
+                // Quotes and a doubled backslash become literal. An
+                // unsupported escape likewise keeps just the next character.
+                Some(other) => value.push(other),
                 None => {
                     self.error(span, "string ends with a lone backslash".to_string());
                     return None;

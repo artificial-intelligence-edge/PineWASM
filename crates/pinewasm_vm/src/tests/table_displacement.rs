@@ -182,8 +182,30 @@ fn aot_host_state_roundtrip_keeps_the_identity_allocator() {
     assert_eq!(identity(&second, table), 48);
 }
 
-/// Every cell function completes on a table that another table replaced, and
-/// stops on a table variable that was never assigned.
+/// The size of a deleted table survives in its aliases, and no lifetime
+/// identity reads as a size.
+#[test]
+fn a_deleted_table_keeps_its_size() {
+    use crate::host_exec::{deleted_table_size, deleted_table_token};
+    for size in [(0, 0), (1, 1), (2, 3), (100_000, 100_000)] {
+        assert_eq!(deleted_table_size(deleted_table_token(size)), Some(size));
+    }
+    let limit = (i64::from(i32::MAX), i64::from(u32::MAX));
+    let huge = deleted_table_token((i64::MAX, i64::MAX));
+    assert_eq!(deleted_table_size(huge), Some(limit));
+    for identity in [1, 7, (1 << 63) - 1] {
+        let identity = std::num::NonZeroU64::new(identity).unwrap();
+        assert_eq!(deleted_table_size(identity), None);
+    }
+    // A deleted table has no identity, so a search never finds it.
+    let deleted = Value::DisplacedTable(deleted_table_token((1, 1)));
+    assert!(!crate::values_equal(&deleted, &deleted.clone()));
+    assert!(!crate::values_equal(&deleted, &retired(1)));
+    assert!(!crate::values_equal(&deleted, &Value::Na));
+}
+
+/// Every cell function completes on a table that another table replaced or that
+/// was deleted. Only `table.cell` stops on a table that was never assigned.
 #[test]
 fn cell_functions_distinguish_displacement_from_literal_na() {
     let program = compile("indicator(\"Receiver policy\")\ntable t = na\nplot(close)\n");
@@ -204,9 +226,15 @@ fn cell_functions_distinguish_displacement_from_literal_na() {
     calls.push((4, Box::new(|vm| vm.exec_clear_cells(0))));
     calls.push((4, Box::new(|vm| vm.exec_merge_cells(0, &mut 1_000))));
     for (operands, call) in &calls {
+        let deleted = crate::host_exec::deleted_table_token((1, 1));
+        let whole_cell = *operands == 2 + all.len();
         for (receiver, error) in [
             (retired(7), None),
-            (Value::Na, Some(RuntimeErrorKind::NaFieldAccess)),
+            (Value::DisplacedTable(deleted), None),
+            (
+                Value::Na,
+                whole_cell.then_some(RuntimeErrorKind::NaFieldAccess),
+            ),
             (Value::Int(0), Some(RuntimeErrorKind::TypeMismatch)),
         ] {
             vm.stack = vec![Value::Int(42), receiver];

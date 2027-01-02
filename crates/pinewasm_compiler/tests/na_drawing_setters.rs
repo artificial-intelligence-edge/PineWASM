@@ -1,10 +1,8 @@
 //! A script often declares `var line l = na`, creates the line on a later bar
 //! and calls its setters on every bar. A setter on a drawing that is `na` does
-//! nothing, and a copy of one is `na`. The functions that address the cells of
-//! a table and objects of user-defined types still need an object.
-//!
-//! The limit order example of `strategy.entry` in the Pine v6 reference calls
-//! two setters on a line before the line exists.
+//! nothing, and a copy of an id that was never assigned is `na`. A deleted
+//! drawing can still be copied. `table.cell` and objects of user-defined types
+//! still need an object.
 
 use pinewasm_compiler::{
     compile, run_program, CompileOptions, MarketData, Program, RealtimeSim, RunOptions, RunResult,
@@ -114,7 +112,6 @@ fn setters_wait_for_a_line_that_a_later_bar_creates() {
     }
 }
 
-/// The form of the `strategy.entry` example, with fixed bars.
 #[test]
 fn a_method_with_two_setters_runs_before_its_line_exists() {
     let body = "\
@@ -355,11 +352,114 @@ plot(array.size(label.all))
     assert_eq!(plots(body), [all(5.0), all(7.0), all(2.0)]);
 }
 
+/// `na(id)` is true for a deleted drawing and its getters give `na`, but its
+/// copy is a new live drawing with the same fields.
 #[test]
-fn a_copy_of_a_deleted_drawing_is_na() {
-    let deleted = "l = line.new(0, 1.0, 1, 2.0)\nl.delete()\nc = l.copy()\n\
-                   plot(na(c) ? 1 : 0)\nplot(array.size(line.all))\n";
-    assert_eq!(plots(deleted), [all(1.0), all(0.0)]);
+fn a_copy_of_a_deleted_drawing_is_a_live_drawing() {
+    for (kind, create, getter, value) in [
+        ("line", "line.new(0, 1.0, 1, 2.0)", "get_y2", 2.0),
+        ("label", "label.new(0, 5.0)", "get_y", 5.0),
+        ("box", "box.new(0, 4.0, 1, 3.0)", "get_top", 4.0),
+    ] {
+        for copy in [format!("{kind}.copy(d)"), "saved.get(0).copy()".into()] {
+            let body = format!(
+                "var {kind} d = {create}\nvar saved = array.from(d)\nvar {kind} c = na\n\
+                 if barstate.isfirst\n    d.delete()\n\
+                 if bar_index == 1\n    c := {copy}\n\
+                 plot(na(d) ? 1 : 0)\nplot(d.{getter}())\nplot(na(c) ? 1 : 0)\n\
+                 plot(c.{getter}())\nplot(array.size({kind}.all))\n"
+            );
+            assert_eq!(
+                plots(&body),
+                [
+                    all(1.0),
+                    vec![None; 3],
+                    some([1.0, 0.0, 0.0]),
+                    vec![None, Some(value), Some(value)],
+                    some([0.0, 1.0, 1.0]),
+                ],
+                "{body}"
+            );
+        }
+    }
+    // A fill and a polyline follow the same rule.
+    let body = "\
+l = line.new(0, 1.0, 1, 2.0)
+f = linefill.new(l, line.new(0, 3.0, 1, 4.0), color.red)
+f.delete()
+g = f.copy()
+p = polyline.new(array.from(chart.point.now(close), chart.point.now(open)))
+p.delete()
+q = p.copy()
+if not barstate.islast
+    g.delete()
+    q.delete()
+plot(na(f) and na(p) ? 1 : 0)
+plot(na(g) or na(q) ? 1 : 0)
+plot(g.get_line1() == l ? 1 : 0)
+";
+    let result = run(body);
+    assert_eq!(
+        plots_of(body, &result),
+        [all(1.0), some([1.0, 1.0, 0.0]), some([0.0, 0.0, 1.0])]
+    );
+    assert_eq!(result.drawings.linefills.len(), 1);
+    assert_eq!(result.drawings.polylines.len(), 1);
+    assert_eq!(result.drawings.polylines[0].points.len(), 2);
+}
+
+/// A setter on a deleted drawing does not change what a later copy gets, and a
+/// setter on the copy does not bring the deleted drawing back.
+#[test]
+fn setters_around_a_copy_of_a_deleted_drawing() {
+    let body = "\
+d = label.new(0, 5.0, \"old\")
+d.delete()
+d.set_y(6.0)
+c = d.copy()
+c.set_text(\"new\")
+d.copy().set_y(7.0)
+plot(c.get_y())
+plot(str.length(c.get_text()))
+plot(na(d) ? 1 : 0)
+plot(label.all.last().get_y())
+";
+    assert_eq!(plots(body), [all(5.0), all(3.0), all(1.0), all(7.0)]);
+}
+
+/// A label that the count limit removed is copied like a deleted one. The copy
+/// takes the place of the oldest label that is left.
+#[test]
+fn a_copy_of_an_evicted_drawing_is_a_live_drawing() {
+    let body = "\
+old = label.new(0, 5.0)
+new = label.new(1, 6.0)
+plot(na(old) ? 1 : 0)
+c = old.copy()
+plot(c.get_y())
+plot(na(new) ? 1 : 0)
+plot(array.size(label.all))
+";
+    let source =
+        format!("//@version=6\nindicator(\"T\", overlay=true, max_labels_count=1)\n{body}");
+    let result = run_program(&program(&source), &market(), &RunOptions::default());
+    assert_eq!(
+        plots_of(body, &result),
+        [all(1.0), all(5.0), all(1.0), all(1.0)]
+    );
+}
+
+/// A deleted table keeps no fields, so its copy is `na`.
+#[test]
+fn a_copy_of_a_deleted_table_is_na() {
+    let body = "\
+t = table.new(position.top_left, 1, 1)
+t.delete()
+c = t.copy()
+plot(na(c) ? 1 : 0)
+plot(array.size(table.all))
+";
+    assert_eq!(plots(body), [all(1.0), all(0.0)]);
 }
 
 /// A copy can stand alone as a statement. A choice that the script writes is
@@ -455,16 +555,105 @@ fn cell_functions_do_nothing_on_a_replaced_table() {
     }
 }
 
+/// The calls that do nothing without a table, with coordinates inside and
+/// outside a table of two columns and two rows.
+const LENIENT_CELL_CALLS: [&str; 9] = [
+    "t.cell_set_text(0, 1, \"x\")",
+    "t.cell_set_text(5, 0, \"x\")",
+    "table.cell_set_bgcolor(t, 0, -1, color.red)",
+    "table.cell_set_tooltip(t, na, 0, \"x\")",
+    "t.merge_cells(0, 0, 1, 1)",
+    "t.merge_cells(0, 0, 5, 5)",
+    "table.merge_cells(t, 1, 1, 0, 0)",
+    "t.clear(0, 0)",
+    "table.clear(t, 0, 0, 1, 1)",
+];
+
 #[test]
-fn cell_functions_still_need_a_table() {
-    for call in [
-        "t.cell(0, 0, \"x\")",
-        "t.cell_set_text(0, 0, \"x\")",
-        "t.cell_set_bgcolor(0, 0, color.red)",
-        "t.clear(0, 0)",
-        "t.merge_cells(0, 0, 0, 0)",
-    ] {
+fn only_table_cell_needs_a_table_that_was_assigned() {
+    for call in ["t.cell(0, 0, \"x\")", "table.cell(t, 5, 5)"] {
         assert_stops(&format!("var table t = na\n{call}\nplot(close)\n"));
+    }
+    let clears = [
+        "t.clear(5, 0)",
+        "table.clear(t, 0, 0, 5, 5)",
+        "t.clear(-1, 0)",
+    ];
+    for call in LENIENT_CELL_CALLS.into_iter().chain(clears) {
+        let body = format!("var table t = na\n{call}\nplot(close)\n");
+        assert_eq!(plots(&body), [some(CLOSE)], "{call}");
+    }
+}
+
+/// A deleted table takes every call that fits in its size. `table.cell` and
+/// `table.clear` still check their coordinates.
+#[test]
+fn cell_functions_do_nothing_on_a_deleted_table() {
+    let cells = ["t.cell(0, 0, \"x\")", "table.cell(saved.get(0), 1, 1)"];
+    for call in LENIENT_CELL_CALLS.into_iter().chain(cells) {
+        let body = format!(
+            "var table t = table.new(position.top_left, 2, 2)\nvar saved = array.from(t)\n\
+             if barstate.isfirst\n    t.cell(0, 0, \"old\")\n    t.delete()\n\
+             {call}\nplot(close)\nplot(na(t) ? 1 : 0)\nplot(array.size(table.all))\n"
+        );
+        let result = run(&body);
+        assert_eq!(
+            plots_of(&body, &result),
+            [some(CLOSE), all(1.0), all(0.0)],
+            "{call}"
+        );
+        assert!(result.drawings.tables.is_empty(), "{call}");
+    }
+    for call in [
+        "t.cell(2, 0, \"x\")",
+        "t.cell(0, 2)",
+        "table.cell(t, -1, 0, \"x\")",
+        "t.clear(2, 0)",
+        "t.clear(0, 0, 1, 2)",
+    ] {
+        for delete in ["", "t.delete()\n"] {
+            let body =
+                format!("t = table.new(position.top_left, 2, 2)\n{delete}{call}\nplot(close)\n");
+            let result = run(&body);
+            let kinds: Vec<_> = result
+                .runtime_errors
+                .iter()
+                .map(|error| error.kind)
+                .collect();
+            assert_eq!(
+                kinds,
+                [RuntimeErrorKind::CollectionIndexOutOfBounds],
+                "{body}"
+            );
+            assert!(
+                result.runtime_errors[0].message.contains("2x2 table"),
+                "{:?}",
+                result.runtime_errors
+            );
+        }
+    }
+}
+
+/// A live table still refuses coordinates outside its size in every function.
+#[test]
+fn cell_functions_on_a_live_table_check_their_coordinates() {
+    for call in [
+        "t.cell(2, 0, \"x\")",
+        "t.cell_set_text(2, 0, \"x\")",
+        "t.clear(0, 2)",
+        "t.merge_cells(0, 0, 2, 2)",
+    ] {
+        let body = format!("t = table.new(position.top_left, 2, 2)\n{call}\nplot(close)\n");
+        let kinds: Vec<_> = run(&body)
+            .runtime_errors
+            .iter()
+            .map(|error| error.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [RuntimeErrorKind::CollectionIndexOutOfBounds],
+            "{call}"
+        );
     }
 }
 
@@ -541,6 +730,7 @@ plot(array.size(line.all))
         volume: 1.0,
         trading_day: None,
         is_bar_close: last,
+        time_now: None,
     };
     let result = run_program(
         &program(&script(body)),

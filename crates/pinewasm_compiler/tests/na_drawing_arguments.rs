@@ -1,7 +1,7 @@
 //! A bare `na` as the object argument of a drawing function takes the type of
 //! the parameter, so it acts like a variable of that type that holds `na`:
-//! `delete` and a setter do nothing, and a getter returns `na`. The functions
-//! that address the cells of a table stop the run with `NaFieldAccess`.
+//! `delete` and a setter do nothing, and a getter returns `na`. `table.cell`
+//! stops the run with `NaFieldAccess`.
 
 use pinewasm_compiler::{
     compile_and_run, CompileOptions, MarketData, RunOptions, RunResult, RuntimeErrorKind, Value,
@@ -63,9 +63,9 @@ fn mutators() -> impl Iterator<Item = &'static DrawingFunctionSpec> {
         .filter(|spec| spec.ret == Type::Void)
 }
 
-/// The functions that address the cells of a table need a live table.
+/// Only `table.cell` needs a table.
 fn needs_a_table(name: &str) -> bool {
-    name.starts_with("table.cell") || name == "table.clear" || name == "table.merge_cells"
+    name == "table.cell"
 }
 
 /// A value for each parameter after the object.
@@ -105,7 +105,7 @@ fn other_arguments(spec: &DrawingFunctionSpec) -> Vec<(&str, String)> {
 
 #[test]
 fn every_mutator_takes_na_like_a_typed_missing_drawing() {
-    let (mut deletes, mut setters, mut cells) = (0, 0, 0);
+    let (mut deletes, mut others, mut cells) = (0, 0, 0);
     for spec in mutators() {
         let object = &spec.overloads[0][0];
         let Type::Object(kind) = &object.ty else {
@@ -138,12 +138,12 @@ fn every_mutator_takes_na_like_a_typed_missing_drawing() {
         } else if needs_a_table(name) {
             cells += 1;
         } else {
-            setters += 1;
+            others += 1;
         }
     }
     assert_eq!(deletes, 6);
-    assert!(setters > 50, "only {setters} setters");
-    assert!(cells > 10, "only {cells} cell functions");
+    assert!(others > 60, "only {others} setters");
+    assert_eq!(cells, 1);
 }
 
 #[test]
@@ -176,9 +176,30 @@ plot(close)
     assert_eq!(drawings.tables.len(), 1);
 }
 
+/// A setter that leaves out its optional value checks its object the same way.
 #[test]
-fn a_cell_function_on_na_that_never_runs_does_not_stop_the_script() {
-    let body = "if close < 0\n    table.clear(na, 0, 0)\nplot(close)\n";
+fn setters_without_a_value_take_a_bare_na_object() {
+    for call in [
+        "label.set_size(na)",
+        "label.set_text_formatting(id=na)",
+        "box.set_text_formatting(na)",
+        "table.set_frame_width(na)",
+        "table.set_border_color(table_id=na)",
+        "table.cell_set_text_size(na, 0, 0)",
+        "table.cell_set_text_formatting(na, 0, 0)",
+    ] {
+        let body = format!("{call}\nplot(close)\n");
+        assert_ran(&body, &run_body(&body));
+    }
+    for call in ["label.set_size(line(na))", "box.set_text_formatting(1)"] {
+        let run = run_body(&format!("{call}\nplot(close)\n"));
+        assert_eq!(error_codes(&run), ["E0238"], "{call}");
+    }
+}
+
+#[test]
+fn a_table_cell_on_na_that_never_runs_does_not_stop_the_script() {
+    let body = "if close < 0\n    table.cell(na, 0, 0)\nplot(close)\n";
     assert_ran(body, &run_body(body));
 }
 
@@ -221,6 +242,12 @@ fn point_constructors_take_a_bare_na_point() {
             "line.new(first_point=p, second_point=p)",
             "line.new(first_point=na, second_point=na)",
         ),
+        // The named point selects the point form, so the first `na` is a point.
+        (
+            "line.new(p, second_point=q)",
+            "line.new(na, second_point=q)",
+        ),
+        ("box.new(p, bottom_right=q)", "box.new(na, bottom_right=q)"),
         ("line.new(q, p)", "line.new(q, na)"),
         ("line.new(q, p)", "line.new(q, (na))"),
         ("line.new(q, p)", "line.new(q, close > 11 ? na : na)"),
