@@ -145,6 +145,23 @@ impl EditSet {
         self.push_insert(line_start, text.into(), InsertClass::Line, 0)
     }
 
+    /// Put `text`, which starts with a line break, in place of the `comma`
+    /// between two statements (see [`separating_comma`]). A comment between
+    /// the comma and the statement at `next` stays on the first line.
+    pub(crate) fn break_line(
+        &mut self,
+        source: &str,
+        comma: usize,
+        next: usize,
+        text: impl Into<String>,
+    ) -> bool {
+        let comment = source[comma + 1..next].trim_end();
+        if comment.is_empty() {
+            return self.replace(comma, next, text);
+        }
+        self.replace(comma + 1 + comment.len(), next, text) && self.replace(comma, comma + 1, "")
+    }
+
     /// Insert `text` at `pos` (after any wraps closing there).
     pub(crate) fn insert_at(&mut self, pos: usize, text: impl Into<String>) -> bool {
         self.push_insert(pos, text.into(), InsertClass::Point, 0)
@@ -241,7 +258,8 @@ impl IterationMap {
     /// inside inserted or replaced text map to the start of the region they
     /// replaced.
     fn map_back(&self, pos: usize) -> usize {
-        let mut delta: isize = 0;
+        let mut old_end = 0usize;
+        let mut new_end = 0usize;
         for m in &self.moved {
             if pos < m.new_start {
                 break;
@@ -249,9 +267,12 @@ impl IterationMap {
             if pos < m.new_end {
                 return m.old_start;
             }
-            delta = m.old_end as isize - m.new_end as isize;
+            old_end = m.old_end;
+            new_end = m.new_end;
         }
-        (pos as isize + delta).max(0) as usize
+        // The suffix since the last completed edit is unchanged. The test
+        // above guarantees new_end <= pos, including for a deletion.
+        old_end.saturating_add(pos - new_end)
     }
 }
 
@@ -296,6 +317,25 @@ pub(crate) fn indent_at(source: &str, pos: usize) -> &str {
     let rest = &source[start..];
     let width = rest.len() - rest.trim_start_matches([' ', '\t']).len();
     &rest[..width]
+}
+
+/// The comma between a statement that ends at `end` and the next one, at
+/// `next`, when both are on one line. `None` when the next statement starts
+/// a line of a block with this `indent`; a trailing comma may precede it.
+pub(crate) fn separating_comma(
+    source: &str,
+    end: usize,
+    next: usize,
+    indent: &str,
+) -> Option<usize> {
+    if &source[line_start(source, next)..next] == indent {
+        return None;
+    }
+    let mut comment = false;
+    source.get(end..next)?.char_indices().find_map(|(i, c)| {
+        comment = c != '\n' && (comment || source[end + i..].starts_with("//"));
+        (c == ',' && !comment).then_some(end + i)
+    })
 }
 
 /// The block indentation unit the script uses: a tab when the first indented
@@ -366,6 +406,38 @@ mod tests {
         offsets.push(map);
         assert_eq!(offsets.to_original(out.find('x').unwrap()), 0);
         assert_eq!(offsets.to_original(out.find('c').unwrap()), 8);
+    }
+
+    #[test]
+    fn offsets_track_expansion_and_deletion_across_unicode() {
+        let mut edits = EditSet::default();
+        let source = "αxβzzγ";
+        assert!(edits.replace(2, 3, "🙂"));
+        assert!(edits.replace(5, 7, ""));
+        let (out, map) = edits.apply(source);
+        assert_eq!(out, "α🙂βγ");
+        assert_eq!(map.map_back(0), 0);
+        assert_eq!(map.map_back(2), 2);
+        assert_eq!(map.map_back(5), 2);
+        assert_eq!(map.map_back(6), 3);
+        assert_eq!(map.map_back(8), 7);
+        assert_eq!(map.map_back(out.len()), source.len());
+    }
+
+    #[test]
+    fn offsets_do_not_cross_a_signed_integer_boundary() {
+        let large = usize::MAX - 6;
+        let map = IterationMap {
+            moved: vec![Moved {
+                old_start: 1,
+                old_end: large,
+                new_start: 1,
+                new_end: 2,
+            }],
+        };
+        assert_eq!(map.map_back(1), 1);
+        assert_eq!(map.map_back(5), large + 3);
+        assert_eq!(map.map_back(20), usize::MAX);
     }
 
     #[test]

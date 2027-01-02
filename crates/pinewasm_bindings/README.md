@@ -171,7 +171,8 @@ The package is licensed under AGPL-3.0-only. `LICENSE`, `NOTICE`, and
 only an explicit in-memory document and optional libraries with exact opaque IDs
 and versions. UTF-16 positions are zero-based and must round-trip exactly. The
 facade never reads files, discovers libraries, or runs workspace commands. Main
-and library diagnostics preserve document identity; rename and quick fixes return
+and library diagnostics preserve document identity, and `analyze` adds one error at
+the import line of a library that has an error; rename and quick fixes return
 proposals and do not mutate buffers. Hosts must enforce approval and version CAS
 before applying any proposal. Missing exports or a contract-version mismatch are
 an unavailable capability, never a regex fallback. Single-buffer rename uses the

@@ -1016,7 +1016,7 @@ impl<'a> Statements<'a> {
     /// The text of the program of `block` does not fit any more.
     fn copies_too_much(&self, block: usize) -> Refusal {
         let uses = format!(
-            "more text than the {} bytes that the compiler can join and copy for one script",
+            "more text than the {} bytes that the compiler can make and copy for one script",
             crate::MAX_CONST_TEXT_PER_SCRIPT
         );
         Refusal::new(uses, self.nodes[block].statement.span())
@@ -1352,7 +1352,8 @@ fn held_reads(expr: &HirExpr, references: &References<'_>, found: &mut Vec<Symbo
         | HirExprKind::ReadSecurityLowerTf { .. }
         | HirExprKind::ReadPivotLevels { .. }
         | HirExprKind::CallPivotPointLevels { .. }
-        | HirExprKind::BuildFootprint { .. } => {}
+        | HirExprKind::BuildFootprint { .. }
+        | HirExprKind::BuildFootprintRequest { .. } => {}
         _ => {
             let before = found.len();
             reference_reads(expr, references, found);
@@ -1497,9 +1498,11 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::ArrayNewColor
             | F::ArrayNewObject
             | F::ArrayFrom
+            | F::ArrayFromTyped(_)
             | F::StrSplit
             | F::ArrayCopy
             | F::ArrayAbs
+            | F::ArrayAbsInt
             | F::ArrayStandardize
             | F::ArraySortIndices
             | F::MapNew
@@ -1513,6 +1516,8 @@ fn makes_new(func: CollectionFunc) -> bool {
             | F::MatrixSum
             | F::MatrixDiff
             | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
             | F::MatrixInv
             | F::MatrixPow
             | F::MatrixKron
@@ -1547,6 +1552,7 @@ pub(super) fn only_reads(func: CollectionFunc) -> bool {
                 | F::ArrayMedian
                 | F::ArrayRange
                 | F::ArrayMode
+                | F::IntAggregate(_)
                 | F::ArrayVariance
                 | F::ArrayStdev
                 | F::ArrayCovariance
@@ -1983,11 +1989,10 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         | HirExprKind::ReadRequestProgram { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
-        | HirExprKind::BuildFootprint { .. } => "another request",
+        | HirExprKind::BuildFootprint { .. }
+        | HirExprKind::BuildFootprintRequest { .. } => "another request",
         HirExprKind::FootprintRowByPrice { .. } => "a footprint",
-        HirExprKind::ReadPivotLevels { .. } | HirExprKind::CallPivotPointLevels { .. } => {
-            "`ta.pivot_point_levels`"
-        }
+        HirExprKind::ReadPivotLevels { .. } => "`ta.pivot_point_levels`",
         HirExprKind::RegisterDrawing { kind, .. }
         | HirExprKind::DeleteDrawing { kind, .. }
         | HirExprKind::ReadDrawingsAll { kind } => {
@@ -2105,7 +2110,8 @@ impl Renumbered {
         })
     }
 
-    /// Note the states and hidden slots of an indicator call.
+    /// Note the states and hidden slots of an indicator call. A `ta.roc` that
+    /// some bars can skip keeps its source in the slot of a history read.
     fn note(&mut self, expr: &HirExpr) {
         match &expr.kind {
             HirExprKind::CallTaState { state, .. } => {
@@ -2113,7 +2119,8 @@ impl Renumbered {
             }
             HirExprKind::TaCall { slot, .. }
             | HirExprKind::TaCallDynamic { slot, .. }
-            | HirExprKind::TaPivotDynamic { slot, .. } => {
+            | HirExprKind::TaPivotDynamic { slot, .. }
+            | HirExprKind::MaterializeHistory { slot, .. } => {
                 self.symbols.number(slot.0);
             }
             _ => {}
@@ -2224,6 +2231,7 @@ impl Renumbered {
             | HirExprKind::IntToFloat(_)
             | HirExprKind::CallPure { .. }
             | HirExprKind::CallCollection { .. }
+            | HirExprKind::CallPivotPointLevels { .. }
             | HirExprKind::Tuple { .. }
             // `check_request_statement` refused the others.
             | HirExprKind::ReadDynamicSecurity { .. } | HirExprKind::ReadSecurity { .. }
@@ -2231,9 +2239,9 @@ impl Renumbered {
             | HirExprKind::ReadRequestProgram { .. }
             | HirExprKind::ReadRequest { .. }
             | HirExprKind::BuildFootprint { .. }
+            | HirExprKind::BuildFootprintRequest { .. }
             | HirExprKind::ReadSecurityLowerTf { .. }
             | HirExprKind::ReadPivotLevels { .. }
-            | HirExprKind::CallPivotPointLevels { .. }
             | HirExprKind::FootprintRowByPrice { .. }
             | HirExprKind::RegisterDrawing { .. }
             | HirExprKind::DeleteDrawing { .. }
