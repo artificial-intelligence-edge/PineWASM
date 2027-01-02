@@ -1124,9 +1124,8 @@ pub enum RequestFunc {
     /// value comes from the optional host table (host-or-default `na`). No real
     /// seed feed is involved — data sourcing is a host concern.
     Seed,
-    /// `request.quandl` — **deprecated**. Registered as an accepted stub so
-    /// scripts referencing it compile; it always evaluates to `na`.
-    /// No host table is consulted.
+    /// The retired Quandl feed. The front end lowers this call to a
+    /// runtime error or a missing value without consulting a host table.
     Quandl,
 }
 

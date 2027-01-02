@@ -141,7 +141,7 @@ strategy_request_input_acc += str.length(strategy_request_input_t_new) + str.len
 // ---------------------------------------------------------------------------
 // request.* built-ins: security (plain/compound, gaps, lookahead, aliases),
 // security_lower_tf, dividends, splits, earnings, financial, economic, seed,
-// currency_rate, footprint, quandl (deprecated stub)
+// currency_rate, footprint, quandl (retired feed, ignored invalid symbol)
 // ---------------------------------------------------------------------------
 
 // Plain same-feed resampling, defaults (gaps_off, lookahead_off).
@@ -174,8 +174,8 @@ strategy_request_input_fin = request.financial("EXCHANGE:ACME", "TOTAL_REVENUE",
 strategy_request_input_eco = request.economic("US", "GDP")
 strategy_request_input_seed = request.seed("seed_source", "ASSET_SIGNAL", close)
 strategy_request_input_fx = request.currency_rate("EUR", "USD")
-// Deprecated: PineWASM returns na for every call.
-strategy_request_input_qdl = request.quandl("DATASET/SERIES", barmerge.gaps_off, 0)
+// The feed is retired. This opt-out returns na instead of stopping the run.
+strategy_request_input_qdl = request.quandl("DATASET/SERIES", barmerge.gaps_off, 0, ignore_invalid_symbol = true)
 
 strategy_request_input_checks += strategy_request_input_note(na(strategy_request_input_div))
 strategy_request_input_checks += strategy_request_input_note(na(strategy_request_input_div2))

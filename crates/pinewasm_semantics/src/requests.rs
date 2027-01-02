@@ -3766,6 +3766,7 @@ impl<'r> Analyzer<'r> {
         let mut ok = true;
         let mut selector = String::from(member);
         let mut oversized_argument = None;
+        let mut ignore_invalid_symbol = None;
         for (idx, ((param, kind), arg)) in param_names
             .iter()
             .zip(param_kinds.iter())
@@ -3802,9 +3803,7 @@ impl<'r> Analyzer<'r> {
             }
 
             if matches!(kind, RequestParamKind::Selector) {
-                if func != RequestFunc::Quandl {
-                    self.defer_temporal_fixedness_at(&hir, &callee, param, arg.span());
-                }
+                self.defer_temporal_fixedness_at(&hir, &callee, param, arg.span());
                 if let HirExprKind::ConstString(value) = &hir.kind {
                     // Once joined, the key cannot distinguish slashes within
                     // an argument from the separators between arguments.
@@ -3874,22 +3873,31 @@ impl<'r> Analyzer<'r> {
                     &hir,
                     arg.span(),
                 );
+                ignore_invalid_symbol = Some(hir);
+            } else if func == RequestFunc::Quandl
+                && !matches!(
+                    hir.kind,
+                    HirExprKind::ConstString(_) | HirExprKind::ConstInt(_)
+                )
+            {
+                // An argument can have effects even when no feed exists.
+                self.pending_stmts.push(HirStmt::Eval {
+                    span: hir.span,
+                    expr: hir,
+                });
             }
         }
 
         if !ok {
             return self.error_expr(span);
         }
-        // `request.quandl` is deprecated. Its argument surface remains
-        // type-checked, but it never reaches a host table and deterministically
-        // yields `na`.
         if func == RequestFunc::Quandl {
-            return HirExpr {
-                kind: HirExprKind::ConstNa,
-                ty: Type::Float,
-                qualifier: Qualifier::Series,
+            self.warning(
+                codes::W0014,
+                "`request.quandl` is deprecated",
                 span,
-            };
+                "the Quandl feed is unavailable. Use a current data source instead",
+            );
         }
         if let Some(argument) = oversized_argument {
             // Use the normal string push at the call site. Skipped requests
@@ -3907,6 +3915,40 @@ impl<'r> Analyzer<'r> {
                         span,
                     }),
                 },
+                ty: Type::Float,
+                qualifier: Qualifier::Series,
+                span,
+            };
+        }
+        if func == RequestFunc::Quandl {
+            // Emit ordinary control flow at the call site. This preserves
+            // lazy branches, including the right operand of 'and' and 'or'.
+            let stop = HirStmt::RuntimeError {
+                message: Self::const_string_expr(
+                    "request.quandl is deprecated and the feed is unavailable",
+                    span,
+                ),
+                span,
+            };
+            match ignore_invalid_symbol {
+                None
+                | Some(HirExpr {
+                    kind: HirExprKind::ConstBool(false),
+                    ..
+                }) => self.pending_stmts.push(stop),
+                Some(HirExpr {
+                    kind: HirExprKind::ConstBool(true),
+                    ..
+                }) => {}
+                Some(cond) => self.pending_stmts.push(HirStmt::If {
+                    cond,
+                    then_branch: Vec::new(),
+                    else_branch: vec![stop],
+                    span,
+                }),
+            }
+            return HirExpr {
+                kind: HirExprKind::ConstNa,
                 ty: Type::Float,
                 qualifier: Qualifier::Series,
                 span,

@@ -247,3 +247,5 @@ pub const W0011: &str = "W0011";
 pub const W0015: &str = "W0015";
 /// The main source has no version line (treated as version 6).
 pub const W0013: &str = "W0013";
+/// A call to the retired Quandl feed fails unless invalid symbols are ignored.
+pub const W0014: &str = "W0014";

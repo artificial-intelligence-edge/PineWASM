@@ -588,10 +588,13 @@ impl<'r> Analyzer<'r> {
             return true;
         }
         if let Some(func) = self.builtin_function(name, generic) {
-            // A `plot()`/`hline()` used as a value emits its plot statement.
+            // Plot values emit a statement. `request.quandl` evaluates its
+            // index, then stops the run.
             return matches!(
                 func.kind,
-                BuiltinFunctionKind::Plot | BuiltinFunctionKind::Display(DisplayKind::Hline)
+                BuiltinFunctionKind::Plot
+                    | BuiltinFunctionKind::Display(DisplayKind::Hline)
+                    | BuiltinFunctionKind::Request(RequestFunc::Quandl)
             );
         }
         if self.split_drawing_callee(name).is_some()
