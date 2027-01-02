@@ -854,6 +854,10 @@ fn resolve_import_items(
 ) -> HashMap<String, usize> {
     use pinewasm_syntax::Item;
     let mut aliases: HashMap<String, usize> = HashMap::new();
+    // One arena index per exact publisher/name/version. Only repeated
+    // imports in the same source conflict. A dependency may be shared by
+    // several importers, each with its own alias.
+    let mut first_import = HashMap::new();
 
     for item in items {
         let Item::Import(decl) = item else {
@@ -878,6 +882,21 @@ fn resolve_import_items(
             &path, lib_source, source_id, decl.span, map, src_ids, arena, by_path, errors,
         ) {
             Some(idx) => {
+                if let Some(&first) = first_import.get(&idx) {
+                    errors.push(
+                        Diagnostic::error(
+                            codes::E0243,
+                            format!("library `{path}` is already imported"),
+                        )
+                        .with_label(decl.span, "this version is imported again here")
+                        .with_label(first, "first imported here")
+                        .with_note(
+                            "use the first import's namespace for all references to this version",
+                        ),
+                    );
+                    continue;
+                }
+                first_import.insert(idx, decl.span);
                 // Duplicate alias among these imports: the analyzer reports it
                 // (`E0243`); keep the first binding so resolution is stable.
                 aliases.entry(decl.alias.name.clone()).or_insert(idx);

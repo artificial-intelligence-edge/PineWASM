@@ -822,6 +822,55 @@ plot(close)
     );
 }
 
+#[test]
+fn a_library_version_can_be_imported_only_once_per_source() {
+    for first in ["import me/MathLib/1 as original", "import me/MathLib/1"] {
+        let second = "import me/MathLib/1 as duplicate";
+        let imports = format!("{first}\n{second}\n");
+        let main = format!("indicator(\"Main\")\n{imports}plot(close)\n");
+        let library =
+            format!("library(\"Wrapper\")\n{imports}export double(float x) => duplicate.dbl(x)\n");
+        let mut libraries = libs();
+        libraries.push(("me/Wrapper/1".into(), library.clone()));
+        for (source, script, id) in [
+            (&main, main.as_str(), 0),
+            (
+                &library,
+                "indicator(\"Main\")\nimport me/Wrapper/1 as w\nplot(w.double(close))\n",
+                2,
+            ),
+        ] {
+            let result = compile_with_libraries(script, &libraries, CompileOptions::default());
+            assert!(!result.success, "{source}");
+            let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let error = errors[0];
+            assert_eq!(error.code.as_deref(), Some("E0243"));
+            assert!(error.message.contains("me/MathLib/1"));
+            assert_eq!(error.labels.len(), 2);
+            for (label, statement) in error.labels.iter().zip([second, first]) {
+                assert_eq!(label.span.source, pinewasm_compiler::SourceId(id));
+                assert_eq!(label.span.start as usize, source.find(statement).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn distinct_library_versions_and_publishers_keep_their_aliases() {
+    let mut libraries = libs();
+    libraries.push(("me/MathLib/2".into(), MATH_LIB.replace("x * 2", "x * 3")));
+    libraries.push(("other/MathLib/1".into(), MATH_LIB.replace("x * 2", "x * 4")));
+    let main = r#"//@version=6
+indicator("Versions")
+import me/MathLib/1
+import me/MathLib/2 as newer
+import other/MathLib/1 as different
+plot(MathLib.dbl(1) + newer.dbl(10) + different.dbl(100))
+"#;
+    assert_eq!(first_plot(main, &libraries), Value::Float(432.0));
+}
+
 // ===== Diagnostic attribution (bug 3): a library's own parse/analysis
 // diagnostics carry the LIBRARY's source id and byte offsets, so an editor
 // marker lands on the library buffer — never clamped onto the main source.
@@ -1736,15 +1785,23 @@ export method read(Point self, int other) => self.value + other
     let main = r#"//@version=6
 indicator("Namespaces")
 import acme/L/1 as a
-import acme/L/1 as same
+import acme/Factory/1 as factory
 import other/L/1 as b
 type Point
     string value
-same.Point x = a.make()
+a.Point x = factory.make()
 b.Point y = b.Point.new(b.Mode.first, 7)
 plot(x.read(a.Point.new()) + y.read(1))
 "#;
+    // The same library version may be shared by two importers. Its type
+    // identity must survive the different aliases and the round trip.
+    let factory = r#"//@version=6
+library("Factory")
+import acme/L/1 as same
+export make() => same.make()
+"#;
     let libraries = vec![
+        ("acme/Factory/1".into(), factory.into()),
         ("acme/L/1".into(), library.into()),
         ("other/L/1".into(), library.into()),
     ];

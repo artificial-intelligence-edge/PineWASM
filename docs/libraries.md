@@ -51,7 +51,10 @@ therefore refer to a library-defined object without losing its type during
 linking. Private types remain usable inside the library but are not public
 alias members. Two libraries declaring the same type name remain distinct.
 The synthetic library tests cover object fields and methods, private names,
-and enum/type identity across aliases; source resolution still uses the
+and enum/type identity across aliases in separate importers. Each source can
+import a given publisher, library and version only once, even if it would
+use a different alias the second time (`E0243`). Different versions can
+coexist under distinct aliases. Source resolution still uses the
 caller-provided map and makes no network request.
 
 ### Top-level statement pruning
