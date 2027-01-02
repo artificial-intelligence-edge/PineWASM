@@ -286,7 +286,8 @@ fn a_function_called_in_a_loop_has_one_scope() {
 #[test]
 fn a_bar_on_which_the_loop_does_not_run_records_nothing() {
     // The loop runs on even bars. `ta.sma` reaches back to the last bar that
-    // ran it; `ta.change` and `[1]` find no value one bar back.
+    // ran it. So do `ta.change` and `[2]`: the last value stored as of one or
+    // two bars back is that of the previous even bar.
     let result = plots("float a = na\nfloat b = na\nfloat c = na\nfor i = 1 to 2\n    if bar_index % 2 == 1\n        break\n    a := ta.sma(close, 2)\n    b := ta.change(close)\n    c := (close + 0)[2]\nplot(a)\nplot(b)\nplot(c)");
     let even = |at: &dyn Fn(usize) -> f64| -> Vec<Option<f64>> {
         (0..CLOSE.len())
@@ -297,7 +298,7 @@ fn a_bar_on_which_the_loop_does_not_run_records_nothing() {
         result,
         [
             even(&|bar| f64::midpoint(CLOSE[bar], CLOSE[bar - 2])),
-            vec![None; CLOSE.len()],
+            even(&|bar| CLOSE[bar] - CLOSE[bar - 2]),
             even(&|bar| CLOSE[bar - 2]),
         ]
     );
@@ -371,8 +372,7 @@ fn a_call_whose_state_advances_on_every_run_is_refused() {
         ("ta.rma(close, 3)", "ta.rma"),
         ("ta.rsi(close, 3)", "ta.rsi"),
         ("ta.cum(close)", "ta.cum"),
-        ("ta.obv", "ta.obv"),
-        ("ta.obv[1]", "ta.obv"),
+        ("ta.obv()", "ta.obv"),
         ("ta.mom(close, 1)", "ta.mom"),
         ("ta.stdev(close, 3)", "ta.stdev"),
         ("ta.median(close, 3)", "ta.median"),
@@ -451,6 +451,7 @@ fn an_open_bar_starts_each_run_from_the_last_closed_bar() {
                 volume: 100.0,
                 time: 1_700_000_000_000 + bar as i64 * 60_000,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: closing,
             }]);
             assert!(

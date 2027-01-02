@@ -96,7 +96,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pinewasm_csil::{CsilInstr, CsilProgram, CSIL_VERSION, MAX_WINDOW_LENGTH};
 use pinewasm_hir::{
-    BuiltinSeries, DrawKind, InputKind, InputValue, InputWidget, RequestFunc,
+    BuiltinSeries, CurrencyOperand, DrawKind, InputKind, InputValue, InputWidget, RequestFunc,
     MAX_INPUT_ACTIVE_STRING_BYTES,
 };
 use thiserror::Error;
@@ -178,8 +178,11 @@ pub mod status {
     pub const ALLOC_FAILED: i32 = 2;
     /// `prepare`: `bars` exceeds this module's exact wasm32 layout bound.
     pub const TOO_MANY_BARS: i32 = 3;
-    /// `run`: a dynamic history offset exceeded `max_bars_back`
-    /// (`RuntimeErrorKind::HistoryBufferLimitExceeded`).
+    /// `run`: a dynamic history offset exceeded the history that the module
+    /// keeps for the series. The loader reruns the request on the
+    /// interpreter, which can start again with a larger history buffer, or
+    /// reports `RuntimeErrorKind::HistoryBufferLimitExceeded`. A standalone
+    /// module has no interpreter, so there the stop is final.
     pub const HISTORY_LIMIT: i32 = 4;
     /// `run`: a value did not fit its static cell. The interpreter host
     /// returns it from a `host.vm` site, and native code raises it where an
@@ -256,6 +259,24 @@ pub mod status {
 /// Why no compiled module can hold a `ReadDynamicSecurity` instruction.
 const CHANGING_REQUEST: &str =
     "request.security: its symbol or timeframe is read each time the call runs";
+
+/// Why no compiled module can hold a `CallTa` that sizes its window when it
+/// runs ([`pinewasm_hir::TaStateDecl::sizes_window_on_call`]).
+const WINDOW_SIZED_ON_CALL: &str =
+    "CallTa: its length sizes a window and is read when the call runs";
+
+/// Why no compiled module can hold a `ReadDynamicRequest` instruction.
+fn changing_name(func: RequestFunc, currency: CurrencyOperand) -> String {
+    let (what, verb) = match currency {
+        CurrencyOperand::Absent => ("identifiers", "are"),
+        CurrencyOperand::Given => ("identifiers or its currency", "are"),
+        CurrencyOperand::GivenForFixedIdentifiers => ("currency", "is"),
+    };
+    format!(
+        "request.{}: its {what} {verb} read each time the call runs",
+        func.member()
+    )
+}
 
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
 /// Real sites index the module's site table, which never comes near them.
@@ -782,15 +803,46 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
         );
         return Err(AotError::InvalidProgram(first));
     }
+    // A native string push is only a handle. It does not run the VM
+    // length check, so keep oversized literals in the interpreter. A
+    // dead branch must still be allowed to skip the offending push.
     if program
-        .functions
+        .constants
         .iter()
-        .flat_map(|f| &f.code)
-        .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }))
+        .any(|text| pinewasm_hir::exceeds_string_limit(text))
     {
-        // Until the host contract includes feed discovery, these reads need
-        // the interpreter, including on paths dead to a signal slice.
-        return Err(AotError::UnsupportedOpcode(CHANGING_REQUEST.into()));
+        return Err(AotError::UnsupportedOpcode(
+            "string literal above the character limit requires interpreter".into(),
+        ));
+    }
+    if pinewasm_csil::rolls_back_fields(program) {
+        return Err(AotError::UnsupportedOpcode(
+            "per-field rollback requires interpreter".into(),
+        ));
+    }
+    // The emitted loop and direct feed loads use absolute bar numbers.
+    // Strategies have more specific preflight errors in both tiers.
+    if program.metadata.rebase_calculated_bars && program.metadata.strategy.is_none() {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator calc_bars_count requires interpreter".into(),
+        ));
+    }
+    // A later feature can raise the number of the program, so ask for the setting.
+    let declared = program.metadata.indicator.as_ref();
+    if declared.is_some_and(|info| info.timeframe.is_some()) {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator timeframe requires interpreter".into(),
+        ));
+    }
+    // Until the host contract includes feed discovery, these reads need
+    // the interpreter, including on paths dead to a signal slice.
+    for instr in program.functions.iter().flat_map(|f| &f.code) {
+        let reason = match instr {
+            CsilInstr::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
+            CsilInstr::ReadDynamicRequest { func, currency } => changing_name(*func, *currency),
+            _ => continue,
+        };
+        return Err(AotError::UnsupportedOpcode(reason));
     }
     if program.functions.iter().any(|function| {
         function.code.iter().any(
@@ -1849,10 +1901,13 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
             selector: Some(_), ..
         } => format!("request.{}", RequestFunc::SecurityExpression.member()),
         I::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
+        I::ReadDynamicRequest { func, currency } => changing_name(*func, *currency),
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }
-        I::ReadSecurityLowerTf { .. } => "request.security_lower_tf".to_string(),
+        I::ReadSecurityLowerTf { .. } | I::ReadLowerTfProgram { .. } => {
+            "request.security_lower_tf".to_string()
+        }
         I::ReadRequest { func, .. } => format!("request.{}", func.member()),
         I::ReadTimeTf { .. } => "time with a session or timeframe".to_string(),
         I::BuildFootprintRequest => "footprint data".to_string(),
@@ -1875,6 +1930,7 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
         I::Alert => "alert".to_string(),
         I::AlertCondition => "alertcondition".to_string(),
         I::RuntimeError => "runtime.error".to_string(),
+        I::LimitRequest { .. } => "a request with calc_bars_count".to_string(),
         // No opcode outside the set above is marked a host site today
         // (`analysis::Typer`), and `strategy_host_features_are_named_in_pine`
         // pins the ones a script can actually reach. A future one lands here
@@ -1910,6 +1966,21 @@ fn input_feature(program: &CsilProgram, input: u32) -> &'static str {
     }
 }
 
+/// Whether `pc` raises the error that the compiler adds to `line.get_price`
+/// for a line with times. Its text has the span of the call. The text of a
+/// `runtime.error` in the script has a span of its own.
+pub(crate) fn is_line_price_error(program: &CsilProgram, pc: usize) -> bool {
+    let main = program.main();
+    let Some(text) = pc.checked_sub(1) else {
+        return false;
+    };
+    matches!(main.code.get(pc), Some(CsilInstr::RuntimeError))
+        && matches!(main.code.get(text), Some(CsilInstr::PushStr(text))
+            if program.constants.get(*text as usize).map(String::as_str)
+                == Some(pinewasm_hir::LINE_PRICE_ANCHOR_ERROR))
+        && main.source_map.get(text) == main.source_map.get(pc)
+}
+
 /// Only report the source call that requires a host. A compiler-supplied
 /// argument or drawing guard shares the span of that call. An explicit
 /// argument or `na` test has its own span.
@@ -1926,8 +1997,9 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
         // timeframe.in_seconds() and ticker.standard() supply the chart
         // timeframe and ticker respectively.
         (Some(CsilInstr::ReadBuiltin { .. }), Some(CsilInstr::CallPure { .. })) => shared(pc + 1),
-        // Drawing getters lower to `na(id) ? na : id.field`. The false
-        // branch loads the captured receiver and reads its field.
+        // Drawing getters lower to `na(id) ? na : id.field`, and setters use
+        // the same test. The false branch, which ends in a jump, loads its
+        // operands and then reads or writes the drawing.
         (
             Some(CsilInstr::CallPure {
                 func: pinewasm_hir::PureFunc::Na,
@@ -1935,9 +2007,29 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
             }),
             Some(CsilInstr::JumpIfFalse { target }),
         ) => {
-            let field = (*target as usize).saturating_add(1);
-            matches!(main.code.get(field), Some(CsilInstr::GetField { .. })) && shared(field)
+            let guarded = *target as usize;
+            (guarded..main.code.len())
+                .take_while(|pc| !matches!(main.code[*pc], CsilInstr::Jump { .. }))
+                .find(|pc| {
+                    matches!(
+                        main.code[*pc],
+                        CsilInstr::GetField { .. } | CsilInstr::SetField { .. }
+                    )
+                })
+                .is_some_and(shared)
         }
+        // `line.get_price` compares the anchor of its line with two texts
+        // and stops the run for a line with times.
+        (Some(CsilInstr::CmpEq), _) => {
+            let Some(field) = pc.checked_sub(2) else {
+                return false;
+            };
+            matches!(main.code.get(field), Some(CsilInstr::GetField { .. }))
+                && matches!(main.code.get(field + 1), Some(CsilInstr::PushStr(_)))
+                && main.source_map.get(field + 1) == Some(span)
+                && shared(field)
+        }
+        (Some(CsilInstr::RuntimeError), _) => is_line_price_error(program, pc),
         _ => false,
     }
 }
@@ -2317,6 +2409,16 @@ fn check_held_text_inputs(
                 format!(
                     "held_text_inputs value for input {id} is {} bytes, over the {MAX_INPUT_ACTIVE_STRING_BYTES}-byte limit",
                     value.len()
+                ),
+            ));
+        }
+        // A script stops when it reads such an input, and the module would not.
+        if pinewasm_hir::exceeds_string_limit(value) {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs value for input {id} is over the {}-character limit of a string",
+                    pinewasm_hir::MAX_STRING_CHARS
                 ),
             ));
         }
@@ -2717,6 +2819,23 @@ fn standalone_wasm_preflight_as_written(
             first_host_site,
         )
         .with_host_features(standalone_host_features(&program, &analysis, &layout)));
+    }
+
+    // The interpreter stops at the call that exceeds the limit. The module does not count.
+    if projection.exceeds_request_limit() {
+        let reason = format!(
+            "the script can make more than {} distinct calls, and the module does not count them",
+            pinewasm_hir::MAX_UNIQUE_REQUESTS
+        );
+        let error = if strategy_source {
+            AotError::StrategyFeatureUnsupported {
+                feature: "request.security".into(),
+                reason: Some(reason),
+            }
+        } else {
+            AotError::StandaloneWasmNotStandalone(format!("request.security: {reason}"))
+        };
+        return Err(StandaloneRefusal::new(error, None));
     }
 
     // standalone WebAssembly has no loader to resolve `input.source` against a chart, so the

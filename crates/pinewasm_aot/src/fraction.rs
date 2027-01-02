@@ -27,7 +27,7 @@
 //!   involved is below 2^53 in magnitude; the widening is exact there;
 //! * a zero result is `+0.0`, as an int zero widens (each rewritten `*`,
 //!   `/`, `%` and negation is followed by `+ 0.0`);
-//! * a history offset truncates toward zero;
+//! * a history offset rounds down;
 //! * `na`, a zero divisor and a non-finite result are `na`;
 //! * the instruction budget: a rewritten opcode is charged like the one it
 //!   replaces and every inserted instruction is free.
@@ -76,13 +76,13 @@ pub(crate) struct Carried {
     /// into a float: a carried value, or a whole int widened where it meets
     /// one (the last instruction of each such group).
     pub float: BTreeSet<usize>,
-    /// The `int(...)` this pass put before each history offset it carries
+    /// The `math.floor` this pass put before each history offset it carries
     /// as a float. The interpreter reads such an offset as a number below
-    /// 2^64, and the cell the cast fills holds one below 2^63. An offset
-    /// between the two is past every `max_bars_back`, so the interpreter
+    /// 2^64, and the cell the `math.floor` fills holds one below 2^63. An offset
+    /// between the two is past what any series keeps, so the interpreter
     /// stops the run there, and a linked chart module hands the run back
     /// (`BodyEmitter::emit_carried_offset_guard`).
-    pub offset_casts: BTreeSet<usize>,
+    pub offset_floors: BTreeSet<usize>,
 }
 
 /// A quotient the carry leaves to the typed pass: its only consumer is the
@@ -303,7 +303,7 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
     let mut exact_guard = BTreeSet::new();
     let uneven = uneven_literal_operands(code, &flow);
     let mut float = BTreeSet::new();
-    let mut offset_casts = BTreeSet::new();
+    let mut offset_floors = BTreeSet::new();
     let mut new_code = Vec::with_capacity(n + 8);
     let mut new_map = Vec::with_capacity(n + 8);
     let mut pc_map = Vec::with_capacity(n + 1);
@@ -323,10 +323,10 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
             .iter()
             .any(|producers| producers.iter().any(|&p| carried[p] || widened[p]));
         if matches!(classify(instr), Use::Offset) && float_operand {
-            offset_casts.insert(new_code.len());
+            offset_floors.insert(new_code.len());
             push(
                 CsilInstr::CallPure {
-                    func: PureFunc::CastInt,
+                    func: PureFunc::MathFloor,
                     argc: 1,
                 },
                 false,
@@ -438,7 +438,7 @@ pub(crate) fn carry(program: &CsilProgram, budget_free: &BTreeSet<usize>) -> Opt
         exact_guard,
         origin,
         float,
-        offset_casts,
+        offset_floors,
     })
 }
 

@@ -212,7 +212,7 @@ longer feed.
 The generator
 ([`tests/support/large_strategy.rs`](../crates/pinewasm_aot/tests/support/large_strategy.rs))
 writes one deterministic `strategy()` source per size. Declarations are spread
-over helper functions to stay under the 1,000-variables-per-scope limit, and
+over helper functions to stay under the 1,200-variables-per-scope limit, and
 every size has the same eight top-level plots. The three default sizes vary
 the number and length of helpers. They use moving averages, history
 references, bounded loops, float arrays, crossover entries and exits, and one
@@ -294,7 +294,7 @@ long enough history, whatever the route's speed.
   Those checks now also compare the position, open profit, closed-trade
   count, percentage drawdown, open entry commission and first retained trade
   index. They pass with no signed-zero exception: a flat final position is
-  `-0.0` on both routes.
+  `0.0` on both routes.
 - [`order_reservation_bound.rs`](../crates/pinewasm_aot/tests/order_reservation_bound.rs)
   pins the per-order reservation through the public API.
 

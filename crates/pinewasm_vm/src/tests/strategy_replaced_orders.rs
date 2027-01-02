@@ -1,6 +1,7 @@
 //! A repeated order call with the same id modifies the waiting order. What
 //! the order has already reached stays: the activation and the best price of a
-//! trailing stop, and the activated stop of a stop-limit order.
+//! trailing stop, and the activated stop of a stop-limit order. A call with
+//! another activation level or limit starts again.
 //!
 //! Every expected price is worked out by hand from the bars: a trailing stop
 //! is the best price since the activation, less the offset.
@@ -110,12 +111,23 @@ fn a_new_offset_keeps_the_best_price() {
 }
 
 #[test]
-fn a_new_level_does_not_stop_an_active_trail() {
+fn a_new_level_starts_a_new_trail() {
+    // The call on bar 3 finds its close of 108 past the level of 101. So the
+    // new trail is active at once, and its stop is 105.
+    for level in [
+        "trail_price=bar_index == 2 ? 200 : 101",
+        "trail_price=bar_index == 2 ? na : 101, stop=50",
+        // The same level, written in another way.
+        "trail_price=bar_index == 2 ? 101 : na, trail_points=bar_index == 2 ? na : 100",
+    ] {
+        let exits = format!("strategy.exit(\"X\", \"L\", {level}, trail_offset=300)\n");
+        assert_eq!(exit_fills(&long(&exits, &PAUSE)), [(4, 105.0)], "{level}");
+    }
+    // A call with the level of 200 stops the trail until the next call.
     let exits =
         "strategy.exit(\"X\", \"L\", trail_price=bar_index == 2 ? 200 : 101, trail_offset=300)\n";
-    assert_eq!(exit_fills(&long(exits, &RISE)), [(3, 107.0)]);
-    // This trail is not active yet, so the level of 200 counts on bar 2. It
-    // starts at the open of bar 3, under the level of 101 again.
+    assert_eq!(exit_fills(&long(exits, &RISE)), []);
+    // The level of 200 counts on bar 2. The next call starts a trail at 108.
     let exits = "if bar_index >= 1\n    strategy.exit(\"X\", \"L\", trail_price=bar_index == 1 ? 200 : 101, trail_offset=300)\n";
     assert_eq!(exit_fills(&long(exits, &RISE)), [(3, 105.0)]);
 }
@@ -123,7 +135,7 @@ fn a_new_level_does_not_stop_an_active_trail() {
 #[test]
 fn a_trail_starts_again_after_a_call_without_one() {
     assert_eq!(exit_fills(&long(TRAIL, &PAUSE)), [(4, 107.0)], "control");
-    // The trail starts at 105 on bar 5, so its stop is 102.
+    // The call on bar 4 starts a trail at its close of 105, so the stop is 102.
     let mut bars = PAUSE.to_vec();
     bars.push((105.0, 105.0, 101.0, 101.0));
     for exits in [
@@ -138,7 +150,7 @@ fn a_trail_starts_again_after_a_call_without_one() {
 #[test]
 fn a_cancelled_trail_starts_again() {
     for cancel in ["strategy.cancel(\"X\")", "strategy.cancel_all()"] {
-        // The new trail starts at 107.9 on bar 4 and reaches 108 first.
+        // The new trail starts at the close of bar 3, 108.
         let exits = format!("if bar_index == 3\n    {cancel}\n{TRAIL}");
         assert_eq!(exit_fills(&long(&exits, &PAUSE)), [(4, 105.0)], "{cancel}");
         // The same between two calls of one calculation.
@@ -231,7 +243,7 @@ fn a_filled_partial_exit_does_not_pass_its_trail_on() {
         format!("if bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=2)\n{exits}");
     let outcome = run_body("", &body, &RISE);
     // The call on bar 3 is a new exit for the second contract. Its trail
-    // starts at 102 on bar 4. With the old best price it would fill there.
+    // starts at the close of 102. With the old best price it would fill on bar 4.
     assert_eq!(exit_fills(&outcome), [(3, 107.0)]);
     assert_eq!(outcome.position.size, 1.0);
 }
@@ -294,15 +306,16 @@ fn a_repeated_stop_limit_order_stays_activated() {
 }
 
 #[test]
-fn a_changed_limit_uses_the_activated_stop() {
+fn a_changed_limit_must_reach_the_stop_again() {
     let bars = [
         PULLBACK[0],
         PULLBACK[1],
         (104.5, 104.8, 103.5, 104.0),
-        (104.0, 104.2, 103.6, 104.0),
+        (104.5, 105.0, 103.6, 104.0),
     ];
     let body = "if strategy.position_size == 0\n    strategy.entry(\"L\", strategy.long, qty=1, stop=105, limit=bar_index == 0 ? 103 : 103.8)\n";
-    assert_eq!(entry_fill(body, &bars), Some((2, 103.8)));
+    assert_eq!(entry_fill(body, &bars[..3]), None);
+    assert_eq!(entry_fill(body, &bars), Some((3, 103.8)));
 }
 
 #[test]
@@ -349,8 +362,4 @@ fn stop_limit_entries_below_the_pyramiding_limit_are_separate_orders() {
     // `strategy.order` always changes the waiting order.
     let order = entry.replace("entry", "order");
     assert_eq!(position(3, &order, &bars).size, 1.0);
-    // The call on bar 1 does not give its limit to the order from bar 0.
-    let entry = "strategy.entry(\"L\", strategy.long, stop=105, limit=bar_index == 0 ? 90 : 103)";
-    assert_eq!(position(1, entry, &PULLBACK).size, 1.0);
-    assert_eq!(position(2, entry, &PULLBACK).size, 0.0);
 }

@@ -161,8 +161,9 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 span,
-            } => self.analyze_call_expr(callee, args, type_args, *span, allow_tuple),
+            } => self.analyze_call_expr(callee, args, type_args, *generic, *span, allow_tuple),
             ast::Expr::MethodCall {
                 receiver,
                 method,
@@ -205,10 +206,11 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Analyze a tuple expression `[e0, e1, ...]`. Legal only when
-    /// `allow_tuple` (a destructuring RHS or a function-body tail); anywhere
-    /// else is `E0225`. Elements are analyzed as ordinary scalar expressions,
-    /// and none may be a tuple itself: a method or library call that returns
-    /// one is `E0225` here. An element may be a call that returns nothing
+    /// `allow_tuple` (the last statement of a function or value block, a
+    /// statement in a local block or a request expression); anywhere else is
+    /// `E0225`. Elements are analyzed as ordinary scalar expressions, and none
+    /// may be a tuple itself: a method or library call that returns one is
+    /// `E0225` here. An element may be a call that returns nothing
     /// (`[array.push(a, x), x]`); it runs in its place, and reading the target
     /// it is destructured into is an error. The node's `ty` is
     /// `Void` — a tuple has no scalar type — and its qualifier is the join of
@@ -223,8 +225,9 @@ impl<'r> Analyzer<'r> {
             self.diagnostics.push(
                 Diagnostic::error(
                     codes::E0225,
-                    "a tuple `[...]` is only allowed as the right-hand side of a \
-                     destructuring declaration or the last statement of a function body",
+                    "a tuple `[...]` is only allowed as the last statement of a function or \
+                     a value block, as a statement in a local block, or in a supported \
+                     `request` expression",
                 )
                 .with_label(span, "tuple not allowed here"),
             );
@@ -287,6 +290,25 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            Some(ty @ (Type::Plot | Type::Hline)) => {
+                let kind = ty.describe();
+                self.error(
+                    codes::E0220,
+                    format!("a `{kind}` ID cannot be `na` here"),
+                    span,
+                    format!("use an ID that `{kind}()` returned; only `:=` can set one to `na`"),
+                );
+                self.error_expr(span)
+            }
+            Some(ty) if ty.is_ticker_option() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply an option on every branch or omit the parameter",
+                );
+                self.error_expr(span)
+            }
             Some(ty) if ty.is_text_format() => {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have built-in text_format type")
@@ -300,6 +322,27 @@ impl<'r> Analyzer<'r> {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have built-in plot_display type")
                         .with_label(span, "use display.none to hide the output"),
+                );
+                self.error_expr(span)
+            }
+            // Pine v6 takes no `na` for the constants of `plot.style_*` and
+            // `hline.style_*` either.
+            Some(ty) if ty.is_output_style() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply a style on every branch or omit the parameter",
+                );
+                self.error_expr(span)
+            }
+            // The branch that gives none may also be missing from the source.
+            Some(ty) if ty.is_merge_mode() => {
+                self.error(
+                    codes::E0220,
+                    format!("a {} value cannot be missing", ty.describe()),
+                    span,
+                    "use one of its two constants; a choice needs a value on every branch",
                 );
                 self.error_expr(span)
             }
@@ -349,6 +392,17 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Whether `expr` is an `na` literal, or a ternary whose arms are all `na`.
+    pub(crate) fn is_only_na(expr: &ast::Expr) -> bool {
+        match Self::ungroup_expr(expr) {
+            ast::Expr::Na { .. } => true,
+            ast::Expr::Ternary { then_e, else_e, .. } => {
+                Self::is_only_na(then_e) && Self::is_only_na(else_e)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn analyze_ident(&mut self, ident: &ast::Ident, offset: u32) -> HirExpr {
         // The selected signature's binder determines when this argument
         // runs, including named arguments supplied out of parameter order.
@@ -382,24 +436,25 @@ impl<'r> Analyzer<'r> {
                 // `Name` is an enum but has no such member: a targeted E0239
                 // (a bare `Name.typo`, not a chained `Name.member.x`).
                 if !member.contains('.') {
-                    self.error(
-                        codes::E0239,
-                        format!("enum `{enum_name}` has no member `{member}`"),
-                        ident.span,
-                        format!("`{enum_name}` has no member named `{member}`"),
-                    );
+                    self.report_unknown_enum_member(&enum_name, member, ident.span);
                     return self.error_expr(ident.span);
                 }
             }
         }
+        if self.reject_hidden_namespace_member(ident) {
+            return self.error_expr(ident.span);
+        }
         // Object field read `obj.field` (and chained `obj.child.field`): the head
         // segment names an object-typed variable; each following segment is a
-        // field access. Detected before the series/constant lookups so a dotted
-        // name whose head is a local object never collides with a namespace.
+        // field access. Detected before the series/constant lookups, so a field
+        // wins over a built-in value. A drawing named like a namespace does not
+        // hide the values of that namespace (`label.style_label_left`).
         if let Some((head, rest)) = ident.name.split_once('.') {
             if let Some(id) = self.lookup_variable(head) {
-                let head_ty = self.symbols[id.0 as usize].ty.clone();
-                if matches!(head_ty, Type::Object(_)) {
+                let head_ty = &self.symbols[id.0 as usize].ty;
+                if matches!(head_ty, Type::Object(type_name)
+                    if !self.names_built_in_value_behind(type_name, rest, &ident.name))
+                {
                     return self.analyze_field_read(id, rest, offset, ident.span);
                 }
             }
@@ -484,7 +539,7 @@ impl<'r> Analyzer<'r> {
             // The `strategy.*` broker-state getters require a `strategy()`
             // declaration, exactly like the order primitives (E0241). Read in an
             // indicator (or an undeclared) script, they are a compile error.
-            if series.is_strategy() && self.strategy.is_none() {
+            if series.is_strategy() && self.strategy.is_none() && !self.strategy_field_defaults {
                 self.error(
                     codes::E0241,
                     format!("`{name}` requires a `strategy(...)` declaration"),
@@ -577,41 +632,8 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
             if let Some(ta) = func.variable_ta() {
-                // Bare `ta.tr` means `ta.tr(false)`. Other variable forms
-                // have no operands, including VWAP accumulated from bar 0.
-                let call = if ta == TaFunc::Vwap {
-                    self.build_bare_vwap_call(func, ident.span)
-                } else {
-                    let bare_args = if ta == TaFunc::Tr {
-                        vec![ast::CallArg {
-                            name: None,
-                            value: ast::Expr::Bool {
-                                value: false,
-                                span: ident.span,
-                            },
-                            span: ident.span,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    let func = func.clone();
-                    self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span)
-                };
-                if offset == 0 || call.ty.is_error() {
-                    return call;
-                }
-                let ty = call.ty.clone();
-                let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                return HirExpr {
-                    kind: HirExprKind::MaterializeHistory {
-                        slot,
-                        expr: Box::new(call),
-                        offset,
-                    },
-                    ty,
-                    qualifier: Qualifier::Series,
-                    span: ident.span,
-                };
+                let func = func.clone();
+                return self.analyze_bar_variable(&func, ta, offset, ident.span);
             }
             self.error(
                 codes::E0216,
@@ -619,29 +641,49 @@ impl<'r> Analyzer<'r> {
                 ident.span,
                 format!("write `{}(...)`", ident.name),
             );
-        } else if ident.name == DISCARD_NAME {
+        } else {
+            let declared_below = self
+                .global_declared_below_function(head_segment(&ident.name))
+                .is_some();
+            self.report_unknown_identifier(ident, declared_below);
+        }
+        self.error_expr(ident.span)
+    }
+
+    /// Report a member that the enum does not have (`E0239`).
+    pub(crate) fn report_unknown_enum_member(&mut self, enum_name: &str, member: &str, span: Span) {
+        self.error(
+            codes::E0239,
+            format!("enum `{enum_name}` has no member `{member}`"),
+            span,
+            format!("`{enum_name}` has no member named `{member}`"),
+        );
+    }
+
+    /// Report a value name that means nothing here (`E0201`). `declared_below`
+    /// tells that a global of that name is declared below the function.
+    pub(crate) fn report_unknown_identifier(&mut self, ident: &ast::Ident, declared_below: bool) {
+        if ident.name == DISCARD_NAME {
             self.error(
                 codes::E0201,
                 "a variable named `_` cannot be read",
                 ident.span,
                 "`_` marks an unused value; give the variable a name to use it",
             );
-        } else {
-            let mut diag =
-                Diagnostic::error(codes::E0201, format!("unknown identifier `{}`", ident.name))
-                    .with_label(ident.span, "not found in this scope");
-            if let Some(suggestion) = self.suggestions.builtin(self.registry, &ident.name) {
-                diag = diag.with_note(format!("did you mean `{suggestion}`?"));
-            }
-            let head = ident.name.split('.').next().unwrap_or(&ident.name);
-            if self.global_declared_below_function(head).is_some() {
-                diag = diag.with_note(declared_below_note(head));
-            } else if ident.name.contains('.') {
-                diag = diag.with_note(NAMESPACE_NOTE);
-            }
-            self.diagnostics.push(diag);
+            return;
         }
-        self.error_expr(ident.span)
+        let mut diag =
+            Diagnostic::error(codes::E0201, format!("unknown identifier `{}`", ident.name))
+                .with_label(ident.span, "not found in this scope");
+        if let Some(suggestion) = self.suggestions.builtin(self.registry, &ident.name) {
+            diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        if declared_below {
+            diag = diag.with_note(declared_below_note(head_segment(&ident.name)));
+        } else if ident.name.contains('.') {
+            diag = diag.with_note(NAMESPACE_NOTE);
+        }
+        self.diagnostics.push(diag);
     }
 
     /// The variable `name` refers to here, searching scopes innermost first.
@@ -730,7 +772,7 @@ impl<'r> Analyzer<'r> {
     /// qualifier join on `:=` and for `W0004`: a series-materializing
     /// construct (a hidden history slot or a `ta.*` call site) in such a
     /// branch only stores on bars where the branch executes, so its history
-    /// reads gaps as `na` for skipped bars. Input/simple-controlled branches
+    /// can differ from a site run on every bar. Input/simple-controlled branches
     /// are run-stable and do not increment the depth.
     pub(crate) fn in_conditional_branch(&self) -> bool {
         self.branch_depth > 0
@@ -1277,7 +1319,7 @@ impl<'r> Analyzer<'r> {
         // this function once per term.
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
-        let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
+        let mut first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
         // operator these must run only when the short-circuit does not skip the
@@ -1294,15 +1336,20 @@ impl<'r> Analyzer<'r> {
                     && self.unresolved_request_control(&first),
             );
             self.request_branch_depth += request_control;
+            let outer = self.enter_changing_control(&first);
             let saved = std::mem::take(&mut self.pending_stmts);
             let before_rhs = self.user_function_values;
+            self.guarded_operand_depth += 1;
             let rhs_hir = self.analyze_expr_in_conditional_context(
                 rhs,
                 Some(&Type::Bool),
                 ConditionalStatefulContext::LazyBoolean,
                 series_lhs,
             );
+            self.guarded_operand_depth -= 1;
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
+            self.changing_controls = outer;
+            self.run_lifted_outputs(&mut first);
             self.request_branch_depth -= request_control;
             self.drop_skipped_default_origin(op, &first, before_rhs);
             rhs_hir
@@ -1401,12 +1448,17 @@ impl<'r> Analyzer<'r> {
                 if both_numeric
                     || drawing_ids
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
+                    || (lhs_hir.ty == rhs_hir.ty && lhs_hir.ty.is_output_style())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(
                             lhs_hir.ty,
                             Type::Bool
                                 | Type::String
                                 | Type::TextFormat
+                                | Type::BackAdjustment
+                                | Type::Settlement
+                                | Type::BarmergeGaps
+                                | Type::BarmergeLookahead
                                 | Type::Color
                                 | Type::Enum(_)
                         ))
@@ -1470,8 +1522,8 @@ impl<'r> Analyzer<'r> {
                     format!(
                         "operator `{}` cannot be applied to {} and {}",
                         hir_op.symbol(),
-                        lhs_hir.ty.describe(),
-                        rhs_hir.ty.describe()
+                        lhs_hir.ty.describe_beside(&rhs_hir.ty),
+                        rhs_hir.ty.describe_beside(&lhs_hir.ty)
                     ),
                     span,
                     "operand types do not match this operator",
@@ -1610,13 +1662,16 @@ impl<'r> Analyzer<'r> {
 
     /// Let a hidden slot keep what is known before the run about the value it
     /// captures, as a variable declared with it would: its constant, the
-    /// inputs and constants it is calculated from, and whether the script's
-    /// own values fix it. Metadata such as `active =`, a request timeframe,
+    /// inputs and constants it is calculated from, whether the script's own
+    /// values fix it, and what it reads, which a loop around it can change.
+    /// Metadata such as `active =`, a request timeframe,
     /// and a request under an `if` it decides read these instead of the
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
     /// them, as it does for the same expression written in place.
+    /// So are the typed parameters that the value depends on.
     fn keep_run_constant_facts(&mut self, slot: SymbolId, value: &HirExpr) {
+        self.parameter_source(slot, value);
         let origin = self.active_origin(value);
         let source_closed = self.source_closed_active_expr_is_proven(value);
         if let Some(request) = self.request_input_expr_origin(value, &origin) {
@@ -1624,6 +1679,7 @@ impl<'r> Analyzer<'r> {
         }
         self.record_slot_origin(slot, origin, source_closed);
         self.keep_const_input_value(slot, value);
+        self.note_slot_sources(slot, value);
     }
 
     /// The ternary conditional `cond ? a : b`. The condition always expects
@@ -1652,7 +1708,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
         expected: Option<&Type>,
     ) -> HirExpr {
-        let cond_hir = self.analyze_expr_expecting(cond, Some(&Type::Bool));
+        let mut cond_hir = self.analyze_expr_expecting(cond, Some(&Type::Bool));
         if let Some(selected) = self.ternary_selected_arm(cond, &cond_hir, then_e, else_e) {
             return self.analyze_selected_ternary_arm(&cond_hir, selected, span, expected);
         }
@@ -1661,15 +1717,15 @@ impl<'r> Analyzer<'r> {
         // An `na` literal branch adopts the other branch's type, mirroring
         // the binary-operand rule, so a lone `na` arm is analyzed second; two
         // `na` branches fall back to the outer expectation (E0220 on each side
-        // when there is none).
+        // when there is none). A nested ternary of `na` arms counts as `na`.
         //
         // A nested ternary recurses through this function once per level, so
         // it holds only the condition and the two arms, in one pair of arm
         // slots for every case:
         // everything after them is in `finish_ternary`, whose frame is gone
         // before the next level.
-        let then_na = Self::na_literal_span(then_e).is_some();
-        let else_na = Self::na_literal_span(else_e).is_some();
+        let then_na = Self::is_only_na(then_e);
+        let else_na = Self::is_only_na(else_e);
         let else_first = then_na && !else_na;
         let (first_e, second_e) = if else_first {
             (else_e, then_e)
@@ -1678,6 +1734,7 @@ impl<'r> Analyzer<'r> {
         };
         let outer = if then_na && else_na { expected } else { None };
         let before_first = self.user_function_values;
+        let around = self.enter_changing_control(&cond_hir);
         let first = self.analyze_ternary_arm(first_e, outer, series_condition);
         let second_expected = if then_na != else_na {
             Some(&first.0.ty)
@@ -1686,7 +1743,9 @@ impl<'r> Analyzer<'r> {
         };
         let before_second = self.user_function_values;
         let second = self.analyze_ternary_arm(second_e, second_expected, series_condition);
+        self.changing_controls = around;
         self.keep_selected_default_origin(&cond_hir, else_first, before_first, before_second);
+        self.run_lifted_outputs(&mut cond_hir);
         self.finish_ternary(cond, cond_hir, first, second, else_first, span)
     }
 
@@ -1717,6 +1776,7 @@ impl<'r> Analyzer<'r> {
         if callee.name != "ta.valuewhen"
             || cond_hir.qualifier != Qualifier::Const
             || !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+            || self.library_call(&callee.name, false).is_some()
         {
             return None;
         }
@@ -1789,14 +1849,15 @@ impl<'r> Analyzer<'r> {
         if cond_hir.ty.is_error() || cond_hir.ty != Type::Bool {
             return self.error_expr(span);
         }
-        self.ternary_operand_depth += 1;
         let mut branch = self.analyze_expr_in_conditional_context(
             selected,
             expected,
             ConditionalStatefulContext::Ternary,
             false,
         );
-        self.ternary_operand_depth -= 1;
+        if self.refuse_conditional_id(&branch.ty, span) {
+            return self.error_expr(span);
+        }
         branch.qualifier = branch.qualifier.join(cond_hir.qualifier);
         branch.span = span;
         branch
@@ -1852,14 +1913,17 @@ impl<'r> Analyzer<'r> {
                 codes::E0207,
                 format!(
                     "`?:` branches have mismatched types: {} and {}",
-                    then_hir.ty.describe(),
-                    else_hir.ty.describe()
+                    then_hir.ty.describe_beside(&else_hir.ty),
+                    else_hir.ty.describe_beside(&then_hir.ty)
                 ),
                 span,
                 "both branches must produce the same type",
             );
             return self.error_expr(span);
         };
+        if self.refuse_conditional_id(&ty, span) {
+            return self.error_expr(span);
+        }
 
         if self.has_chart_code(&then_stmts) || self.has_chart_code(&else_stmts) {
             let request = self.describe_choice_for_requests(&cond_hir, &then_hir, &else_hir);
@@ -1904,14 +1968,14 @@ impl<'r> Analyzer<'r> {
     ) -> (HirExpr, Vec<HirStmt>) {
         let saved = std::mem::take(&mut self.pending_stmts);
         let earlier = self.earlier_changes.len();
-        self.ternary_operand_depth += 1;
+        self.guarded_operand_depth += 1;
         let value = self.analyze_expr_in_conditional_context(
             expr,
             expected,
             ConditionalStatefulContext::Ternary,
             series_condition,
         );
-        self.ternary_operand_depth -= 1;
+        self.guarded_operand_depth -= 1;
         // The other arm does not run after this one.
         self.earlier_changes.truncate(earlier);
         let statements = std::mem::replace(&mut self.pending_stmts, saved);
@@ -1921,7 +1985,8 @@ impl<'r> Analyzer<'r> {
     /// Analyze one branch/arm **value block**: the block's leading statements
     /// (executed for effect, in a fresh scope) plus a trailing expression or
     /// assignment that supplies the branch's value. A final variable
-    /// declaration or reassignment supplies its assigned value, and a final
+    /// declaration or reassignment supplies its assigned value, a final tuple
+    /// declaration the tuple of its values, and a final
     /// loop the value of its latest iteration that has one. Returns the
     /// block's HIR statements and the analyzed value expression. The value
     /// expression's `na` literal (if any) adopts `expected`. Returns `None`
@@ -1971,6 +2036,7 @@ impl<'r> Analyzer<'r> {
         // `switch` or loop written in statement position. An assignment must execute
         // before its target is read, including declarations local to the block.
         let assignment_tail = matches!(last, ast::Stmt::Assign { .. } | ast::Stmt::Reassign { .. });
+        let mut declared_tuple = None;
         let value_expr: ast::Expr = match last {
             ast::Stmt::Expr { expr, .. } => expr.clone(),
             // `_` is never read, so a discard has no value to give.
@@ -1989,6 +2055,26 @@ impl<'r> Analyzer<'r> {
             }
             ast::Stmt::Assign { name, .. } | ast::Stmt::Reassign { name, .. } => {
                 ast::Expr::Ident(name.clone())
+            }
+            ast::Stmt::Destructure {
+                targets,
+                value,
+                span,
+            } => {
+                declared_tuple = Some((targets, value, *span));
+                // `_` cannot be read by name, but its value is part of the
+                // tuple. No script can write the name that stands for it here.
+                let read = |(index, target): (usize, &ast::Ident)| {
+                    let mut target = target.clone();
+                    if target.name == DISCARD_NAME {
+                        target.name = unnamed_element(index);
+                    }
+                    ast::Expr::Ident(target)
+                };
+                ast::Expr::Tuple {
+                    elements: targets.iter().enumerate().map(read).collect(),
+                    span: *span,
+                }
             }
             ast::Stmt::If(if_stmt) => ast::Expr::If(Box::new(ast::IfExpr {
                 cond: if_stmt.cond.clone(),
@@ -2022,6 +2108,18 @@ impl<'r> Analyzer<'r> {
         }
         if assignment_tail {
             self.analyze_stmt_into(last, &mut block);
+        }
+        if let Some((targets, value, span)) = declared_tuple {
+            self.analyze_into(&mut block, |this| {
+                let (statement, declared) = this.analyze_destructure(targets, value, span);
+                for (index, (target, id)) in targets.iter().zip(declared).enumerate() {
+                    if target.name == DISCARD_NAME {
+                        let scope = this.scopes.last_mut().expect("the scope of the block");
+                        scope.insert(unnamed_element(index), id);
+                    }
+                }
+                statement
+            });
         }
         // The value expression may itself desugar nested if/switch-expressions;
         // capture their pending statements into this block, ahead of the read.
@@ -2084,6 +2182,26 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// True when a branch can only give `na`: [`Self::value_block_is_na`] for a
+    /// tail that may also be a ternary, `if` or `switch` with such branches.
+    fn value_block_is_only_na(stmts: &[ast::Stmt]) -> bool {
+        match stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => Self::is_only_na(expr),
+            Some(ast::Stmt::If(nested)) => {
+                Self::value_block_is_only_na(&nested.then_branch)
+                    && nested
+                        .else_branch
+                        .as_ref()
+                        .is_none_or(|stmts| Self::value_block_is_only_na(stmts))
+            }
+            Some(ast::Stmt::Switch(nested)) => nested
+                .arms
+                .iter()
+                .all(|arm| Self::value_block_is_only_na(&arm.body)),
+            _ => false,
+        }
+    }
+
     /// `if cond ... else ...` used as a value. Desugars to a hidden
     /// non-persistent result slot: each branch stores its (type-unified)
     /// value into the slot, and the expression reads the slot at offset 0.
@@ -2100,10 +2218,25 @@ impl<'r> Analyzer<'r> {
         if_expr: &ast::IfExpr,
         expected: Option<&Type>,
     ) -> HirExpr {
-        let span = if_expr.span;
         let cond_hir = self.analyze_expr_expecting(&if_expr.cond, Some(&Type::Bool));
+        self.begin_parameter_control();
+        self.parameter_control(&cond_hir);
+        let value = self.analyze_if_branches(if_expr, expected, cond_hir);
+        self.end_parameter_control();
+        value
+    }
+
+    fn analyze_if_branches(
+        &mut self,
+        if_expr: &ast::IfExpr,
+        expected: Option<&Type>,
+        cond_hir: HirExpr,
+    ) -> HirExpr {
+        let span = if_expr.span;
         let control_qualifier = cond_hir.qualifier;
         let request_control = self.unresolved_request_control(&cond_hir);
+        // An error below leaves the count as it is: the script is refused.
+        let around = self.enter_changing_control(&cond_hir);
         if !cond_hir.ty.is_error() && cond_hir.ty != Type::Bool {
             self.error(
                 codes::E0208,
@@ -2123,7 +2256,7 @@ impl<'r> Analyzer<'r> {
         let else_na = if_expr
             .else_branch
             .as_ref()
-            .is_none_or(|b| Self::value_block_is_na(b));
+            .is_none_or(|b| Self::value_block_is_only_na(b));
 
         let then_span = if_expr.cond.span().to(span);
         let (then_block, mut then_val) = match (then_na, else_na) {
@@ -2131,10 +2264,12 @@ impl<'r> Analyzer<'r> {
             // type as the then-branch expectation.
             (true, false) => {
                 let else_stmts = if_expr.else_branch.as_ref().expect("else present");
+                // Only an `na` in there that no branch gives a type takes the
+                // outer one.
                 let (else_block, else_val) = match self.analyze_branch_value_block(
                     else_stmts,
                     span,
-                    None,
+                    expected,
                     control_qualifier,
                     request_control,
                 ) {
@@ -2152,6 +2287,7 @@ impl<'r> Analyzer<'r> {
                     Some(pair) => pair,
                     None => return self.error_expr(span),
                 };
+                self.changing_controls = around;
                 return self.finish_if_expr(
                     cond_hir,
                     then_block,
@@ -2212,7 +2348,9 @@ impl<'r> Analyzer<'r> {
                 } else {
                     then_val.ty.clone()
                 };
-                if na_ty.is_error() {
+                if na_ty.is_error()
+                    || self.refuse_missing_option(&then_val, "`if` has no `else`", span)
+                {
                     return self.error_expr(span);
                 }
                 let default = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
@@ -2223,6 +2361,20 @@ impl<'r> Analyzer<'r> {
                 (Vec::new(), Some(default))
             }
         };
+        self.changing_controls = around;
+        // A nested `if`, `switch` or ternary of `na` branches took the outer type.
+        // Where that does not fit the other branch, take its type instead, as an
+        // `na` literal does.
+        if let Some(other) = &else_val {
+            if !then_na
+                && Self::value_block_is_only_na(&if_expr.then_branch)
+                && !then_val.ty.is_error()
+                && !matches!(other.kind, HirExprKind::Tuple { .. })
+                && Self::unify_two_types(&then_val.ty, &other.ty).is_none()
+            {
+                then_val = self.analyze_na_literal(then_val.span, Some(&other.ty));
+            }
+        }
         self.finish_if_expr(cond_hir, then_block, then_val, else_block, else_val, span)
     }
 
@@ -2246,9 +2398,12 @@ impl<'r> Analyzer<'r> {
             || matches!(else_val.kind, HirExprKind::Tuple { .. })
         {
             let mut branches = vec![(then_block, then_val), (else_block, else_val)];
-            let Some(value) =
-                self.prepare_tuple_value_blocks(&mut branches, cond_hir.qualifier, span)
-            else {
+            let Some(value) = self.prepare_tuple_value_blocks(
+                &mut branches,
+                cond_hir.qualifier,
+                span,
+                std::iter::once(&cond_hir),
+            ) else {
                 return self.error_expr(span);
             };
             let (else_branch, _) = branches.pop().expect("else branch");
@@ -2266,6 +2421,9 @@ impl<'r> Analyzer<'r> {
         else {
             return self.error_expr(span);
         };
+        if self.refuse_conditional_id(&result_ty, span) {
+            return self.error_expr(span);
+        }
 
         let qualifier = cond_hir
             .qualifier
@@ -2279,9 +2437,10 @@ impl<'r> Analyzer<'r> {
         // branch already promotes the join to `Series`.
         self.symbols[slot_symbol.0 as usize].qualifier = qualifier;
 
-        self.temporal_binding(slot_symbol, &cond_hir);
-        self.temporal_binding(slot_symbol, &then_val);
-        self.temporal_binding(slot_symbol, &else_val);
+        for value in [&cond_hir, &then_val, &else_val] {
+            self.temporal_binding(slot_symbol, value);
+            self.note_slot_sources(slot_symbol, value);
+        }
         let selected = [(cond_hir.clone(), then_val.clone())];
         self.record_selected_value(slot_symbol, qualifier, &selected, &else_val, true);
         let branches = crate::branch_prefixes::finish_branches(
@@ -2349,6 +2508,8 @@ impl<'r> Analyzer<'r> {
             block: Vec<HirStmt>,
             value: HirExpr,
             is_na: bool,
+            /// A nested `if`, `switch` or ternary of `na` branches.
+            nested_na: bool,
         }
         let mut arms: Vec<ArmData> = Vec::new();
         let mut seen_default = false;
@@ -2359,7 +2520,9 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let around = self.changing_controls;
         let mut links = 0;
+        self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
                 ok = false;
@@ -2390,14 +2553,17 @@ impl<'r> Analyzer<'r> {
             }
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
+                self.parameter_control(condition);
                 request_control |= self.unresolved_request_control(condition);
+                self.enter_changing_control(condition);
             }
             let is_na = Self::value_block_is_na(&arm.body);
             // An `na`-literal arm's value is discarded (a `ConstNa` of the
             // unified type is materialized later); analyze it with a dummy
             // float expectation only to suppress a premature `E0220`, and to
-            // run the arm's leading statements.
-            let expect = if is_na { Some(&Type::Float) } else { None };
+            // run the arm's leading statements. In another arm, only an `na`
+            // that no branch gives a type takes the outer one.
+            let expect = if is_na { Some(&Type::Float) } else { expected };
             let Some((block, value)) = self.analyze_branch_value_block(
                 &arm.body,
                 arm.span,
@@ -2415,9 +2581,12 @@ impl<'r> Analyzer<'r> {
                 block,
                 value,
                 is_na,
+                nested_na: !is_na && Self::value_block_is_only_na(&arm.body),
             });
         }
+        self.end_parameter_control();
         self.leave_nesting(links);
+        self.changing_controls = around;
         if !ok {
             return self.error_expr(span);
         }
@@ -2440,19 +2609,29 @@ impl<'r> Analyzer<'r> {
                     branches.push((arm.block, arm.value));
                 }
             }
-            let default = default.unwrap_or_else(|| {
-                let value = branches
-                    .iter()
-                    .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
-                    .expect("tuple arm");
-                (
-                    Vec::new(),
-                    Self::tuple_default(&value.1, span, Self::missing_value),
-                )
-            });
+            let default = match default {
+                Some(default) => default,
+                None => {
+                    let (_, value) = branches
+                        .iter()
+                        .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
+                        .expect("tuple arm");
+                    if self.refuse_missing_option(value, "`switch` has no default arm", span) {
+                        return self.error_expr(span);
+                    }
+                    (
+                        Vec::new(),
+                        Self::tuple_default(value, span, Self::missing_value),
+                    )
+                }
+            };
             branches.push(default);
-            let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
-            else {
+            let Some(value) = self.prepare_tuple_value_blocks(
+                &mut branches,
+                qualifier,
+                span,
+                conds.iter().map(|(_, cond)| cond),
+            ) else {
                 return self.error_expr(span);
             };
             let (tail_else, _) = branches.pop().expect("default branch");
@@ -2466,7 +2645,7 @@ impl<'r> Analyzer<'r> {
         // expectation as a fallback for the all-`na` / unmatched-`na` case).
         let mut unified: Option<Type> = None;
         for arm in &arms {
-            if arm.is_na || arm.value.ty.is_error() {
+            if arm.is_na || arm.nested_na || arm.value.ty.is_error() {
                 continue;
             }
             unified = Some(match unified {
@@ -2478,8 +2657,8 @@ impl<'r> Analyzer<'r> {
                             codes::E0207,
                             format!(
                                 "`switch` arms have mismatched types: {} and {}",
-                                prev.describe(),
-                                arm.value.ty.describe()
+                                prev.describe_beside(&arm.value.ty),
+                                arm.value.ty.describe_beside(&prev)
                             ),
                             span,
                             "all arms must produce the same type",
@@ -2488,6 +2667,19 @@ impl<'r> Analyzer<'r> {
                     }
                 },
             });
+        }
+        // An arm of nested `na` branches took the outer type. It counts as a
+        // literal `na` where that does not fit the other arms.
+        for arm in arms.iter_mut().filter(|arm| arm.nested_na) {
+            let ty = &arm.value.ty;
+            match &unified {
+                _ if ty.is_error() => {}
+                None => unified = Some(ty.clone()),
+                Some(other) => match Self::unify_two_types(other, ty) {
+                    Some(both) => unified = Some(both),
+                    None => arm.is_na = true,
+                },
+            }
         }
         let result_ty = match unified.or_else(|| expected.filter(|t| !t.is_error()).cloned()) {
             Some(t) => t,
@@ -2503,6 +2695,12 @@ impl<'r> Analyzer<'r> {
                 return self.error_expr(span);
             }
         };
+        if self.refuse_conditional_id(&result_ty, span) {
+            return self.error_expr(span);
+        }
+        if !has_default && result_ty.is_ticker_option() {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
         if result_ty.is_text_format() && !arms.iter().any(|arm| arm.is_default) {
             self.error(
                 codes::E0220,
@@ -2510,6 +2708,14 @@ impl<'r> Analyzer<'r> {
                 span,
                 "use text.format_none in the default arm",
             );
+            return self.error_expr(span);
+        }
+        if result_ty.is_merge_mode() && !has_default {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
+
+        if !has_default && self.refuse_missing_type(&result_ty, "`switch` has no default arm", span)
+        {
             return self.error_expr(span);
         }
 
@@ -2529,9 +2735,9 @@ impl<'r> Analyzer<'r> {
         let mut plain = true;
         for arm in arms {
             let value = self.coerce_arm_value(arm.value, arm.is_na, &result_ty, span);
-            self.temporal_binding(slot_symbol, &value);
-            if let Some(condition) = &arm.cond {
-                self.temporal_binding(slot_symbol, condition);
+            for value in [&value].into_iter().chain(&arm.cond) {
+                self.temporal_binding(slot_symbol, value);
+                self.note_slot_sources(slot_symbol, value);
             }
             qualifier = qualifier.join(value.qualifier);
             plain &= arm.block.is_empty() && arm.before.is_empty();
@@ -2618,6 +2824,34 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Report a branch that is `missing` where the others give a style or a display
+    /// set, alone or in a tuple: nothing can stand for its value.
+    fn refuse_missing_option(&mut self, value: &HirExpr, missing: &str, span: Span) -> bool {
+        match &value.kind {
+            HirExprKind::Tuple { elements } => elements
+                .iter()
+                .any(|element| self.refuse_missing_type(&element.ty, missing, span)),
+            _ => self.refuse_missing_type(&value.ty, missing, span),
+        }
+    }
+
+    /// [`Self::refuse_missing_option`] for a value of type `ty`.
+    fn refuse_missing_type(&mut self, ty: &Type, missing: &str, span: Span) -> bool {
+        if !ty.is_output_option() {
+            return false;
+        }
+        self.error(
+            codes::E0220,
+            format!(
+                "this {missing}, and a {} value cannot be missing",
+                ty.describe()
+            ),
+            span,
+            "give a value on every branch",
+        );
+        true
+    }
+
     /// What a path without a value gives: false for a bool, and `na` for any other
     /// type.
     pub(crate) fn missing_value(ty: &Type, span: Span) -> HirExpr {
@@ -2655,6 +2889,10 @@ impl<'r> Analyzer<'r> {
         otherwise: &HirExpr,
         active_only: bool,
     ) {
+        let choices = selected.iter().map(|(condition, value)| (condition, value));
+        if self.selection_reads_text_call(choices, otherwise) {
+            self.values_from_text_calls.insert(slot);
+        }
         let source_closed =
             !active_only && self.source_closed_selection_is_proven(selected, otherwise);
         if qualifier > Qualifier::Input && !(qualifier == Qualifier::Simple && source_closed) {
@@ -2691,11 +2929,12 @@ impl<'r> Analyzer<'r> {
 
     /// Lower a conditional tuple to component slots filled by one selected
     /// block. Conditions and block effects must not be repeated per element.
-    pub(crate) fn prepare_tuple_value_blocks(
+    pub(crate) fn prepare_tuple_value_blocks<'e>(
         &mut self,
         branches: &mut [(Vec<HirStmt>, HirExpr)],
         mut qualifier: Qualifier,
         span: Span,
+        conditions: impl Iterator<Item = &'e HirExpr>,
     ) -> Option<HirExpr> {
         let mut types: Option<Vec<Option<Type>>> = None;
         for (_, value) in branches.iter() {
@@ -2783,6 +3022,9 @@ impl<'r> Analyzer<'r> {
                 );
                 return None;
             }
+            if self.refuse_conditional_id(&ty, span) {
+                return None;
+            }
             resolved.push(ty);
         }
         let types = resolved;
@@ -2798,6 +3040,7 @@ impl<'r> Analyzer<'r> {
                 span,
             });
         }
+        self.parameter_tuple_sources(&reads, conditions, branches);
         for (block, value) in branches {
             let HirExprKind::Tuple { elements } = &value.kind else {
                 unreachable!("validated tuple branch")
@@ -2827,6 +3070,24 @@ impl<'r> Analyzer<'r> {
         })
     }
 
+    /// Report a `?:`, `if` or `switch` expression whose value is a plot or hline ID
+    /// (`E0220`). True if `ty` is one.
+    fn refuse_conditional_id(&mut self, ty: &Type, span: Span) -> bool {
+        if !matches!(ty, Type::Plot | Type::Hline) {
+            return false;
+        }
+        self.error(
+            codes::E0220,
+            format!(
+                "a conditional expression cannot return a `{}` ID",
+                ty.describe()
+            ),
+            span,
+            "use the variable that holds the ID instead",
+        );
+        true
+    }
+
     /// Coerce one switch-arm value to the unified result type: an `na`-literal
     /// arm becomes `ConstNa` of the result type; an int value widens to float
     /// when the result is float.
@@ -2837,8 +3098,15 @@ impl<'r> Analyzer<'r> {
         result_ty: &Type,
         span: Span,
     ) -> HirExpr {
+        // A missing tuple default already has the component type, while
+        // an explicit `na` arm only acquires it during unification.
+        if (result_ty.is_ticker_option() || result_ty.is_merge_mode())
+            && (is_na || matches!(value.kind, HirExprKind::ConstNa))
+        {
+            return self.analyze_na_literal(value.span, Some(result_ty));
+        }
         if is_na {
-            if result_ty.is_text_format() || result_ty.is_plot_display() {
+            if result_ty.is_text_format() || result_ty.is_output_option() {
                 return self.analyze_na_literal(span, Some(result_ty));
             }
             return HirExpr {
@@ -2850,6 +3118,10 @@ impl<'r> Analyzer<'r> {
         }
         if *result_ty == Type::Float && value.ty == Type::Int {
             return Self::coerce_int_to_float(value);
+        }
+        // The value of a path that gives none.
+        if result_ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+            return self.analyze_na_literal(value.span, Some(result_ty));
         }
         value
     }
@@ -2877,6 +3149,12 @@ impl<'r> Analyzer<'r> {
         mut else_val: HirExpr,
         span: Span,
     ) -> Option<(Type, HirExpr, HirExpr)> {
+        for value in [&then_val, &else_val] {
+            if value.ty.is_ticker_option() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(value.span, Some(&value.ty));
+                return None;
+            }
+        }
         if (then_val.ty.is_text_format() && matches!(then_val.kind, HirExprKind::ConstNa))
             || (else_val.ty.is_text_format() && matches!(else_val.kind, HirExprKind::ConstNa))
         {
@@ -2887,6 +3165,19 @@ impl<'r> Analyzer<'r> {
                 "provide an explicit text.format_none result",
             );
             return None;
+        }
+        for value in [&then_val, &else_val] {
+            let at = if value.ty.is_merge_mode() {
+                span
+            } else {
+                value.span
+            };
+            if (value.ty.is_output_option() || value.ty.is_merge_mode())
+                && matches!(value.kind, HirExprKind::ConstNa)
+            {
+                self.analyze_na_literal(at, Some(&value.ty));
+                return None;
+            }
         }
         let ty = if then_val.ty == else_val.ty {
             then_val.ty.clone()
@@ -2901,8 +3192,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0207,
                 format!(
                     "branches have mismatched types: {} and {}",
-                    then_val.ty.describe(),
-                    else_val.ty.describe()
+                    then_val.ty.describe_beside(&else_val.ty),
+                    else_val.ty.describe_beside(&then_val.ty)
                 ),
                 span,
                 "all branches must produce the same type",
@@ -2964,15 +3255,48 @@ impl<'r> Analyzer<'r> {
         true
     }
 
-    fn reject_text_format_history(&mut self, value: &HirExpr, span: Span) -> bool {
-        if !value.ty.is_text_format() {
+    fn reject_option_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if value.ty.is_ticker_option() {
+            self.error(
+                codes::E0209,
+                "history references are not defined for ticker options",
+                span,
+                "supply a simple ticker option",
+            );
+            return true;
+        }
+        let label = if value.ty.is_text_format() {
+            "compute the formatting flags for the current bar"
+        } else if value.ty.is_merge_mode() {
+            "use the value of the current bar"
+        } else {
+            return false;
+        };
+        self.error(
+            codes::E0209,
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
+            span,
+            label,
+        );
+        true
+    }
+
+    /// The bars before the first one have no value, and a style is never `na`.
+    fn reject_output_style_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if !value.ty.is_output_style() {
             return false;
         }
         self.error(
             codes::E0209,
-            "history references are not defined for built-in text_format values",
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
             span,
-            "compute the formatting flags for the current bar",
+            "use the value of the current bar",
         );
         true
     }
@@ -3038,8 +3362,8 @@ impl<'r> Analyzer<'r> {
                     && !self.in_var_initializer => {}
             _ => return,
         }
-        // An offset that truncates to zero reads only this bar. Input
-        // defaults can change, so they cannot prove an offset is always zero.
+        // An offset that rounds down to zero reads only this bar, and one below
+        // zero reads no bar. Input defaults can change, so they prove neither.
         match kind {
             HirExprKind::ReadVar { offset: 0, .. }
             | HirExprKind::MaterializeHistory { offset: 0, .. } => return,
@@ -3087,6 +3411,21 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Whether `[]` refuses `target`, whose analyzed value is `value`. Every
+    /// type has history; what has none is a literal, a constant, an object
+    /// field and a built-in `text_format` or ticker option value. Reports the reason (`E0209`).
+    pub(crate) fn reject_history_target(
+        &mut self,
+        target: &ast::Expr,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        self.reject_option_history(value, span)
+            || self.reject_object_field_history(target, value)
+            || self.reject_output_style_history(value, span)
+            || self.reject_unmaterializable_history_target(target)
+    }
+
     pub(crate) fn analyze_history(
         &mut self,
         target: &ast::Expr,
@@ -3102,11 +3441,12 @@ impl<'r> Analyzer<'r> {
             _ => None,
         };
         let Some(offset_value) = offset_value else {
-            // Not a literal. A numeric offset, including a float, truncates
-            // toward zero when the read executes. Non-numeric
-            // offsets are still `E0210`. The read is resolved at run time against the
-            // slot's history (out-of-range / `na` offset → `na`), so the
-            // static `E0233` limit does not apply.
+            // Not a literal. A numeric offset, including a float, rounds down
+            // when the read executes. Non-numeric offsets are still `E0210`.
+            // The read is resolved at run time against the slot's history
+            // (out-of-range / `na` offset → `na`), so the static `E0233`
+            // limit does not apply. A constant one still counts toward the
+            // history buffer.
             return self.analyze_history_dynamic(target, offset, span);
         };
 
@@ -3122,13 +3462,7 @@ impl<'r> Analyzer<'r> {
                 if base.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&base, span) {
-                    return self.error_expr(span);
-                }
-                if self.reject_object_field_history(target_expr, &base) {
-                    return self.error_expr(span);
-                }
-                if self.reject_unmaterializable_history_target(target_expr) {
+                if self.reject_history_target(target_expr, &base, span) {
                     return self.error_expr(span);
                 }
                 // Record the (valid) literal offset for the `max_bars_back`
@@ -3151,7 +3485,7 @@ impl<'r> Analyzer<'r> {
                     ..base
                 }
             }
-            // Compound target (`(close - open)[1]`, `close[1][2]`, ...):
+            // Compound target (`(close - open)[1]`, `(close[1])[2]`, ...):
             // materialize the expression into a hidden series slot, then
             // read the slot at the requested offset. Computed targets keep
             // their history independently of their current value qualifier.
@@ -3160,13 +3494,7 @@ impl<'r> Analyzer<'r> {
                 if target_hir.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&target_hir, span) {
-                    return self.error_expr(span);
-                }
-                if self.reject_object_field_history(other, &target_hir) {
-                    return self.error_expr(span);
-                }
-                if self.reject_unmaterializable_history_target(other) {
+                if self.reject_history_target(other, &target_hir, span) {
                     return self.error_expr(span);
                 }
                 // Compound-history materialization allocates a per-site hidden
@@ -3204,7 +3532,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `expr[offset]` where `offset` is not an integer literal. The offset must
-    /// be a numeric expression; fractional values truncate toward zero at
+    /// be a numeric expression; fractional values round down at
     /// run time (`current_bar - offset`, out-of-range / `na` → `na`). A
     /// nonnumeric offset is `E0210`.
     pub(crate) fn analyze_history_dynamic(
@@ -3252,20 +3580,15 @@ impl<'r> Analyzer<'r> {
         if base.ty.is_error() {
             return self.error_expr(span);
         }
-        if self.reject_text_format_history(&base, span) {
-            return self.error_expr(span);
-        }
-        if self.reject_object_field_history(target_expr, &base) {
-            return self.error_expr(span);
-        }
         // Direct reads already have storage; computed values receive a hidden
         // slot below. Both may carry weaker-than-Series value qualifiers.
         // Reject forbidden source targets rather than constant-folded HIR.
-        if self.reject_unmaterializable_history_target(target_expr) {
+        if self.reject_history_target(target_expr, &base, span) {
             return self.error_expr(span);
         }
         let ty = base.ty.clone();
         let direct_identifier = matches!(target_expr, ast::Expr::Ident(_));
+        let constant = self.constant_history_offset(&offset_hir);
         let kind = match base.kind {
             HirExprKind::ReadBuiltin { series, offset: 0 } if direct_identifier => {
                 HirExprKind::ReadBuiltinDynamic {
@@ -3274,6 +3597,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
             HirExprKind::ReadVar { symbol, offset: 0 } if direct_identifier => {
+                self.note_history_offset(constant, offset.span());
                 HirExprKind::ReadVarDynamic {
                     symbol,
                     offset: Box::new(offset_hir),
@@ -3285,11 +3609,19 @@ impl<'r> Analyzer<'r> {
                 // as the literal compound path, so the same branch
                 // guard applies.
                 self.note_stateful("history of an expression", span);
-                self.warn_if_not_executed_every_bar(
-                    "history of an expression",
-                    "the hidden series backing this history",
-                    span,
-                );
+                // A name that stands for a call is a variable such as `ta.obv`,
+                // in code that runs on every bar. A `var` initializer needs the
+                // value of its one bar only, as in `analyze_bar_variable`.
+                let bar_variable =
+                    direct_identifier && matches!(base.kind, HirExprKind::CallTaState { .. });
+                if !bar_variable {
+                    self.warn_if_not_executed_every_bar(
+                        "history of an expression",
+                        "the hidden series backing this history",
+                        span,
+                    );
+                }
+                self.note_history_offset(constant, offset.span());
                 let slot = self.allocate_synthetic_slot(ty.clone(), span);
                 HirExprKind::MaterializeHistoryDynamic {
                     slot,
@@ -3306,14 +3638,43 @@ impl<'r> Analyzer<'r> {
             span,
         }
     }
+
+    /// The bars back that a constant name or a calculation on constants reads,
+    /// when a history buffer can hold them. A larger one stays with the run,
+    /// which stops at the read if it gets there.
+    fn constant_history_offset(&self, offset: &HirExpr) -> Option<u32> {
+        let bars = match self.fold_const(offset).ok()? {
+            ConstValue::Int(bars) => u32::try_from(bars).ok()?,
+            // Dropping the fraction rounds down here, as the read does.
+            ConstValue::Float(bars) if bars >= 0.0 => bars as u32,
+            _ => return None,
+        };
+        (bars <= MAX_BARS_BACK_LIMIT).then_some(bars)
+    }
+
+    /// Count a constant offset of the script's own series toward its history
+    /// buffer, as a literal is. A built-in series has no buffer.
+    fn note_history_offset(&mut self, constant: Option<u32>, span: Span) {
+        self.max_bars_back_offsets
+            .extend(constant.map(|offset| HistoryOffset {
+                offset,
+                span,
+                extended: false,
+            }));
+    }
 }
 
 /// Whether a global declared at `declaration` lies above the function
 /// definition at `definition`. Both are spans in one source: a script's
 /// functions see its globals and a library's functions see the library's.
 /// A declaration in another source is never treated as above.
-fn declared_above(declaration: Span, definition: Span) -> bool {
+pub(crate) fn declared_above(declaration: Span, definition: Span) -> bool {
     declaration.source == definition.source && declaration.end <= definition.start
+}
+
+/// The part of a dotted name before its first dot, or the whole name.
+pub(crate) fn head_segment(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }
 
 /// The note on a diagnostic for a global that a function cannot see because
@@ -3322,4 +3683,10 @@ pub(crate) fn declared_below_note(name: &str) -> String {
     format!(
         "the global `{name}` is declared below this function; a function can read only the globals declared above its definition"
     )
+}
+
+/// The name under which a block that ends in a tuple declaration reads the
+/// value of its target number `index`, which the script calls `_`.
+fn unnamed_element(index: usize) -> String {
+    format!("{DISCARD_NAME} {index}")
 }
