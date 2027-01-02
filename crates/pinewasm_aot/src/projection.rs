@@ -1599,6 +1599,23 @@ impl StandaloneWasmProjection {
             .any(|site| *site == ChartSite::PeriodHandle)
     }
 
+    /// Whether a run can count more requests than the interpreter allows
+    /// (`docs/runtime.md`, "Counting distinct requests"). It counts the prices and
+    /// expressions of one timeframe and one pair of merge modes once.
+    pub fn exceeds_request_limit(&self) -> bool {
+        let mut counted: Vec<(&SecurityTimeframe, bool, bool)> = Vec::new();
+        for spec in &self.security_specs {
+            let call = (&spec.timeframe, spec.gaps_on, spec.lookahead_on);
+            if spec.time_open.is_none() && !counted.contains(&call) {
+                counted.push(call);
+                if counted.len() > pinewasm_hir::MAX_UNIQUE_REQUESTS {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Same-symbol requests read a lane the runtime fills, so they stop being
     /// host sites. Runs after the chart-only proof, which therefore still
     /// sees them as the host values they are everywhere else.

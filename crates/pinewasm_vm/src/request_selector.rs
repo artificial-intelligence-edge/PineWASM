@@ -30,6 +30,8 @@ use crate::{
     RuntimeErrorKind, SecurityTimeframe, Vm,
 };
 
+mod limit;
+
 /// The most hex digits of a tree.
 const MAX_TREE_DIGITS: usize = 128 * 1024;
 
@@ -37,6 +39,8 @@ const MAX_TREE_DIGITS: usize = 128 * 1024;
 /// timeframe are fixed for a run, so realtime ticks keep the entries.
 #[derive(Default)]
 pub(crate) struct RequestFeeds {
+    /// Selected requests across this entire run, including its live ticks.
+    count: limit::Count,
     /// By the instruction offset of a run-constant request.
     feeds: HashMap<usize, RequestFeed>,
     /// Per-site, per-execution selectors first seen on historical bars.
@@ -255,6 +259,7 @@ impl Vm {
             const ENTRY_OVERHEAD: usize = 192;
             self.reserve_vm_bytes(ENTRY_OVERHEAD.saturating_add(bytes), pc)?;
             let pair = self.requested_pair(spec, &key.1, &key.2);
+            self.prepare_request_counts(pc, budget)?;
             let feed = self.dynamic_feed(spec, &pair, pc)?;
             self.record_dynamic_feed(pair, !matches!(feed, DynamicFeed::Missing), pc)?;
             &*self.request_feeds.dynamic.entry(key).or_insert(feed)
@@ -375,6 +380,11 @@ impl Vm {
         for text in identifiers.iter().flatten() {
             name.push('/');
             name.push_str(text);
+        }
+        self.prepare_request_counts(pc, budget)?;
+        if self.counts_request(pc) {
+            self.charge_extra_work(budget, name.len() as u64, pc)?;
+            self.count_external_key(func, &name, pc)?;
         }
         let series = self.data.request_data.get(&name);
         let sample = series.and_then(|series| series.get(self.bar).copied());
@@ -521,6 +531,9 @@ impl Vm {
                 format!("request.security: timeframe `{timeframe}` is out of range"),
                 pc,
             ));
+        }
+        if self.counts_request(pc) {
+            self.count_dynamic_price(symbol, spec, seconds, calendar, pc)?;
         }
         if !pair.chart_symbol {
             let source = spec.source.name();
@@ -887,6 +900,7 @@ impl Vm {
         #[cfg(test)]
         crate::request_resolutions::record();
         let series = self.requested_series(selector, symbol_input, pc)?;
+        self.count_host_request(&series, pc)?;
         let supplied = |name: &String| self.data.request_data.contains_key(name);
         if !series.name.as_ref().is_some_and(supplied) {
             if let Some(default) = series.default.filter(supplied) {

@@ -307,6 +307,7 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
+        self.count_intrabar_program(program, pc, budget)?;
         let request = self.program.request_programs.get(program as usize);
         let feed = request.and_then(|request| request.intrabars.as_ref());
         let limit = match feed.filter(|_| self.request_limits.applies()) {

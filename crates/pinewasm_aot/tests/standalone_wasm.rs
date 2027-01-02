@@ -4932,6 +4932,55 @@ fn requests_the_module_cannot_resample_still_refuse() {
     }
 }
 
+/// The module does not count its requests, so it refuses a script that can exceed the
+/// limit of the interpreter.
+#[test]
+fn more_distinct_requests_than_a_run_allows_are_refused() {
+    let calls = |count: usize, call: &dyn Fn(usize) -> String| {
+        (1..=count).map(call).collect::<Vec<_>>().join("+")
+    };
+    let days = |day: usize| format!("f(\"{day}D\")");
+    let helper = "f(t) => request.security(syminfo.tickerid, t, close)\n";
+    let same = calls(70, &|_| "f(\"2D\")".to_owned());
+    let expressions = calls(70, &|n| {
+        format!("request.security(syminfo.tickerid, \"2D\", close * {n})")
+    });
+    for (sum, refused) in [
+        (calls(64, &days), false),
+        (calls(65, &days), true),
+        (same, false),
+        (expressions, false),
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"L\")\n{helper}plot({sum} > close ? 1 : -1)\n");
+        let program = compile_csil(&source);
+        let market = pinewasm_vm::MarketData {
+            open: vec![1.0; 2],
+            high: vec![1.0; 2],
+            low: vec![1.0; 2],
+            close: vec![1.0; 2],
+            volume: vec![1.0; 2],
+            time: vec![0, 86_400_000],
+            timeframe: "1D".into(),
+            ..pinewasm_vm::MarketData::default()
+        };
+        let outcome = pinewasm_vm::run(&program, &market, &pinewasm_vm::RunOptions::default());
+        assert_eq!(!outcome.errors.is_empty(), refused, "{:?}", outcome.errors);
+        let module = compile_standalone_wasm_sliced(&source, 0, true);
+        match module {
+            Ok(_) => assert!(!refused),
+            Err(error) => {
+                assert!(refused, "{error}");
+                assert!(
+                    error.to_string().contains("more than 64 distinct calls"),
+                    "{error}"
+                );
+                assert_eq!(error.class(), pinewasm_aot::RefusalClass::Capability);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_request_security_timeframe_chosen_by_an_input_follows_the_selected_option() {
     let source = concat!(

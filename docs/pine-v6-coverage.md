@@ -811,6 +811,11 @@ key gives `false`.
 
 ### 2.10 `request.*`
 
+PineWASM checks a [lower bound on unique requests](runtime.md#counting-distinct-requests)
+against the 64-call ceiling. The [compiler tests](../crates/pinewasm_compiler/tests/request_limits.rs)
+cover plotted dependencies, imported calls and tuples. The [run tests](../crates/pinewasm_compiler/tests/runtime_price_limit.rs)
+cover input overrides, changing selectors, repeated reads and skipped branches.
+
 Admitted same/higher-timeframe numeric comparisons use the script float
 tolerance. The finite
 [`supported_same_and_higher_contexts_use_script_float_comparisons`](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs)

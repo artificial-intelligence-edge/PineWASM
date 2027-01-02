@@ -23,6 +23,7 @@ mod loop_value;
 mod outputs;
 mod persistent_writes;
 mod registry;
+mod request_limit;
 mod request_loop;
 mod request_names;
 mod request_prefix;
@@ -259,6 +260,7 @@ fn analyze_into(
     // expression lowered, so only a clean analysis says what its requests keep.
     if !analyzer.diagnostics.errors_since(before_analysis) {
         analyzer.report_request_default_lengths();
+        analyzer.check_request_limit(&body);
     }
     analyzer.finalize_automatic_colors(&body);
     analyzer.finalize_inline_colors(&body);
@@ -569,6 +571,8 @@ struct Analyzer<'r> {
     /// How many of them were followed for requested expressions so far
     /// ([`Self::follow_changes`]).
     followed_changes: usize,
+    /// Known request dimensions for the final output-dependency pass.
+    request_sites: HashMap<Span, Option<request_limit::Site>>,
     /// Whether the expression of a `request.security()` call is being analyzed.
     inside_request: bool,
     /// The variables that were looked up by name, for the requests in loops
@@ -1667,6 +1671,7 @@ impl<'r> Analyzer<'r> {
             library_variables: Vec::new(),
             earlier_changes: Vec::new(),
             followed_changes: 0,
+            request_sites: HashMap::new(),
             inside_request: false,
             names: request_names::NamesFound::default(),
             loops_around: Vec::new(),

@@ -18364,3 +18364,29 @@ fn a_run_clock_reaches_a_module_through_its_host() {
         assert_outcomes_match(&outcome, &aot_run, data.bars(), &context);
     }
 }
+
+#[test]
+fn native_unique_request_limit_stops_at_the_same_call() {
+    let calls = (0..64)
+        .map(|i| format!("request.dividends('X:T{i}')"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let source = format!("//@version=6\nindicator('Limit')\nplot({calls}+(bar_index>0?request.security('X:LAST','D',close):0.))\n");
+    let program = compile_csil(&source);
+    let module = compile_program(&program).expect("native chart");
+    assert_eq!(module.layout.execution_mode, ExecutionMode::Native);
+    let data = synthetic_data(3);
+    let opts = RunOptions::default();
+    let expected = run(&program, &data, &opts);
+    assert_eq!(expected.errors.len(), 1);
+    let error = &expected.errors[0];
+    assert_eq!(error.bar_index, Some(1));
+    assert!(error.message.contains("64 unique"));
+    let actual = run_aot(&module, &program, &data, &opts);
+    assert_eq!(actual.status, pinewasm_vm::aot_host::vm_status::HOST_ERROR);
+    let host = actual.host_error.expect("request failure");
+    assert_eq!(host.kind, error.kind);
+    assert_eq!(host.bar_index, error.bar_index);
+    assert_eq!(host.instruction_offset, error.instruction_offset);
+    assert_eq!(host.message, error.message);
+}

@@ -2788,6 +2788,23 @@ fn standalone_wasm_preflight_as_written(
         .with_host_features(standalone_host_features(&program, &analysis, &layout)));
     }
 
+    // The interpreter stops at the call that exceeds the limit. The module does not count.
+    if projection.exceeds_request_limit() {
+        let reason = format!(
+            "the script can make more than {} distinct calls, and the module does not count them",
+            pinewasm_hir::MAX_UNIQUE_REQUESTS
+        );
+        let error = if strategy_source {
+            AotError::StrategyFeatureUnsupported {
+                feature: "request.security".into(),
+                reason: Some(reason),
+            }
+        } else {
+            AotError::StandaloneWasmNotStandalone(format!("request.security: {reason}"))
+        };
+        return Err(StandaloneRefusal::new(error, None));
+    }
+
     // standalone WebAssembly has no loader to resolve `input.source` against a chart, so the
     // wire protocol pins each source lane to the declaration's default —
     // which must therefore be one of the six raw builtin lanes the input
