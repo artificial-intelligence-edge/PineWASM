@@ -297,6 +297,46 @@ fn the_path_crosses_a_missing_price() {
     );
 }
 
+/// The long enters at 100, its trail starts at 101 and reaches 110 on bar 2, so
+/// the stop is 107. A script that repeats the exit on every bar, also on one
+/// without prices, gets the trades of a script that calls it once.
+#[test]
+fn a_repeated_trailing_exit_waits_over_a_missing_price() {
+    let start = [flat(100.0), (100.0, 101.0, 99.5, 100.5)];
+    let top = (102.0, 110.0, 102.0, 108.0);
+    let fall = (108.0, 108.0, 101.0, 102.0);
+    let entry = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
+    let exit = "strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n";
+    for missing in [NA, INF, -INF] {
+        for (rest, expected) in [
+            (vec![top, flat(missing), fall], (4, 107.0)),
+            (vec![top, flat(missing), flat(missing), fall], (5, 107.0)),
+            // The move from 108 to 101 crosses the stop.
+            (vec![top, (108.0, missing, 101.0, 102.0)], (3, 107.0)),
+            // The low is the first tick of the bar.
+            (vec![top, (missing, 108.0, 101.0, 102.0)], (3, 101.0)),
+            // The best known price is 108.
+            (vec![(102.0, missing, 102.0, 108.0), fall], (3, 105.0)),
+        ] {
+            let bars = [&start[..], &rest].concat();
+            for props in [
+                "",
+                ", process_orders_on_close = true",
+                ", calc_on_order_fills = true",
+                ", use_bar_magnifier = true",
+            ] {
+                for body in [format!("{entry}    {exit}"), format!("{entry}{exit}")] {
+                    let exits: Vec<_> = trades(&strategy(props, &body, &bars))
+                        .iter()
+                        .map(|trade| (trade.2, trade.3))
+                        .collect();
+                    assert_eq!(exits, [expected], "{props}: {body}{rest:?}");
+                }
+            }
+        }
+    }
+}
+
 /// No resting order trades at an infinite price either.
 #[test]
 fn resting_orders_do_not_fill_at_an_infinite_price() {
@@ -399,6 +439,30 @@ fn an_open_position_keeps_its_last_value() {
     assert_eq!(cut.equity, [1000.0, 1000.0, 1010.0, 1010.0]);
     assert_eq!(cut.open_profit, 10.0);
     assert_eq!(cut.report_aggregates.expect("report").all.open_profit, 10.0);
+}
+
+/// A run that stops in its first bar has no bar to value the position at.
+#[test]
+fn a_run_that_stops_in_its_first_bar_has_no_open_profit() {
+    for (props, stop, size) in [
+        ("", "true", 0.0),
+        (", calc_on_every_history_tick = true", "close == 13", 1.0),
+    ] {
+        let body = format!(
+            "strategy.entry(\"L\", strategy.long)\nif {stop}\n    runtime.error(\"stop\")\n"
+        );
+        let all = run(
+            &compile(&source(props, &body)),
+            &ohlc_data(&[(10.0, 14.0, 9.0, 13.0)]),
+            &RunOptions::default(),
+        );
+        assert_eq!((all.errors.len(), all.bars_executed), (1, 0), "{stop}");
+        let got = all.strategy.expect("strategy");
+        assert_eq!(got.position.size, size, "{stop}");
+        assert_eq!(got.open_profit.to_bits(), 0.0_f64.to_bits(), "{stop}");
+        let report = got.report_aggregates.expect("report");
+        assert_eq!(report.all.open_profit, 0.0, "{stop}");
+    }
 }
 
 #[test]
@@ -604,6 +668,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: START + bar_index as i64 * 60_000,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }

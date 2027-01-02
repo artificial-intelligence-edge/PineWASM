@@ -214,8 +214,10 @@ impl Chart {
                 .iter()
                 .find(|decl| decl.id == input)
                 .expect("source input declaration");
-            let InputValue::Source(series) = &decl.defval else {
-                panic!("source input {input} has a non-source default");
+            let series = match (options.inputs.get(&input), &decl.defval) {
+                (Some(InputValue::Source(series)), _) if series.is_input_source() => series,
+                (_, InputValue::Source(series)) => series,
+                _ => panic!("source input {input} has a non-source default"),
             };
             let base = builtin_base + (6 + lane) * 8 * bars;
             for bar in 0..bars {

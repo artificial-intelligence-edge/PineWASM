@@ -800,12 +800,14 @@ fn a_literal_tail_may_stand_beside_a_loop() {
             assert_eq!(codes(&errors), [code], "{literal}, {other}\n{errors:?}");
         }
     }
-    // Only the last expression of a branch or a loop may be a literal.
+    // Before the last expression of a branch or a loop, a literal is dropped.
+    let plain = plots("plot(close)\n");
     for body in [
         "    if k\n        [x, x]\n        inner(x)\n    else\n        for i = 0 to 1\n            inner(i)\n",
         "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\n            inner(i)\n",
     ] {
-        assert_only_e0225(&format!("g(x, bool k) =>\n{body}g(close, c)\nplot(close)\n"));
+        let script = format!("g(x, bool k) =>\n{body}g(close, c)\nplot(close)\n");
+        assert_eq!(plots(&script), plain, "{body}");
     }
     let literal = "g(x, bool k) =>\n    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\ng(close, c)\nplot(close)\n";
     let (success, errors) = errors(literal);

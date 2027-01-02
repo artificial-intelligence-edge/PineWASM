@@ -374,7 +374,7 @@ fn a_quotient_copied_from_slot_to_slot_stays_a_quotient_slot() {
 fn a_discarded_quotient_is_accepted() {
     agree(
         "//@version=6\nindicator(\"discarded\")\n\
-         f(int x) =>\n    x / 2\n    close\n\
+         f(int x) =>\n    x / input.int(2)\n    close\n\
          plot(f(bar_index))\n",
     );
 }

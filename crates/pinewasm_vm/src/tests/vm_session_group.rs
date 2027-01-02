@@ -2,6 +2,7 @@
 //! tests compared against removed reference copies. Every expected value
 //! here comes from a batch run, a stated contract or arithmetic in the test.
 
+mod bar_magnifier;
 mod calendar_sweeps;
 mod fill_recalculation;
 mod missing_prices;
