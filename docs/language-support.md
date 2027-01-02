@@ -853,6 +853,13 @@ for a user function parameter with a declared type, as an argument of a type's
 - **A builtin function argument** — `na` adopts the parameter's declared
   type (float for the numeric parameters of `plot`, `ta.*`, and the
   `math.*`/`nz` family): `plot(na)` is a float `na`; `nz(na)` is `0.0`.
+  The object of a drawing function works the same way: `line.delete(na)`
+  deletes an `na` line, which does nothing. A `chart.point` argument of
+  `line.new`, `label.new` and `box.new` can be a bare `na` when the call
+  shows that it takes points: `label.new(point=na)`, or `line.new(p, na)` and
+  `line.new(na, second_point=p)` with a point `p`. Without a named point, a
+  first positional `na`, as in `line.new(na, na)`, selects the form with
+  coordinates.
 - **An arithmetic operand** — `na` adopts the other operand's type.
   `close + na` is float and `1 + na` is int. Both yield `na`.
   Comparisons with the literal `na` on either side fail with `E0207`.
@@ -871,7 +878,9 @@ for a user function parameter with a declared type, as an argument of a type's
   (`close > 0 ? close : na` is float, `c ? na : 2` is int). When **both**
   branches are `na`, the surrounding context's expected type applies, as
   for a parenthesized `na`: `plot(c ? na : na)` is float, while
-  `x = c ? na : na` is `E0220` on each side.
+  `x = c ? na : na` is `E0220` on each side. A ternary that has only `na`
+  values does not take a type as the branch of another ternary:
+  `plot(c ? na : d ? na : na)` is `E0220`.
 
 Where no type is expected — an *unannotated* declaration `x = na`, a `var`
 initializer without an annotation, a bare `na` statement, unary `-na`, an
@@ -2379,9 +2388,11 @@ creations/mutations/deletions.
   arguments, an unknown or repeated name is `E0228`, and a named `table.clear`
   call that leaves `start_column` or `start_row` unbound is `E0204`. With a wrong
   number, most members report `E0238` before they check the names. A getter
-  on an `na` object returns `na`, and a delete does nothing. A setter on an id that
-  holds no object, or on a deleted table, is a structured **runtime** error (never a
-  panic). A setter on any other deleted drawing has no effect.
+  on an `na` object returns `na`, and a delete does nothing. A setter or a
+  table-cell function on an id that holds no object, and a setter on a deleted
+  table, are structured **runtime** errors, `NaFieldAccess` (never a panic). A
+  setter on any other deleted drawing has no effect. A bare `na` as the object
+  follows the same rules as a variable that holds `na`.
 
 See `tests/compile-pass/drawings.pine`.
 
@@ -2409,7 +2420,8 @@ handle, so a `<ns>.new(...)` receiver is never re-registered):
 A setter on an id that holds no drawing (or, for the point setters, with an `na`
 point) is a structured runtime error, never a panic. Otherwise a setter on a
 deleted line, label or box has no effect. `line.get_price` on an `na` or deleted
-line returns `na`.
+line returns `na`. An `na` point in `line.new`, `label.new` or `box.new` is the
+same runtime error as in a point setter.
 
 **Additional drawing namespaces.** Three further stateful namespaces
 reuse the same heap-reference-object model, live registry, GC, and

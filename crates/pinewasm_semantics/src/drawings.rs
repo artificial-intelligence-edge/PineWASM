@@ -597,8 +597,8 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             };
-            let point = self.analyze_expr(arg);
             let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
+            let point = self.analyze_expr_expecting(arg, Some(&point_ty));
             if point.ty.is_error() {
                 ok = false;
                 continue;
@@ -1031,20 +1031,8 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let id = self.analyze_expr(&args[0].value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !id.ty.is_error() && id.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.delete` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    id.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
+        let id = self.analyze_drawing_receiver(kind, "delete", &args[0].value);
+        if id.ty.is_error() {
             return self.error_expr(span);
         }
         HirExpr {
@@ -1157,7 +1145,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_receiver(kind, member, &args[0], span);
+        let obj = self.analyze_drawing_receiver(kind, member, &args[0].value);
         let mut writes = Vec::with_capacity(fields.len());
         let mut any_error = obj.ty.is_error();
         for ((field_idx, field_ty), arg) in fields.iter().zip(&args[1..]) {
@@ -1201,15 +1189,10 @@ impl<'r> Analyzer<'r> {
         let Some(bound) = self.bind_optional_args(&callee, &["id", "point"], 2, args, span) else {
             return self.error_expr(span);
         };
-        let receiver_arg = ast::CallArg {
-            name: None,
-            value: bound[0].expect("required id").clone(),
-            span,
-        };
-        let obj = self.analyze_drawing_receiver(kind, member, &receiver_arg, span);
+        let obj = self.analyze_drawing_receiver(kind, member, bound[0].expect("required id"));
         let point_arg = bound[1].expect("required point");
-        let point = self.analyze_expr(point_arg);
         let point_ty = Type::Object("chart.point".to_string());
+        let point = self.analyze_expr_expecting(point_arg, Some(&point_ty));
         if !point.ty.is_error() && point.ty != point_ty {
             self.error(
                 codes::E0238,
@@ -1277,7 +1260,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args("line.get_price", args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_getter_receiver(DrawKind::Line, "get_price", &args[0]);
+        let obj = self.analyze_drawing_receiver(DrawKind::Line, "get_price", &args[0].value);
         // The `x` argument is an integer bar index. Widen it only after the
         // signature check because interpolation arithmetic uses float values.
         let x_hir = self.analyze_expr_expecting(&args[1].value, Some(&Type::Int));
@@ -1314,17 +1297,18 @@ impl<'r> Analyzer<'r> {
         Self::drawing_eval_sequence(bindings, Self::na_drawing_reads_na(&obj, read))
     }
 
-    /// [`Self::analyze_drawing_receiver`] for a getter, whose `id` parameter
-    /// also types a bare `na` argument: a getter on an `na` id returns `na`
-    /// ([`Self::na_drawing_reads_na`]).
-    fn analyze_drawing_getter_receiver(
+    /// Analyze and type-check the receiver argument (the object handle) of a
+    /// drawing getter, setter, `delete` or table-cell call. The parameter's
+    /// type also types a bare `na`, so `line.delete(na)` means the same as
+    /// `line.delete(l)` with an `na` line `l`. Reports a wrong receiver type.
+    fn analyze_drawing_receiver(
         &mut self,
         kind: DrawKind,
         member: &str,
-        arg: &ast::CallArg,
+        receiver: &ast::Expr,
     ) -> HirExpr {
         let expected = Type::Object(kind.type_name().to_string());
-        let obj = self.analyze_expr_expecting(&arg.value, Some(&expected));
+        let obj = self.analyze_expr_expecting(receiver, Some(&expected));
         if !obj.ty.is_error() && obj.ty != expected {
             self.error(
                 codes::E0238,
@@ -1334,38 +1318,10 @@ impl<'r> Analyzer<'r> {
                     kind.namespace(),
                     obj.ty.describe()
                 ),
-                arg.value.span(),
+                receiver.span(),
                 "wrong receiver type",
             );
-            return self.error_expr(arg.value.span());
-        }
-        obj
-    }
-
-    /// Analyze and type-check a drawing setter's receiver argument (the object
-    /// handle), emitting a wrong-receiver diagnostic on a type mismatch.
-    pub(crate) fn analyze_drawing_receiver(
-        &mut self,
-        kind: DrawKind,
-        member: &str,
-        arg: &ast::CallArg,
-        _span: Span,
-    ) -> HirExpr {
-        let obj = self.analyze_expr(&arg.value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.{member}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                arg.value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(arg.value.span());
+            return self.error_expr(receiver.span());
         }
         obj
     }
@@ -1404,21 +1360,7 @@ impl<'r> Analyzer<'r> {
             let Some(receiver) = bound[0].as_ref() else {
                 return self.error_expr(span);
             };
-            let obj = self.analyze_expr(receiver);
-            let expected = Type::Object(kind.type_name().to_string());
-            if !obj.ty.is_error() && obj.ty != expected {
-                self.error(
-                    codes::E0238,
-                    format!(
-                        "`{}.set_{field}` expects a {} object, found {}",
-                        kind.namespace(),
-                        kind.namespace(),
-                        obj.ty.describe()
-                    ),
-                    receiver.span(),
-                    "wrong receiver type",
-                );
-            }
+            let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), receiver);
             let value = if let Some(value) = bound[1].as_ref() {
                 let value_hir = self.analyze_expr_expecting(value, Some(&field_ty));
                 let Some(value) = self.coerce_drawing_field(
@@ -1469,21 +1411,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_expr(&args[0].value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.set_{field}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
-        }
+        let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), &args[0].value);
         let text_size_union = (kind == DrawKind::Label && field == "size")
             || (kind == DrawKind::Box && field == "text_size");
         let value_hir = if text_size_union {
@@ -1551,24 +1479,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        // The `id` parameter types a bare `na` argument, as for any other
-        // function argument.
-        let expected = Type::Object(kind.type_name().to_string());
-        let obj = self.analyze_expr_expecting(&args[0].value, Some(&expected));
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.get_{field}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(span);
-        }
+        let obj = self.analyze_drawing_receiver(kind, &format!("get_{field}"), &args[0].value);
         if obj.ty.is_error() {
             return self.error_expr(span);
         }
@@ -2014,25 +1925,6 @@ impl<'r> Analyzer<'r> {
         self.coerce_to_field(hir, &Type::Int, arg.value.span(), Span::dummy())
     }
 
-    /// Analyze the receiver of a table-cell call: it must be a `table` object.
-    pub(crate) fn analyze_table_receiver(&mut self, member: &str, arg: &ast::CallArg) -> HirExpr {
-        let obj = self.analyze_expr(&arg.value);
-        let expected = Type::Object(DrawKind::Table.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`table.{member}` expects a table object, found {}",
-                    obj.ty.describe()
-                ),
-                arg.value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(arg.value.span());
-        }
-        obj
-    }
-
     /// `table.cell(t, column, row, text?, width?, height?, text_color?,
     /// text_halign?, text_valign?, text_size?, bgcolor?, tooltip?,
     /// text_font_family?)` — replace one cell, including omitted defaults.
@@ -2105,7 +1997,7 @@ impl<'r> Analyzer<'r> {
         // Analyze table.cell arguments in parameter order, even when the caller
         // names them in a different order. Inlined helpers emit effects during
         // analysis, so changing this order can change the effects seen at runtime.
-        let obj = self.analyze_table_receiver("cell", bound[0].unwrap());
+        let obj = self.analyze_drawing_receiver(DrawKind::Table, "cell", &bound[0].unwrap().value);
         let column = self.analyze_cell_coord(bound[1].unwrap());
         let row = self.analyze_cell_coord(bound[2].unwrap());
         let mut writes: Vec<(CellAttr, HirExpr)> = Vec::new();
@@ -2169,9 +2061,10 @@ impl<'r> Analyzer<'r> {
                 })
             })
             .collect();
-        let obj = self.analyze_table_receiver(
+        let obj = self.analyze_drawing_receiver(
+            DrawKind::Table,
             &format!("cell_set_{}", attr.setter_suffix()),
-            bound_args[0].as_ref().expect("table_id required"),
+            bound[0].expect("table_id required"),
         );
         let column = self.analyze_cell_coord(bound_args[1].as_ref().expect("column required"));
         let row = self.analyze_cell_coord(bound_args[2].as_ref().expect("row required"));
@@ -2265,8 +2158,11 @@ impl<'r> Analyzer<'r> {
                 })
             })
             .collect();
-        let obj =
-            self.analyze_table_receiver("clear", args[0].as_ref().expect("table_id required"));
+        let obj = self.analyze_drawing_receiver(
+            DrawKind::Table,
+            "clear",
+            &args[0].as_ref().expect("table_id required").value,
+        );
         let sc = self.analyze_cell_coord(args[1].as_ref().expect("start_column required"));
         let sr = self.analyze_cell_coord(args[2].as_ref().expect("start_row required"));
         // The end coordinates default to the start (a single-cell clear).
@@ -2320,7 +2216,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args("table.merge_cells", args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_table_receiver("merge_cells", &args[0]);
+        let obj = self.analyze_drawing_receiver(DrawKind::Table, "merge_cells", &args[0].value);
         let sc = self.analyze_cell_coord(&args[1]);
         let sr = self.analyze_cell_coord(&args[2]);
         let ec = self.analyze_cell_coord(&args[3]);

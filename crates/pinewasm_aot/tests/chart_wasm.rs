@@ -852,6 +852,8 @@ fn hosted_instructions_match_the_interpreter() {
         // Getters on an `na` id read `na` until the drawing exists, then its
         // fields, natively and in the interpreter alike.
         "var line l = na\nvar label lb = na\nvar box bx = na\nvar linefill lf = na\nif bar_index == 6\n    l := line.new(0, low, bar_index, high)\n    lb := label.new(bar_index, high, \"t\")\nplot(line.get_x1(l))\nplot(line.get_price(l, bar_index))\nplot(label.get_y(lb))\nplot(box.get_top(bx))\nplot(na(linefill.get_line1(lf)) ? 1 : 0)\nplot(line.get_y2(na))\n",
+        // `delete` on a bare `na` id does nothing.
+        "line.new(bar_index, low, bar_index + 1, high)\nline.delete(na)\nlabel.delete(na)\nbox.delete(na)\nlinefill.delete(na)\npolyline.delete(close > open ? na : na)\nplot(close)\n",
         "var table t = table.new(position.top_right, 2, 2)\nif barstate.islast\n    table.cell(t, 0, 0, \"close\")\n    table.cell(t, 1, 0, str.tostring(close))\nplot(close)\n",
         "if bar_index % 4 == 0\n    log.info(\"bar {0} close {1}\", bar_index, close)\nif bar_index % 9 == 0\n    log.warning(\"nine\")\nplot(close)\n",
         "if ta.crossover(close, ta.sma(close, 5))\n    alert(\"up \" + str.tostring(close), alert.freq_once_per_bar)\nalertcondition(close > open, \"Green\", \"green bar\")\nplot(close)\n",
@@ -1830,6 +1832,37 @@ fn a_runtime_error_is_the_interpreters() {
             chart.plots[0][bar].to_bits(),
             expected.to_bits(),
             "bar {bar}"
+        );
+    }
+}
+
+/// A setter whose drawing or point is a bare `na`, or a constructor with such
+/// a point, stops both engines at the same instruction.
+#[test]
+fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
+    for call in [
+        "line.set_x1(na, 1)",
+        "box.set_lefttop(na, 1, 2.0)",
+        "table.cell(na, 0, 0, \"x\")",
+        "label.set_point(label.new(bar_index, close), na)",
+        "line.new(first_point=na, second_point=na)",
+        "label.new(point=na)",
+        "box.new(chart.point.now(1.0), na)",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Missing\")\nif bar_index == 5\n    {call}\nplot(close)\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let data = synthetic_data(12);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        assert_eq!(reference.bars_executed, 5, "{call}");
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(
+            assert_agrees(&reference, &chart, call),
+            Agreement::Stopped,
+            "{call}"
         );
     }
 }
