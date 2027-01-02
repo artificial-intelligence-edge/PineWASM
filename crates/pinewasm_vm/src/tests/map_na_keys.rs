@@ -3,6 +3,7 @@
 //! pairs. Expected values are worked out by hand.
 use super::{compile, data_from_close, floats, tick, RealtimeSim};
 use crate::{run, RunOptions, RunOutcome, RuntimeErrorKind};
+use pinewasm_csil::CsilInstr;
 
 /// Each key type, with one key that is not `na`.
 const KEYS: [(&str, &str); 5] = [
@@ -78,10 +79,12 @@ fn an_na_key_is_found_replaced_and_removed_like_any_key() {
         // Absent first (0, na, na). `put` returns na, na and then the replaced
         // 3. The map holds two pairs, `na` holding 7 and the other key 4. After
         // `remove` returns 7, `na` is gone and one pair is left. The script's
-        // own `==` still never finds `na` equal to `na`.
+        // own `==` still never finds `na` equal to `na`. A string that is
+        // declared with `na` holds an empty string, which equals itself.
+        let equals_itself = i64::from(ty == "string");
         assert_eq!(
             first(&body),
-            [0, -1, -1, -1, -1, 3, 2, 7, 1, 4, 7, 0, 1, 0],
+            [0, -1, -1, -1, -1, 3, 2, 7, 1, 4, 7, 0, 1, equals_itself],
             "{ty}"
         );
     }
@@ -144,10 +147,10 @@ fn a_map_loop_that_writes_values_reads_the_na_key_from_its_snapshot() {
 
 #[test]
 fn an_empty_string_and_na_are_the_same_key() {
-    // The first and the second key of one pair: `na`, its cast to a string
-    // (an empty string) and a literal empty string, in every order. A blank is
-    // another key.
-    let keys = ["missing", "string(na)", "\"\""];
+    // The first and the second key of one pair, in every order: `na` itself, a
+    // variable declared with `na` and its cast to a string (both an empty
+    // string) and a literal empty string. A blank is another key.
+    let keys = ["na", "missing", "string(na)", "\"\""];
     for first_key in keys {
         for second_key in keys {
             let body = format!(
@@ -181,7 +184,7 @@ fn an_empty_string_and_na_are_the_same_key() {
 fn the_missing_string_key_reads_back_as_first_stored() {
     // A later `put` replaces the value, not the key. An empty string equals an
     // empty string; `na` equals nothing.
-    let body = "string missing = na\n\
+    let body = "string missing = bar_index == 0 ? na : \"x\"\n\
                 a = map.new<string, int>()\n\
                 a.put(\"\", 1)\n\
                 a.put(missing, 2)\n\
@@ -277,6 +280,35 @@ fn a_missing_bool_key_still_stops_the_run() {
              plot(m.size())\n"
         );
         let outcome = outcome(&body, 1, &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
+        assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::TypeMismatch);
+        assert_eq!(
+            outcome.errors[0].message,
+            "a `bool` map key must not be `na`"
+        );
+    }
+}
+
+#[test]
+fn an_na_bool_key_of_a_program_built_by_hand_stops_the_run() {
+    for call in [
+        "m.put(true, 1)",
+        "m.get(true)",
+        "m.contains(true)",
+        "m.remove(true)",
+    ] {
+        let mut program = compile(&format!(
+            "//@version=6\nindicator(\"M\")\nm = map.new<bool, int>()\n{call}\nplot(m.size())\n"
+        ));
+        let main = &mut program.functions[0];
+        main.budget_reference = None;
+        let key = main
+            .code
+            .iter()
+            .position(|instr| *instr == CsilInstr::PushBool(true))
+            .expect("the key");
+        main.code[key] = CsilInstr::PushNa;
+        let outcome = run(&program, &data_from_close(&[1.0]), &RunOptions::default());
         assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
         assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::TypeMismatch);
         assert_eq!(
