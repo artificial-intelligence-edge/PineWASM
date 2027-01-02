@@ -6,8 +6,8 @@
 
 use crate::inputs::input_kind_type;
 use pinewasm_hir::{
-    BuiltinSeries, CalendarField, CollectionFunc, InputKind, LogLevel, OrderKind, PureFunc,
-    Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
+    BuiltinSeries, CalendarField, ChartType, CollectionFunc, InputKind, LogLevel, OrderKind,
+    PureFunc, Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
     STRATEGY_DIRECTION_TYPE, STR_FORMAT_MAX_ARGS,
 };
 use std::collections::HashMap;
@@ -37,10 +37,11 @@ pub enum TaParamKind {
     SourceDefaulted(BuiltinSeries),
     /// `series bool` condition (`ta.barssince`, `ta.valuewhen`).
     Condition,
-    /// An int within `min..=max`, baked as-is; optional when `default` is
-    /// set. A literal, an input, or a calculation of them is baked; a
-    /// parameter whose [`TaParam::max_qualifier`] is weaker than `input` is
-    /// lowered onto a run-time window instead (`ta.ema`, `ta.wma`, ...).
+    /// An int within `min..=max`; optional when `default` is set. A literal,
+    /// an input, or a calculation of them that the program can carry is
+    /// baked. The call reads any other `simple` value when it runs. A length
+    /// whose [`TaParam::max_qualifier`] is `series` also has a run-time
+    /// window (`ta.wma`, `ta.highest`, ...).
     ConstInt {
         min: i64,
         max: i64,
@@ -50,35 +51,36 @@ pub enum TaParamKind {
     /// literal, a calculation of constants or an input is baked as
     /// `f64::to_bits`; every other value up to the parameter's
     /// [`TaParam::max_qualifier`] is read on each call. Optional (trailing)
-    /// when `optional` — an omitted argument bakes no param (`ta.vwap`'s
-    /// `stdev_mult`, whose presence selects the banded tuple overload).
+    /// when `optional`. An omitted argument bakes no parameter.
     ConstFloat { positive: bool, optional: bool },
     /// A number within `0 ..= 100` inclusive (the `ta.percentile_*`
     /// percentage), baked or read as [`TaParamKind::ConstFloat`] is.
     ConstPercent,
-    /// A const `true`/`false` literal, baked as 1/0; optional when `default`
-    /// is set.
+    /// A bool; optional when `default` is set. A constant is baked as 1/0;
+    /// every other value up to the parameter's [`TaParam::max_qualifier`] is
+    /// read on each call.
     ConstBool { default: Option<bool> },
     /// A `timeframe` string (`timeframe.change`). Its only user is lowered
     /// onto `time(timeframe)` before any param is baked, so it accepts a
     /// `series string`; see its declared [`TaParam::max_qualifier`].
-    /// Optional when `default` is set.
-    ConstTimeframe { default: Option<i64> },
+    /// Optional: without it, the call uses the chart's timeframe.
+    ConstTimeframe,
 }
 
 impl TaParamKind {
     /// The strongest qualifier this kind takes unless its parameter says
-    /// otherwise: runtime operands take `series`, an int fixed before the first
-    /// bar takes `input`, a float that is not a length takes `simple`, and a
-    /// bool must be a `true`/`false` literal.
+    /// otherwise: runtime operands take `series`, and a number or bool takes
+    /// `simple`.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
                 Qualifier::Series
             }
-            TaParamKind::ConstFloat { .. } | TaParamKind::ConstPercent => Qualifier::Simple,
-            TaParamKind::ConstInt { .. } => Qualifier::Input,
-            TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
+            TaParamKind::ConstInt { .. }
+            | TaParamKind::ConstFloat { .. }
+            | TaParamKind::ConstPercent
+            | TaParamKind::ConstBool { .. } => Qualifier::Simple,
+            TaParamKind::ConstTimeframe => Qualifier::Const,
         }
     }
 }
@@ -118,9 +120,8 @@ impl TaParam {
         match self.kind {
             TaParamKind::ConstInt { default, .. } => default.is_none(),
             TaParamKind::ConstBool { default } => default.is_none(),
-            TaParamKind::ConstTimeframe { default } => default.is_none(),
             TaParamKind::ConstFloat { optional, .. } => !optional,
-            TaParamKind::SourceDefaulted(_) => false,
+            TaParamKind::SourceDefaulted(_) | TaParamKind::ConstTimeframe => false,
             _ => true,
         }
     }
@@ -346,11 +347,11 @@ pub enum BuiltinFunctionKind {
     Plot,
     /// `indicator(title)` — script metadata declaration.
     Indicator,
-    /// `max_bars_back(series, length)` — requests a history ceiling of
-    /// `length` bars: the depth a history offset computed at run time may
-    /// reach. The call itself has no runtime effect and lowers to nothing; it
-    /// only raises the ceiling carried in the program's metadata. Callable at
-    /// any statement position.
+    /// `max_bars_back(var, num)` — requests a history buffer of at least
+    /// `num` bars, which is how far back a live bar may read a series of
+    /// the script. The call itself has no runtime effect and lowers to nothing;
+    /// it only raises the buffer size in the program's metadata. Callable at
+    /// any statement position, also in a function body.
     MaxBarsBack,
     /// A stateful `ta.*` function (`ta.change`, `ta.sma`, ...).
     Ta(TaFunc),
@@ -428,10 +429,10 @@ pub enum BuiltinFunctionKind {
     /// `request.security_lower_tf(symbol, timeframe, expression,
     /// ignore_invalid_symbol?, currency?, ignore_invalid_timeframe?,
     /// calc_bars_count?)`.
-    /// Produces an `array<float>` of the intrabar values within each chart bar,
-    /// read from an optional per-run host table (default empty). Checked by the
-    /// dedicated `analyze_security_lower_tf_call` analyzer; this VM only
-    /// aggregates UP, so intrabar decomposition is a host concern.
+    /// Produces an array of the expression's values on the lower-timeframe bars in each
+    /// chart bar. Their prices come from an optional per-run host table (default
+    /// empty). Checked by the dedicated `analyze_security_lower_tf_call` analyzer; this
+    /// VM only aggregates UP, so intrabar decomposition is a host concern.
     SecurityLowerTf,
     /// `ta.pivot_point_levels(type, anchor)`. Produces an
     /// `array<float>` of pivot levels computed from the PRIOR completed anchor
@@ -509,7 +510,8 @@ pub enum ParamTypeRule {
     NumericOrColor,
     /// Any value-producing type.
     AnyValue,
-    /// Value-producing types other than bool; booleans cannot be na.
+    /// Value-producing types other than bool, plot and hline: booleans cannot
+    /// be na, and the reference lists no plot or hline type for `na()`.
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
@@ -526,7 +528,7 @@ impl ParamTypeRule {
             ParamTypeRule::NumericOrBool => "int, float, or bool",
             ParamTypeRule::NumericOrColor => "int, float, or color",
             ParamTypeRule::AnyValue => "any value",
-            ParamTypeRule::NonBooleanValue => "a non-boolean value",
+            ParamTypeRule::NonBooleanValue => "a non-boolean value other than a plot or hline ID",
             ParamTypeRule::StringOnly => "string",
             ParamTypeRule::Stringable => "int, float, bool, string, or an array of them",
         }
@@ -601,7 +603,7 @@ pub enum PureResult {
     /// Always int, numeric argument kept as given (`math.floor`,
     /// `math.ceil` — identity on int input).
     Int,
-    /// Same numeric type as the argument (`math.abs`, `math.sign`).
+    /// Same numeric type as the argument (`math.abs`).
     Preserve,
     /// Int when every argument is int, else float with ints coerced
     /// (`math.min`, `math.max`).
@@ -667,8 +669,9 @@ pub const GENERIC_INPUT_SOURCE_PARAM_NAMES: [&str; 7] = [
 ];
 
 /// Parameter taxonomy shared by the host-backed `request.*` analyzer and the
-/// public compiler metadata generator. Selector strings are compile-time host
-/// lookup keys; the other parameters are ordinary series-capable values.
+/// public compiler metadata generator. Selector strings and the currency name the
+/// host's series, and a merge setting is fixed for the run; the other parameters are
+/// ordinary series-capable values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestParamKind {
     Selector,
@@ -676,18 +679,32 @@ pub(crate) enum RequestParamKind {
     Bool,
     Int,
     Numeric,
+    Currency,
+    Gaps,
+    Lookahead,
+}
+
+impl RequestParamKind {
+    /// The type of a `barmerge.*` setting, or `None` for another parameter.
+    pub(crate) fn merge_mode(self) -> Option<Type> {
+        match self {
+            Self::Gaps => Some(Type::BarmergeGaps),
+            Self::Lookahead => Some(Type::BarmergeLookahead),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn request_param_signature(func: RequestFunc) -> &'static [RequestParamKind] {
-    use RequestParamKind::{Bool, Int, Numeric, Selector, String};
+    use RequestParamKind::{Bool, Currency, Gaps, Int, Lookahead, Numeric, Selector, String};
 
-    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool, String];
-    const SPLITS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool];
-    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, String, Bool, String];
-    const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, String, Bool];
+    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, Gaps, Lookahead, Bool, Currency];
+    const SPLITS: &[RequestParamKind] = &[Selector, Selector, Gaps, Lookahead, Bool];
+    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, Gaps, Bool, Currency];
+    const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, Gaps, Bool];
     const CURRENCY_RATE: &[RequestParamKind] = &[Selector, Selector, Bool];
     const SEED: &[RequestParamKind] = &[Selector, Selector, Numeric, Bool, Int];
-    const QUANDL: &[RequestParamKind] = &[String, String, Int, Bool];
+    const QUANDL: &[RequestParamKind] = &[String, Gaps, Int, Bool];
 
     match func {
         RequestFunc::SecurityExpression => {
@@ -751,18 +768,20 @@ impl BuiltinFunction {
     }
 }
 
-// Chart-type context variables are stored as literals by the headless host,
-// but this catalog classifies them as Simple and permits their direct history. Keep
-// registration, qualification and history capability on this exact catalog;
-// neither the `chart.` prefix nor a non-Const qualifier grants that capability.
-const CHART_TYPE_PREDICATES: [(&str, bool); 7] = [
-    ("chart.is_standard", true),
-    ("chart.is_heikinashi", false),
-    ("chart.is_kagi", false),
-    ("chart.is_linebreak", false),
-    ("chart.is_pnf", false),
-    ("chart.is_range", false),
-    ("chart.is_renko", false),
+// The chart-type context variables, each with the one chart type for which it
+// is true. They all follow from one type, so they cannot contradict each other.
+// They are stored as literals, but this catalog classifies them as Simple and
+// permits their direct history. Keep registration, qualification and history
+// capability on this exact catalog; neither the `chart.` prefix nor a non-Const
+// qualifier grants that capability.
+const CHART_TYPE_PREDICATES: [(&str, ChartType); 7] = [
+    ("chart.is_standard", ChartType::Standard),
+    ("chart.is_heikinashi", ChartType::HeikinAshi),
+    ("chart.is_kagi", ChartType::Kagi),
+    ("chart.is_linebreak", ChartType::LineBreak),
+    ("chart.is_pnf", ChartType::PointFigure),
+    ("chart.is_range", ChartType::Range),
+    ("chart.is_renko", ChartType::Renko),
 ];
 
 /// A namespaced built-in constant (`math.pi`, `format.percent`, ...). Most
@@ -839,6 +858,16 @@ impl BuiltinRegistry {
         registry
     }
 
+    /// Set all seven chart-type predicates from the chart type of the host's bars.
+    pub fn with_chart_type(mut self, chart_type: ChartType) -> Self {
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            if let Some(constant) = self.constants.get_mut(name) {
+                constant.bool_value = Some(true_for == chart_type);
+            }
+        }
+        self
+    }
+
     /// Process-wide immutable standard registry.
     ///
     /// Constructing the implemented builtin surface
@@ -874,7 +903,7 @@ impl BuiltinRegistry {
                     declared_param("title", Type::String, Qualifier::Const, false),
                     declared_param("color", Type::Color, Qualifier::Series, false),
                     declared_param("linewidth", Type::Int, Qualifier::Input, false),
-                    declared_param("style", Type::String, Qualifier::Input, false),
+                    declared_param("style", Type::PlotStyle, Qualifier::Input, false),
                     declared_param("trackprice", Type::Bool, Qualifier::Input, false),
                     declared_param("histbase", Type::Float, Qualifier::Input, false),
                     declared_param("offset", Type::Int, Qualifier::Simple, false),
@@ -937,7 +966,13 @@ impl BuiltinRegistry {
             BuiltinFunction {
                 name: "max_bars_back",
                 params: vec![
-                    declared_param("var", Type::Float, Qualifier::Series, true),
+                    ruled_param(
+                        "var",
+                        Type::Float,
+                        ParamTypeRule::AnyValue,
+                        Qualifier::Series,
+                        true,
+                    ),
                     declared_param("num", Type::Int, Qualifier::Const, true),
                 ],
                 ret: Type::Void,
@@ -1126,8 +1161,8 @@ impl BuiltinRegistry {
             },
         );
 
-        // `request.security_lower_tf`. Produces an `array<float>` of the
-        // intrabar values within each chart bar; the argument surface
+        // `request.security_lower_tf`. Produces an array of the expression's
+        // values within each chart bar; the argument surface
         // (symbol, timeframe, expression) is validated by the dedicated
         // `analyze_security_lower_tf_call` analyzer. Host-or-default (empty
         // array); typed metadata remains available to editor consumers.
@@ -1284,10 +1319,8 @@ impl BuiltinRegistry {
             bool_value: None,
         };
         // Bool-valued constants (`chart.is_*`). The chart type is a host
-        // property, not a script value; each `chart.is_*` is a
-        // `const bool`. This headless VM has one feed and no chart-type host
-        // input, so we model the default: a standard chart
-        // (`chart.is_standard == true`, every other predicate `false`).
+        // property, not a script value. The default is a standard chart; a
+        // host with other bars sets the type through `with_chart_type`.
         let bool_const = |name: &'static str, value: bool| BuiltinConstant {
             name,
             value: 0.0,
@@ -1367,13 +1400,10 @@ impl BuiltinRegistry {
             constants.insert(c.name, c);
         }
         // `chart.is_*` — Simple chart-type context predicates with history.
-        // The chart type is a host property; this headless VM models only the
-        // default of a standard chart, so `chart.is_standard` folds
-        // to `true` and every other predicate to `false`. A script referencing
-        // any of them compiles and evaluates the constant bool; branches that
-        // depend on a non-standard chart type are statically dead here.
-        for (name, value) in CHART_TYPE_PREDICATES {
-            let c = bool_const(name, value);
+        // On the default standard chart `chart.is_standard` folds to `true` and
+        // every other predicate to `false`.
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            let c = bool_const(name, true_for == ChartType::default());
             constants.insert(c.name, c);
         }
         for c in [
@@ -1411,10 +1441,22 @@ impl BuiltinRegistry {
                 Type::Enum(STRATEGY_DIRECTION_TYPE.to_string())
             } else if name.starts_with("text.format_") {
                 Type::TextFormat
+            } else if name.starts_with("backadjustment.") {
+                Type::BackAdjustment
+            } else if name.starts_with("settlement_as_close.") {
+                Type::Settlement
             } else if matches!(name, "display.all" | "display.none") {
                 Type::PlotSimpleDisplay
             } else if name.starts_with("display.") {
                 Type::PlotDisplay
+            } else if name.starts_with("plot.style_") {
+                Type::PlotStyle
+            } else if name.starts_with("hline.style_") {
+                Type::HlineStyle
+            } else if name.starts_with("barmerge.gaps_") {
+                Type::BarmergeGaps
+            } else if name.starts_with("barmerge.lookahead_") {
+                Type::BarmergeLookahead
             } else {
                 Type::String
             },
@@ -1547,7 +1589,7 @@ impl BuiltinRegistry {
             "strategy.oca.none",
             "strategy.oca.reduce",
             // `barmerge.*` — `request.security` merge-behavior tokens.
-            // Opaque string tokens like the blocks above; the security
+            // Two types of their own over the member names; the security
             // analyzer maps `gaps_on`/`gaps_off` to a gap mode and
             // `lookahead_on`/`lookahead_off` to a lookahead mode (see
             // `pinewasm_vm::resample`).
@@ -1767,16 +1809,17 @@ impl BuiltinRegistry {
     }
 
     /// Whether `name` is a built-in type or the namespace of a built-in
-    /// function, variable or constant (`ta`, `color`, `syminfo`, ...). The
-    /// An enum may not take such a name. The drawing,
-    /// collection and order-flow types are listed explicitly because some of
-    /// their calls are analyzed outside the registry.
+    /// function, variable or constant (`ta`, `color`, `syminfo`, ...).
+    /// An enum may not take such a name.
     pub fn is_builtin_type_or_namespace(&self, name: &str) -> bool {
-        const TYPES_AND_NAMESPACES: &[&str] = &[
-            "int",
-            "float",
-            "bool",
-            "string",
+        matches!(name, "int" | "float" | "bool" | "string") || self.is_builtin_namespace(name)
+    }
+
+    /// A variable of a user-defined type can have the name of a namespace.
+    /// Drawing, collection and order-flow calls can bypass the registry,
+    /// so their namespaces are also listed explicitly.
+    pub(crate) fn is_builtin_namespace(&self, name: &str) -> bool {
+        const NAMESPACES: &[&str] = &[
             "color",
             "array",
             "matrix",
@@ -1792,7 +1835,7 @@ impl BuiltinRegistry {
             "volume_row",
         ];
         let in_namespace = |full: &str| full.split_once('.').is_some_and(|(ns, _)| ns == name);
-        TYPES_AND_NAMESPACES.contains(&name)
+        NAMESPACES.contains(&name)
             || self.series.keys().any(|full| in_namespace(full))
             || self.functions.keys().any(|full| in_namespace(full))
             || self.constants.keys().any(|full| in_namespace(full))
@@ -1933,8 +1976,11 @@ fn display_params(kind: DisplayKind) -> Vec<ParamSpec> {
                 "color" | "colorup" | "colordown" | "textcolor" | "wickcolor" | "bordercolor" => {
                     declared_param(name, Type::Color, qualifier, required)
                 }
-                "title" | "text" | "style" | "char" | "location" | "size" | "format"
-                | "linestyle" => declared_param(name, Type::String, qualifier, required),
+                "title" | "text" | "style" | "char" | "location" | "size" | "format" => {
+                    declared_param(name, Type::String, qualifier, required)
+                }
+                // Only `hline` has this parameter here; `plot` is declared above.
+                "linestyle" => declared_param(name, Type::HlineStyle, qualifier, required),
                 "display" => {
                     declared_param(name, display_destination_type(kind), qualifier, required)
                 }
@@ -1991,11 +2037,16 @@ fn order_params(kind: OrderKind) -> Vec<ParamSpec> {
 
 fn security_params() -> Vec<ParamSpec> {
     vec![
-        declared_param("symbol", Type::String, Qualifier::Simple, true),
-        declared_param("timeframe", Type::String, Qualifier::Const, true),
+        declared_param("symbol", Type::String, Qualifier::Series, true),
+        declared_param("timeframe", Type::String, Qualifier::Series, true),
         numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
-        declared_param("gaps", Type::String, Qualifier::Const, false),
-        declared_param("lookahead", Type::String, Qualifier::Const, false),
+        declared_param("gaps", Type::BarmergeGaps, Qualifier::Const, false),
+        declared_param(
+            "lookahead",
+            Type::BarmergeLookahead,
+            Qualifier::Const,
+            false,
+        ),
         declared_param(
             "ignore_invalid_symbol",
             Type::Bool,
@@ -2003,15 +2054,15 @@ fn security_params() -> Vec<ParamSpec> {
             false,
         ),
         declared_param("currency", Type::String, Qualifier::Const, false),
-        declared_param("calc_bars_count", Type::Int, Qualifier::Const, false),
+        declared_param("calc_bars_count", Type::Int, Qualifier::Simple, false),
     ]
 }
 
 fn security_lower_tf_params() -> Vec<ParamSpec> {
     vec![
-        declared_param("symbol", Type::String, Qualifier::Simple, true),
+        declared_param("symbol", Type::String, Qualifier::Series, true),
         declared_param("timeframe", Type::String, Qualifier::Const, true),
-        numeric_qualified_param("expression", Qualifier::Series, true),
+        numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
         declared_param(
             "ignore_invalid_symbol",
             Type::Bool,
@@ -2025,7 +2076,7 @@ fn security_lower_tf_params() -> Vec<ParamSpec> {
             Qualifier::Series,
             false,
         ),
-        declared_param("calc_bars_count", Type::Int, Qualifier::Series, false),
+        declared_param("calc_bars_count", Type::Int, Qualifier::Simple, false),
     ]
 }
 
@@ -2061,8 +2112,14 @@ fn request_params(func: RequestFunc) -> Vec<ParamSpec> {
                 RequestParamKind::Selector => {
                     declared_param(name, Type::String, Qualifier::Const, required)
                 }
-                RequestParamKind::String => {
+                RequestParamKind::String | RequestParamKind::Currency => {
                     declared_param(name, Type::String, Qualifier::Series, required)
+                }
+                RequestParamKind::Gaps => {
+                    declared_param(name, Type::BarmergeGaps, Qualifier::Simple, required)
+                }
+                RequestParamKind::Lookahead => {
+                    declared_param(name, Type::BarmergeLookahead, Qualifier::Simple, required)
                 }
                 RequestParamKind::Bool => {
                     declared_param(name, Type::Bool, Qualifier::Series, required)
@@ -2307,7 +2364,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         TaParamKind::ConstBool {
             default: Some(true),
         },
-    );
+    )
+    .accepting(Qualifier::Series);
     let percentage = TaParam::new("percentage", TaParamKind::ConstPercent);
     let pos_float = |name: &'static str| {
         TaParam::new(
@@ -2465,13 +2523,13 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "ta.highestbars",
             TaFunc::HighestBars,
             BuiltinSeries::High,
-            Qualifier::Input,
+            Qualifier::Simple,
         ),
         src_len_defaulted(
             "ta.lowestbars",
             TaFunc::LowestBars,
             BuiltinSeries::Low,
-            Qualifier::Input,
+            Qualifier::Simple,
         ),
         src_runtime_len("ta.mom", TaFunc::Mom, Qualifier::Series),
         src_runtime_len("ta.roc", TaFunc::Roc, Qualifier::Series),
@@ -2519,12 +2577,11 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                 TaParam::new(
                     "offset",
                     TaParamKind::ConstInt {
-                        min: 0,
+                        min: -100_000,
                         max: 100_000,
                         default: None,
                     },
-                )
-                .accepting(Qualifier::Simple),
+                ),
             ],
         ),
         src_len("ta.rising", TaFunc::Rising),
@@ -2555,8 +2612,9 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.mfi", TaFunc::Mfi, vec![src("series"), length()]),
         ta_engine_function("ta.wpr", TaFunc::Wpr, vec![length()]),
         // Variable-style builtins: empty signatures. They read market data
-        // directly, are referenced as bare names (`ta.obv`), and keep
-        // per-site state like every other engine function.
+        // directly and are referenced as bare names (`ta.obv`). A mention that
+        // can miss bars reads a value that is worked out ahead of the script
+        // (`analyze_bar_variable`).
         ta_engine_function("ta.obv", TaFunc::Obv, vec![]),
         ta_engine_function("ta.accdist", TaFunc::AccDist, vec![]),
         ta_engine_function("ta.nvi", TaFunc::Nvi, vec![]),
@@ -2565,10 +2623,10 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.wad", TaFunc::Wad, vec![]),
         ta_engine_function("ta.wvad", TaFunc::Wvad, vec![]),
         ta_engine_function("ta.iii", TaFunc::Iii, vec![]),
-        // Bare variable `ta.vwap`; function overloads are intercepted by the
-        // analyzer because `ta.vwap(source)`, `ta.vwap(source, anchor)`, and
-        // tuple `ta.vwap(source, anchor, stdev_mult)` map to distinct engine
-        // tags with different runtime operands.
+        // Bare variable `ta.vwap`, which the analyzer builds as an anchored
+        // call; the tag here only marks the variable. The analyzer also
+        // intercepts the function overloads, to bind the optional daily anchor
+        // and select a tuple whenever stdev_mult is supplied.
         ta_engine_function("ta.vwap", TaFunc::Vwap, vec![]),
         ta_engine_function(
             "ta.stoch",
@@ -2637,8 +2695,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "timeframe.change",
             TaFunc::TimeframeChange,
             vec![
-                TaParam::new("timeframe", TaParamKind::ConstTimeframe { default: None })
-                    .accepting(Qualifier::Series),
+                TaParam::new("timeframe", TaParamKind::ConstTimeframe).accepting(Qualifier::Series)
             ],
         ),
         // Tuple-returning engine functions (`[a, b, c] = f(...)`). Each pushes
@@ -2708,7 +2765,7 @@ fn float_unary(name: &'static str, param: &'static str, func: PureFunc) -> Built
 }
 
 /// One-numeric-argument pure function with a non-`Float` result rule
-/// (`math.abs`/`math.sign` preserve, `math.floor`/`math.ceil` return int).
+/// (`math.abs` preserves the type, `math.floor` and `math.ceil` return int).
 fn numeric_unary(
     name: &'static str,
     param: &'static str,
@@ -2799,12 +2856,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             PureFunc::MathAbs,
             PureResult::Preserve,
         ),
-        numeric_unary(
-            "math.sign",
-            "number",
-            PureFunc::MathSign,
-            PureResult::Preserve,
-        ),
+        float_unary("math.sign", "number", PureFunc::MathSign),
         numeric_unary("math.floor", "number", PureFunc::MathFloor, PureResult::Int),
         numeric_unary("math.ceil", "number", PureFunc::MathCeil, PureResult::Int),
         BuiltinFunction {
@@ -3188,9 +3240,9 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
     };
     // A `simple` selector-token parameter (`backadjustment.*`,
     // `settlement_as_close.*`), `simple` in both overload families.
-    let token = |name: &'static str| ParamSpec {
-        max_qualifier: Qualifier::Simple,
-        ..sym(name, false)
+    let token = |name, ty| ParamSpec {
+        default_string: Some(""),
+        ..declared_param(name, ty, Qualifier::Simple, false)
     };
     // A required count (`ticker.linebreak`'s `number_of_lines`,
     // `ticker.pointfigure`'s `reversal`): `int` in both overload families,
@@ -3207,7 +3259,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
     vec![
         str_function(
             "ticker.new",
-            PureFunc::Ticker(TickerFunc::New),
+            PureFunc::StructuredTicker(TickerFunc::New),
             vec![
                 sym("prefix", true),
                 sym("ticker", true),
@@ -3216,26 +3268,26 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
                 // `backadjustment.*` / `settlement_as_close.*` const tokens.
                 // Each is a separate parameter, not a value passed through the
                 // `adjustment` slot.
-                token("backadjustment"),
-                token("settlement_as_close"),
+                token("backadjustment", Type::BackAdjustment),
+                token("settlement_as_close", Type::Settlement),
             ],
             PureResult::String,
         ),
         str_function(
             "ticker.modify",
-            PureFunc::Ticker(TickerFunc::Modify),
+            PureFunc::StructuredTicker(TickerFunc::Modify),
             vec![
                 sym("tickerid", true),
                 sym("session", false),
                 sym("adjustment", false),
-                token("backadjustment"),
-                token("settlement_as_close"),
+                token("backadjustment", Type::BackAdjustment),
+                token("settlement_as_close", Type::Settlement),
             ],
             PureResult::String,
         ),
         str_function(
             "ticker.heikinashi",
-            PureFunc::Ticker(TickerFunc::Heikinashi),
+            PureFunc::StructuredTicker(TickerFunc::Heikinashi),
             vec![sym("symbol", true)],
             PureResult::String,
         ),
@@ -3243,7 +3295,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         // analyze_pure_call. Both families also accept series arguments.
         str_function(
             "ticker.kagi",
-            PureFunc::Ticker(TickerFunc::Kagi),
+            PureFunc::StructuredTicker(TickerFunc::Kagi),
             vec![
                 string_param("symbol", true),
                 numeric_param("reversal", true),
@@ -3252,13 +3304,13 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.linebreak",
-            PureFunc::Ticker(TickerFunc::Linebreak),
+            PureFunc::StructuredTicker(TickerFunc::Linebreak),
             vec![sym("symbol", true), count("number_of_lines")],
             PureResult::String,
         ),
         str_function(
             "ticker.pointfigure",
-            PureFunc::Ticker(TickerFunc::Pointfigure),
+            PureFunc::StructuredTicker(TickerFunc::Pointfigure),
             vec![
                 sym("symbol", true),
                 sym("source", true),
@@ -3270,7 +3322,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.renko",
-            PureFunc::Ticker(TickerFunc::Renko),
+            PureFunc::StructuredTicker(TickerFunc::Renko),
             vec![
                 sym("symbol", true),
                 sym("style", true),
@@ -3282,7 +3334,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.standard",
-            PureFunc::Ticker(TickerFunc::Standard),
+            PureFunc::StructuredTicker(TickerFunc::Standard),
             // `symbol` is optional, defaulting to the chart's own
             // symbol. The canonical id has no way to say "current", so an
             // omitted argument materializes an explicit `syminfo.tickerid`
@@ -3295,7 +3347,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.inherit",
-            PureFunc::Ticker(TickerFunc::Inherit),
+            PureFunc::StructuredTicker(TickerFunc::Inherit),
             vec![sym("from_tickerid", true), sym("symbol", true)],
             PureResult::String,
         ),
@@ -3305,13 +3357,13 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         // function table and a bare read against the constant table.
         str_function(
             "syminfo.prefix",
-            PureFunc::SyminfoPrefix,
+            PureFunc::TickerPrefix,
             vec![sym("symbol", true)],
             PureResult::String,
         ),
         str_function(
             "syminfo.ticker",
-            PureFunc::SyminfoTicker,
+            PureFunc::TickerSymbol,
             vec![sym("symbol", true)],
             PureResult::String,
         ),
@@ -3700,8 +3752,8 @@ fn collection_functions() -> Vec<BuiltinFunction> {
         ArrayMode, ArrayNewBool, ArrayNewColor, ArrayNewFloat, ArrayNewInt, ArrayNewString,
         ArrayPercentRank, ArrayPercentileLinearInterpolation, ArrayPercentileNearestRank, ArrayPop,
         ArrayPush, ArrayRange, ArrayRemove, ArrayReverse, ArraySet, ArrayShift, ArraySize,
-        ArraySlice, ArraySome, ArraySort, ArraySortIndices, ArrayStandardize, ArrayStdev, ArraySum,
-        ArrayUnshift, ArrayVariance, StrSplit,
+        ArraySome, ArraySort, ArraySortIndices, ArrayStandardize, ArrayStdev, ArraySum,
+        ArrayUnshift, ArrayVariance, ArrayView, StrSplit,
     };
     [
         ArrayNewFloat,
@@ -3729,7 +3781,7 @@ fn collection_functions() -> Vec<BuiltinFunction> {
         ArrayFirst,
         ArrayLast,
         ArrayConcat,
-        ArraySlice,
+        ArrayView,
         ArrayCopy,
         ArrayFill,
         ArrayJoin,
@@ -4072,8 +4124,8 @@ mod registry_cache_tests {
             .lookup_function("request.security")
             .expect("request.security metadata");
         assert_eq!(security.params[0].ty, Type::String);
-        assert_eq!(security.params[0].max_qualifier, Qualifier::Simple);
-        assert_eq!(security.params[1].max_qualifier, Qualifier::Const);
+        assert_eq!(security.params[0].max_qualifier, Qualifier::Series);
+        assert_eq!(security.params[1].max_qualifier, Qualifier::Series);
         assert_eq!(security.params[2].type_rule, ParamTypeRule::NumericOrBool);
 
         let risk = registry

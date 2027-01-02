@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId, Type};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, Qualifier, SymbolId, Type};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
@@ -38,6 +38,20 @@ use crate::{
 /// How a refusal tells of something that a loop changes.
 pub(crate) const IN_A_LOOP: &str = "changes in the loop around the call";
 
+/// A position in the current statement. An input call can leave no
+/// variable behind, for example when a helper folds it into a length.
+#[derive(Clone, Copy)]
+pub(crate) struct NameMark {
+    names: usize,
+    inputs: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExportDependency {
+    Object(SymbolId),
+    Input(Span),
+}
+
 /// The variables that were looked up by name.
 #[derive(Default)]
 pub(crate) struct NamesFound {
@@ -48,8 +62,18 @@ pub(crate) struct NamesFound {
     /// For each variable that a library's own code writes, what the lowered value
     /// and the conditions around the write read.
     library_flow: HashMap<SymbolId, Vec<SymbolId>>,
+    /// The least qualifier with which a variable chooses an overload: series for
+    /// one of `Summary::reassigned`, the written one for a parameter, and for others
+    /// the strongest among those of their sources.
+    overload_qualifiers: HashMap<SymbolId, Qualifier>,
+    /// The variables of `Summary::last_writes` whose last `:=` is still to come.
+    /// Until then they choose an overload as series.
+    awaiting_write: HashSet<SymbolId>,
     /// The names of the parameters, whose variables are hidden.
     parameters: HashMap<SymbolId, String>,
+    /// A library input can be read directly by a write or by a condition
+    /// deciding whether that write takes place.
+    inputs: HashMap<SymbolId, Span>,
 }
 
 impl NamesFound {
@@ -60,6 +84,26 @@ impl NamesFound {
     /// `variable` is the parameter `name` of a function.
     pub(crate) fn note_parameter(&mut self, variable: SymbolId, name: &str) {
         self.parameters.insert(variable, name.to_owned());
+    }
+
+    /// The least qualifier with which `variable` chooses an overload.
+    pub(crate) fn overload_qualifier(&self, variable: SymbolId) -> Qualifier {
+        if self.awaiting_write.contains(&variable) {
+            return Qualifier::Series;
+        }
+        let known = self.overload_qualifiers.get(&variable);
+        known.copied().unwrap_or(Qualifier::Const)
+    }
+
+    /// The qualifier of the parameter `variable` is the `written` one, whatever
+    /// its value comes from.
+    pub(crate) fn settle_qualifier(&mut self, variable: SymbolId, written: Qualifier) {
+        self.overload_qualifiers.insert(variable, written);
+    }
+
+    /// The last `:=` to `variable` is analyzed.
+    pub(crate) fn end_writes(&mut self, variable: SymbolId) {
+        self.awaiting_write.remove(&variable);
     }
 
     /// The name of `variable`, if it is a parameter.
@@ -137,43 +181,184 @@ impl Analyzer<'_> {
         })
     }
 
+    /// Whether a loop around this code assigns to a variable from before it.
+    pub(crate) fn in_a_loop_with_changes(&self) -> bool {
+        self.loops_around
+            .iter()
+            .any(|around| !around.changed.is_empty())
+    }
+
+    /// Whether the end of a `for` around `value`, which is worked out before every
+    /// pass, can find another value in it on a later pass.
+    pub(crate) fn for_end_changes_value(&self, value: &HirExpr) -> bool {
+        let mut pending = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. } = expr.kind {
+                pending.push(symbol);
+            }
+        });
+        let mut seen = HashSet::new();
+        while let Some(symbol) = pending.pop() {
+            if self.changes_during_for_end(symbol) {
+                return true;
+            }
+            // Only a parameter of a function in the end gets its value again.
+            if seen.insert(symbol) && self.names.parameter(symbol).is_some() {
+                pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+            }
+        }
+        false
+    }
+
+    /// Whether `value` can be another one on a later pass of a loop around it.
+    pub(crate) fn a_pass_changes_value(&self, value: &HirExpr) -> bool {
+        self.loop_changes_value(value) || self.for_end_changes_value(value)
+    }
+
+    /// Whether what is known of `value` here can be wrong on a later pass of a loop or on
+    /// a later bar.
+    pub(crate) fn known_value_changes(&self, value: &HirExpr) -> bool {
+        self.a_pass_changes_value(value)
+            || if value.qualifier == Qualifier::Series {
+                self.reads_a_kept_value(value)
+            } else {
+                self.temporal_dependencies(value)
+            }
+    }
+
+    /// Whether `value` can come from a `var` or a `varip` that some statement writes. It
+    /// can hold what a later statement gave it on an earlier bar.
+    fn reads_a_kept_value(&self, value: &HirExpr) -> bool {
+        let mut pending = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. }
+            | HirExprKind::ReadVarDynamic { symbol, .. } = expr.kind
+            {
+                pending.push(symbol);
+            }
+        });
+        let mut seen = HashSet::new();
+        while let Some(symbol) = pending.pop() {
+            let declared = &self.symbols[symbol.0 as usize];
+            // One that nothing writes keeps its first value.
+            if (declared.persistent || declared.varip)
+                && self.persistent_write_plan.can_write(declared.decl_span)
+            {
+                return true;
+            }
+            if seen.insert(symbol) {
+                pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+            }
+        }
+        false
+    }
+
     /// Where the names of the next value or expression start.
-    pub(crate) fn names_found(&self) -> usize {
-        self.names.found.borrow().len()
+    pub(crate) fn names_found(&self) -> NameMark {
+        NameMark {
+            names: self.names.found.borrow().len(),
+            inputs: self.inputs.len(),
+        }
+    }
+
+    /// Initialization of a nested import can introduce unrelated inputs
+    /// from another source. Only a declaration in this library counts.
+    fn library_input_since(&self, since: NameMark, origin: Span) -> Option<Span> {
+        self.inputs
+            .get(since.inputs..)?
+            .iter()
+            .find(|input| input.span.source == origin.source)
+            .map(|input| input.span)
     }
 
     /// `variable` gets its value from the names found since `since`. Every place
     /// that gives a named variable a value says so.
-    pub(crate) fn note_sources(&mut self, variable: SymbolId, since: usize) {
+    pub(crate) fn note_sources(&mut self, variable: SymbolId, since: NameMark) {
+        if (self.library.is_some() || !self.lib_ctx.is_empty()) && self.inputs.len() > since.inputs
+        {
+            let declaration = self.symbols[variable.0 as usize].decl_span;
+            if let Some(input) = self.library_input_since(since, declaration) {
+                self.names.inputs.entry(variable).or_insert(input);
+            }
+        }
         let found = self.names.found.get_mut();
-        let mut names = found.split_off(since.min(found.len()));
+        let mut names = found.split_off(since.names.min(found.len()));
         let mut seen = HashSet::with_capacity(names.len());
         names.retain(|name| seen.insert(*name));
+        let declared = self.symbols[variable.0 as usize].decl_span;
+        if !self.declared_qualifiers.contains_key(&variable) {
+            let least = if self.persistent_write_plan.reassigned.contains(&declared) {
+                Some(Qualifier::Series)
+            } else {
+                let others = names.iter().filter(|name| **name != variable);
+                others
+                    .map(|name| self.names.overload_qualifier(*name))
+                    .max()
+            };
+            if let Some(least) = least {
+                let known = self.names.overload_qualifiers.entry(variable);
+                let known = known.or_insert(least);
+                *known = least.max(*known);
+            }
+        }
+        let writes = &self.persistent_write_plan.last_writes;
+        if writes.contains_key(&declared) && !self.names.sources.contains_key(&variable) {
+            self.names.awaiting_write.insert(variable);
+        }
         let sources = self.names.sources.entry(variable).or_default();
         sources.extend_from_slice(&names);
-        found.append(&mut names);
+        self.names.found.get_mut().append(&mut names);
+    }
+
+    /// The hidden variable `slot` gets its value from what `value` reads.
+    pub(crate) fn note_slot_sources(&mut self, slot: SymbolId, value: &HirExpr) {
+        let sources = self.names.sources.entry(slot).or_default();
+        visit_expr(value, &mut |child| {
+            if let HirExprKind::ReadVar { symbol, .. }
+            | HirExprKind::ReadVarDynamic { symbol, .. } = child.kind
+            {
+                sources.push(symbol);
+            }
+        });
     }
 
     /// Start with library globals resolved by the body (including calls
     /// to private helpers) or an omitted default. A caller's arguments and
     /// same-named locals are outside this scope.
-    pub(crate) fn export_global_object_since(&self, since: usize) -> Option<SymbolId> {
+    pub(crate) fn export_dependency_since(
+        &self,
+        since: NameMark,
+        definition: Span,
+    ) -> Option<ExportDependency> {
+        if let Some(input) = self.library_input_since(since, definition) {
+            // Direct calls are diagnosed once at the declaration, even
+            // when the export is unused. A helper is outside that span.
+            if input.start < definition.start || input.end > definition.end {
+                return Some(ExportDependency::Input(input));
+            }
+        }
         let globals = self.scopes.first()?;
         let found = self.names.found.borrow();
-        self.global_object_in(
-            found[since.min(found.len())..]
+        self.export_dependency_in(
+            found[since.names.min(found.len())..]
                 .iter()
                 .copied()
                 .filter(|id| globals.get(&self.symbols[id.0 as usize].name) == Some(id)),
         )
     }
 
-    fn global_object_in(&self, names: impl Iterator<Item = SymbolId>) -> Option<SymbolId> {
+    fn export_dependency_in(
+        &self,
+        names: impl Iterator<Item = SymbolId>,
+    ) -> Option<ExportDependency> {
         let globals = self.scopes.first()?;
         let mut seen = HashSet::new();
         let mut pending: VecDeque<_> = names.filter(|id| seen.insert(*id)).collect();
         while let Some(id) = pending.pop_front() {
             let symbol = &self.symbols[id.0 as usize];
+            if let Some(&input) = self.names.inputs.get(&id) {
+                return Some(ExportDependency::Input(input));
+            }
             // A top-level for-in binds the iterable and map snapshots in
             // the global scope. Follow these temporaries to their sources
             // so only a library author's named object can cause an error.
@@ -182,7 +367,7 @@ impl Analyzer<'_> {
                 && !symbol.name.starts_with('%')
                 && globals.get(&symbol.name) == Some(&id)
             {
-                return Some(id);
+                return Some(ExportDependency::Object(id));
             }
             let flow = self.names.library_flow.get(&id).into_iter().flatten();
             for &source in self
@@ -209,11 +394,20 @@ impl Analyzer<'_> {
         let mut flow = Vec::new();
         library_flow(statements, &mut Vec::new(), &mut flow);
         for (variable, sources) in flow {
-            self.names
-                .library_flow
-                .entry(variable)
-                .or_default()
-                .extend(sources);
+            for source in sources {
+                match source {
+                    LibraryRead::Variable(symbol) => {
+                        self.names
+                            .library_flow
+                            .entry(variable)
+                            .or_default()
+                            .push(symbol);
+                    }
+                    LibraryRead::Input(span) => {
+                        self.names.inputs.entry(variable).or_insert(span);
+                    }
+                }
+            }
         }
     }
 
@@ -260,14 +454,14 @@ impl Analyzer<'_> {
     /// Why an expression cannot be requested in the loops around it: one of them
     /// changes something that the expression depends on. Its names were found since
     /// `since`, and there were `variables` variables before it.
-    pub(crate) fn changed_by_a_loop(&self, since: usize, variables: usize) -> Option<Refusal> {
+    pub(crate) fn changed_by_a_loop(&self, since: NameMark, variables: usize) -> Option<Refusal> {
         if self.loops_around.is_empty() {
             return None;
         }
         let mut seen = HashSet::new();
         let found = self.names.found.borrow();
         // What the expression declares itself, it declares for each requested bar.
-        let mut pending: VecDeque<SymbolId> = found[since.min(found.len())..]
+        let mut pending: VecDeque<SymbolId> = found[since.names.min(found.len())..]
             .iter()
             .copied()
             .filter(|variable| (variable.0 as usize) < variables && seen.insert(*variable))
@@ -294,8 +488,9 @@ impl Analyzer<'_> {
         None
     }
 
-    /// Whether the code of a library's own variables declares `variable`. That code runs
-    /// ahead of the script, wherever the script is the first to use the library.
+    /// Whether the code of a library's own variables declares `variable`, or whether it
+    /// holds a field default. That code runs ahead of the script, wherever the script is
+    /// the first to use the library.
     pub(crate) fn is_library_variable(&self, variable: SymbolId) -> bool {
         let mut libraries = self.library_variables.iter();
         libraries.any(|variables| variables.contains(&variable.0))
@@ -440,13 +635,19 @@ pub(crate) fn assignments_in(expression: &ast::Expr, visit: &mut dyn FnMut(&ast:
     }
 }
 
-fn note_reads(expr: &HirExpr, reads: &mut Vec<SymbolId>) {
-    visit_expr(expr, &mut |child| {
-        if let HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } =
-            child.kind
-        {
-            reads.push(symbol);
+#[derive(Clone, Copy)]
+enum LibraryRead {
+    Variable(SymbolId),
+    Input(Span),
+}
+
+fn note_reads(expr: &HirExpr, reads: &mut Vec<LibraryRead>) {
+    visit_expr(expr, &mut |child| match child.kind {
+        HirExprKind::ReadVar { symbol, .. } | HirExprKind::ReadVarDynamic { symbol, .. } => {
+            reads.push(LibraryRead::Variable(symbol));
         }
+        HirExprKind::ReadInput { .. } => reads.push(LibraryRead::Input(child.span)),
+        _ => {}
     });
 }
 
@@ -455,9 +656,9 @@ fn note_reads(expr: &HirExpr, reads: &mut Vec<SymbolId>) {
 /// that they are in.
 fn library_flow(
     statements: &[HirStmt],
-    guards: &mut Vec<SymbolId>,
-    flow: &mut Vec<(SymbolId, Vec<SymbolId>)>,
-) -> Vec<SymbolId> {
+    guards: &mut Vec<LibraryRead>,
+    flow: &mut Vec<(SymbolId, Vec<LibraryRead>)>,
+) -> Vec<LibraryRead> {
     let outside = guards.len();
     let mut exits = Vec::new();
     for statement in statements {
@@ -511,8 +712,8 @@ fn library_flow(
 /// A `break` or a `continue` decides about every write of its loop.
 fn loop_flow(
     body: &[HirStmt],
-    guards: &mut Vec<SymbolId>,
-    flow: &mut Vec<(SymbolId, Vec<SymbolId>)>,
+    guards: &mut Vec<LibraryRead>,
+    flow: &mut Vec<(SymbolId, Vec<LibraryRead>)>,
 ) {
     let exits = library_flow(body, guards, flow);
     if !exits.is_empty() {

@@ -34,9 +34,9 @@ fn bits(values: &[Value]) -> Vec<Option<u64>> {
         .collect()
 }
 
-/// A periodic source and guard from a `TradingView` comparison. Counting
-/// executions instead of bars for the final offset would give 593 pivots
-/// on the first plot. Evaluating the call on skipped bars would give 394.
+/// A periodic source and guard. Counting executions instead of bars for the
+/// final offset would give 593 pivots on the first plot. Evaluating the call on
+/// skipped bars would give 394.
 #[test]
 fn sparse_pivots_confirm_at_a_bar_distance() {
     let program = compile(
@@ -282,9 +282,9 @@ fn live_ticks_give_the_values_of_one_run() {
     }
 }
 
-/// A length outside 0 to 100,000, or `na`, stops the run on the bar the call
-/// runs; 100,000 itself is accepted, and a call that a bar skips reads no
-/// length on that bar.
+/// A length outside 0 to 100,000 stops the run on the bar the call runs;
+/// 100,000 itself is accepted, and a call that a bar skips reads no length on
+/// that bar.
 #[test]
 fn lengths_outside_the_range_stop_the_run() {
     let data = data_from_close(&closes(12));
@@ -298,20 +298,8 @@ fn lengths_outside_the_range_stop_the_run() {
             "ta.pivotlow rightbars -1 is outside 0..=100000",
         ),
         (
-            "int r = bar_index >= 4 ? na : 1\nplot(ta.pivothigh(close, 1, r))\n",
-            "ta.pivothigh rightbars must be an int from 0 to 100000",
-        ),
-        (
-            "plot(ta.pivotlow(close, bar_index >= 4 ? na : 1.5, 1))\n",
-            "ta.pivotlow leftbars must be an int from 0 to 100000",
-        ),
-        (
             "plot(ta.pivotlow(close, bar_index >= 4 ? -1.5 : 1, 1))\n",
             "ta.pivotlow leftbars -1 is outside 0..=100000",
-        ),
-        (
-            "int n = na\nplot(bar_index >= 4 ? ta.pivothigh(close, n, 1) : 0.0)\n",
-            "ta.pivothigh leftbars must be an int from 0 to 100000",
         ),
         // An input beside a run-time width is checked where the call runs.
         (

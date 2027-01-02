@@ -19,7 +19,9 @@ pub const PINE_MONTH_SECONDS: i64 = 2_628_003;
 
 /// What Pine's `timeframe.in_seconds` returns for `tf`: [`timeframe_in_seconds`],
 /// except that a month is [`PINE_MONTH_SECONDS`]. Request comparisons
-/// keep the 30-day month of [`timeframe_in_seconds`].
+/// keep the 30-day month of [`timeframe_in_seconds`]. The call reads an empty
+/// string as the chart's timeframe before it comes here, so only an empty
+/// chart timeframe gets the nominal day.
 pub fn pine_timeframe_in_seconds(tf: &str) -> i64 {
     let bytes = tf.trim().as_bytes();
     match bytes.split_last() {
@@ -1319,7 +1321,18 @@ mod session_shape_tests {
     use pinewasm_tz::SessionShape as S;
 
     #[test]
-    fn the_shared_parser_accepts_exactly_what_time_session_reads() {
+    fn a_week_anchor_is_exchange_metadata_only() {
+        for spec in [
+            "1;1000-1500",
+            "1;1000-1500:12345#20260105/2;1000-1500:23456",
+        ] {
+            assert!(matches!(session_shape(spec), Some(S::SinglePeriod(_))));
+            assert!(TimeSession::parse(spec).is_none());
+        }
+    }
+
+    #[test]
+    fn unprefixed_sessions_follow_the_pine_session_grammar() {
         let mut texts: Vec<String> = [
             "24x7",
             "24X7",

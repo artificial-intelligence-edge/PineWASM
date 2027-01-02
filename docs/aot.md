@@ -93,10 +93,10 @@ The reviewed runtime checksums for this source revision are:
 
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
-| `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `155638698a13967300cd14674f9dedaa400993e7f6ed8f7c01c48c7281c5a344` |
-| `pinewasm_aot_runtime_broker.wasm` | `917619e5253ab24b708c94210b2fb8d0f047fea1f2c31a99132b83d76ca92fa5` |
-| `pinewasm_aot_runtime_ta.wasm` | `dd707367641b2e971bd8bef9d82f4f0767cecba0c6a9fcf8552dca3c481f6e48` |
+| `pinewasm_aot_runtime.wasm` | `0760e06840e0e734301c3ce010079232a46c80db00b6c3ecad8bca31168744b9` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `a326e9952a7d039deba3dff033cd85026d22c1485943b7faa8551b031f00f4ad` |
+| `pinewasm_aot_runtime_broker.wasm` | `54de0c66cb1775b9291558e518bff074e1ebb2a0e380817af51ae9764444dd47` |
+| `pinewasm_aot_runtime_ta.wasm` | `f552da2139b23e70603707018ff9baf129c2714f3975dab40b476a9e0a48ed82` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
 dedicated hosted-CI reproducibility job then reject any byte difference from
@@ -143,6 +143,9 @@ native backend to use WebAssembly values and typed memory lanes:
 | bool             | `i32` Kleene value (`false=0`, `na=1`, `true=2`) | `1`                 |
 | color            | packed `i32` RGBT (whole transparency)            | `0xFFFF_FFFF`       |
 | string/reference | `i32` handle                                     | `-1`                |
+
+A bool of a script is never `na`. The cell `1` marks a slot that has no value yet,
+and an `na` that a program built by hand pushes.
 
 The packed color cell carries exact RGB bytes and a whole transparency
 percentage. It has no room for the identity of the selected input. The
@@ -445,6 +448,12 @@ a marketing list of Pine Script® features. The current backend includes:
 - analyzable collection and UDT operations on the bounded native heap;
 - explicit `host.vm` plans for supported residual operations.
 
+A positive `calc_bars_count` declaration needs the interpreter's
+[calculation window](runtime.md#historical-calculation-windows). The
+portable compiler selects hosted execution. Native, linked chart and
+standalone WebAssembly builds reject positive windows even when a
+particular feed would fit inside the window.
+
 On the ordinary chart tier a `strategy()` declaration lowers natively and keeps
 the interpreter's broker in the host (`host_broker` in the layout). Orders,
 `strategy.*` reads, trade accessors and currency conversions are `host.vm`
@@ -455,16 +464,26 @@ returns the interpreter's own strategy results, so the native result ABI still
 encodes no broker state. Recalculating after fills, on every historical tick or
 only over the last `calc_bars_count` bars changes which executions happen, so a
 declaration that asks for one stays interpreter-hosted, and a run override that
-asks for one, market data the interpreter rejects as malformed, or a bar of the
+asks for one, lower bars for `use_bar_magnifier` (the native run cannot walk
+them), market data the interpreter rejects as malformed, or a bar of the
 run whose closing tick would not show the script the supplied bar (a high or
 low that does not bound the bar's other prices, or is missing), makes the host
 refuse with that reason: the native run stops at its
 first host call with an ABI mismatch, and draining the strategy results fails
-the same way. A strategy module with no host site at all has no broker to drain
+the same way. An indicator's host refuses malformed market data at both places
+too, with the interpreter's message. A module that never calls its host
+has no such check, so its loader sends malformed data to the interpreter
+itself (§6). A strategy module with no host site at all has no broker to drain
 and stays interpreter-hosted. The narrower standalone WebAssembly export can
 lower eligible strategy sources natively by linking the shared broker and
 emitting posture events. Other blockers are reported by `AotError` and recorded
 as `nativeBlocker` by the universal path.
+
+A nonempty `indicator(timeframe = ...)` declaration requires the
+[interpreter's calculation and publication schedule](runtime.md#indicator-calculation-periods).
+The universal artifact stays interpreter-hosted. Native, linked chart
+and standalone exports reject this declaration even if a future host
+might supply a chart with a matching period.
 
 The reproducible fixture census classifies compiler-valid programs as
 native or interpreter-hosted, then separates standalone modules from bounded
@@ -477,7 +496,7 @@ cargo xtask aot-census
 ```
 
 On the current 52 compiler-supported fixtures, 50 compile natively and
-2 use the interpreter-hosted tier. Of the native modules, 32 also pass the
+2 use the interpreter-hosted tier. Of the native modules, 31 also pass the
 zero-import standalone audit. The unused tint in `inputs.pine` allows a
 native build, though the free-form string input still needs a host.
 One hosted fixture is the `strategy()` source that places no orders and
@@ -601,11 +620,12 @@ the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
 
 A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.mom`, `ta.roc`, `ta.highest` or
-`ta.lowest` whose length is read on each bar keeps a separate observation
+`ta.lowest` whose length is read when the call runs keeps a separate observation
 window (two for `ta.vwma`). The slot itself needs only its current value.
 Each window normally reserves 131,072 cells, or 1 MiB. This covers the
 100,001 observations needed for momentum and rate of change at the maximum
-offset. A changing `ta.change` offset uses the slot's bar history instead.
+offset. A changing `ta.change` offset uses the slot's bar history instead, and
+so do `ta.mom` and `ta.roc` where a changing condition can skip them.
 
 At 250 full-sized windows the six builtin lanes and the windows alone would
 fill the 256 MiB standalone memory at 131,072 bars. With that many windows
@@ -705,6 +725,8 @@ trade view (`pinewasm_rt_broker_trade_f64` / `_i64`) and read the same current
 state as the interpreter; the time-valued ones share the `time` builtin's
 integer-sentinel gate. `calc_on_every_tick` is accepted but has no effect because
 the standalone WebAssembly request format contains historical bars, not realtime ticks.
+`use_bar_magnifier` has no effect either: the format carries no lower bars, so the
+module fills on the default price path.
 
 ### The chart timeframe and fixed-timezone calendars
 
@@ -717,15 +739,21 @@ alike. The module then answers these reads itself:
 - `timeframe.multiplier` and the `timeframe.is*` predicates
   including `timeframe.isticks` and `timeframe.isintraday` on tick charts;
 - `timeframe.in_seconds()`, and `timeframe.in_seconds(timeframe.period)` or
-  `timeframe.in_seconds(timeframe.main_period)` written out;
+  `timeframe.in_seconds(timeframe.main_period)` written out, or
+  `timeframe.in_seconds("")`;
 - `time_close`, computed on the exchange clock, and `timenow`, the last
   bar's `time_close`. Weekly and monthly bars end with their period's last
   session, or where the next bar opens around the clock and without a session.
-  Fixed widths such as `30D` keep their elapsed length. An intraday bar in
+  A `1D` bar ends with the session of its trading day
+  ([Daily chart closes](runtime.md#exchange-time-zones-and-sessions)).
+  Longer fixed widths such as `30D` keep their elapsed length. An intraday bar in
   a single daytime session ends no later than that session. Only a VM-backed
-  chart accepts a host's explicit `timeClose` lane.
+  chart accepts a host's explicit `timeClose` lane. A standalone request
+  carries no clock for `timenow`. A module that has a VM, linked or hosted,
+  follows the `timeNow` run option.
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
-  lowers onto it (below).
+  lowers onto it (below). The daily start of `ta.vwap` without an anchor is one
+  of these, over `"1D"`.
 
 The runtime accepts ASCII text without escapes and trims spaces. A bare
 number names minutes. The other time-based units are `S`, `D`, `W` and `M`.
@@ -766,7 +794,9 @@ comparison with a string the build cannot know, such as `syminfo.ticker`,
 concatenation, and any `str.*` call.
 
 `timeframe.in_seconds(tf)` of a string known when the module is built is
-answered too, and needs no request timeframe. That holds when every value
+answered too, and needs no request timeframe unless `tf` can be empty: an
+empty string measures the chart timeframe, so the module then lists and
+requires the field. The module answers the call when every value
 `tf` can take is a literal, an option of a text input with an `options=`
 list, a held text input (below), `na`, or a choice between them, as in
 `timeframe.in_seconds(close > open ? "30S" : "3D")`. The module carries each
@@ -803,7 +833,7 @@ group on.
 
 A module with a same-symbol `request.security` lane, a chart-relative one
 included, or a served `time(timeframe)` or `timeframe.change` on a fixed
-width, requires the request's `timeframe`, `timezone` and
+width (also the daily start of `ta.vwap` without an anchor), requires the request's `timeframe`, `timezone` and
 `session_hours` strings and lists them in `"required_fields"`. They are the market data's
 `syminfo.timezone` and `syminfo.session_hours` (`docs/runtime.md`, "Exchange
 time zones and sessions"); a host sends `"session_hours":""` when the feed
@@ -813,7 +843,8 @@ specification.
 
 A module that reads `time_close` or `timenow` without grouping bars still
 accepts a timeframe alone. When omitted, `timezone` defaults to UTC and
-`session_hours` to no declared hours. For a weekly or monthly chart, or an
+`session_hours` to no declared hours. For a weekly or monthly chart, a `1D`
+chart with a session that tells when the day ends, or an
 intraday chart with a single day session, the module needs a fixed offset
 or a zone it carries to find the closing instant. It rejects an unknown
 zone in those cases.
@@ -878,12 +909,15 @@ A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
 date. A request carries neither `timeClose` nor `tradingDay`. A bar of a weekly or
 monthly chart has the date of its last session. Any other bar is dated by its
 calculated close minus one millisecond on the exchange clock, using the same
-calendar as the interpreter. In months, a daily bar is dated by the day
+calendar as the interpreter. A `1D` bar counts as 24 hours long here. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
-A week starts on Monday; `n` weeks are
-blocks counted from the first Monday of the year that holds the week's
-Monday, so they restart each year; `n` months divide the absolute month index
+The exchange can name the first weekday of a daytime session and one
+dated change in `session_hours`. For these sessions a daily bar belongs to
+the week of the day it covers. Otherwise weeks start after the longest
+declared weekly break, with Monday as the default. Multiweek blocks restart
+annually on the corresponding shifted Monday calendar. A dated change
+splits a block at the first new week. Blocks of `n` months divide the absolute month index
 (`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
 calendar years, while `5M` does not restart each year. Gaps and lookahead work
 as for a fixed width. Around the clock, a daily bar stamped at 14:30 UTC
@@ -1086,6 +1120,14 @@ runs; every other request is refused. The certificates
 - `RegisterDrawing`, only immediately after a certified drawing `NewObject`
   in the same basic block (the `*.new` lowering): its operand is the fresh
   reference that `NewObject` pushed, and pop-then-push cannot overflow.
+  Labels, lines and boxes keep the VM's range check of `xloc.bar_index`
+  coordinates. A literal `xloc.bar_time`, a missing coordinate, an in-range
+  literal and a bounded offset from `bar_index` need none. For any other
+  coordinate the module compares the value with the bar itself and stops on
+  the VM's bar and instruction, with status 7 (`HEAP_REROUTE`) and the
+  message `Indicator failure: native heap error`. A polyline with points
+  needs the host. The separate signal slice described below can still
+  discard display-only code and its errors.
 - `NewObject` of that constructor pattern, as a program-level certificate.
   The erased site still charges `exec_new_object`'s fuel extra
   (`field_count - 1` after the dispatch unit), so fuel runs out at the same
@@ -1156,13 +1198,17 @@ grouped into alias classes (a value that provably cannot be a heap handle,
 such as a number read from an object field every write to which is a number,
 joins none), and `runtime.error`, a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) holds one,
-`math.random` and unknown opcodes are always live. A `ta.sma` or `ta.change` call
+some requests with a `calc_bars_count` (see the list below),
+`math.random` and unknown opcodes are always live. The error that the compiler adds
+to `line.get_price`, for a line with `xloc.bar_time`, is live only when the price is
+(`a_display_price_of_a_line_leaves_the_module_with_its_check`). A `ta.sma` or `ta.change` call
 of the chart whose length follows inputs stays in place, with the check of that length,
 unless the call reads the length on each bar. What else only erased code read goes with
 it: a request, also one that the module cannot serve, a pivot whose widths are read on
-each execution, which the tier cannot run, the table row of a length, and the runtime ABI
+each execution or a call that sizes its window when it runs, which the tier cannot run,
+the table row of a length, and the runtime ABI
 that they needed. The slice of a strategy keeps every plot (see below), so there a plotted
-pivot of that kind refuses the module. The sliced program is re-validated, and if an indicator's
+pivot or window of that kind refuses the module. The sliced program is re-validated, and if an indicator's
 slice does not compile the whole program is compiled as before. A strategy's slice is its
 last attempt (see below), so its refusal is the one reported.
 
@@ -1172,7 +1218,15 @@ Display code can still refuse the script in these cases
 - `runtime.error`, `math.random`, and a request whose program holds a
   `runtime.error`. They always stay, and a module can run none of them. That includes
   the errors that the compiler adds: for a step in `for ... by` that is not a positive
-  literal, and for a map that changes while a `for ... in` walks it.
+  literal, for a map that changes while a `for ... in` walks it, for a
+  `request.security_lower_tf` timeframe above the chart's, unless
+  `ignore_invalid_timeframe` is a constant `true`, and for a symbol of that function that
+  only the run knows, such as an input.
+- A request with a [`calc_bars_count`](runtime.md#limiting-the-history-of-a-request) that
+  can stop the run or decide the count of another request. That is one whose count is not
+  a constant, such as an input, or one whose expression another request reads with
+  another count. The slice leaves out a request with a constant count if every request of
+  the same expression has that count (`a_counted_request_of_display_code_is_erased`).
 - A drawing, an object or a collection that is in one alias class with a collection or
   an object that the output reads. It is stored there, it takes a value straight out of
   there, or a choice gives a value from either. What a call on the collection returns
@@ -1257,7 +1311,12 @@ CSAW artifacts keep the flat default, which their loader may overwrite.
 The interpreter's cumulative budget (`max_instructions_per_run`) defaults
 to four billion regardless of bar count. The standalone budget is lower below
 4,000 bars, equal at 4,000 bars, and higher above 4,000 bars. A host comparing
-the two routes can give the interpreter the same budget as the module.
+the two routes can give the interpreter the same budget as the module. The
+interpreter also charges an order call for the
+[order book it goes through](runtime.md#resource-limits-and-runtime-errors),
+and an exit for each open trade after the first that it can close. A
+standalone module does not: it limits waiting orders, stored exits and open
+trades to 10,000 each instead.
 
 **Naming a refusal.** `StandaloneWasmNotStandalone` says only that `host.vm`
 would be imported. The refusal `standalone_eligibility` returns names the Pine
@@ -1394,8 +1453,9 @@ read, a timeframe worked out by an expression, and a timeframe no option of whic
 the module can serve. The error's kind, class, site and feature are unchanged.
 A standalone module refuses a true/false result with
 `request.security: the expression uses a true/false result`. Native and
-linked chart modules read that result from the host as a `Bool3` cell,
-preserving missing values between closes with `barmerge.gaps_on`.
+linked chart modules read that result from the host as a `Bool3` cell. It is
+false on a bar without a requested value, also between closes with
+`barmerge.gaps_on`.
 
 A request carries the chart's own bars and none of the other feeds or clocks
 the interpreter's host can supply, which leaves these documented differences
@@ -1466,8 +1526,8 @@ These keep `host.vm` and fail closed: an expression that runs as a
 another symbol's feed; a calendar week
 or month literal in a spelling the module does not read; a timeframe computed
 by an input expression;
-a boolean-valued expression, `barstate.*` in the secondary context, a history
-offset computed from inputs, and `ta.atr`, `ta.hma` or `ta.vwma` there;
+a boolean-valued expression, `barstate.*` in the secondary context and a history
+offset computed from inputs;
 expressions needing more than 16 ta slots, 16 history slots or 32 stack cells;
 and a literal `NaN` constant.
 
@@ -1485,10 +1545,13 @@ Array elements use one of four lanes: `float` (`f64`), `int` (`i64`), and
 collection calls are the constructors (`array.new_float`/`new_int`/`new_bool`/
 `new_color`, `array.from`), `push`, `get`, `set`, `size`, `shift`, `pop`,
 `first`, `last`, `clear`, and the aggregates `sum`, `avg`, `min`, `max`,
-`stdev` and `variance`. With an `na` index, `get` returns `na` and `set`
-leaves the array unchanged, even when it is empty.
+`stdev` and `variance`. With an `na` index, `get` returns `na`, or `false` from
+a `bool` array, and `set` leaves the array unchanged, even when it is empty.
 The aggregates need an `int` or `float` lane; they skip
-`na` and add in element order, as the interpreter does. The heap is all or
+`na` and add in element order, as the interpreter does. The integer forms of
+`sum`, `min` and `max` need an `int` lane and return an exact `int`. A present
+sum equal to the smallest 64-bit integer stops the module, because its integer
+lane uses that value for `na`. The heap is all or
 nothing: one collection call outside this list keeps every heap operation of
 the program on `host.vm`. So does a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) has collections or
@@ -1643,9 +1706,15 @@ call, which leaves the first run's results as they were. A loader that needs
 a second run instantiates the module again. The compiled
 `WebAssembly.Module` is what a host caches.
 
-`chartInit` first validates `data` with the same `MarketData::validate`
-check used by the interpreter and incremental sessions. It then declines,
-with status 6 and its reason as command 9, a request that lies outside the
+`chartInit` validates `data` with the same `MarketData::validate` check used
+by the interpreter and incremental sessions, for an indicator as for a
+strategy. It checks every bar of the feed, also those after `maxBars`. Data
+that fail are declined with status 6, and command 9 returns the message the
+interpreter gives for them. JSON cannot hold NaN or infinity. A `mintick`,
+`syminfo.pointvalue`, `syminfo.mincontract` or requested bar with such a value
+is declined with status 6 too, but with the JSON reader's message. In the same
+way `chartInit` declines, with its own
+reason, a request that lies outside the
 module's memory, whose `bars` differ from `prepare`'s or from
 `min(maxBars, data bars)`, a `realtime` or `profile` run, a `maxStackDepth`
 below the program's stack depth, a `maxVmBytesPerRun` below the default, a
@@ -1737,13 +1806,20 @@ specification) are what they were.
   instruction that spends the bar's budget runs the interpreter's own code,
   so its error stands, with status 5, unless the program carries that
   earlier code, and then it is handed back as well.
-- **History offsets.** A history offset computed at run time that passes
-  `max_bars_back` stops the run with status 5. The module leaves the offset
-  in scratch cell 1, and the error names it and the limit, as the
-  interpreter's does. One offset is handed back with status 6 instead. The
+- **History offsets.** A history offset computed at run time that passes the
+  most history of its series (10,000 bars for `open`, `high`, `low`, `close`
+  and `time`, else 5000) stops the run with status 5. The module leaves the
+  offset in scratch cell 1, and the error names it and the limit, as the
+  interpreter's does. A read within that limit but past the history buffer of
+  a series of the script is handed back with status 6: the interpreter
+  [starts again with a larger buffer](runtime.md#max_bars_back-how-far-history-reaches),
+  and the buffers of a module are fixed. The same holds when a request
+  program that the host runs needs a larger buffer. What such a program gave up
+  counts toward the run and not toward the bar, and a host call has one
+  counter for both. One more offset is handed back. The
   interpreter reads a fractional offset (the value of a kept `int / int`
   quotient, §3) as a number of bars up to 2^64, and the module's cell holds
-  one below 2^63. An offset between the two is past every `max_bars_back`,
+  one below 2^63. An offset between the two is past what any series keeps,
   and only the interpreter can name it.
 - **String budget.** The interpreter reserves bytes of
   `maxStringBytesPerRun` at three instructions a module runs itself. A

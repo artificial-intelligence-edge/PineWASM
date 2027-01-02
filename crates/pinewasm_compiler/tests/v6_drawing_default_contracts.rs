@@ -3,6 +3,15 @@ use pinewasm_compiler::{compile_and_run, CompileOptions, MarketData, RunOptions}
 use serde_json::{json, Value};
 
 fn drawings(body: &str) -> Value {
+    run(&format!(
+        "if barstate.islast\n{}",
+        body.lines()
+            .map(|line| format!("    {line}\n"))
+            .collect::<String>()
+    ))
+}
+
+fn run(body: &str) -> Value {
     let market = MarketData {
         open: vec![10.0; 8],
         high: vec![12.0; 8],
@@ -12,12 +21,7 @@ fn drawings(body: &str) -> Value {
         timeframe: "1D".into(),
         ..MarketData::default()
     };
-    let source = format!(
-        "//@version=6\nindicator(\"Drawing defaults\",overlay=true)\nif barstate.islast\n{}",
-        body.lines()
-            .map(|line| format!("    {line}\n"))
-            .collect::<String>()
-    );
+    let source = format!("//@version=6\nindicator(\"Drawing defaults\",overlay=true)\n{body}\n");
     let result = compile_and_run(
         &source,
         &market,
@@ -153,6 +157,71 @@ table.cell_set_text(t,0,0,"New")"#,
     expected["text_color"] = json!("#F23645");
     expected["bgcolor"] = json!("#2962FF");
     assert_eq!(d["tables"][0]["cells"][0]["attrs"], expected);
+}
+
+#[test]
+fn omitted_setter_values_write_the_documented_defaults() {
+    let start = r#"l=label.new(0,12,"L",size=size.huge,text_formatting=text.format_bold)
+b=box.new(0,12,1,9,text="B",text_formatting=text.format_italic)
+t=table.new(position.top_right,1,1,frame_width=3,border_width=4,frame_color=color.red)
+table.cell(t,0,0,"C",text_size=30,text_formatting=text.format_bold)
+"#;
+    for calls in [
+        "label.set_size(l)\nlabel.set_text_formatting(l)\nbox.set_text_formatting(b)\ntable.set_frame_width(t)\ntable.set_border_width(t)\ntable.set_frame_color(t)\ntable.cell_set_text_size(t,0,0)\ntable.cell_set_text_formatting(t,0,0)",
+        "label.set_size(id=l)\nlabel.set_text_formatting(id=l)\nbox.set_text_formatting(id=b)\ntable.set_frame_width(table_id=t)\ntable.set_border_width(table_id=t)\ntable.set_frame_color(table_id=t)\ntable.cell_set_text_size(row=0,column=0,table_id=t)\ntable.cell_set_text_formatting(row=0,column=0,table_id=t)",
+        "l.set_size()\nl.set_text_formatting()\nb.set_text_formatting()\nt.set_frame_width()\nt.set_border_width()\nt.set_frame_color()\nt.cell_set_text_size(0,0)\nt.cell_set_text_formatting(0,0)",
+    ] {
+        let d = drawings(&format!("{start}{calls}"));
+        let label = &d["labels"][0]["fields"];
+        assert_eq!(label["size"], "size.normal", "{calls}");
+        assert_eq!(label["text_formatting"], "text.format_none", "{calls}");
+        assert_eq!(label["text"], "L");
+        let text_box = &d["boxes"][0]["fields"];
+        assert_eq!(text_box["text_formatting"], "text.format_none", "{calls}");
+        let table = &d["tables"][0];
+        assert_eq!(table["fields"]["frame_width"], 0, "{calls}");
+        assert_eq!(table["fields"]["border_width"], 0, "{calls}");
+        assert_eq!(table["fields"]["frame_color"], Value::Null, "{calls}");
+        assert_eq!(table["cells"][0]["attrs"], default_cell("C"), "{calls}");
+    }
+}
+
+#[test]
+fn an_omitted_setter_value_resets_a_kept_drawing_on_the_bars_that_ask() {
+    // Bars 0 to 7: the function gives a format on even bars and none on odd ones,
+    // so the last bar resets the label and the bar before it does not.
+    let body = |last: &str| {
+        format!(
+            "restyle(label x, bool styled) =>\n    if styled\n        x.set_size(size.huge)\n        x.set_text_formatting(text.format_bold)\n    else\n        x.set_size()\n        x.set_text_formatting()\n    0\nvar l = label.new(0, 12, \"L\")\nif bar_index <= {last}\n    restyle(l, bar_index % 2 == 0)"
+        )
+    };
+    for (last, size, format) in [
+        ("6", "size.huge", "text.format_bold"),
+        ("7", "size.normal", "text.format_none"),
+    ] {
+        let d = run(&body(last));
+        assert_eq!(d["labels"][0]["fields"]["size"], size);
+        assert_eq!(d["labels"][0]["fields"]["text_formatting"], format);
+    }
+}
+
+#[test]
+fn a_given_setter_value_still_wins_over_the_default() {
+    let d = drawings(
+        r#"l=label.new(0,12,"L")
+l.set_size(size=18)
+l.set_text_formatting(text_formatting=text.format_bold)
+t=table.new(position.top_right,1,1)
+t.set_frame_width(2)
+int missing=na
+t.set_border_width(missing)"#,
+    );
+    let label = &d["labels"][0]["fields"];
+    assert_eq!(label["size"], 18);
+    assert_eq!(label["text_formatting"], "text.format_bold");
+    assert_eq!(d["tables"][0]["fields"]["frame_width"], 2);
+    // A value that is `na` is not an omitted one.
+    assert_eq!(d["tables"][0]["fields"]["border_width"], Value::Null);
 }
 
 #[test]
