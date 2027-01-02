@@ -2347,11 +2347,13 @@ fn ta_engine_const_argument_violations_are_e0219() {
     // alma's offset must be a simple number.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.alma(close, 9, close, 6))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
-    // tr's handle_na must be a bool literal.
-    let (_, diagnostics) = check("indicator(\"TA\")\nb = true\nplot(ta.tr(b))\n");
+    // tr's handle_na must be a simple bool.
+    let (_, diagnostics) = check("indicator(\"TA\")\nb = close > open\nplot(ta.tr(b))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
     assert!(
-        diagnostics[0].message.contains("must be `true` or `false`"),
+        diagnostics[0]
+            .message
+            .contains("must be a simple bool, found series bool"),
         "diagnostics: {diagnostics:?}"
     );
 }
@@ -3162,7 +3164,7 @@ fn ta_extended_batch_const_argument_violations_are_e0219() {
     let (_, diagnostics) = check("indicator(\"TA\")\nn = bar_index\nplot(ta.tsi(close, n, 25))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 
-    // ta.kcw's useTrueRange is a bool literal.
+    // ta.kcw's useTrueRange is a simple bool, not an int.
     let (_, diagnostics) = check("indicator(\"TA\")\nplot(ta.kcw(close, 5, 2, 1))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0219"]);
 }

@@ -1134,8 +1134,8 @@ pub struct TaStateDecl {
     #[serde(with = "ta_params_serde")]
     pub params: Vec<i64>,
     /// The parameters that the call reads each time it runs, one bit each
-    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
-    /// parameter order, above the operands of the function. The entry in
+    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats (1 or 0
+    /// for a flag), in parameter order, above the operands of the function. The entry in
     /// `params` is then only a legal placeholder. Zero when every parameter
     /// is fixed for the run. For one that sizes the state, see
     /// [`Self::sizes_window_on_call`].
@@ -1179,6 +1179,10 @@ impl TaStateDecl {
             (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
                 "percentage"
             }
+            (TaFunc::Stdev | TaFunc::Variance, 1) => "biased",
+            (TaFunc::Kc | TaFunc::Kcw, 2) => "useTrueRange",
+            (TaFunc::Alma, 3) => "floor",
+            (TaFunc::Tr, 0) => "handle_na",
             (func, 0) if matches!(func.engine_param_rule(0), Some(TaParamRule::Length { .. })) => {
                 "length"
             }
@@ -3723,7 +3727,7 @@ mod ta_formula_tests {
             let cells = |decl: &TaStateDecl| {
                 pinewasm_ta::cells_for(&pinewasm_ta::Decl::new(func, &decl.params).unwrap())
             };
-            for (row, rule) in rules.iter().enumerate() {
+            for row in 0..rules.len() {
                 let decl = with(row, 2);
                 let named = decl.runtime_param_name(row as u32).is_some();
                 let timeframe = func == TaFunc::TimeframeChange;
@@ -3737,17 +3741,17 @@ mod ta_formula_tests {
                         "inc",
                         "max",
                         "percentage",
+                        "biased",
+                        "useTrueRange",
+                        "floor",
+                        "handle_na",
                     ]
                     .contains(&name)
                 });
                 if named {
                     assert_eq!(decl.reads_length_on_call(), length, "{func:?} {row}");
                 }
-                assert_eq!(
-                    named,
-                    *rule != TaParamRule::Bool01 && !pivot && !timeframe,
-                    "{func:?} {row}"
-                );
+                assert_eq!(named, !pivot && !timeframe, "{func:?} {row}");
                 if pivot {
                     continue;
                 }

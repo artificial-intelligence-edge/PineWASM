@@ -45,7 +45,7 @@ fn owned_param_rule_matches_the_engine_slice_for_every_function_and_index() {
         }
         .param_rule(1),
         Some(TaParamRule::IntRange {
-            min: 0,
+            min: -100_000,
             max: 100_000
         })
     );

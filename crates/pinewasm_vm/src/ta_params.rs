@@ -101,8 +101,8 @@ pub(crate) fn runtime_param_bits(rule: pinewasm_hir::TaParamRule, number: f64) -
             let whole = number.trunc();
             return (whole >= min as f64 && whole <= max as f64).then_some(whole as i64);
         }
-        // A setting is always fixed (`TaStateDecl::runtime_param_name`).
-        Rule::Bool01 => false,
+        // A flag is 1 or 0, and its stored form is the integer.
+        Rule::Bool01 => return [0, 1].into_iter().find(|flag| *flag as f64 == number),
     };
     accepted.then_some(number.to_bits() as i64)
 }

@@ -2676,6 +2676,50 @@ fn lengths_follow_each_evaluation(body: &str) {
     resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
 }
 
+/// A standalone module reads a flag from the parameters of each evaluation or
+/// from the bar, and a `ta.linreg` offset of either sign.
+#[test]
+fn flags_and_negative_offsets_follow_each_evaluation() {
+    let script = |flag: &str, offset: &str| {
+        format!(
+            "indicator(\"p\")\nb = {flag}\nn = {offset}\n\
+             [m, u, l] = ta.kc(close, 5, 0.5, b)\n\
+             plot(close > u or ta.variance(close, 2, b) > 60 or ta.alma(close, 6, 0.55, 2, b) > ta.linreg(close, 5, n) + ta.stdev(close, 3, close > open) ? 1 : -1)\n"
+        )
+    };
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(
+                1_700_000_000_000 + i64::from(i) * 60_000,
+                close - f64::from(i % 3) + 1.0,
+                close,
+            )
+        })
+        .collect();
+    let mut resident = StandaloneWasm::new(&compile_standalone_wasm(&script(
+        "input.bool(true, \"B\")",
+        "input.int(1, \"N\")",
+    )));
+    let mut seen = std::collections::BTreeSet::new();
+    for (flag, offset) in [
+        ("true", "-1"),
+        ("false", "-1"),
+        ("true", "1"),
+        ("false", "-4"),
+        ("true", "-1"),
+    ] {
+        let params = format!("\"params\":{{\"b\":{flag},\"n\":{offset}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(flag, offset)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literals evaluate");
+        assert_eq!(signals(&actual), signals(&expected), "{flag} {offset}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 4, "both parameters matter");
+}
+
 #[test]
 fn input_backed_history_does_not_reserve_maximum_rings_for_unrelated_slots() {
     // An indicator with hundreds of temporaries and two adjustable
@@ -7306,7 +7350,8 @@ fn a_call_checked_length_stops_only_a_run_that_reaches_the_call() {
     for site in [
         "x := ta.rsi(close, LEN)",
         "x := ta.hma(close, LEN)",
-        "x := ta.linreg(close, 10, LEN)",
+        // The offset is legal from -100,000.
+        "x := ta.linreg(close, 10, LEN - 100000)",
         "x := ta.sma(close, LEN)",
         "x := ta.change(close, LEN)",
         "[line, signal, hist] = ta.macd(close, 3, LEN, 4)\n    x := line",

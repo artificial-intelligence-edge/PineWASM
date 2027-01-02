@@ -3924,7 +3924,18 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 within(self, min as f64, max as f64);
                 true
             }
-            Some(Rule::Bool01) | None => {
+            Some(Rule::Bool01) => {
+                self.f
+                    .instruction(&I::LocalGet(value))
+                    .instruction(&I::F64Const(0.0.into()))
+                    .instruction(&I::F64Eq)
+                    .instruction(&I::LocalGet(value))
+                    .instruction(&I::F64Const(1.0.into()))
+                    .instruction(&I::F64Eq)
+                    .instruction(&I::I32Or);
+                true
+            }
+            None => {
                 return Err(AotError::InvalidProgram(format!(
                     "ta state {state} reads param {param} on each call"
                 )));
@@ -3946,7 +3957,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         self.f
             .instruction(&I::GlobalGet(base))
             .instruction(&I::LocalGet(value));
-        if int_bounds.is_some() {
+        if int_bounds.is_some() || matches!(rule, Some(Rule::Bool01)) {
             self.f
                 .instruction(&I::I64TruncSatF64S)
                 .instruction(&I::I64Store(address));

@@ -329,7 +329,7 @@ pub(crate) enum TaParamRuleSet {
     Bool,
     LengthBool,
     Occurrence,
-    LengthOccurrence,
+    LengthOffset,
     LengthPercent,
     Sar,
     TwoLengths,
@@ -360,10 +360,10 @@ impl TaParamRuleSet {
                 min: 0,
                 max: 100_000,
             }],
-            Self::LengthOccurrence => &[
+            Self::LengthOffset => &[
                 LEN,
                 TaParamRule::IntRange {
-                    min: 0,
+                    min: -100_000,
                     max: 100_000,
                 },
             ],
@@ -434,10 +434,10 @@ impl TaParamRuleSet {
                 }),
                 _ => None,
             },
-            Self::LengthOccurrence => match index {
+            Self::LengthOffset => match index {
                 0 => Some(LEN),
                 1 => Some(TaParamRule::IntRange {
-                    min: 0,
+                    min: -100_000,
                     max: 100_000,
                 }),
                 _ => None,
@@ -804,7 +804,7 @@ impl TaFunc {
             | TaFunc::ValueWhenInt
             | TaFunc::ValueWhenBool
             | TaFunc::ValueWhenColor => TaParamRuleSet::Occurrence,
-            TaFunc::Linreg => TaParamRuleSet::LengthOccurrence,
+            TaFunc::Linreg => TaParamRuleSet::LengthOffset,
             TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank => {
                 TaParamRuleSet::LengthPercent
             }

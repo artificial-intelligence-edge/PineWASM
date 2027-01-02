@@ -123,7 +123,7 @@ pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 /// lower ones allow.
 pub const VARIP_FIELDS_ABI_VERSION: u32 = 13;
 
-/// A TA call that reads a numeric parameter each time it runs
+/// A TA call that reads a number or a flag each time it runs
 /// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
 /// the lower versions allow. Readers without it reject such programs instead
 /// of leaving the values on the stack and running the placeholders.

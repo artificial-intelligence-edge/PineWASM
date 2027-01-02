@@ -940,8 +940,8 @@ An `CsilProgram` contains:
     does not look at what the guard reads, so `on ? ta.sma(close, len) : na`
     is ABI 4 unless `len` has a sufficient `minval` or `options`.
 
-  A flagged target whose defaults are illegal carries the parameter's smallest
-  legal value (2 for `ta.hma`, 0 for the `ta.linreg` offset, the
+  A flagged target whose defaults are illegal carries the parameter's legal
+  value nearest to 0 (2 for `ta.hma`, 0 for the `ta.linreg` offset, the
   `ta.valuewhen` occurrence and the pivot bars, otherwise 1). It only
   initializes the engine; an expression for a request must not read it. An
   invalid selection uses the same value and raises `InvalidTaLength` only if
@@ -963,7 +963,7 @@ An `CsilProgram` contains:
   at the defaults; overflow, a zero divisor or a result outside the target's
   bounds rejects the run with `InvalidTaLength`, or stops it at the call when
   the binding has `validate_on_call`. Validation requires the baked default to
-  equal the formula at the declared defaults, or the smallest legal value where
+  equal the formula at the declared defaults, or the legal value nearest to 0 where
   a `validate_on_call` binding has no legal default, and a `State`
   target to have a `CALL_TA` or same-feed request user. A binding's `input`
   names only the first input a formula reads: a host that reports which
@@ -1199,6 +1199,7 @@ before.
 `TaStateDecl` has a third field, `runtime_params`: one bit for each entry of
 `params` that `CALL_TA` pops from the stack instead (bit `i` is `params[i]`).
 The values are floats, in parameter order, above the operands of the function.
+A flag is the float 1 or 0, and its stored form is the integer.
 The entry in `params` is then a legal placeholder. The serialized form leaves
 the field out when it is zero, so a program without such a parameter keeps its
 form. Only the parameters that `TaStateDecl::runtime_param_name` names may be
@@ -1207,7 +1208,8 @@ validator also refuses a bit whose parameter is bound to an input.
 
 Before the state advances, each value is checked by the rule of its parameter.
 A value out of range stops the run with `InvalidTaLength`. An int parameter
-takes the whole part. `na` passes only for `ta.bb`/`ta.bbw`/`ta.kc`/`ta.kcw`
+takes the whole part. A flag other than 1 or 0 is out of range, which no
+compiled script gives. `na` passes only for `ta.bb`/`ta.bbw`/`ta.kc`/`ta.kcw`
 `mult`, the `ta.supertrend` factor and the `ta.alma` offset. A
 `ta.supertrend` call without a factor pushes two `na` values, advances its
 average true range and keeps its bands.
