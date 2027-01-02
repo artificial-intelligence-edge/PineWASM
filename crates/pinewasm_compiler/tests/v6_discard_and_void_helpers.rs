@@ -273,3 +273,70 @@ fn a_method_that_returns_a_tuple_may_stand_alone() {
         );
     }
 }
+
+#[test]
+fn enum_names_and_titles_cannot_collide_across_members() {
+    for (first, second) in [
+        (r#"One = "Same""#, r#"Two = "Same""#),
+        (r#"One = "Two""#, r#"Two = "Other""#),
+        (r#"One = "Other""#, r#"Two = "One""#),
+        ("One", r#"Two = "One""#),
+        (r#"One = "Two""#, "Two"),
+        (r#"One = "é\n""#, r"Two = 'é\n'"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Names\")\nenum Tag\n    {first}\n    {second}\nplot(Tag.One == Tag.Two ? 1 : 0)\n"
+        );
+        let result = compile(&source, CompileOptions::default());
+        assert!(!result.success, "{source}");
+        let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        let error = errors[0];
+        assert_eq!(error.code.as_deref(), Some("E0239"), "{error:?}");
+        assert!(error.message.contains("title"));
+        assert_eq!(error.labels.len(), 2);
+        for (label, member) in error.labels.iter().zip([second, first]) {
+            assert_eq!(
+                label.span.start as usize,
+                source.find(&format!("    {member}")).unwrap() + 4
+            );
+        }
+    }
+}
+
+#[test]
+fn enum_title_uniqueness_is_local_case_sensitive_and_allows_its_own_name() {
+    let source = r#"//@version=6
+indicator("Names")
+enum First
+    One = "One"
+    Two = "one"
+enum Second
+    One = "One"
+    Two = "one"
+plot(First.One != First.Two and Second.One != Second.Two ? 1 : 0)
+"#;
+    let result = run(source, &[1.0, 2.0], RunOptions::default());
+    assert_eq!(values(&result, 0), serde_json::json!([1.0, 1.0]));
+}
+
+#[test]
+fn enum_title_conflicts_in_an_import_point_to_the_library() {
+    let library = "library(\"L\")\nexport enum Choice\n    Low = \"label\"\n    High = \"label\"\n";
+    let result = pinewasm_compiler::compile_with_libraries(
+        "indicator(\"Names\")\nimport author/L/1 as lib\nplot(close)\n",
+        &[("author/L/1".into(), library.into())],
+        CompileOptions::default(),
+    );
+    assert!(!result.success);
+    let error = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code.as_deref() == Some("E0239"))
+        .unwrap();
+    assert_eq!(error.labels.len(), 2);
+    assert!(error
+        .labels
+        .iter()
+        .all(|label| label.span.source == pinewasm_compiler::SourceId(1)));
+}

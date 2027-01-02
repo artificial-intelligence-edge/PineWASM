@@ -28,6 +28,7 @@ fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
         time: data.time_at(0) + bar as i64 * crate::MS_PER_DAY,
         trading_day: None,
         is_bar_close,
+        time_now: None,
     }
 }
 
