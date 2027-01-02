@@ -200,6 +200,7 @@ replace that suite's unimplemented AOT tiers.
 ```sh
 cargo run --release -p pinewasm_aot --example large_strategy_bench
 cargo run --release -p pinewasm_aot --example large_strategy_bench -- --bars 5000 --warm 5
+cargo run --release -p pinewasm_aot --example large_strategy_bench -- --size orders --bars 3072 --warm 0
 ```
 
 A run that stops early prints `-` for its throughput and the error as its
@@ -212,12 +213,26 @@ The generator
 ([`tests/support/large_strategy.rs`](../crates/pinewasm_aot/tests/support/large_strategy.rs))
 writes one deterministic `strategy()` source per size. Declarations are spread
 over helper functions to stay under the 1,200-variables-per-scope limit, and
-every size has the same eight top-level plots. Only the helper count and the
-statements per helper grow. The source uses moving averages, history
+every size has the same eight top-level plots. The three default sizes vary
+the number and length of helpers. They use moving averages, history
 references, bounded loops, float arrays, crossover entries and exits, and one
 `str.tostring` call in an order's `alert_message`. Because of that call, the
 standalone route needs the signal slice, which is how the JavaScript binding
 builds strategies.
+
+Use `--size` to run one of the default sizes (`small`, `medium`, `large`) or
+one of three order workloads. The order workloads share 128 groups of
+entry, bracket and close instructions. Only one group builds alert text
+from its string input and the current values on a bar. The script reads
+short, long and changing history offsets and computes a 2,000-bar
+percentile. Use at least 3,072 bars to visit every group and get values
+after warmup. These workloads use a deterministic triangle-wave feed.
+
+| Size | What changes |
+| --- | --- |
+| `orders` | Uses a color input for the first plot. |
+| `fixed` | Uses the same color as a literal to isolate the cost and eligibility of a color input. |
+| `weekly` | Replaces the bar index plot with a stateful counter evaluated on weekly bars. |
 
 The parent process starts one child process per (route, size) cell. The
 first source compile and the first route compile in each child are cold: the
@@ -226,19 +241,36 @@ is warm. Extra compiles in the same child are reported separately as
 `warm_route_compile_ns`. The output is a header line, a table, a per-size
 interpreter profile, and one JSON line per cell.
 
+For a completed run, `cold_ns` measures wall time from source compilation
+through the return of the first execution. It includes route compilation,
+instantiation, input preparation and initialization where applicable.
+Feed generation, result verification, profiling and extra compiles are
+outside this interval. `run_ns` times the execution call alone. Standalone
+execution includes result serialization. The linked chart returns its
+results through subsequent commands, outside the timer. Compare the same
+route and settings across builds.
+
 | Route | Compiled by | Executed |
 | --- | --- | --- |
 | `vm` | `pinewasm_compiler::compile` only | interpreter; a second, untimed run collects the profile |
 | `standalone` | sliced standalone WebAssembly build | `wasmi` with `include_results`; these are interpreter times, not a production engine's |
 | `hosted_aot` | `compile_program` | no: needs host imports |
-| `chart_wasm` | `compile_chart_wasm_program` | no: needs host imports |
+| `chart_wasm` | `compile_chart_wasm_program` | linked module in `wasmi` for the order workloads, compilation only for the default sizes |
 
 A route that refuses the program prints `refused:` and the reason. A compiler
 built without the chart runtime refuses every `chart_wasm` cell with
 `ChartRuntimeUnavailable`; the header line's `chart_runtime_linked` says which
 build ran (see [AOT](aot.md) for `PINEWASM_AOT_CHART_RUNTIME`).
 
-The strategy places orders only on crosses. Every order instruction reserves
+For order workloads, successful standalone and linked chart runs check plot
+bits and strategy results against the interpreter. The linked chart also
+checks alerts. The JSON reports the target architecture, operating system,
+compiler version, history depths and input count. `host_sites_by_kind`
+counts sites in the compiled module. `vm_hits_at_host_sites` counts the
+corresponding interpreter instructions in a separate run. Neither metric
+measures wall time spent in the host.
+
+The default sizes place orders only on crosses. Every order instruction reserves
 memory from `max_vm_bytes_per_run`, and order growth reserves conservative
 cumulative bytes before effects (see the `max_vm_bytes_per_run` row in
 [runtime limits](runtime.md#resource-limits-and-runtime-errors)). A strategy
