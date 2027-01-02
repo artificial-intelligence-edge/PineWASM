@@ -62,6 +62,7 @@ fn actual_dead_store_pass_preserves_jump_budget_failure_span() {
                 name: "unused".into(),
                 persistent: false,
                 varip: false,
+                user_objects: false,
                 lane: None,
             }],
             plots: vec![],
