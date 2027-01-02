@@ -993,8 +993,15 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   for a missing clock. Neither default depends on the chart, unlike the
   numeric form above.
   Accepted constant forms include `2024-01-01`, `2024-01-01 09:30`,
-  `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
+  `2024-01-01T09:30:00Z`, `2024-01-01 09:30 +0530`, `2024-01`,
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
+  In the ISO 8601 form, `T` or one space separates the date and the clock.
+  The seconds are optional. The zone is `Z`, `+05:30`, `+0530` or `+05`, directly
+  after the clock or after one space. `UTC`, `GMT` and offsets such as `GMT+3`
+  need the space. Months and days can have one digit, as in `2024-1-1`, and so
+  can an hour after a space, as in `2024-01-01 9:30`. Other clock fields and the
+  hours of a plain offset have two. `2024-01` is the first day of that month. It
+  needs two digits for the month and takes no clock.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
   After a month name, a year from 0 to 49 means 2000 to 2049 and one from 50 to

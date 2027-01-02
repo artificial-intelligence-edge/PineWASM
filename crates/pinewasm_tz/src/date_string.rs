@@ -41,7 +41,7 @@ fn with_weekday(rest: &str, weekday: usize) -> Option<i64> {
     {
         return None;
     }
-    clock(time, true)?;
+    clock(time, Width::Two)?;
     let offset = i64::from(parse_fixed(zone)?);
     if offset.abs() > 14 * 3600 {
         return None;
@@ -66,7 +66,7 @@ fn english(text: &str) -> Option<i64> {
         (month_number(a)?, b.parse().ok()?)
     };
     let time = match parts.next() {
-        Some(value) => clock(value, false)?,
+        Some(value) => clock(value, Width::Any)?,
         None => [0; 3],
     };
     let zone = parts.next().unwrap_or("UTC");
@@ -133,52 +133,84 @@ fn numeric(text: &str) -> Option<i64> {
     )
 }
 
-/// ISO YYYY-MM-DD with an optional T clock and zone, or YYYY-MM-DD HH:MM.
+/// ISO 8601 YYYY-MM-DD with an optional clock and zone, or YYYY-MM for the
+/// first day of the month. Pine scripts also write a space for the T, and one
+/// digit for a month or a day below ten or for such an hour after a space.
 fn iso(text: &str) -> Option<i64> {
-    // Pine's space-separated example uses a minute clock without a zone.
-    // Keep seconds and zone suffixes exclusive to the T form.
-    let split = text
-        .split_once('T')
-        .or_else(|| text.split_once(' ').filter(|(_, time)| time.len() == 5));
-    let (date, tail) = match split {
-        Some((date, clock)) => (date, Some(clock)),
+    let (date, tail) = match text.split_once(['T', ' ']) {
+        Some((date, tail)) => (date, Some(tail)),
         None => (text, None),
     };
+    let spaced = text[date.len()..].starts_with(' ');
     let mut d = date.split('-');
-    let year = d.next()?;
+    let year = digits(d.next()?, 4)?;
     let month = d.next()?;
-    let day = d.next()?;
+    let Some(day) = d.next() else {
+        if tail.is_some() {
+            return None;
+        }
+        return instant([year, digits(month, 2)?, 1], [0; 3], TimeZone::Fixed(0));
+    };
     if d.next().is_some() {
         return None;
     }
-    let date = [digits(year, 4)?, digits(month, 2)?, digits(day, 2)?];
+    let short = |s: &str| digits(s, 1).or_else(|| digits(s, 2));
+    let date = [year, short(month)?, short(day)?];
     let Some(tail) = tail else {
         return instant(date, [0; 3], TimeZone::Fixed(0));
     };
-    let (time, offset) = match tail.find(['+', '-']) {
-        Some(sign) => {
-            let (time, zone) = tail.split_at(sign);
-            let (hours, minutes) = zone[1..].split_once(':')?;
-            if digits(hours, 2)? * 60 + digits(minutes, 2)? > 14 * 60 {
-                return None;
-            }
-            (time, parse_fixed(zone)?)
-        }
-        None => (tail.strip_suffix('Z').unwrap_or(tail), 0),
+    let (time, zone) = match tail.find(|c: char| !c.is_ascii_digit() && c != ':') {
+        Some(end) => tail.split_at(end),
+        None => (tail, "Z"),
     };
-    instant(date, clock(time, true)?, TimeZone::Fixed(offset))
+    let offset = iso_zone(zone)?;
+    let clock = clock(time, if spaced { Width::ShortHour } else { Width::Two })?;
+    instant(date, clock, TimeZone::Fixed(offset))
 }
 
-fn clock(text: &str, fixed_width: bool) -> Option<[i64; 3]> {
-    let field = |s: &str| {
-        if fixed_width {
-            digits(s, 2)
-        } else {
-            s.parse().ok()
-        }
+/// The zone after an ISO clock, in seconds east of UTC: `Z`, `±hh:mm`,
+/// `±hhmm` or `±hh`, optionally after one space, or UTC and GMT notation after
+/// one.
+fn iso_zone(text: &str) -> Option<i32> {
+    let name = text.strip_prefix(' ');
+    let zone = name.unwrap_or(text);
+    if zone == "Z" {
+        return Some(0);
+    }
+    if let Some(offset) = zone.strip_prefix(['+', '-']) {
+        match offset.split_once(':') {
+            Some((hours, minutes)) => digits(hours, 2).and(digits(minutes, 2))?,
+            None => digits(offset, 4).or_else(|| digits(offset, 2))?,
+        };
+    } else if name.is_none()
+        || !(zone.starts_with("UTC") || zone.starts_with("GMT"))
+        || zone.ends_with(char::is_whitespace)
+    {
+        return None;
+    }
+    parse_fixed(zone).filter(|offset| offset.abs() <= 14 * 3600)
+}
+
+/// How many digits the fields of a clock have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Width {
+    Any,
+    Two,
+    /// Two, or one in the hour.
+    ShortHour,
+}
+
+fn clock(text: &str, width: Width) -> Option<[i64; 3]> {
+    let field = |s: &str| match width {
+        Width::Any => s.parse().ok(),
+        Width::Two | Width::ShortHour => digits(s, 2),
     };
     let mut parts = text.split(':');
-    let hour = field(parts.next()?)?;
+    let hour = parts.next()?;
+    let hour = match width {
+        Width::ShortHour if hour.len() == 1 => digits(hour, 1)?,
+        _ => field(hour)?,
+    };
     let minute = field(parts.next()?)?;
     let second = parts.next().map_or(Some(0), field)?;
     if parts.next().is_some()

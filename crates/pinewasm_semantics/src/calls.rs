@@ -4232,7 +4232,7 @@ impl<'r> Analyzer<'r> {
                         codes::E0204,
                         "`timestamp` date string is not a recognized calendar date",
                         values[0].span(),
-                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                        Self::DATE_STRING_FORMS,
                     );
                     self.error_expr(span)
                 }
@@ -4335,6 +4335,10 @@ impl<'r> Analyzer<'r> {
             span,
         }
     }
+
+    /// One valid date for each family of accepted date strings.
+    const DATE_STRING_FORMS: &'static str = "use a date such as \"2025-01-31\", \
+         \"2025-01-31 09:30 +0000\" or \"31 Jan 2025 09:30 UTC\"";
 
     /// Parse the text on the executing bar.
     fn runtime_date_string(
