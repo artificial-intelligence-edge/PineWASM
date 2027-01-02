@@ -16153,7 +16153,7 @@ fn a_map_finds_its_na_string_key_under_an_empty_string_natively() {
     // `string(na)`.
     map_element_case(
         "empty string and na key",
-        "string k = na\n\
+        "string k = close > 0 ? na : \"x\"\n\
          m = map.new<string, int>()\n\
          m.put(\"\", 3)\n\
          plot(m.get(k))\n\
@@ -16297,8 +16297,8 @@ plot(request.security(syminfo.tickerid, "60", close))
     assert_eq!(result.plots[1], data.close);
 }
 
-/// A requested comparison can be true, false, or missing between bucket
-/// closes. In the last case neither the value nor its negation is true.
+/// A requested comparison is false between bucket closes, where the request has
+/// no value. Its negation is then true.
 #[test]
 fn native_boolean_requests_keep_gaps_and_history() {
     let program = compile_csil(
@@ -16322,8 +16322,82 @@ plot(request.security(syminfo.tickerid, "240", close))
     let reference = run(&program, &data, &options);
     assert!(reference.errors.is_empty(), "{:?}", reference.errors);
     assert_outcomes_match(&reference, &result, data.bars(), "requested booleans");
-    for value in [-1.0, 0.0, 1.0] {
+    for value in [-1.0, 1.0] {
         assert!(result.plots[0].contains(&value));
+    }
+    assert!(!result.plots[0].contains(&0.0));
+}
+
+/// A bool without data is false in a native module, also where the module and
+/// not the interpreter's code makes the value.
+#[test]
+fn native_bools_without_data_are_false() {
+    let present = [1.0; 6];
+    let missing = [2.0; 6];
+    for (body, expected) in [
+        ("b = ta.valuewhen(false, true, 0)", missing),
+        (
+            "b = ta.valuewhen(bar_index == 2, true, 0)",
+            [2.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+        ),
+        (
+            "b = array.from(true).get(bar_index == 1 ? na : 0)",
+            [1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+        ),
+        ("b = array.from(true, false).get(0)", present),
+        (
+            "b = array.from(true, false).get(bar_index % 2)",
+            [1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        ),
+        (
+            "string s = close > 1e9 ? \"a\" : na\nb = str.contains(\"a\", s)",
+            missing,
+        ),
+        ("m = map.new<int, bool>()\nb = m.get(bar_index)", missing),
+        (
+            "a = matrix.new<bool>(1, 1, true)\na.add_row(1)\nb = a.get(1, 0)",
+            missing,
+        ),
+        (
+            "a = matrix.new<bool>(1, 1, true)\na.add_row()\nb = a.get(1, 0)",
+            missing,
+        ),
+        (
+            "b = ta.change(ta.valuewhen(bar_index == 2, true, 0))",
+            [2.0, 2.0, 1.0, 2.0, 2.0, 2.0],
+        ),
+        (
+            "b = ta.change(ta.valuewhen(bar_index == 2, true, 0), bar_index == 3 ? 2 : 1)",
+            [2.0, 2.0, 1.0, 1.0, 2.0, 2.0],
+        ),
+        (
+            "b = request.security(syminfo.tickerid, \"3D\", close > 5, barmerge.gaps_on)",
+            [2.0, 2.0, 1.0, 2.0, 2.0, 1.0],
+        ),
+        (
+            "b = request.security(syminfo.tickerid, \"3D\", (close[1] > 1e9) == (close > 1e9))",
+            [2.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+        ),
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator(\"Missing bools\")\n{body}\nplot(b ? 1 : not b ? 2 : 3)\nplot(b == false ? 2 : 1)\n"
+        ));
+        let module = compile_program_to_wasm(&program).expect("chart module");
+        assert_eq!(
+            module.layout.execution_mode,
+            ExecutionMode::Native,
+            "{body}"
+        );
+        let mut data = synthetic_data(6);
+        data.time = Vec::new();
+        let options = RunOptions::default();
+        let result = run_aot(&module, &program, &data, &options);
+        assert_eq!(result.status, status::OK, "{body}");
+        assert_eq!(result.plots[0], expected, "{body}");
+        assert_eq!(result.plots[1], expected, "`b == false`: {body}");
+        let reference = run(&program, &data, &options);
+        assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+        assert_outcomes_match(&reference, &result, 6, body);
     }
 }
 

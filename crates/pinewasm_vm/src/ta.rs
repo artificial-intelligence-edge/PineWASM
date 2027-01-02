@@ -19,7 +19,7 @@ use pinewasm_mir::Value;
 use pinewasm_ta::{cells_for, scratch_for, Decl, Engine, Lanes, Layout, Out, State};
 
 use crate::ta_site::{self, SiteDecoded, SiteOperand, SiteResultKind, SiteSlot};
-use crate::MarketData;
+use crate::{missing_value, MarketData};
 
 /// Every engine state for one run: one [`State`] per declaration plus the
 /// shared cell region the ring buffers index into.
@@ -685,7 +685,7 @@ pub(super) fn decode(func: TaFunc, value: f64) -> Value {
         TaResult::Color => unreachable!("color results have a packed RGBT decoder"),
     };
     match ta_site::decode(kind, value) {
-        SiteDecoded::Na => Value::Na,
+        SiteDecoded::Na => missing_value(kind == SiteResultKind::Bool),
         SiteDecoded::Int(v) => Value::Int(v),
         SiteDecoded::Float(v) => Value::Float(v),
         SiteDecoded::Bool(b) => Value::Bool(b),
@@ -1435,10 +1435,19 @@ mod tests {
     }
 
     #[test]
-    fn nan_result_decodes_as_na_for_every_kind() {
+    fn nan_result_decodes_as_false_for_a_bool_and_as_na_otherwise() {
+        for func in [TaFunc::ValueWhenBool, TaFunc::Crossover] {
+            assert_eq!(decode(func, f64::NAN), Value::Bool(false), "{func:?}");
+        }
+        for func in [
+            TaFunc::ValueWhen,
+            TaFunc::ValueWhenInt,
+            TaFunc::ValueWhenColor,
+        ] {
+            assert_eq!(decode(func, f64::NAN), Value::Na, "{func:?}");
+        }
         // Int result (ta.barssince), Bool result (ta.crossover), Float (ta.rma).
         assert_eq!(decode(TaFunc::BarsSince, f64::NAN), Value::Na);
-        assert_eq!(decode(TaFunc::Crossover, f64::NAN), Value::Na);
         assert_eq!(decode(TaFunc::Rma, f64::NAN), Value::Na);
         assert_eq!(decode(TaFunc::Rma, f64::INFINITY), Value::Na);
         assert_eq!(decode(TaFunc::BarsSince, 4.0), Value::Int(4));
@@ -1468,12 +1477,13 @@ mod tests {
 
     #[test]
     fn na_round_trips_through_the_engine_encoding() {
-        // A numeric na operand is NaN on the way in, and that NaN decodes as na
-        // for every result kind (Float, Int, Bool).
+        // A numeric na operand is NaN on the way in. That NaN decodes as na for
+        // a Float or Int result, and as false for a Bool one.
         let raw = pack(TaFunc::Rma, &[Value::Na]).unwrap()[0];
-        for func in [TaFunc::Rma, TaFunc::HighestBars, TaFunc::Rising] {
+        for func in [TaFunc::Rma, TaFunc::HighestBars] {
             assert_eq!(decode(func, raw), Value::Na, "{func:?}");
         }
+        assert_eq!(decode(TaFunc::Rising, raw), Value::Bool(false));
     }
 
     fn regions(t: &TaStates) -> (Vec<Decl>, Vec<State>, Vec<u64>) {

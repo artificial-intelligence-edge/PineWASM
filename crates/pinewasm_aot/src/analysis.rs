@@ -6013,7 +6013,7 @@ impl<'p> TypeInference<'p> {
                 ops.push(VTy::Str);
             }
             // The host restores the tree's result type after merging the
-            // requested bars. A gap needs the missing Bool3 cell as well.
+            // requested bars. A gap is false.
             I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Bool3), pc, stack, &mut results);

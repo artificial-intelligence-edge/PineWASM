@@ -268,25 +268,21 @@ fn a_live_tick_rolls_back_a_pair_under_na() {
 }
 
 #[test]
-fn a_missing_bool_key_still_stops_the_run() {
-    // A Pine bool has no `na`. A bool read from an absent key is still
-    // missing at run time, and a map does not guess which key was meant.
-    for call in ["m.put(b, 1)", "m.get(b)", "m.contains(b)", "m.remove(b)"] {
-        let body = format!(
-            "flags = map.new<string, bool>()\n\
-             b = flags.get(\"absent\")\n\
-             m = map.new<bool, int>()\n\
-             {call}\n\
-             plot(m.size())\n"
-        );
-        let outcome = outcome(&body, 1, &RunOptions::default());
-        assert_eq!(outcome.errors.len(), 1, "{call}: {:?}", outcome.errors);
-        assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::TypeMismatch);
-        assert_eq!(
-            outcome.errors[0].message,
-            "a `bool` map key must not be `na`"
-        );
-    }
+fn a_bool_key_without_data_is_the_key_false() {
+    // A Pine bool has no `na`. A bool read from an absent key is false, so it
+    // names the pair stored under `false`.
+    let body = "flags = map.new<string, bool>()\n\
+                b = flags.get(\"absent\")\n\
+                m = map.new<bool, int>()\n\
+                m.put(true, 4)\n\
+                plot(m.contains(b) ? 1 : 0)\n\
+                plot(m.put(b, 1))\n\
+                plot(m.put(false, 2))\n\
+                plot(m.get(b))\n\
+                plot(m.size())\n\
+                plot(m.remove(b))\n\
+                plot(m.contains(false) ? 1 : 0)\n";
+    assert_eq!(first(body), [0, -1, 1, 2, 2, 2, 0]);
 }
 
 #[test]

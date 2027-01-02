@@ -1201,7 +1201,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         let idx = self.stack_local(base + 1, VTy::I64);
                         self.emit_recv_check(recv, pcu);
                         // A missing index selects no cell, even in an empty
-                        // array. Both calls return na and a set writes nothing.
+                        // array. A get gives na, or false (0) for a bool, and
+                        // a set writes nothing.
                         // Skip the extra branch for a get whose literal
                         // index is pushed immediately before it in this block.
                         let literal = op == N::Get
@@ -1214,7 +1215,11 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::I64Const(NA_I64))
                                 .instruction(&I::I64Eq)
                                 .instruction(&I::If(BlockType::Result(val_type(elem))));
-                            self.na_const(elem);
+                            if op == N::Get && elem == VTy::Bool3 {
+                                self.f.instruction(&I::I32Const(0));
+                            } else {
+                                self.na_const(elem);
+                            }
                             self.f.instruction(&I::Else);
                         }
                         self.emit_len_i64(recv, l.ti1);
@@ -3979,10 +3984,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 self.pushed(VTy::I64);
             }
             TaResult::Bool => {
-                // na → 1 else (r != 0) << 1
+                // NaN → `missing`, else (r != 0) << 1. A bool without data is
+                // false (0). Only `ta.valuewhen` can have none: the other
+                // functions never give NaN, so the constant they had stays.
+                let missing = if decl.func == pinewasm_hir::TaFunc::ValueWhenBool {
+                    0
+                } else {
+                    NA_BOOL3
+                };
                 self.f
                     .instruction(&I::LocalSet(l.tf0))
-                    .instruction(&I::I32Const(NA_BOOL3))
+                    .instruction(&I::I32Const(missing))
                     .instruction(&I::LocalGet(l.tf0))
                     .instruction(&I::F64Const(0.0.into()))
                     .instruction(&I::F64Ne)

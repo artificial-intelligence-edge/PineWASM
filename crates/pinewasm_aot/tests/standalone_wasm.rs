@@ -737,6 +737,19 @@ fn a_standalone_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     );
 }
 
+/// `ta.valuewhen` of a bool is false, not missing, before its first occurrence.
+#[test]
+fn a_bool_valuewhen_without_an_occurrence_is_false() {
+    let source = "//@version=6\nindicator(\"Missing bools\")\nb = ta.valuewhen(bar_index == 2, true, 0)\nplot(b ? 1 : not b ? 2 : 3)";
+    let standalone =
+        compile_standalone_program(&compile_csil(source)).expect("a standalone module");
+    let bars = [1, 2, 3, 4].map(|time| bar(time, 10.0, 10.0));
+    assert_eq!(
+        run_standalone_plot0(&standalone.wasm, &bars),
+        [2.0, 2.0, 1.0, 1.0]
+    );
+}
+
 #[test]
 fn numeric_math_overloads_match_expected_values_in_emitted_wasm() {
     // Each case is a math overload PineWASM implements, with its expected

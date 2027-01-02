@@ -1457,9 +1457,9 @@ mod ta_params_serde {
 /// no hidden slots, no bar-to-bar state. Backed by the single
 /// `CALL_PURE { func, argc }` opcode; the VM dispatches on this tag.
 ///
-/// All variants are na-propagating (any `na` argument produces an `na`
-/// result) except [`PureFunc::Na`] and [`PureFunc::Nz`], whose whole
-/// purpose is to inspect/replace `na`.
+/// Most variants are na-propagating (any `na` argument produces an `na`
+/// result). [`PureFunc::Na`] and [`PureFunc::Nz`] inspect or replace `na`, and
+/// a variant with a bool result gives false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PureFunc {
     /// `na(x)` — true iff `x` is `na`; never `na` itself.
@@ -1507,8 +1507,8 @@ pub enum PureFunc {
     MathRoundToMintick,
 
     // ---- str.* namespace -------------------------------------------------
-    // All are na-propagating: any `na` argument yields `na`, including the
-    // predicate and int-returning functions.
+    // Most yield `na` for any `na` argument, also the int-returning functions.
+    // The bool tests give false instead; docs/runtime.md names the others.
     /// `str.tostring(value)` / `str.tostring(value, format)` — value is
     /// int/float/bool/string; the optional second argument is a const format
     /// string. Returns a string.
