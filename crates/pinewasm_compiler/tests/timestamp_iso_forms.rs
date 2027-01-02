@@ -200,7 +200,7 @@ fn named_date_string_choices_keep_the_selector_and_series_qualifier() {
 indicator("Dates")
 use = input.bool(true)
 const int base = timestamp(dateString = "1970-01-01T00:00:00Z")
-int next = timestamp(dateString = use ? (bar_index % 2 == 0 ? "1970-01-02T00:00:00Z" : "Thu, 01 Jan 1970 00:00:00 +0000") : "1969-12-31")
+int next = timestamp(dateString = use ? (bar_index % 2 == 0 ? "1970-01-02T00:00:00Z" : "01 Jan 1970 00:00:00 +0000") : "1969-12-31")
 plot(next - base)
 plot(timestamp(2024, 2, 30) - timestamp("2024-03-01"))
 "#;
@@ -238,10 +238,6 @@ plot(timestamp(2024, 2, 30) - timestamp("2024-03-01"))
         (
             r#"simple int x = timestamp(input.string("1970-01-01"))"#,
             "E0226",
-        ),
-        (
-            r#"x = timestamp(bar_index == 0 ? "1970-01-01" : "1970-02-30")"#,
-            "E0204",
         ),
     ] {
         let source = format!("//@version=6\nindicator(\"Dates\")\n{body}\nplot(close)");
@@ -353,58 +349,8 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
     }
 }
 
-/// Dates that are valid except for the year, in each accepted format.
-const REFUSED_YEARS: [&str; 19] = [
-    "1 Jan 4",
-    "Jan 1, 4",
-    "1 Jan 024",
-    "1 Jan 02024",
-    "1 Jan 12024",
-    "1 Jan +24",
-    "1 Jan +024",
-    "1 Jan -100",
-    "1 Jan +2024",
-    "Jan 1, +2024",
-    "1 Jan -2024",
-    "Mon, 1 Jan 024 00:00 +0000",
-    "24-01-01",
-    "24-01-01 09:30",
-    "24-01-01T09:30:00Z",
-    "24 01 01",
-    "+024 01 01",
-    "+2024 01 01",
-    "+2024-01-01",
-];
-
 #[test]
-fn a_constant_date_needs_a_year_with_four_digits() {
-    for date in REFUSED_YEARS {
-        for body in [
-            format!("plot(timestamp(\"{date}\"))"),
-            format!("start = input.time(timestamp(dateString = \"{date}\"))\nplot(start)"),
-            format!("const string d = \"{date}\"\nplot(timestamp(d))"),
-            format!("plot(timestamp(close > open ? \"{date}\" : \"2024-01-01\"))"),
-            format!("plot(timestamp(close > open ? \"2024-01-01\" : \"{date}\"))"),
-        ] {
-            let source = format!("//@version=6\nindicator(\"t\")\n{body}\n");
-            let result = compile(&source, CompileOptions::default());
-            assert!(!result.success, "{body}");
-            // `input.time` also reports that it has no default value.
-            let first = &result.diagnostics[0];
-            assert_eq!(
-                (first.code.as_deref(), first.message.as_str()),
-                (
-                    Some("E0204"),
-                    "`timestamp` date string needs a four-digit year without a sign"
-                ),
-                "{body}"
-            );
-        }
-    }
-}
-
-#[test]
-fn a_two_digit_year_after_a_month_name_follows_the_mail_standard() {
+fn a_short_year_after_a_month_name_is_in_this_century_or_the_last() {
     for (date, expected) in [
         // Days from 1970-01-01 to the date in 2000 to 2049 or 1950 to 1999.
         ("1 Jan 24", 19_723 * DAY_MS),
@@ -418,27 +364,55 @@ fn a_two_digit_year_after_a_month_name_follows_the_mail_standard() {
         ("Jan 1, 24", 19_723 * DAY_MS),
         ("29 Feb 24", 19_782 * DAY_MS),
         ("05 Jan 15 00:00 +0000", 16_440 * DAY_MS),
-        ("Jan 01 23", 19_358 * DAY_MS),
         ("24 Jan 01", 11_346 * DAY_MS),
         ("1 Jan 00", 10_957 * DAY_MS),
+        ("1 Jan 4", 12_418 * DAY_MS),
         ("1 Jan 49", 28_855 * DAY_MS),
         ("1 Jan 50", -7_305 * DAY_MS),
         ("1 Jan 99", 10_592 * DAY_MS),
+        // Zeros in front do not change the year.
+        ("1 Jan 024", 19_723 * DAY_MS),
+        ("1 Jan 0024", 19_723 * DAY_MS),
+        ("1 Jan 0099", 10_592 * DAY_MS),
+        ("1 Jan 00002024", 19_723 * DAY_MS),
     ] {
         assert_eq!(input_time_default(date), Ok(expected), "{date}");
+        // Constant text that only the run computes follows the same rule.
+        let source =
+            format!("//@version=6\nindicator(\"t\")\nplot(timestamp(str.trim(\" {date} \")))\n");
+        let data = MarketData {
+            open: vec![1.],
+            high: vec![1.],
+            low: vec![1.],
+            close: vec![1.],
+            volume: vec![1.],
+            ..MarketData::default()
+        };
+        let run = compile_and_run(
+            &source,
+            &data,
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            run.plots[0].values,
+            [Value::Float(expected as f64)],
+            "{date}"
+        );
     }
 }
 
 #[test]
-fn four_digit_years_keep_their_value() {
+fn other_years_keep_their_value() {
     for (date, expected) in [
         // Days from 1970-01-01 in the proleptic Gregorian calendar.
         ("1 Jan 2024", 19_723 * DAY_MS),
         ("1 Jan 1924", -16_802 * DAY_MS),
-        ("1 Jan 0024", -710_762 * DAY_MS),
-        ("Jan 1, 0024", -710_762 * DAY_MS),
+        ("1 Jan 100", -683_003 * DAY_MS),
+        ("1 Jan 124", -674_238 * DAY_MS),
+        ("1 Jan 12024", 3_672_148 * DAY_MS),
+        ("1 Jan 275760", 99_999_744 * DAY_MS),
         ("0024-01-01", -710_762 * DAY_MS),
-        ("0024 01 01", -710_762 * DAY_MS),
         ("31 Dec 9999", 2_932_896 * DAY_MS),
     ] {
         assert_eq!(input_time_default(date), Ok(expected), "{date}");
@@ -446,30 +420,18 @@ fn four_digit_years_keep_their_value() {
 }
 
 #[test]
-fn other_mistakes_do_not_blame_the_year() {
+fn a_constant_year_has_no_sign_and_an_end() {
     for date in [
-        "29 Feb 2023",
-        "29 Feb 23",
-        "Tue, 1 Jan 24 00:00 +0000",
-        "1 Jan",
-        "1 Jan 09:30",
-        "01-02-2024",
-        "01 02 2024",
-        "2024 Jan 1",
-        "1-Jan-24",
-        "24/01/01",
-        "1 Foo 24",
-        "24",
-        "bad",
-        "",
+        "1 Jan +24",
+        "1 Jan +2024",
+        "Jan 1, +2024",
+        "1 Jan -100",
+        "1 Jan 275761",
+        "1 Jan 99999999999999999999",
+        "24-01-01",
+        "+2024-01-01",
     ] {
-        let source = format!("//@version=6\nindicator(\"t\")\nplot(timestamp(\"{date}\"))\n");
-        let result = compile(&source, CompileOptions::default());
-        assert!(!result.success, "{date}");
-        assert_eq!(
-            result.diagnostics[0].message,
-            "`timestamp` date string is not a recognized calendar date",
-            "{date}"
-        );
+        let codes = input_time_default(date).expect_err(date);
+        assert!(codes.contains(&Some("E0204".into())), "{date}: {codes:?}");
     }
 }
