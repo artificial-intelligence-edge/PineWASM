@@ -18,14 +18,15 @@
 //! arguments and declared types. Where a name could be legal the walk is
 //! silent, so it refuses no body that a call could accept. It is silent too
 //! where a call refuses a name that is legal in Pine. That is a method that calls
-//! the built-in one of its own name, a method of `line.all`, and `m(x)`, which a
-//! call reads as the function or the output `m` where a method `m` can be meant.
+//! the built-in one of its own name, and `m(x)`, which a call reads as the
+//! function or the output `m` where a method `m` can be meant.
 //!
 //! The walk only reads the analysis and adds errors to it, so it changes nothing
 //! in a script that compiles. No list of the script or of a library is searched
 //! again for a name that was looked up before, so the work follows the size of
 //! the bodies.
 
+use crate::drawings::drawing_list;
 use crate::exprs::{declared_above, head_segment};
 use crate::stmts::Unassignable;
 use crate::*;
@@ -117,6 +118,12 @@ enum Finding<'a> {
     UnknownTypeMember {
         type_name: String,
         member: &'a str,
+        span: Span,
+    },
+    /// A method of a list of drawings, such as `line.all`.
+    UnknownListMethod {
+        kind: DrawKind,
+        method: &'a str,
         span: Span,
     },
     MissingExport {
@@ -306,6 +313,10 @@ impl<'r> Analyzer<'r> {
                 member,
                 span,
             } => self.report_unknown_type_member(&type_name, member, span),
+            Finding::UnknownListMethod { kind, method, span } => {
+                let list = Type::Array(Box::new(Type::Object(kind.type_name().to_string())));
+                self.report_unknown_method(&list.describe(), "array", method, span);
+            }
             Finding::MissingExport {
                 alias,
                 fname,
@@ -677,9 +688,8 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if self.enum_member(name, ident.span) || self.is_variable(head_segment(name)) {
             return;
         }
-        let all_drawings = name.strip_suffix(".all").and_then(DrawKind::from_tag);
         let registry = self.analyzer.registry;
-        if all_drawings.is_some_and(DrawKind::is_registered)
+        if drawing_list(name).is_some()
             || registry.lookup_series(name).is_some()
             || registry.lookup_constant(name).is_some()
             || registry.lookup_function(name).is_some()
@@ -778,6 +788,15 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             if self.enum_member(receiver, callee.span) || self.built_in_receiver(receiver, method) {
                 return;
             }
+            // An import does not hide the list. Every other method is unknown.
+            if let Some(kind) = drawing_list(receiver) {
+                self.findings.push(Finding::UnknownListMethod {
+                    kind,
+                    method,
+                    span: callee.span,
+                });
+                return;
+            }
         }
         if let Some((alias, fname)) = name.split_once('.') {
             if let Some(unit) = analyzer.resolve_alias(alias) {
@@ -838,9 +857,8 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
     /// Whether `receiver` is a built-in variable or constant and `method` can be
     /// one of its methods. Whether the types fit is left to a call.
     fn built_in_receiver(&self, receiver: &str, method: &str) -> bool {
-        let drawings = receiver.strip_suffix(".all").and_then(DrawKind::from_tag);
         let registry = self.analyzer.registry;
-        if drawings.is_some_and(DrawKind::is_registered) {
+        if drawing_list(receiver).is_some() {
             if registry
                 .lookup_function(&format!("array.{method}"))
                 .is_some()

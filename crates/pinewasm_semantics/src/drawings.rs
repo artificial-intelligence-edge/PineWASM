@@ -12,6 +12,14 @@ type PointForm = (
     &'static [&'static str],
 );
 
+/// The drawings that `name` lists, if it is `line.all`, `label.all`,
+/// `box.all`, `linefill.all`, `polyline.all` or `table.all`.
+pub(crate) fn drawing_list(name: &str) -> Option<DrawKind> {
+    name.strip_suffix(".all")
+        .and_then(DrawKind::from_tag)
+        .filter(|kind| kind.is_registered())
+}
+
 impl<'r> Analyzer<'r> {
     /// Analyze an object field read: read object variable `head_id`, then follow the
     /// dot-separated `path` (e.g. `child.x`) as a chain of field accesses. A

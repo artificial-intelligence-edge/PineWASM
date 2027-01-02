@@ -2,6 +2,7 @@
 //! resolution, user-function and library-call inlining, and the cast /
 //! pure-builtin / `timestamp` call families.
 
+use crate::drawings::drawing_list;
 use crate::exprs::{declared_below_note, head_segment};
 use crate::*;
 use pinewasm_hir::footprint::{
@@ -91,7 +92,9 @@ impl<'r> Analyzer<'r> {
         // A field chain on a value, or an enum member (`Side.up.label()`), is
         // an expression receiver, not a namespace.
         if prefix.contains('.') {
-            if binding.is_none() {
+            // A drawing list (`line.all.size()`) is a receiver too. An import
+            // named `line` changes nothing: `line.all` still reads the list.
+            if binding.is_none() && drawing_list(prefix).is_none() {
                 // The receiver is an enum member: everything before its last
                 // segment names the enum, possibly through an import alias
                 // (`lib.Trend.up.sign()`).
@@ -680,6 +683,29 @@ impl<'r> Analyzer<'r> {
         );
     }
 
+    /// Report a method that a value of the type `desc` does not have (`E0237`).
+    /// `namespace` holds the built-in functions that the type has as methods, if
+    /// it has any.
+    pub(crate) fn report_unknown_method(
+        &mut self,
+        desc: &str,
+        namespace: &str,
+        method: &str,
+        span: Span,
+    ) {
+        let mut diag = Diagnostic::error(
+            codes::E0237,
+            format!("type `{desc}` has no method `{method}`"),
+        )
+        .with_label(span, "unknown method on this value");
+        if !namespace.is_empty() {
+            if let Some(suggestion) = self.suggest_method(namespace, method) {
+                diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+            }
+        }
+        self.diagnostics.push(diag);
+    }
+
     /// Analyze a chained method call `receiver.method(args)`, where the
     /// receiver is an arbitrary expression (typically the result of a preceding
     /// call — `obj.a().b()`). The receiver is bound to a hidden `%recvN`
@@ -747,12 +773,7 @@ impl<'r> Analyzer<'r> {
             }
             other => {
                 let desc = other.describe();
-                self.error(
-                    codes::E0237,
-                    format!("type `{desc}` has no method `{}`", method.name),
-                    method.span,
-                    "unknown method on this value",
-                );
+                self.report_unknown_method(&desc, namespace, &method.name, method.span);
                 for arg in args {
                     let _ = self.analyze_expr(&arg.value);
                 }

@@ -226,7 +226,9 @@ Notes on the grammar:
   semantic analysis: the namespace form wins whenever the dotted name is
   itself a registered builtin; otherwise, if the prefix resolves to a
   collection variable, it is a method call. An unknown method on a collection
-  receiver is `E0235` (with a did-you-mean over that type's methods). Objects
+  variable is `E0235` (with a did-you-mean over that type's methods). On any
+  other collection receiver, such as `line.all`, a call result or a value in
+  parentheses, it is `E0237` with the same did-you-mean. Objects
   have methods too (see [Methods](#methods)). A method-style call on any other
   value, for whose type no method is declared, falls through to the normal
   unknown-function handling.
@@ -2361,8 +2363,15 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `close.twice()` and `(close).twice()` pass the current close as the
   receiver. Dotted values such as `math.pi` and `ta.vwap` also work.
   A registered namespace function or import alias keeps its meaning.
-  The drawing registry arrays such as `line.all` still require a local
-  variable or a parenthesized receiver.
+- **Lists of drawings.** Built-in array methods and your own methods can be
+  called directly on `line.all`, `label.all`, `box.all`, `linefill.all`,
+  `polyline.all` and `table.all`. Examples are `line.all.size()`,
+  `box.all.last()` and `label.all.first().delete()`. The list is read once,
+  before the arguments run. If a function parameter `line` holds an object of
+  your own type, `line.all` is read as a field of that object. (A variable of
+  your own type cannot have that name.) The same holds for a parameter or a
+  variable `line` that holds a drawing. A drawing has no such field, so
+  `line.all` is then `E0237`.
 - **Chaining.** A method can operate on a call result, for example
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the

@@ -289,6 +289,85 @@ fn d1_numbers_used_as_conditions_in_functions_loops_and_switches() {
 }
 
 #[test]
+fn d1_methods_on_built_in_values() {
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"D1 lists\", overlay = true)\n",
+            "method twice(float x) => x * 2\n",
+            "if line.all.size()\n    line.all.first().delete()\n",
+            "plot(close.twice() and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"D1 lists\", overlay = true)\n",
+            "method twice(float x) => x * 2\n",
+            "if bool(line.all.size())\n    line.all.first().delete()\n",
+            "plot(bool(close.twice()) and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        Compile::Yes,
+    );
+}
+
+#[test]
+fn d1_methods_on_values_in_a_namespace_of_functions() {
+    // `syminfo.mintick` is a value, although `syminfo.` also holds functions.
+    // `strategy.closedtrades` is both: `profit` is one of its functions.
+    for (call, wrapped) in [
+        ("strategy.position_size.twice()", true),
+        ("strategy.opentrades.capital_held.twice()", true),
+        ("strategy.closedtrades.next()", true),
+        ("syminfo.mintick.twice()", true),
+        ("timeframe.multiplier.next()", true),
+        ("math.pi.twice()", true),
+        ("ta.obv.twice()", true),
+        ("syminfo.ticker.known()", false),
+        ("timeframe.isintraday.flip()", false),
+        ("strategy.closedtrades.profit(0)", true),
+    ] {
+        let script = |version: u8, condition: &str| {
+            format!(
+                "//@version={version}\nstrategy(\"D1 values\", overlay = true, margin_long = 100, margin_short = 100)\n\
+                 method twice(float x) => x * 2\nmethod next(int x) => x + 1\n\
+                 method known(string x) => x != \"\"\nmethod flip(bool x) => not x\n\
+                 plot({condition} ? 1 : 0)\n"
+            )
+        };
+        let expected = if wrapped {
+            format!("bool({call})")
+        } else {
+            call.to_owned()
+        };
+        golden(&script(5, call), &script(6, &expected), Compile::Yes);
+    }
+}
+
+#[test]
+fn d1_an_import_or_an_enum_with_the_name_of_the_namespace() {
+    // An import does not hide the list of drawings, but it hides `math.pi`.
+    // An enum hides the constants of the same namespace.
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"D1 names\", overlay = true)\n",
+            "import me/Lines/1 as line\nimport me/Numbers/1 as math\n",
+            "enum text\n    align_top\n",
+            "method count(float x) => 1\nmethod count(text x) => 1\n",
+            "if line.all.size()\n    line.all.clear()\n",
+            "plot(math.pi.count() ? 1 : 0)\n",
+            "plot(close > open and line.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"D1 names\", overlay = true)\n",
+            "import me/Lines/1 as line\nimport me/Numbers/1 as math\n",
+            "enum text\n    align_top\n",
+            "method count(float x) => 1\nmethod count(text x) => 1\n",
+            "if bool(line.all.size())\n    line.all.clear()\n",
+            "plot(math.pi.count() ? 1 : 0)\n",
+            "plot(close > open and line.all.size() > 1 ? 1 : 0)\n",
+        ),
+        Compile::No,
+    );
+}
+
+#[test]
 fn d1_boolean_conditions_are_untouched() {
     untouched(
         "//@version=5\nindicator(\"D1 none\")\nup = close > open\nif up and not (volume > 0)\n    log.info(\"x\")\nplot(up ? 1 : 0)\n",
@@ -703,6 +782,28 @@ fn e1_ternary_branch_inside_a_library_method() {
             "//@version=6\n// @description Swing helpers.\nlibrary(\"SwingHelpers\")\n",
             "export type Swing\n    float price\n",
             "export method holds(Swing self) =>\n    bool __v6_1 = if na(self)\n        false\n    else\n        __v6_2 = ta.cross(close, self.price)\n        close[1] >= self.price or __v6_2\n    __v6_1\n",
+        ),
+        Compile::Yes,
+    );
+}
+
+#[test]
+fn e1_methods_on_a_drawing_list() {
+    // `seen` counts its calls, so v6 must still call it on every bar. The
+    // built-in `size` has no state and stays inside the condition.
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"E1 lists\", overlay = true)\n",
+            "method seen(array<label> self) =>\n    var n = 0\n    n := n + array.size(self)\n    n\n",
+            "plot(close > open and label.all.seen() > 1 ? 1 : 0)\n",
+            "plot(close > open and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"E1 lists\", overlay = true)\n",
+            "method seen(array<label> self) =>\n    var n = 0\n    n := n + array.size(self)\n    n\n",
+            "__v6_1 = label.all.seen() > 1\n",
+            "plot(close > open and __v6_1 ? 1 : 0)\n",
+            "plot(close > open and label.all.size() > 1 ? 1 : 0)\n",
         ),
         Compile::Yes,
     );

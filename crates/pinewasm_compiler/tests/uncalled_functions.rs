@@ -389,7 +389,6 @@ fn an_unknown_function_in_an_uncalled_function_is_an_error() {
         "math.pi.m",
         "syminfo.tickerid.contains",
         "close.push",
-        "line.all.m",
         "f0.m",
         "color.red.m",
     ] {
@@ -397,6 +396,18 @@ fn an_unknown_function_in_an_uncalled_function_is_an_error() {
         let body = format!("f0() => 1\nf() => «{name}»(1)");
         refused_like_called(&body, "f()", &[("E0202", &message)]);
     }
+    // A list of drawings is a receiver of its own type.
+    refused_like_called(
+        "f() => «line.all.m»(1)",
+        "f()",
+        &[("E0237", "type `array<line>` has no method `m`")],
+    );
+    // An import with the name of the namespace does not hide the list.
+    let source = library("export m(int x) => x");
+    let main = "import P/L1/1 as line\nf() => line.all.m(1)\ng() => line.all.size()\nplot(close)";
+    let found = errors(&linked(main, &[&source]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "E0237");
     refused_like_called(
         "f() => «nope»(«nosuch»)",
         "f()",
