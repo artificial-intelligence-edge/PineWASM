@@ -20,6 +20,7 @@ fn tick(i: usize) -> Tick {
         time: time(i),
         trading_day: None,
         is_bar_close: true,
+        time_now: None,
     }
 }
 fn market(n: usize) -> MarketData {
@@ -536,6 +537,7 @@ fn live_ticks(data: &MarketData, days: bool) -> RunOptions {
                 time,
                 trading_day: (days && bar > last).then(|| time.div_euclid(86_400_000) * 86_400_000),
                 is_bar_close: at + 1 == count,
+                time_now: None,
             });
         }
     }
@@ -670,4 +672,228 @@ fn invalid_calculation_counts_are_diagnostics() {
             );
         }
     }
+}
+
+#[test]
+fn a_window_works_beside_later_program_features() {
+    use pinewasm_csil::{
+        CALCULATED_BARS_ABI_VERSION, TA_RUNTIME_LENGTH_ABI_VERSION,
+        TA_RUNTIME_PARAMETER_ABI_VERSION, VARIP_FIELDS_ABI_VERSION,
+    };
+    let length = "n = input.int(2)\nplot(ta.stdev(close, 1 + n / 2))";
+    let parameter = "m = input.int(2)\nplot(ta.bbw(close, 2, 1 + m * 0.5))";
+    let field = "type T\n    varip int n = 0\nvar t = T.new()\nt.n += 1\nplot(t.n)";
+    for kind in ["indicator", "strategy"] {
+        for (body, without, with) in [
+            (
+                length,
+                TA_RUNTIME_LENGTH_ABI_VERSION,
+                CALCULATED_BARS_ABI_VERSION,
+            ),
+            (
+                parameter,
+                TA_RUNTIME_PARAMETER_ABI_VERSION,
+                CALCULATED_BARS_ABI_VERSION,
+            ),
+            (field, VARIP_FIELDS_ABI_VERSION, VARIP_FIELDS_ABI_VERSION),
+        ] {
+            let whole = program(&format!("{kind}('Both')"), body);
+            assert_eq!(whole.header.runtime_abi_version, without, "{body}");
+            let p = program(&format!("{kind}('Both',calc_bars_count=3)"), body);
+            assert_eq!(p.header.runtime_abi_version, with, "{body}");
+            // The window gives what a chart of its bars alone gives.
+            let mut last = market(6);
+            for lane in [
+                &mut last.open,
+                &mut last.high,
+                &mut last.low,
+                &mut last.close,
+                &mut last.volume,
+            ] {
+                lane.drain(..3);
+            }
+            last.time.drain(..3);
+            let options = RunOptions::default();
+            assert_eq!(
+                samples(&checked(&p, &market(6), &options), 0)[3..],
+                samples(&checked(&whole, &last, &options), 0),
+                "{kind} {body}"
+            );
+            // Neither half of the capability is accepted alone.
+            let mut forged = p.clone();
+            forged.metadata.rebase_calculated_bars = false;
+            assert!(pinewasm_csil::validate(&forged).is_err());
+            let mut forged = whole.clone();
+            forged.metadata.rebase_calculated_bars = true;
+            assert!(pinewasm_csil::validate(&forged).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_history_buffer_grows_inside_a_window() {
+    let options = RunOptions::default();
+    let p = program(
+        "indicator('Deep',calc_bars_count=600)",
+        "x = close * 1\nplot(x[bar_index])\nplot(bar_index)",
+    );
+    let out = checked(&p, &market(700), &options);
+    let first = Some(110.);
+    assert!(samples(&out, 0)[..100].iter().all(Option::is_none));
+    assert!(samples(&out, 0)[100..].iter().all(|value| *value == first));
+    assert_eq!(samples(&out, 1)[100], Some(0.));
+    assert_eq!(samples(&out, 1)[699], Some(599.));
+    // The request counts the bars of the whole chart.
+    let p = program(
+        "indicator('Deep',calc_bars_count=600)",
+        "f() =>\n    x = close * 1\n    x[bar_index]\nplot(request.security(syminfo.tickerid, '1', f()))",
+    );
+    let out = checked(&p, &market(700), &options);
+    let first = Some(10.);
+    assert!(samples(&out, 0)[100..].iter().all(|value| *value == first));
+    // A live bar does not grow it, and the error names the bar of the chart.
+    let p = program(
+        "indicator('Deep',calc_bars_count=501)",
+        "x = close * 1\nplot(x[bar_index])",
+    );
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: (600..610).map(tick).collect(),
+        }),
+        ..Default::default()
+    };
+    let out = run_program(&p, &market(600), &options);
+    assert_eq!(out.runtime_errors[0].bar_index, Some(600));
+    assert_eq!(samples(&out, 0)[599], Some(109.));
+}
+
+#[test]
+fn a_window_keeps_the_supplied_daily_clock_for_session_flags() {
+    let mut data = waves(12, time(0), 60, "60");
+    let hour = |i: i64| time(0) + i * 3_600_000;
+    data.time_close = (1..=12).map(hour).collect();
+    // Two trading days of five and seven hours, which only the host knows.
+    data.request_time_close.insert(
+        "1D".into(),
+        (0..12).map(|i| hour(if i < 5 { 5 } else { 12 })).collect(),
+    );
+    data.syminfo.session_hours = "0000-1200".into();
+    let body = "plot(session.isfirstbar ? 1 : 0)\nplot(session.islastbar ? 1 : 0)";
+    let options = RunOptions::default();
+    for regular in ["", "0200-1100"] {
+        data.syminfo.regular_session_hours = regular.into();
+        let whole = checked(&program("indicator('S')", body), &data, &options);
+        let p = program("indicator('S',calc_bars_count=10)", body);
+        let out = checked(&p, &data, &options);
+        for slot in 0..2 {
+            // The first bar of the script opens its session.
+            let from = if slot == 0 { 3 } else { 2 };
+            assert_eq!(
+                samples(&out, slot)[from..],
+                samples(&whole, slot)[from..],
+                "{regular} {slot}"
+            );
+        }
+        assert_eq!(samples(&out, 1)[4], Some(1.), "{regular}");
+    }
+}
+
+#[test]
+fn a_window_keeps_a_supplied_clock_of_the_chart_timeframe() {
+    let mut data = waves(8, time(0), 1, "1");
+    data.time_close = (1..=8).map(time).collect();
+    let closes = (0..8).map(|i| time(i / 2 * 2 + 2)).collect();
+    data.request_time_close.insert("1".into(), closes);
+    assert_windows_read_the_same_feed(&data, "1", &RunOptions::default());
+}
+
+#[test]
+fn a_window_reads_the_clocks_of_its_ticks() {
+    let body = "plot(timenow)\nplot(timenow[1])\nplot(timenow[4])
+plot(request.security(syminfo.tickerid, '2', timenow))";
+    let data = waves(20, time(0), 1, "1");
+    for run_clock in [None, Some(7)] {
+        let mut options = live_ticks(&data, false);
+        options.time_now = run_clock;
+        for (i, tick) in options
+            .realtime
+            .as_mut()
+            .unwrap()
+            .ticks
+            .iter_mut()
+            .enumerate()
+        {
+            // The first ticks supply none, and later ones can skip it.
+            tick.time_now = (i > 3 && i % 3 != 0).then_some(1_000 + i as i64);
+        }
+        let whole = checked(&program("indicator('C')", body), &data, &options);
+        let p = program("indicator('C',calc_bars_count=7)", body);
+        let out = checked(&p, &data, &options);
+        for slot in 0..4 {
+            let from = if slot == 2 { 17 } else { 14 };
+            assert_eq!(
+                samples(&out, slot)[from..],
+                samples(&whole, slot)[from..],
+                "{run_clock:?} {slot}"
+            );
+        }
+        let mut session = IncrementalSession::new(&p, &data, &options).unwrap();
+        for tick in &options.realtime.as_ref().unwrap().ticks {
+            let out = session.advance(std::slice::from_ref(tick));
+            assert!(out.runtime_errors.is_empty(), "{:?}", out.runtime_errors);
+        }
+        assert_eq!(session.result().plots, out.plots);
+    }
+}
+
+#[test]
+fn the_bar_magnifier_walks_the_lower_bars_of_a_window() {
+    // Each chart bar goes 10, 7, 13, 11 in its lower bars. Its own four prices
+    // alone would reach the high and the low in another order.
+    let n = 6;
+    let mut data = market(n);
+    data.time = (0..n).map(|i| time(i * 5)).collect();
+    data.time_close = (1..=n).map(|i| time(i * 5)).collect();
+    data.timeframe = "5".into();
+    data.mintick = 0.01;
+    data.open = vec![10.; n];
+    data.high = vec![12.; n];
+    data.low = vec![7.; n];
+    data.close = vec![11.; n];
+    let prices = [[10., 10., 7., 7.], [7., 12., 7., 12.], [12., 12., 11., 11.]];
+    let lower = |at: usize| (0..3 * n).map(|i| prices[i % 3][at]).collect::<Vec<_>>();
+    let open = |i: usize| time(i / 3 * 5) + (i % 3) as i64 * 30_000;
+    data.request_bars.insert(
+        "30S".into(),
+        pinewasm_compiler::RequestTimeframeBars {
+            time: (0..3 * n).map(open).collect(),
+            time_close: (0..3 * n).map(|i| open(i) + 30_000).collect(),
+            open: lower(0),
+            high: lower(1),
+            low: lower(2),
+            close: lower(3),
+            volume: vec![1.; 3 * n],
+        },
+    );
+    let body = "if bar_index == 0
+    strategy.entry('L', strategy.long)
+    strategy.exit('X', 'L', stop = 7.5, limit = 11.5)
+plot(strategy.closedtrades)
+plot(strategy.closedtrades.exit_price(0))";
+    let p = program(
+        "strategy('M',calc_bars_count=3,use_bar_magnifier=true)",
+        body,
+    );
+    let out = checked(&p, &data, &RunOptions::default());
+    let report = out.strategy.as_ref().unwrap();
+    assert_eq!(
+        (report.trades[0].entry_bar, report.trades[0].exit_bar),
+        (4, 4)
+    );
+    assert_eq!(report.trades[0].exit_price, 7.5);
+    let magnifier = report.bar_magnifier.as_ref().unwrap();
+    assert_eq!(
+        (magnifier.bars_magnified, magnifier.bars_without_data),
+        (3, 0)
+    );
 }

@@ -1,8 +1,9 @@
 //! A declaration window is a chart-feed boundary, fixed before history runs.
 //! Internally every kernel, slot, broker and tick uses local coordinates. Only
 //! host input, output and admission use the full chart's coordinates. Requested
-//! bars and `time(timeframe)` buckets also do: the declaration limits what the
-//! script executes on, and their bars can open before the first of those.
+//! bars and `time(timeframe)` buckets also do: their bars can open before the
+//! first that the script executes on. That the declaration does not limit them
+//! is an assumption. See "Historical calculation windows" in docs/runtime.md.
 
 use crate::{
     CsilProgram, DrawKind, MarketData, PolyPointDto, RunOptions, RuntimeError, StrategyOutcome,
@@ -66,8 +67,8 @@ pub(super) const APPENDED_FEED_BYTES: usize = 7 * size_of::<i64>();
 impl ChartFeed {
     /// Take the lanes that a request or a clock groups, and leave `data` its
     /// bars from `start` on. The host's rows for single chart bars stay with
-    /// the script. The requested clocks and candles, which only a request
-    /// reads, move here.
+    /// the script. The requested clocks and candles, and the rows of
+    /// lower-timeframe values, which only a request reads, move here.
     fn split(data: &mut MarketData, start: usize) -> Self {
         fn split<T: Clone>(lane: &mut Vec<T>, start: usize) -> Vec<T> {
             let own = lane[start.min(lane.len())..].to_vec();
@@ -88,6 +89,7 @@ impl ChartFeed {
             trading_day: split(&mut data.trading_day, start),
             request_time_close: std::mem::take(&mut data.request_time_close),
             request_bars: std::mem::take(&mut data.request_bars),
+            security_lower_tf_data: std::mem::take(&mut data.security_lower_tf_data),
             mintick: data.mintick,
             timeframe: data.timeframe.clone(),
             syminfo: data.syminfo.clone(),
@@ -173,6 +175,19 @@ impl Vm {
         })
     }
 
+    /// The data that holds the requested clocks, candles and lower-timeframe rows.
+    pub(super) fn requested_feed(&self) -> &MarketData {
+        match &self.window.feed {
+            Some(feed) if !feed.active => &feed.data,
+            _ => &self.data,
+        }
+    }
+
+    /// How far the bars that apply now are behind those of the chart.
+    pub(super) fn chart_offset(&self) -> usize {
+        self.window.start - self.window.first_bar()
+    }
+
     /// The caller has validated and budgeted the entire input. Divide the VM's
     /// existing clone between the script and what requests and clocks group.
     pub(super) fn install_window(&mut self, start: usize) {
@@ -201,9 +216,6 @@ fn trim_rows(data: &mut MarketData, start: usize) {
         trim(lane, start);
     }
     for lane in data.footprint_data.values_mut() {
-        trim(lane, start);
-    }
-    for lane in data.security_lower_tf_data.values_mut() {
         trim(lane, start);
     }
 }

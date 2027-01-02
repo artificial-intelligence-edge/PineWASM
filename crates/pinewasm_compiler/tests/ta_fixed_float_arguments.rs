@@ -33,19 +33,37 @@ fn library() -> [(String, String); 1] {
     [("audit/Filter/1".into(), LIBRARY.into())]
 }
 
+/// An int is negated as an int, which can overflow, so the call reads the
+/// negated value instead of a value folded as a float.
 #[test]
 fn checked_integer_negation_is_not_baked_as_float_negation() {
+    let close: Vec<f64> = (0..12).map(|bar| f64::from(bar * bar % 7)).collect();
+    let market = MarketData {
+        open: close.clone(),
+        high: close.clone(),
+        low: close.clone(),
+        volume: vec![1.0; close.len()],
+        close,
+        ..MarketData::default()
+    };
     for helper in ["flip_int", "flip_int_direct"] {
-        let main = format!("{IMPORTER}plot(filter.{helper}(close, 5))");
-        let compiled = compile_with_libraries(&main, &library(), CompileOptions::default());
-        assert!(!compiled.success);
-        let errors: Vec<_> = compiled
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.is_error())
-            .collect();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code.as_deref(), Some("E0219"));
+        let main = format!(
+            "{IMPORTER}plot(filter.{helper}(close, 5))\nplot(ta.alma(close, 3, -5.0, 4))\n\
+             plot(filter.{helper}(close, int(-9223372036854775807) - 1))"
+        );
+        let run = compile_and_run_with_libraries(
+            &main,
+            &library(),
+            &market,
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+        assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+        assert_eq!(run.plots[0].values, run.plots[1].values);
+        assert!(run.plots[1].values.iter().any(|value| !value.is_na()));
+        // The negation overflows, which gives `na`.
+        assert!(!run.plots[2].values.iter().any(|value| !value.is_na()));
     }
 }
 
@@ -83,14 +101,10 @@ fn compile_time_alma_arguments_survive_imported_helpers() {
 }
 
 #[test]
-fn imported_alma_preserves_validation_of_fixed_and_host_dependent_values() {
-    for (offset, sigma, expected_error) in [
-        (
-            "syminfo.type == \"forex\" ? 0.4 : 0.6",
-            "4",
-            "must be a number literal or unchanged numeric input",
-        ),
-        ("0.6", "0", "must be greater than zero"),
+fn imported_alma_preserves_validation_of_fixed_and_changing_values() {
+    for (offset, sigma, code, expected_error) in [
+        ("close > open ? 0.4 : 0.6", "4", "E0206", "simple"),
+        ("0.6", "0", "E0219", "must be greater than zero"),
     ] {
         let main = format!("{IMPORTER}plot(filter.forward(close, {offset}, {sigma}))");
         let compiled = compile_with_libraries(&main, &library(), CompileOptions::default());
@@ -101,26 +115,49 @@ fn imported_alma_preserves_validation_of_fixed_and_host_dependent_values() {
             .filter(|diagnostic| diagnostic.is_error())
             .collect();
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert_eq!(errors[0].code.as_deref(), Some("E0219"));
+        assert_eq!(errors[0].code.as_deref(), Some(code));
         assert!(errors[0].message.contains(expected_error), "{errors:?}");
     }
 }
 
+/// A helper that returns a constant is still called on each bar: its value is
+/// read by the call and not taken from the source.
 #[test]
 fn a_constant_return_with_side_effects_is_not_a_baked_argument() {
     let main = format!(
         "{IMPORTER}var values = array.from(1.0)\n\
-         effect() =>\n    array.pop(values)\n    0.6\n\
-         plot(filter.inferred(close, effect(), 4))"
+         effect() =>\n    array.push(values, 2.0)\n    0.6\n\
+         plot(filter.inferred(close, effect(), 4))\n\
+         plot(filter.inferred(close, 0.6, 4))\nplot(array.size(values))"
     );
-    let compiled = compile_with_libraries(&main, &library(), CompileOptions::default());
-    assert!(!compiled.success);
-    let errors: Vec<_> = compiled
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.is_error())
-        .collect();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0].code.as_deref(), Some("E0219"));
-    assert!(errors[0].message.contains("offset"), "{errors:?}");
+    let close: Vec<f64> = (0..12).map(|bar| f64::from(bar * bar % 7)).collect();
+    let market = MarketData {
+        open: close.clone(),
+        high: close.clone(),
+        low: close.clone(),
+        volume: vec![1.0; close.len()],
+        close,
+        ..MarketData::default()
+    };
+    let run = compile_and_run_with_libraries(
+        &main,
+        &library(),
+        &market,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    assert_eq!(run.plots[0].values, run.plots[1].values);
+    let sizes: Vec<_> = (0..12).map(|bar| f64::from(bar + 2)).collect();
+    assert_eq!(
+        format!("{:?}", run.plots[2].values),
+        format!(
+            "{:?}",
+            sizes
+                .into_iter()
+                .map(pinewasm_compiler::Value::Float)
+                .collect::<Vec<_>>()
+        )
+    );
 }

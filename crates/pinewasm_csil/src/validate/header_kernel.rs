@@ -50,6 +50,10 @@ pub(crate) fn check_header(facts: HeaderFacts<'_>, expected_magic: &[u8]) -> Hea
             && facts.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
             && facts.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
             && facts.runtime_abi_version != crate::DYNAMIC_SECURITY_ABI_VERSION
+            && facts.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
+            && facts.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
+            && facts.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
+            && facts.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
             && facts.runtime_abi_version != crate::CALCULATED_BARS_ABI_VERSION,
     }
 }
@@ -158,7 +162,7 @@ mod tests {
             ValidationError::Header(format!("magic is {:?}, expected {CSIL_MAGIC:?}", p.header.magic)),
             ValidationError::Header(format!("CSIL version 99 is not supported (expected {CSIL_VERSION})")),
             ValidationError::Header(format!("source-language version 99 is not supported (expected {LANGUAGE_VERSION})")),
-            ValidationError::Header(format!("runtime ABI version 99 is not supported (expected {RUNTIME_ABI_VERSION} to {})", crate::CALCULATED_BARS_ABI_VERSION)),
+            ValidationError::Header(format!("runtime ABI version 99 is not supported (expected {RUNTIME_ABI_VERSION} to {})", crate::VARIP_FIELDS_ABI_VERSION)),
             ValidationError::NoFunctions,
         ]);
         p.header = CsilHeader::default();

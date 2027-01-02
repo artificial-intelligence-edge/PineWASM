@@ -33,14 +33,15 @@ impl CsilProgram {
     }
 
     /// A legal initialization value for a chart int parameter checked at the
-    /// call site: the smallest one its target accepts. It cannot reach the
-    /// engine when the selected value is invalid. `None` for a parameter that
+    /// call site: the one nearest to 0 that its target accepts. It cannot reach
+    /// the engine when the selected value is invalid. `None` for a parameter that
     /// is checked before the run, and for a float or percent parameter.
     pub fn ta_call_input_placeholder(&self, binding: &TaInputBinding) -> Option<i64> {
         if !binding.validate_on_call {
             return None;
         }
-        self.ta_input_bounds(binding).map(|(min, _)| min)
+        self.ta_input_bounds(binding)
+            .map(|(min, max)| 0.clamp(min, max))
     }
 
     /// Resolve an override with the same wrong-kind fallback as `READ_INPUT`.
@@ -479,6 +480,7 @@ mod declared_default_tests {
             program.ta_states = vec![TaStateDecl {
                 func: function,
                 params: vec![],
+                runtime_params: 0,
             }];
             for state in [0, 1, u32::MAX] {
                 for param in [0, 1, 2, 3, 4, u32::MAX] {
@@ -555,6 +557,7 @@ mod declared_default_tests {
             program.ta_states = vec![TaStateDecl {
                 func: function,
                 params: vec![],
+                runtime_params: 0,
             }];
             let targets = [
                 TaInputTarget::Sma { slot: u32::MAX },
@@ -629,6 +632,7 @@ mod declared_default_tests {
             program.ta_states = vec![TaStateDecl {
                 func: function,
                 params: vec![],
+                runtime_params: 0,
             }];
             for state in [0, 1, u32::MAX] {
                 for param in [0, 1, 2, 3, 4, u32::MAX] {
