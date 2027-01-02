@@ -130,8 +130,78 @@
 
 pub(crate) mod decimal;
 
-// floor(ln(2) * 2^192), least significant limb first.
-const LN_2: [u64; 3] = [0x40f343267298b62d, 0xc9e3b39803f2f6af, 0xb17217f7d1cf79ab];
+mod interval;
+mod power;
+mod trig;
+
+pub(crate) use power::{exp, pow};
+pub(crate) use trig::{cos, sin, tan};
+
+use crate::wide::Pair;
+
+// 1/n! for n=2..13, each rounded to binary64 and followed by the
+// rounded residual. Evaluating the small correction with two components
+// avoids the integer fallback for ordinary values close to a midpoint.
+const FACTORIAL: [Pair; 12] = [
+    Pair(
+        f64::from_bits(0x3fe0_0000_0000_0000),
+        f64::from_bits(0x0000_0000_0000_0000),
+    ),
+    Pair(
+        f64::from_bits(0x3fc5_5555_5555_5555),
+        f64::from_bits(0x3c65_5555_5555_5555),
+    ),
+    Pair(
+        f64::from_bits(0x3fa5_5555_5555_5555),
+        f64::from_bits(0x3c45_5555_5555_5555),
+    ),
+    Pair(
+        f64::from_bits(0x3f81_1111_1111_1111),
+        f64::from_bits(0x3c01_1111_1111_1111),
+    ),
+    Pair(
+        f64::from_bits(0x3f56_c16c_16c1_6c17),
+        f64::from_bits(0xbbef_49f4_9f49_f49f),
+    ),
+    Pair(
+        f64::from_bits(0x3f2a_01a0_1a01_a01a),
+        f64::from_bits(0x3b6a_01a0_1a01_a01a),
+    ),
+    Pair(
+        f64::from_bits(0x3efa_01a0_1a01_a01a),
+        f64::from_bits(0x3b3a_01a0_1a01_a01a),
+    ),
+    Pair(
+        f64::from_bits(0x3ec7_1de3_a556_c734),
+        f64::from_bits(0xbb6c_154f_8ddc_6c00),
+    ),
+    Pair(
+        f64::from_bits(0x3e92_7e4f_b778_9f5c),
+        f64::from_bits(0x3b3c_bbc0_5b4f_a99a),
+    ),
+    Pair(
+        f64::from_bits(0x3e5a_e645_67f5_44e4),
+        f64::from_bits(0xbafc_062e_06d1_f209),
+    ),
+    Pair(
+        f64::from_bits(0x3e21_eed8_eff8_d898),
+        f64::from_bits(0xbac2_aec9_59e1_4c06),
+    ),
+    Pair(
+        f64::from_bits(0x3de6_1246_13a8_6d09),
+        f64::from_bits(0x3a8f_28e0_cc74_8ebe),
+    ),
+];
+
+// floor(ln(2) * 2^320), least significant word first. Natural and
+// decimal logarithms use the same leading words as before.
+const LN_2: [u64; 5] = [
+    0xe7b8_7620_6deb_ac98,
+    0x8a0d_175b_8baa_fa2b,
+    0x40f3_4326_7298_b62d,
+    0xc9e3_b398_03f2_f6af,
+    0xb172_17f7_d1cf_79ab,
+];
 
 /// ln(2) rounded to a multiple of 2^-42, so E * `LN2_HI` is exact for
 /// |E| < 2^11.
@@ -373,8 +443,8 @@ impl<const N: usize> Fixed<N> {
 
     fn multiply_fractions(self, other: Self) -> Self {
         let fraction = N - 1;
-        debug_assert!(fraction <= 3 && self.0[fraction] == 0 && other.0[fraction] == 0);
-        let mut product = [0_u64; 6];
+        debug_assert!(fraction <= 5 && self.0[fraction] == 0 && other.0[fraction] == 0);
+        let mut product = [0_u64; 10];
         for i in 0..fraction {
             let mut carry = 0;
             for j in 0..fraction {
@@ -440,7 +510,7 @@ fn log_magnitude<const N: usize>(significand: u64, mut exponent: i32) -> (Fixed<
     }
     sum = sum.multiply_small(2);
     let mut ln_two = Fixed::<N>::ZERO;
-    ln_two.0[..N - 1].copy_from_slice(&LN_2[4 - N..]);
+    ln_two.0[..N - 1].copy_from_slice(&LN_2[6 - N..]);
     let mut magnitude = ln_two.multiply_small(u64::from(exponent.unsigned_abs()));
     if exponent == 0 {
         magnitude = sum;

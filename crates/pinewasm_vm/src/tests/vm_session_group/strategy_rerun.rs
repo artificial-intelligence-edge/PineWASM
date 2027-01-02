@@ -44,6 +44,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: T0 + bar_index as i64 * HOUR,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
@@ -752,9 +753,9 @@ fn a_rerun_with_calc_bars_count_commits_the_batch_strategy_outcome() {
         let source = format!(
             "//@version=6\n\
             strategy(\"W\", default_qty_value = 1, calc_bars_count = {bars})\n\
-            if bar_index == 10\n    \
+            if bar_index == 1\n    \
                 strategy.entry(\"L\", strategy.long)\n\
-            if bar_index == 11\n    \
+            if bar_index == 2\n    \
                 strategy.entry(\"S\", strategy.short)\n\
             plot(strategy.position_size)\n\
             plot(strategy.position_size[1])\n"
