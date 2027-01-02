@@ -3610,6 +3610,7 @@ impl<'r> Analyzer<'r> {
         let request_control = self.unresolved_request_control(&cond);
         self.begin_parameter_control();
         self.parameter_control(&cond);
+        let around = self.enter_changing_control(&cond);
         let then_branch =
             self.analyze_block(&if_stmt.then_branch, control_qualifier, request_control);
         let else_branch = match &if_stmt.else_branch {
@@ -3623,6 +3624,7 @@ impl<'r> Analyzer<'r> {
             }
             None => Vec::new(),
         };
+        self.changing_controls = around;
         self.end_parameter_control();
         self.rendering_inline.attach(
             rendering_inline_provenance::Anchor::Condition(if_stmt.span),
@@ -3888,6 +3890,7 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let around = self.changing_controls;
         let mut links = 0;
         self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
@@ -3907,6 +3910,7 @@ impl<'r> Analyzer<'r> {
                 self.parameter_control(condition);
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
+                self.enter_changing_control(condition);
             }
             let body = self.analyze_block(&arm.body, control_qualifier, request_control);
             match cond {
@@ -3926,6 +3930,7 @@ impl<'r> Analyzer<'r> {
         }
         self.end_parameter_control();
         self.leave_nesting(links);
+        self.changing_controls = around;
         if !ok {
             return None;
         }

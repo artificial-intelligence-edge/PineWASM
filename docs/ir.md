@@ -191,8 +191,8 @@ name resolution, type checking, and qualifier checking, and produces a
   types stand; mixed int/float coerces the int side; an `na` literal
   branch adopts the other branch's type; `E0207` otherwise), and the
   result qualifier joins the condition and both branches. Only the
-  selected branch runs, so series-controlled branches
-  warn `W0004` like `if`/`switch` expression branches.
+  selected branch runs, so stateful calls in series-controlled branches
+  warn `W0004` like those in `if`/`switch` expression branches.
 - **`if`/`switch` expressions desugar to a hidden result slot — no new
   opcodes.** When an `if`/`switch` is consumed as a value, the checker
   allocates a hidden non-persistent `%hN` slot (the same synthetic-symbol
@@ -205,8 +205,8 @@ name resolution, type checking, and qualifier checking, and produces a
   (subjectless switches use the arm conditions directly); an unmatched
   switch stores `na` of the result type, or `false` for a bool. Because the
   desugaring produces only ordinary `HirStmt::If`/`Assign`/`ReadVar` nodes, these forms are
-  **lazy** (only the taken branch runs, so `W0004` *does* fire for `ta.*` in
-  a branch) and keep the stack-height-0 block-boundary invariant — the
+  **lazy** (only the taken branch runs, so `W0004` *does* fire for `ta.*`
+  calls in a branch) and keep the stack-height-0 block-boundary invariant — the
   existing `HirStmt::If` MIR lowering and CSIL validator merge rules apply
   unchanged.
 - **Effect calls are desugared into effect statements and metadata.** Numeric
@@ -973,7 +973,10 @@ An `CsilProgram` contains:
 - `ta_states` — engine-backed stateful call-site declarations
   (`TaStateDecl { func, params, runtime_params }`), indexed by the state id that
   `CALL_TA { state }` carries; rendered as `TA_STATE i func [params]` in
-  the text dump. One entry per syntactic call site, in syntactic order;
+  the text dump. One entry per syntactic call site, in syntactic order. The
+  mentions of a variable such as `ta.obv` that can miss bars share one entry:
+  `HirStmt::Assign` stores its `CallTaState` in a hidden series slot at the
+  start of the body, and each of these mentions is a `ReadVar` of that slot;
   the validator requires each entry to be referenced by **at most one**
   instruction (per-call-site state is never shared). `params` holds the
   function's const parameters in signature order (a placeholder for one

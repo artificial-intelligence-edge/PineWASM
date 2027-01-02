@@ -1909,7 +1909,7 @@ iteration
 ([`a_function_called_in_a_loop_has_one_scope`](../crates/pinewasm_compiler/tests/loop_state.rs)).
 
 Every other stateful call in a loop body is a compile error (**`E0222`**):
-`ta.ema`, `ta.rsi`, `ta.cum`, `ta.obv`, `ta.barssince`, `ta.pivothigh`,
+`ta.ema`, `ta.rsi`, `ta.cum`, `ta.barssince`, `ta.pivothigh`,
 `ta.pivot_point_levels`, `timeframe.change`, `math.sum`, `fixnan` and the rest
 of the [engine-backed built-ins](#engine-backed-stateful-built-ins--fixnan-mathsum-and-the-ta-batch).
 Their state advances when they run, so a loop would count one bar several times
@@ -1920,10 +1920,17 @@ requested bars and not in the loop. That expression cannot depend on what the
 loop changes ([Requests in loops](runtime.md#requests-in-loops)). See
 [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules).
 
+The built-in variables such as `ta.obv`, `ta.vwap` and `ta.tr`, written without
+parentheses, are not calls. They have
+[one value per bar](#variable-style-stateful-built-ins--taobv-tavwap-and-friends), so
+a loop body, a `while` condition and the end of a `for` can read them, also with a
+changing offset as in `ta.obv[i]`
+([`a_loop_reads_the_value_of_the_bar_on_every_pass`](../crates/pinewasm_compiler/tests/bar_variables.rs)).
+
 A `while` condition is tested before every iteration, so a stateful call in it
 must not run for every check, whichever call it is. Some conditions need statements of their own, for
 example those that call a user method, a built-in method on an object's field,
-`timeframe.change`, `ta.vwap` without an anchor (the variable too), or a user
+`timeframe.change`, `ta.vwap(source)` without an anchor, or a user
 function with a parameter or more than one line. In
 such a condition, a stateful call or compound history runs once per bar, before
 the loop, and every check uses that value
@@ -3350,6 +3357,7 @@ Shared rules:
   the variable retains that computed result unless reassigned. Whether the
   initial result is `na` depends on the call's inputs and warmup
   ([`ta_call_in_var_initializer_warns_w0004`](../crates/pinewasm_semantics/src/tests.rs)).
+  The built-in variables such as `ta.obv` are not calls and never warn.
 
 ### Engine-backed stateful built-ins — `fixnan`, `math.sum`, and the `ta.*` batch
 
@@ -3658,11 +3666,39 @@ Nine `ta.*` built-in **variables** are implemented as engine
 functions with **empty signatures**: they read market data directly, like
 `ta.atr`, and pop no operands, except `ta.vwap`, which pops its source and its
 daily start. They are referenced as **bare names**
-— `plot(ta.obv)`, no parentheses. Each mention is its own call site with
-its own state (so the `W0004` conditional-execution warning applies as
-usual; a [field default](#user-defined-types) is worked out on every bar and
-does not warn), history works through the same hidden-slot materialization as
-compound expressions (`ta.obv[1]`), and passing arguments is `E0204`.
+— `plot(ta.obv)`, no parentheses. Passing arguments is `E0204`.
+
+A variable has one value on every bar, wherever the script reads it. The manual
+says that variables which [store data from calculations that update from bar to
+bar](https://www.tradingview.com/pine-script-docs/language/type-system/#series),
+such as `ta.vwap` and `ta.pvi`, always hold `series` values. So
+`close > open and close > ta.vwap` compares with the average over every bar, not
+only over the bars on which `close > open`. The same holds in an `if` or `switch`
+branch, an arm of `?:`, a `once` block, a loop, and a function that is not called on
+every bar (*assumed*, because the manual does not speak of local blocks).
+`ta.obv[1]` is the value one bar ago there too. None of these places gives `W0004`,
+`W0008` or `E0222` for a variable. A `var` takes the value of the bar on which it is
+initialized. In a requested expression, the value is that of the requested bars.
+
+A mention that runs on every bar, or that only an input or a chart property turns
+off, calculates the variable where it stands. All other mentions, including those in a
+loop or a `once` block, share one calculation per bar, ahead of the script's own code.
+A call with parentheses, such as `ta.tr(false)` or `ta.ema(close, 9)`, keeps its own state, which advances only when
+the call runs. A program that was compiled before this rule keeps one state for each
+mention until the script is compiled again.
+
+Pinned by
+[`a_variable_has_its_value_in_code_that_skips_bars`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_lazy_condition_reads_the_value_of_the_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`history_goes_back_by_bars_in_code_that_skips_bars`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`history_in_a_var_initializer_counts_back_from_its_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_flag_that_turns_on_later_does_not_start_the_count`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_requested_expression_reads_the_value_of_the_requested_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`a_library_reads_the_value_of_the_bar`](../crates/pinewasm_compiler/tests/bar_variables.rs),
+[`ta_variables_in_skipped_code_follow_every_live_tick`](../crates/pinewasm_vm/src/tests.rs)
+and
+[`ta_variables_in_skipped_code_keep_their_values_in_vm_and_wasm`](../crates/pinewasm_aot/tests/differential.rs).
+
 Formulas:
 
 | Name | Semantics |
@@ -3677,9 +3713,9 @@ Formulas:
 | `ta.vwap` | Volume-weighted average price of `hlc3` since the start of the day. It starts again on the first bar of each day (*assumed*, from the daily anchor of the function), and on a chart of a day or longer it is `hlc3`. It has a value from the first bar on, also when the data starts in the middle of a day (*assumed*). A bar with a missing price or volume is `na` and leaves the sums untouched (*assumed*). While the day has no volume the result is `na`. See [the VWAP variable](#the-vwap-variable) for the days and for the function `ta.vwap(source[, anchor[, stdev_mult]])`. |
 
 The `ta.tr` **variable** form (equivalent to `ta.tr(false)`) is supported: a
-bare `ta.tr` reference desugars to a `ta.tr(false)` call site (the `handle_na =
-false` argument is synthesized), so it shares the engine state and semantics of
-the explicit function form.
+bare `ta.tr` reference desugars to a `ta.tr(false)` call (the `handle_na =
+false` argument is synthesized), so it has the formula of the explicit function
+form. It follows the rules for variables above.
 
 #### Tuple-returning `ta.*` functions
 
@@ -3724,8 +3760,8 @@ latest reset.
 #### The VWAP variable
 
 The variable `ta.vwap` starts again on the bars where `timeframe.change("1D")`
-is true, and also on the first bar on which it runs. So it has values on the
-first day of the data, where `ta.vwap(hlc3)` is still `na`. From the second day on
+is true, and also on the first bar of the data. So it has values on the
+first day, where `ta.vwap(hlc3)` is still `na`. From the second day on
 the two are equal.
 
 It needs the exchange's days, as the function does without an anchor. Where
@@ -3738,12 +3774,15 @@ on that feed. A chart module asks the interpreter host for the day, as it does f
 `timeframe.change`. On a chart whose timeframe the host leaves out, and on a tick chart,
 each bar counts as a day.
 
-In code that does not run on every bar, each mention averages only the bars on
-which it runs, and `W0004` warns in a conditional branch. A `while` condition
-counts each bar once, before the loop. When the condition may skip the variable,
-as in `while i < 2 and close > ta.vwap`, it is `E0222` if anything else that the
-same `and`, `or` or `?:` expression reads can change in the loop (see *Stateful
-calls in a loop body* under [Statements and scoping](#statements-and-scoping)).
+The average needs the day of every bar, also where the script reads it only on
+some bars. So on a feed whose day is not settled, a script stops even if the branch
+that reads `ta.vwap` never runs. An input that is off prevents this only where it
+alone decides, as in `show and close > ta.vwap`. In
+`show and close > open and close > ta.vwap` the average is calculated whatever `show`
+is. The same holds in a loop or a `once` block that `show` controls, and in the
+conditions of `while` and `once` and the end of a `for`. Supply a `tradingDay` lane,
+or take the variable out of the script
+([`ta_vwap_in_skipped_code_needs_a_settled_day`](../crates/pinewasm_compiler/tests/bar_variables.rs)).
 
 A program compiled before the variable had a daily start keeps its sum over all
 bars, and one compiled before `ta.vwap(source)` had a daily anchor does too.
@@ -4585,7 +4624,7 @@ assignment.
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017`. A tuple `[a, b]` that [nothing reads](#tuples) warns also at the end of a block, but not as the last tuple of a function that is called as a statement |
 | W0003 | warning | `//@version=` value above 6 (treated as 6), in the script or in a library it imports |
-| W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
+| W0004 | warning | A materialized history site, a stateful builtin call, or a function reading its parameter or local history can miss bars. A [variable such as `ta.obv`](#variable-style-stateful-built-ins--taobv-tavwap-and-friends) never does. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
 | W0006 | warning | A variable shadows a built-in variable |
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |

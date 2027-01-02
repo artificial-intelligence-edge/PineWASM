@@ -285,8 +285,12 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   owns one entry of `ta_state: Vec<TaState>`, allocated from the program's
   `ta_states` declaration table at run start (state ids are assigned by
   the compiler in syntactic order; the validator guarantees each id is
-  used by at most one `CALL_TA` site). Unlike the slot-based pair above,
-  no hidden series slot is involved: the VM keeps **ring buffers** for
+  used by at most one `CALL_TA` site). A mention of a variable such as
+  `ta.obv` that can miss bars, or repeat within one, is not a site. All such
+  mentions read one hidden series slot. One site ahead of the script's own
+  code stores the variable in that slot on every bar.
+  Unlike in the slot-based pair above,
+  the state itself is in no hidden series slot: the VM keeps **ring buffers** for
   window functions (generally rescanned on every advance rather than kept as
   running aggregates, so float cancellation error never accumulates;
   metered as the window length — see the limits table) and **scalar
@@ -648,8 +652,9 @@ the bucket start is settled for each case, `time(timeframe)`,
 only where the session leaves no doubt. The same rules apply to
 `ta.vwap(source)` and `ta.vwap(source, stdev_mult=...)` through their
 implicit `timeframe.change("1D")` anchor, and to the variable `ta.vwap`, which
-starts again each day. Where the day is not settled, a script that uses one of
-these stops with a message that names `time("1D")`. A standalone module that needs
+starts again each day. The variable needs the day on every bar, also where the
+script reads it only on [some bars](language-support.md#the-vwap-variable). Where the
+day is not settled, a script that uses one of these stops with a message that names `time("1D")`. A standalone module that needs
 the day advertises `timeframe`, `timezone` and `session_hours` in its
 required fields. A user-supplied anchor can use its own reset rule.
 
@@ -943,8 +948,8 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   days; zero and negative lengths give `"1S"` and `na` gives `"0D"` (**verified**
   by `from_seconds_rounds_up_to_a_chart_timeframe`).
   `timeframe.change(tf)` returns `false` the first time a call site executes.
-  The daily start of the variable `ta.vwap` follows the same buckets, but its
-  first run counts as a start.
+  The daily start of the variable `ta.vwap` follows the same buckets, but the
+  first bar counts as a start.
   The compiler records whether the call has run and the opening time
   returned by `time(tf)`. On later calls a different opening time marks a
   new bucket. Each call site has its own history, even if a condition
@@ -3668,6 +3673,11 @@ values that the same code plots on a chart of that timeframe
   `the_blocks_around_the_call_run_without_their_conditions`,
   `what_a_condition_around_the_call_changes_counts_in_every_spelling`,
   `operands_of_a_requested_expression_run_left_to_right`).
+- **The `ta.*` variables.** `ta.obv`, `ta.vwap` and the other variables have their
+  value on each requested bar, one step for each of them, also in code that does not
+  run on every requested bar. The chart calculates only those that it reads itself
+  (`a_requested_expression_reads_the_value_of_the_requested_bar`,
+  `crates/pinewasm_compiler/tests/bar_variables.rs`).
 - **Changes that the program cannot run.** An expression is refused (`E0244`)
   when it depends on a collection or an object that the call's own statement
   changes to the left of the call, as in `a.pop() + request.security(...)` with

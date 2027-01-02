@@ -521,8 +521,8 @@ fn a_stateful_call_the_loop_cannot_change_runs_once_per_bar() {
     }
 }
 
-/// `ta.vwap` needs statements of its own, so the condition reads the average
-/// that holds the bar once, however many checks the loop makes.
+/// The condition reads the average that holds the bar once, however many checks
+/// the loop makes, and also when only some checks reach it.
 #[test]
 fn a_while_condition_counts_each_bar_of_ta_vwap_once() {
     // The hlc3 of the bars is (23 + close) / 3 and every volume is the same.
@@ -537,6 +537,21 @@ fn a_while_condition_counts_each_bar_of_ta_vwap_once() {
             "a condition that may skip it by a value the loop cannot change",
             "int i = 0\nbool up = close > 0\nwhile (up and ta.vwap >= 11.57) and i < 50\n    i += 1\nplot(i)",
             [0.0, 50.0, 0.0, 50.0],
+        ),
+        (
+            "a condition that only some checks reach",
+            "int i = 0\nwhile i < 2 and close > ta.vwap\n    i += 1\nplot(i)",
+            [0.0, 2.0, 0.0, 2.0],
+        ),
+        (
+            "one arm of a conditional",
+            "int i = 0\nwhile (i < 2 ? close >= ta.vwap : false)\n    i += 1\nplot(i)",
+            [0.0, 2.0, 0.0, 2.0],
+        ),
+        (
+            "after an or",
+            "int i = 0\nwhile not (i >= 2 or close < ta.vwap)\n    i += 1\nplot(i)",
+            [0.0, 2.0, 0.0, 2.0],
         ),
     ] {
         assert_eq!(plots(case, &run(body)), [expected.map(Some).to_vec()], "{case}");
@@ -855,26 +870,6 @@ fn a_stateful_call_that_would_run_for_every_check_is_e0222() {
             "int i = 0\nwhile i < 3 and timeframe.change(\"5\")\n    i += 1\nplot(i)",
             "stateful `timeframe.change`",
             "timeframe.change(\"5\")",
-        ),
-        (
-            // Each check would count the bar once more. `ta.vwap` reads its
-            // day in statements of their own, as `ta.vwap(close)` does.
-            "ta.vwap that only some checks reach",
-            "int i = 0\nwhile i < 2 and close > ta.vwap\n    i += 1\nplot(i)",
-            "stateful `ta.vwap`",
-            "ta.vwap",
-        ),
-        (
-            "ta.vwap in one arm of a conditional",
-            "int i = 0\nwhile (i < 2 ? close >= ta.vwap : false)\n    i += 1\nplot(i)",
-            "stateful `ta.vwap`",
-            "ta.vwap",
-        ),
-        (
-            "ta.vwap after an or",
-            "int i = 0\nwhile not (i >= 2 or close < ta.vwap)\n    i += 1\nplot(i)",
-            "stateful `ta.vwap`",
-            "ta.vwap",
         ),
         (
             "ta.vwap of a source without an anchor",
