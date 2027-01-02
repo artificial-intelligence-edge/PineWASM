@@ -237,6 +237,28 @@ assert.ok(stopped >= 6, `${stopped} budgets stopped the run`);
     assert.deepEqual(values, api.runProgram(random, data, runOptions).plots[0].values);
   }
 }
+// The run's clock reaches the VM inside the module through the request text that the
+// package writes.
+{
+  const { program: clock } = api.compileWithLibraries(
+    '//@version=6\nindicator("Clock")\nplot(timenow)\n', [],
+  );
+  const linked = new WebAssembly.Module(api.compileChartWasmProgram(clock).wasm);
+  const close = data.time[bars - 1] + 86_400_000;
+  for (const [timeNow, value] of [
+    [1_700_000_000_123, 1_700_000_000_123],
+    [1_700_000_000_123n, 1_700_000_000_123],
+    [null, close],
+  ]) {
+    const runOptions = { timeNow };
+    const chart = runLinked(runOptions, linked, api.chartRequestJson(data, runOptions, bars));
+    assert.equal(chart.status, 0);
+    const base = new DataView(chart.memory.buffer).getUint32(0x18, true);
+    const values = Array.from(new Float64Array(chart.memory.buffer, base, bars));
+    assert.deepEqual(values, Array(bars).fill(value), `run clock ${timeNow}`);
+    assert.deepEqual(values, api.runProgram(clock, data, runOptions).plots[0].values);
+  }
+}
 console.log(
   `linked chart package checks passed: ${bars} bars, ${artifact.hostSites} host sites, ${stopped} string budget stops`,
 );

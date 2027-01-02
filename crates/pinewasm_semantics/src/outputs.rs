@@ -354,17 +354,16 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         if self.in_local_scope() || self.ternary_operand_depth > 0 {
-            let place = if self.in_local_scope() {
-                "local scope"
+            if self.in_local_scope() {
+                self.report_global_only_call(&callee.name, span);
             } else {
-                "a ternary operand"
-            };
-            self.error(
-                codes::E0254,
-                format!("Cannot use \"{}\" in {place}", callee.name),
-                span,
-                "plot-family calls are only allowed in global scope",
-            );
+                self.error(
+                    codes::E0254,
+                    format!("Cannot use \"{}\" in a ternary operand", callee.name),
+                    span,
+                    "plot-family calls are only allowed in global scope",
+                );
+            }
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -1935,23 +1934,36 @@ impl<'r> Analyzer<'r> {
             if hir.ty.is_error() {
                 ok = false;
             } else {
+                let any_value = param.type_rule == ParamTypeRule::AnyValue;
                 if hir.ty != param.ty {
                     // Float parameters accept int arguments through an
                     // explicit coercion (e.g. `plot(1)`).
                     if param.ty == Type::Float && hir.ty == Type::Int {
                         hir = Self::coerce_int_to_float(hir);
+                    } else if any_value && hir.ty != Type::Void {
+                        // The `var` of `max_bars_back`: whatever `[]` reads.
+                        let mut target = *arg;
+                        while let ast::Expr::Group { inner, .. } = target {
+                            target = inner;
+                        }
+                        ok &= !self.reject_history_target(target, &hir, arg.span());
                     } else {
+                        let wanted = if any_value {
+                            "a value with history".to_owned()
+                        } else {
+                            param.ty.describe()
+                        };
                         self.error(
                             codes::E0205,
                             format!(
                                 "`{}` argument `{}` must be {}, found {}",
                                 func.name,
                                 param.name,
-                                param.ty.describe(),
+                                wanted,
                                 hir.ty.describe()
                             ),
                             arg.span(),
-                            format!("expected {}", param.ty.describe()),
+                            format!("expected {wanted}"),
                         );
                         ok = false;
                     }
@@ -2002,7 +2014,7 @@ impl<'r> Analyzer<'r> {
 /// before an earlier argument with a side effect; `arg_order.rs` captures such
 /// an argument first, for every call, so the arguments reaching this check
 /// already run in parameter order.)
-fn repeatable(expr: &HirExpr) -> bool {
+pub(crate) fn repeatable(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::ConstInt(_)
         | HirExprKind::ConstFloat(_)
