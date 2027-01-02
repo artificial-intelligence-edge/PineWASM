@@ -5712,6 +5712,27 @@ fn runtime_ta_parameters_match_the_interpreter() {
     }
 }
 
+#[test]
+fn max_bars_back_calls_in_functions_match_interpreter() {
+    for body in [
+        "f(float x) =>\n    max_bars_back(x, 650)\n    x[bar_index >= 650 ? 650 : 0]\nplot(f(close))",
+        "f(bool x) =>\n    max_bars_back(x, 650)\n    x[bar_index >= 650 ? 650 : 0]\nplot(f(close > open) ? 1 : 0)",
+        "up = close > open\nmax_bars_back(up, 650)\nplot(up[bar_index >= 650 ? 650 : 0] ? 1 : 0)",
+    ] {
+        differential(
+            &format!("indicator(\"M\")\n{body}\n"),
+            &synthetic_data(700),
+        );
+    }
+    let program = compile_csil(
+        "indicator(\"M\")\nup = close > open\nmax_bars_back(up, 649)\nplot(up[bar_index >= 650 ? 650 : 0] ? 1 : 0)\n",
+    );
+    let aot = compile_program(&program).unwrap();
+    let run = run_aot(&aot, &program, &synthetic_data(700), &RunOptions::default());
+    assert_eq!(run.status, status::HISTORY_LIMIT);
+    assert_eq!(run.err_bar, 650);
+}
+
 // ---- fallback classification -------------------------------------------------
 
 #[test]

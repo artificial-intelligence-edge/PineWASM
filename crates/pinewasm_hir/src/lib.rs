@@ -4013,7 +4013,7 @@ pub struct HirProgram {
     pub body: Vec<HirStmt>,
     /// Effective historical-buffer ceiling: the `max_bars_back` argument of
     /// the declaration, or the default without one, raised to the largest
-    /// top-level `max_bars_back(...)` call and the deepest literal history
+    /// `max_bars_back(...)` call and the deepest literal history
     /// offset. Semantics rejects a literal offset past the hard limit; dynamic
     /// offsets are checked by the VM against this carried value.
     #[serde(default = "default_max_bars_back")]

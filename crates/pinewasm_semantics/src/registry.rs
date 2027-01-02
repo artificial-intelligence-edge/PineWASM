@@ -346,11 +346,11 @@ pub enum BuiltinFunctionKind {
     Plot,
     /// `indicator(title)` — script metadata declaration.
     Indicator,
-    /// `max_bars_back(series, length)` — requests a history ceiling of
-    /// `length` bars: the depth a history offset computed at run time may
+    /// `max_bars_back(var, num)` — requests a history ceiling of
+    /// `num` bars: the depth a history offset computed at run time may
     /// reach. The call itself has no runtime effect and lowers to nothing; it
     /// only raises the ceiling carried in the program's metadata. Callable at
-    /// any statement position.
+    /// any statement position, also in a function body.
     MaxBarsBack,
     /// A stateful `ta.*` function (`ta.change`, `ta.sma`, ...).
     Ta(TaFunc),
@@ -949,7 +949,13 @@ impl BuiltinRegistry {
             BuiltinFunction {
                 name: "max_bars_back",
                 params: vec![
-                    declared_param("var", Type::Float, Qualifier::Series, true),
+                    ruled_param(
+                        "var",
+                        Type::Float,
+                        ParamTypeRule::AnyValue,
+                        Qualifier::Series,
+                        true,
+                    ),
                     declared_param("num", Type::Int, Qualifier::Const, true),
                 ],
                 ret: Type::Void,
