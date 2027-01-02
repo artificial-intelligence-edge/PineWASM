@@ -1706,6 +1706,27 @@ fn a_history_buffer_grows_in_four_steps() {
     }
 }
 
+/// The memory that a host of the run holds stays counted.
+#[test]
+fn a_run_that_starts_again_keeps_what_its_host_reserved() {
+    let data = data_from_close(&(0..2_000).map(f64::from).collect::<Vec<_>>());
+    let program = compile("indicator(\"R\")\nx = close * 2\nplot(x[bar_index])\n");
+    let reserved = |host| {
+        let (vm, bars, _) = crate::run_history_with_room(
+            &program,
+            None,
+            &data,
+            &RunOptions::default(),
+            false,
+            host,
+        )
+        .unwrap();
+        assert_eq!(bars, 2_000);
+        vm.bytes_reserved
+    };
+    assert_eq!(reserved(4_096), reserved(0) + 4_096);
+}
+
 /// The run that starts again allocates the larger rings of the declared run,
 /// and a run that never reads past its buffer keeps the small ones.
 #[test]
@@ -1717,7 +1738,7 @@ fn only_a_read_past_the_buffer_makes_the_rings_larger() {
             "indicator(\"R\"{arguments})\nx = close * 2\nplot(x[{offset}])\n"
         ));
         let (vm, bars, errors) =
-            crate::run_history_with_room(&program, None, &data, &options, false).unwrap();
+            crate::run_history_with_room(&program, None, &data, &options, false, 0).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(bars, 2_000);
         let longest = vm.user_slots.iter().map(Vec::len).max().unwrap();

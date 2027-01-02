@@ -145,6 +145,9 @@ pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
 /// and ignore indicator counts. They must refuse these programs.
 pub const CALCULATED_BARS_ABI_VERSION: u32 = 11;
 
+/// Changing the source and publication schedule requires a period-aware runtime.
+pub const INDICATOR_TIMEFRAME_ABI_VERSION: u32 = 12;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -606,6 +609,57 @@ pub fn validate_calculated_bars(program: &CsilProgram) -> Result<(), &'static st
         return Ok(());
     }
     Err("a rebased positive calc_bars_count requires a single chart declaration and runtime ABI 11 or later")
+}
+
+/// Validate declaration settings before choosing a data source, including
+/// when a host passes a borrowed program directly to the interpreter.
+///
+/// # Errors
+///
+/// Reject an inconsistent runtime version, period or side effect.
+pub fn validate_indicator_timeframe(program: &CsilProgram) -> Result<(), &'static str> {
+    let declared = program.metadata.indicator.as_ref();
+    let period = declared.and_then(|info| info.timeframe.as_deref());
+    let gaps = declared.and_then(|info| info.timeframe_gaps);
+    let abi = program.header.runtime_abi_version;
+    // Another feature can need a higher ABI, which includes this one.
+    let agrees = if period.is_some() {
+        abi >= INDICATOR_TIMEFRAME_ABI_VERSION
+    } else {
+        abi != INDICATOR_TIMEFRAME_ABI_VERSION
+    };
+    if period.is_some() != gaps.is_some()
+        || !agrees
+        || period.is_some_and(|tf| {
+            pinewasm_hir::indicator_period(tf).as_deref() != Some(tf)
+                || program.metadata.strategy.is_some()
+        })
+    {
+        return Err("an indicator calculation timeframe requires a canonical period, a gaps mode and runtime ABI 12 or later");
+    }
+    if period.is_some()
+        && program
+            .functions
+            .iter()
+            .flat_map(|function| &function.code)
+            .any(|i| {
+                matches!(
+                    i,
+                    CsilInstr::RegisterDrawing { .. }
+                        | CsilInstr::DeleteDrawing { .. }
+                        | CsilInstr::SetCell { .. }
+                        | CsilInstr::ClearCells
+                        | CsilInstr::MergeCells
+                        | CsilInstr::Alert
+                        | CsilInstr::Order { .. }
+                )
+            })
+    {
+        return Err(
+            "an indicator calculation timeframe cannot contain drawing effects, alert() or orders",
+        );
+    }
+    Ok(())
 }
 
 impl CsilProgram {

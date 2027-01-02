@@ -346,6 +346,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
                 && program.header.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
                 && program.header.runtime_abi_version != crate::CALCULATED_BARS_ABI_VERSION
+                && program.header.runtime_abi_version != crate::INDICATOR_TIMEFRAME_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }

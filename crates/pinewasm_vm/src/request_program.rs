@@ -480,7 +480,7 @@ struct Requested {
 /// continuous UTC grid. An overnight trading day, a shortened bar or a
 /// multi-day chart can cross a boundary that the open alone cannot identify.
 /// Never use prices or the absence of a later trade to infer an early close.
-fn continuous_closes(
+pub(super) fn continuous_closes(
     feed: &MarketData,
     seconds: i64,
     calendar: CalendarAlignment,
@@ -525,7 +525,8 @@ fn continuous_closes(
                     pinewasm_tz::midnight_grid_end(&TimeZone::Fixed(0), bar.time, width)
                 }
                 CalendarAlignment::Weeks(_) | CalendarAlignment::Months(_) => {
-                    resample::calendar_bucket_end(feed, seconds, calendar, bar.last_chart_bar)?
+                    resample::calendar_bucket_dates(feed, seconds, calendar, bar.last_chart_bar)?
+                        .1
                         .checked_mul(DAY)?
                 }
             };
@@ -664,7 +665,7 @@ impl Requested {
 /// have the same one, and in a session of one period within one local day, where it is
 /// the date. In every other session an evening can belong to the next day, and a day
 /// can start at any hour.
-fn trading_days(
+pub(super) fn trading_days(
     feed: &MarketData,
     buckets: &Resampled,
     seconds: i64,

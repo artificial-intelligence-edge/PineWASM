@@ -432,7 +432,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `11`, `13` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`, [TA lengths read on each call](#ta-parameters-read-on-each-call) `9`, [per-execution identifiers and currencies](#per-execution-identifiers-and-currencies) `10`, rebased calculation windows `11`, and [per-field rollback](#user-defined-field-persistence) `13`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `13` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`, [TA lengths read on each call](#ta-parameters-read-on-each-call) `9`, [per-execution identifiers and currencies](#per-execution-identifiers-and-currencies) `10`, rebased calculation windows `11`, [indicator calculation periods](#indicator-calculation-periods) `12`, and [per-field rollback](#user-defined-field-persistence) `13`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 A positive `calc_bars_count` on a newly compiled indicator or strategy
 sets `metadata.rebase_calculated_bars` and selects runtime ABI 11 or later. The
@@ -1288,6 +1288,21 @@ user-defined type to hold. Older programs have neither field and keep their
 transitive rollback behavior. The rendering contract publishes
 `programRuntimeAbi.varipFields`. Native and WebAssembly AOT reject such
 a program, whatever its ABI, until their rollback implementations support it.
+
+#### Indicator calculation periods
+
+A nonempty declaration period requires runtime ABI 12 or later, exposed as
+`renderingContract().programRuntimeAbi.indicatorTimeframe`. The entry
+program carries a canonical `metadata.indicator.timeframe` (for example,
+`1D`) and a boolean `timeframe_gaps` (default true). They must appear
+together. A request subprogram cannot select a second declaration period.
+The validator rejects the pair on a strategy or a program with drawing,
+order or `alert()` effects. An empty or omitted period emits neither field
+and keeps the lowest ABI required by the instructions.
+
+Recompile older artifacts to opt into [calculation on a higher
+timeframe](runtime.md#indicator-calculation-periods). They do not carry the
+original setting, so the runtime still evaluates them on the chart feed.
 
 #### Scalar request interfaces
 

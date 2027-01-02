@@ -462,8 +462,14 @@ impl<'r> Analyzer<'r> {
         for (i, slot) in bound.iter().enumerate() {
             let Some(arg) = slot else { continue };
             let (pname, pty) = &indicator_params[i.min(indicator_params.len() - 1)];
-            // Skip parameters that are folded and validated on their own.
-            if *pty == Type::Int || matches!(pname.as_str(), "title" | "scale" | "format") {
+            // These arguments have dedicated validation, including the
+            // calculation settings that must fold to executable metadata.
+            if *pty == Type::Int
+                || matches!(
+                    pname.as_str(),
+                    "title" | "scale" | "format" | "timeframe" | "timeframe_gaps"
+                )
+            {
                 continue;
             }
             // One diagnostic per argument: a wrong type (`E0205`) first, else
@@ -539,6 +545,46 @@ impl<'r> Analyzer<'r> {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
             });
+        // A const-qualified call need not have a compile-time evaluator.
+        // Never drop a requested clock or silently substitute the gaps default.
+        let mut setting = |name: &str, expected| {
+            let arg = named(name)?;
+            let diagnostics = self.diagnostics.mark();
+            let value = self.const_declaration_argument("indicator", name, expected, arg);
+            if value.is_none() && !self.diagnostics.errors_since(diagnostics) {
+                self.e0219(
+                    "indicator",
+                    name,
+                    "the compiler cannot evaluate this calculation setting".to_owned(),
+                    arg.span(),
+                );
+            }
+            value
+        };
+        let period = setting("timeframe", ConstArgType::String);
+        let gaps = setting("timeframe_gaps", ConstArgType::Bool);
+        let timeframe = named("timeframe").and_then(|arg| {
+            let Some(InputValue::String(text)) = period else {
+                return None;
+            };
+            if text.is_empty() {
+                return None;
+            }
+            let period = pinewasm_hir::indicator_period(&text);
+            if period.is_none() {
+                self.e0219(
+                    "indicator",
+                    "timeframe",
+                    "invalid calculation timeframe".to_owned(),
+                    arg.span(),
+                );
+            }
+            period
+        });
+        let timeframe_gaps = timeframe
+            .as_ref()
+            .map(|_| !matches!(gaps, Some(InputValue::Bool(false))));
+        // An explicit empty string is a timeframe argument too.
         self.indicator_timeframe = named("timeframe").map(ast::Expr::span);
         // `timeframe_gaps` is allowed only alongside a `timeframe` argument.
         if let (Some(gaps), None) = (named("timeframe_gaps"), named("timeframe")) {
@@ -558,6 +604,8 @@ impl<'r> Analyzer<'r> {
             explicit_plot_zorder,
             behind_chart,
             calc_bars_count,
+            timeframe,
+            timeframe_gaps,
             max_bars_back,
             max_lines_count,
             max_labels_count,

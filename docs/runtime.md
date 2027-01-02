@@ -1692,6 +1692,58 @@ including zero to select all bars. A host override without a positive
 declaration retains absolute numbering. Recompile an indicator to change
 its count. Existing compiled programs retain their original behavior.
 
+### Indicator calculation periods
+
+With `indicator("Two hours", timeframe = "120")`, the batch interpreter
+evaluates the script once per confirmed two-hour bar on a shorter chart.
+OHLCV, history, state, `bar_index` and `timeframe.period` all belong to
+that calculation feed. Omitting the period, setting it to `""` or choosing
+the chart's own period keeps chart execution, however the two are written:
+`"1440"` and `"D"` are the period of a `1D` chart. A calendar week or month
+is not the fixed width that is as long, so `"7D"` is not the period of a
+`1W` chart. A script whose declaration has a `timeframe` argument, even `""`,
+cannot draw objects or call `alert()`.
+A positive `calc_bars_count` counts calculation bars (*assumed*). `timenow`
+without a supplied clock is the close of the last confirmed calculation bar.
+
+The chart still determines the output length. A calculation bar becomes
+visible on the first supplied chart close that reaches its end. By default
+the intervening rows are missing. With `timeframe_gaps = false`, values
+and colors repeat from the last publication. Events such as logs and
+`alertcondition()` triggers appear only once. If two bars become observable
+together, both events survive and the newer plot value wins. A `maxBars`
+cutoff cannot reveal the developing bar. Runtime errors point to the
+chart row where the failed calculation would first appear.
+
+Supply chart timestamps and an unambiguous closing clock. The VM uses
+same-symbol `requestBars` when supplied. Otherwise it groups chart OHLCV
+and uses `requestTimeClose`, a continuous session, or supported daytime
+session boundaries for fixed periods up to one day. On a known grid, a
+late first trade leaves the calculation bar's opening timestamp unchanged.
+A first period that the chart covers only in part is built from the bars
+that exist: it opens at the first supplied price, and its volume, high and
+low cover those bars alone. Its `time` is still the start of the period.
+A `tradingDay` lane may start at any bar of that period.
+A `requestTimeClose` lane alone supplies no opening time. Its groups use
+the first observed chart open. Supply `requestBars` to specify both clocks.
+Chart bars must fit
+inside their calculation bars. Each supplied calculation bar through the
+last chart bucket must contain a chart bar. The resampling workspace and
+the expanded result count toward the VM memory limit.
+
+`plot(..., offset = n)` stays a display setting that the host applies. The
+result carries `n` in the plot's style and leaves every value on the chart
+row where its calculation bar became visible. A host that shifts by chart
+bars, as it does for any other script, therefore moves the plot by `n` chart
+bars, not by `n` calculation bars.
+
+Changing periods currently requires historical batch execution on a
+time-based chart. The VM rejects lower periods, realtime or incremental
+projection, external source lanes and requests that need host rows in
+the new frame, such as `request.footprint`. Fixed same-symbol price requests and request expressions
+can run over confirmed calculation bars when the host supplies no custom
+request clock or request bars.
+
 ### `indicator(...)` display parameters
 
 `indicator(...)` accepts the parameter names listed in the coverage matrix, in the positions listed there.
@@ -1699,7 +1751,7 @@ Covered display values are const-folded during analysis
 (`indicator_display_params_compile_and_max_counts_const_fold`). Full parameter
 semantics remain tracked in the coverage matrix.
 Most are display/metadata-only in this headless VM (a matrix note flags each):
-`shorttitle`/`overlay`/`format`/`precision`/`scale`/`timeframe`/`timeframe_gaps`/
+`shorttitle`/`overlay`/`format`/`precision`/`scale`/
 `explicit_plot_zorder`/`behind_chart`. `timeframe_gaps` is
 accepted only with a `timeframe` argument. In `indicator(...)` and
 `strategy(...)`, `format` takes `format.inherit`, `format.price`,

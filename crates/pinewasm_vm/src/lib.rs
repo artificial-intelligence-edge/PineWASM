@@ -269,6 +269,7 @@ mod calculation_window;
 mod constant_pow;
 mod display_binding;
 mod format;
+mod indicator_timeframe;
 mod int_aggregate;
 mod linalg;
 mod live_security;
@@ -2886,15 +2887,17 @@ fn with_grown_history(program: &CsilProgram, offset: u32) -> Arc<CsilProgram> {
 /// buffer of its series, start again from the first bar with a larger one.
 /// Nothing of the earlier start stays, except the instructions it used: all
 /// starts share the instruction budget of the run. `live` says whether live
-/// bars follow, which do not grow a buffer.
+/// bars follow, which do not grow a buffer. `reserved` is memory that the host of
+/// the run already holds.
 fn run_history_with_room(
     program: &CsilProgram,
     owner: Option<&Arc<CsilProgram>>,
     data: &MarketData,
     options: &RunOptions,
     live: bool,
+    reserved: usize,
 ) -> Result<(Vm, u32, Vec<RuntimeError>), RuntimeError> {
-    let mut vm = Vm::new_owned(program, owner, data, options)?;
+    let mut vm = Vm::new_reserved(program, owner, data, options, reserved)?;
     loop {
         vm.has_realtime = live;
         let (bars_executed, errors) = vm.run_history();
@@ -2905,7 +2908,7 @@ fn run_history_with_room(
         // The memory budget holds one of the two.
         drop(vm);
         let grown = with_grown_history(program, offset);
-        vm = Vm::new_owned(&grown, Some(&grown), data, options)?;
+        vm = Vm::new_reserved(&grown, Some(&grown), data, options, reserved)?;
         vm.instructions_remaining = instructions;
     }
 }
@@ -2947,9 +2950,39 @@ fn run_owned(
         });
     }
 
+    if let Err(error) = indicator_timeframe::validate(program) {
+        return empty_outcome(error);
+    }
+    if let Some(info) = program
+        .metadata
+        .indicator
+        .as_ref()
+        .filter(|i| i.timeframe.is_some())
+    {
+        match indicator_timeframe::Plan::prepare(program, info, data, options) {
+            Ok(Some(plan)) => {
+                let outcome = run_frame(program, owner, &plan.data, options, plan.reserved);
+                return plan.project(outcome);
+            }
+            Ok(None) => {}
+            Err(error) => return empty_outcome(error),
+        }
+    }
+    run_frame(program, owner, data, options, 0)
+}
+
+// A budget replay evaluates the same frame. Projection onto chart bars
+// happens only after comparing the committed prefixes of those executions.
+fn run_frame(
+    program: &CsilProgram,
+    owner: Option<&Arc<CsilProgram>>,
+    data: &MarketData,
+    options: &RunOptions,
+    reserved: usize,
+) -> RunOutcome {
     let live = has_ticks(options);
     let (mut vm, mut bars_executed, mut errors) =
-        match run_history_with_room(program, owner, data, options, live) {
+        match run_history_with_room(program, owner, data, options, live, reserved) {
             Ok(run) => run,
             Err(error) => return empty_outcome(error),
         };
@@ -2992,7 +3025,7 @@ fn run_owned(
         main.code = reference.code;
         main.source_map = reference.source_map;
         main.max_stack = reference.max_stack;
-        let reference_outcome = run_owned(&original, None, data, options);
+        let reference_outcome = run_frame(&original, None, data, options, reserved);
         let matching_failure = reference_outcome.errors.len() == 1
             && reference_outcome.errors[0].kind == outcome.errors[0].kind
             && reference_outcome.errors[0].bar_index == outcome.errors[0].bar_index;
@@ -3084,12 +3117,13 @@ impl IncrementalSession {
             });
         }
 
+        indicator_timeframe::refuse_other_frame(program, data)?;
         let mut session_options = options.clone();
         session_options.realtime = None;
         // The historical prefix precedes a realtime segment, so its barstate
         // truth table must match a one-shot run that has realtime ticks.
         let (vm, bars_executed, errors) =
-            run_history_with_room(program, None, data, &session_options, true)?;
+            run_history_with_room(program, None, data, &session_options, true, 0)?;
         if let Some(error) = errors.into_iter().next() {
             return Err(error);
         }
@@ -6544,6 +6578,17 @@ impl Vm {
         data: &MarketData,
         options: &RunOptions,
     ) -> Result<Self, RuntimeError> {
+        indicator_timeframe::refuse_other_frame(program, data)?;
+        Self::new_reserved(program, owner, data, options, 0)
+    }
+
+    fn new_reserved(
+        program: &CsilProgram,
+        owner: Option<&Arc<CsilProgram>>,
+        data: &MarketData,
+        options: &RunOptions,
+        reserved: usize,
+    ) -> Result<Self, RuntimeError> {
         if let Err(message) = pinewasm_csil::validate_varip_fields(program)
             .and_then(|()| pinewasm_csil::validate_calculated_bars(program))
         {
@@ -6555,6 +6600,7 @@ impl Vm {
                 span: None,
             });
         }
+        indicator_timeframe::validate(program)?;
         if vm_program_bytes(program).is_none_or(|bytes| bytes > options.max_vm_bytes_per_run) {
             return Err(vm_memory_limit_error(
                 options.max_vm_bytes_per_run,
@@ -6619,6 +6665,7 @@ impl Vm {
         });
         let invalid_ta_calls = resolver.invalid_calls();
         let state_bytes = planned_bytes
+            .and_then(|bytes| bytes.checked_add(reserved))
             .and_then(|bytes| {
                 invalid_ta_calls
                     .reserved_bytes()

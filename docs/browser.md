@@ -174,6 +174,10 @@ specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
 else is refused. A prefix names the first day of the trading week
 (`"1;1000-1500"` for Sunday). Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
+For an [indicator calculation period](runtime.md#indicator-calculation-periods)
+use `runProgram` with historical data. A nonempty declaration publishes
+`programRuntimeAbi.indicatorTimeframe` in `renderingContract()` as the
+required ABI. The chart module compiler declines these declarations.
 The optional `syminfo.session` string names the active session. Omission
 selects `"regular"`. A supplied string, including a named subsession or
 an empty string, is preserved exactly and does not set trading hours.

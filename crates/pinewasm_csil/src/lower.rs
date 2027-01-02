@@ -944,7 +944,8 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 }
 
 /// The lowest runtime ABI an assembled program needs: 13 for per-field
-/// rollback, 11 for a rebased calculation window, 10 for a scalar request whose identifiers are read per
+/// rollback, 12 for an indicator calculation period, 11 for a rebased
+/// calculation window, 10 for a scalar request whose identifiers are read per
 /// execution or that names a currency, 9 for a TA length read when the call runs,
 /// 8 for another TA parameter read on each call, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
@@ -956,6 +957,14 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
     if crate::rolls_back_fields(program) {
         return crate::VARIP_FIELDS_ABI_VERSION;
+    }
+    if program
+        .metadata
+        .indicator
+        .as_ref()
+        .is_some_and(|i| i.timeframe.is_some())
+    {
+        return crate::INDICATOR_TIMEFRAME_ABI_VERSION;
     }
     if program.metadata.rebase_calculated_bars {
         return crate::CALCULATED_BARS_ABI_VERSION;

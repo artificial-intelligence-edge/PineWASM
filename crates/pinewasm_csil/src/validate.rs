@@ -1146,6 +1146,14 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
         if child.metadata.rebase_calculated_bars {
             bad("a calculation window belongs on the chart declaration".into());
         }
+        if child
+            .metadata
+            .indicator
+            .as_ref()
+            .is_some_and(|i| i.timeframe.is_some())
+        {
+            bad("an indicator timeframe belongs on the chart declaration".into());
+        }
         if !child.request_programs.is_empty() {
             bad("holds a request program itself".into());
         }
@@ -4033,8 +4041,11 @@ fn validate_ta_input_formulas(
         .ta_states
         .iter()
         .any(pinewasm_hir::TaStateDecl::reads_length_on_call);
+    let period = (program.metadata.indicator.as_ref()).is_some_and(|info| info.timeframe.is_some());
     let required = if crate::rolls_back_fields(program) {
         Some(crate::VARIP_FIELDS_ABI_VERSION)
+    } else if period {
+        Some(crate::INDICATOR_TIMEFRAME_ABI_VERSION)
     } else if program.metadata.rebase_calculated_bars {
         Some(crate::CALCULATED_BARS_ABI_VERSION)
     } else if identifiers {
@@ -4388,6 +4399,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::TA_RUNTIME_LENGTH_ABI_VERSION,
             crate::DYNAMIC_REQUEST_ABI_VERSION,
             crate::CALCULATED_BARS_ABI_VERSION,
+            crate::INDICATOR_TIMEFRAME_ABI_VERSION,
             crate::VARIP_FIELDS_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
@@ -4468,6 +4480,9 @@ fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<Validation
         errors.push(ValidationError::Header(detail.into()));
     }
     if let Err(detail) = crate::validate_calculated_bars(program) {
+        errors.push(ValidationError::Header(detail.into()));
+    }
+    if let Err(detail) = crate::validate_indicator_timeframe(program) {
         errors.push(ValidationError::Header(detail.into()));
     }
     let context = BindingContext::new(program);

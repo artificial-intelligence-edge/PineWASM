@@ -827,6 +827,13 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             "indicator calc_bars_count requires interpreter".into(),
         ));
     }
+    // A later feature can raise the number of the program, so ask for the setting.
+    let declared = program.metadata.indicator.as_ref();
+    if declared.is_some_and(|info| info.timeframe.is_some()) {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator timeframe requires interpreter".into(),
+        ));
+    }
     // Until the host contract includes feed discovery, these reads need
     // the interpreter, including on paths dead to a signal slice.
     for instr in program.functions.iter().flat_map(|f| &f.code) {

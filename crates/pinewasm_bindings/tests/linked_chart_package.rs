@@ -142,6 +142,37 @@ const plain = (value) =>
       typeof entry === 'bigint' ? Number(entry) : entry instanceof Map ? Object.fromEntries(entry) : entry,
     ),
   );
+
+// An indicator can need the batch interpreter even when the only source
+// expression is a price. Never start a chart loop with that declaration.
+{
+  const m = {
+    open: [1, 2, 3], high: [2, 3, 4], low: [0, 1, 2], close: [1, 2, 3],
+    volume: [1, 1, 1], timeframe: '1', time: [0, 60000, 120000],
+    timeClose: [60000, 120000, 180000], syminfo: { session_hours: '24x7', timezone: 'UTC' },
+  };
+  for (const gaps of [true, false]) {
+    const src = [
+      '//@version=6',
+      `indicator("Two minutes", timeframe="2", timeframe_gaps=${gaps})`,
+      'plot(close)',
+    ].join('\n');
+    const built = api.compileWithLibraries(src, []);
+    assert.equal(built.success, true, JSON.stringify(built.diagnostics));
+    const p = built.program;
+    const snapshot = plain(p);
+    assert.equal(snapshot.header.runtime_abi_version, api.renderingContract().programRuntimeAbi.indicatorTimeframe);
+    assert.equal(snapshot.metadata.indicator.timeframe, '2');
+    assert.equal(snapshot.metadata.indicator.timeframe_gaps, gaps);
+    assert.equal(api.compileProgramToWasm(p).executionMode, 'hosted');
+    assert.match(api.compileChartWasmProgram(p).unsupported, /indicator timeframe/);
+    const result = plain(api.runProgram(p, m, null));
+    assert.deepEqual(result.runtimeErrors, []);
+    assert.equal(result.barsExecuted, 3);
+    assert.deepEqual(result.plots[0].values, [null, 2, gaps ? null : 2]);
+  }
+}
+
 const interpret = (runOptions) =>
   plain(api.runProgram(program, { ...data, mintick: 0.01 }, runOptions));
 

@@ -111,15 +111,16 @@ impl TimeframeBuckets {
     }
 }
 
-/// The date after the calendar bucket of `bar`, for a week or month timeframe.
-pub(crate) fn calendar_bucket_end(
+/// Local dates of a calendar bucket, including the start and excluding the end.
+pub(crate) fn calendar_bucket_dates(
     data: &MarketData,
     seconds: i64,
     calendar: CalendarAlignment,
     bar: usize,
-) -> Option<i64> {
+) -> Option<(i64, i64)> {
     let buckets = TimeframeBuckets::resolved(data, seconds, calendar);
-    Some(buckets.dates(buckets.bucket_id(data, bar))?.end)
+    let dates = buckets.dates(buckets.bucket_id(data, bar))?;
+    Some((dates.start, dates.end))
 }
 
 impl BucketOpens {

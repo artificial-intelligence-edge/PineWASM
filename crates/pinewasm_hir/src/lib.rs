@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 mod signed_decimal;
 mod timeframe;
-pub use timeframe::check_script_timeframe;
+pub use timeframe::{check_script_timeframe, indicator_period};
 
 /// Parse optional ASCII `+` or `-` followed by one or more ASCII decimal
 /// digits, returning `None` for malformed input or a value outside `i64`.
@@ -1815,6 +1815,12 @@ pub struct IndicatorInfo {
     /// omission both mean all available bars and omit this metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calc_bars_count: Option<u32>,
+    /// Canonical nonempty calculation period, absent for the chart period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    /// Whether to leave gaps between the confirmed calculation bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe_gaps: Option<bool>,
     /// The declared `max_bars_back=N` argument, when present: a request for a
     /// history buffer of at least `N` bars. `None` means the script did not
     /// declare one. The buffer that a run starts with, which also counts
