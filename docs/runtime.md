@@ -468,7 +468,10 @@ metadata**:
 `requestBars: HashMap<String, RequestTimeframeBars>` optionally supplies a
 complete same-symbol OHLCV history for a requested timeframe. Each feed uses
 equal-length `time`, `timeClose`, `open`, `high`, `low`, `close`, and `volume`
-arrays, ordered oldest first and spanning the full chart history. When present,
+arrays, ordered oldest first and spanning the full chart history. A timeframe
+below the chart's is refused, except the one that the
+[bar magnifier](#bar-magnifier) reads: those bars serve only the broker, can
+cover a part of the chart, and do not prevent a realtime append. When present,
 it supplies actual requested-bar values and history, including periods omitted
 from a sparse chart feed; an equivalent `requestTimeClose` lane must agree with
 its close times. These feeds are validated and included in VM memory accounting.
@@ -1610,6 +1613,7 @@ The defaults in this table are PineWASM's own choices.
 | `currency`                | `"NONE"`    | honored (converts profit and equity when the host supplies the currency rate)                                          |
 | `margin_long`             | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
 | `margin_short`            | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
+| `use_bar_magnifier`       | `false`     | honored on historical bars that have lower bars — see [bar magnifier](#bar-magnifier) (interpreter only)               |
 
 With `calc_on_order_fills = true`, multiple fills on one tick trigger a
 single extra calculation. The broker keeps the fills. The script rolls back
@@ -1627,6 +1631,97 @@ validated against the assumed token sets above; an out-of-set token is
 **verified**: `strategy_negative_initial_capital_is_rejected`). These token
 sets and the intrabar limit/stop fill-price ordering are marked **assumed**
 until a test pins them.
+
+### Bar magnifier
+
+With `use_bar_magnifier = true`, or with the run option
+`strategy.useBarMagnifier`, the broker fills historical orders along the
+prices of lower-timeframe bars instead of the chart bar's own four prices.
+The app supplies those bars in `requestBars`, under the timeframe that the
+[bar magnifier table](https://www.tradingview.com/support/solutions/43000669285-what-is-bar-magnifier-backtesting-mode/)
+gives for the chart. Each row holds up to the next one:
+
+| Chart timeframe from | Lower timeframe |
+| -------------------- | --------------- |
+| `2S`                 | `1S`            |
+| `30S`                | `5S`            |
+| `1`                  | `10S`           |
+| `5`                  | `30S`           |
+| `10`                 | `1`             |
+| `15`                 | `2`             |
+| `30`                 | `5`             |
+| `60`                 | `10`            |
+| `240`                | `30`            |
+| `1D`                 | `60`            |
+| `3D`                 | `240`           |
+| `1W`                 | `1D`            |
+
+`7D` counts as `1W`, and every month chart uses `1D` (**assumed**). The
+setting has no effect on a `1S` chart.
+
+The broker walks the lower bars in order:
+
+- Inside one lower bar the price moves as it does in a chart bar: from the open
+  to the nearer extreme, to the other extreme, to the close. When both are
+  equally near, the high comes first (**assumed**).
+- Between two lower bars the price jumps. A resting order in the jump fills at
+  the new open (**assumed**).
+- A lower bar belongs to the chart bar in which it opens. It must open before
+  the chart bar closes and before the next one opens. A `1D` bar with session
+  hours [closes with its session](#exchange-time-zones-and-sessions), so the
+  bars after it do not count. Other lower bars are ignored (**assumed**).
+- The lower bars must have the open, high, low and close of the chart bar.
+  Prices less than half a `mintick` apart are the same price, and the broker
+  then uses the chart's (**assumed**).
+
+A bar that has no lower bars, or whose lower bars have other prices, keeps the
+default price path. `strategy.barMagnifier` in the result counts both cases, so
+an app can tell which part of a backtest was magnified:
+
+```text
+barMagnifier: {
+    timeframe?,        # the requestBars key; absent when the chart has none
+    barsMagnified,     # filled along the lower bars
+    barsWithoutData,   # no lower bars
+    barsNotMatching,   # lower bars with another open, high, low or close
+}
+```
+
+Bars that `calc_bars_count` skips are in no count. Neither is a last bar that
+realtime ticks run again: its fills then follow the ticks. The section is absent when the
+setting is off. A lower bar that is missing from the middle of a chart bar cannot
+be noticed when the other bars still have the chart bar's prices.
+
+The setting changes only the broker. The closing calculation sees the same
+prices and volume. With `calc_on_every_history_tick` the script runs at each of
+the four prices of each lower bar. It then sees the high and low so far, and the
+volume of the finished lower bars plus a quarter of the current one for each of
+its prices, up to the chart bar's volume (**assumed**). A `1D` chart with 24 hourly bars runs
+96 times per bar, so a long replay can reach the instruction limit. A script
+that places orders in most of these runs can reach the memory limit
+(`max_vm_bytes_per_run`) first, because each order call reserves memory. A
+calculation after a fill (`calc_on_order_fills`) sees the whole chart bar, as
+without the magnifier.
+
+The lower bars need not cover the whole chart. PineWASM sets no limit on their
+number: the app decides how far back it sends them. They count toward the VM
+memory limit, and each lower bar costs four instructions of the run limit.
+Every script accepts them, also with the setting off, and no request can read
+them. Realtime ticks are not magnified, and a run with these bars can append
+realtime bars.
+
+A standalone strategy module takes no lower bars, so with `use_bar_magnifier = true` it
+fills on the default price path. A linked module
+leaves a run with lower bars to the interpreter. Without them it runs natively
+and returns the same report.
+
+**Verified** by the tests in
+`crates/pinewasm_vm/src/tests/vm_session_group/bar_magnifier.rs`, among them
+`the_leg_that_the_lower_bars_reach_first_fills`,
+`lower_bars_must_have_the_prices_of_the_chart_bar` and
+`fills_agree_with_an_independent_walk`, and by
+`chart_strategies_leave_lower_bars_to_the_interpreter` in
+`crates/pinewasm_aot/tests/differential.rs`.
 
 ### `strategy` section of `RunOutcome`
 
@@ -1656,7 +1751,8 @@ conditional branch; unlike them, plot-family calls are global-scope-only. Order
 calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
 
 1. **Fill phase 1** (before running `main` on bar `N`): orders placed on bar
-   `N-1` are pending; they fill against bar `N`'s OHLC. Skipped under
+   `N-1` are pending; they fill against bar `N`'s OHLC, or along its
+   lower bars with the [bar magnifier](#bar-magnifier). Skipped under
    `process_orders_on_close`.
 2. Run `main` on bar `N` (which may place new orders and cancel pending ones).
 3. **Fill phase 2** (`process_orders_on_close` only): the orders `main` just
@@ -1668,6 +1764,8 @@ calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
 
 Each rule states PineWASM's implemented behavior and is pinned by a
 value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pins is marked **assumed**.
+In a bar that the [bar magnifier](#bar-magnifier) walks, the limit and stop rules
+apply to each lower bar in turn. A market order that the closing calculation places still fills at a chart bar's open or close. One placed during a bar, with `calc_on_every_history_tick` or `calc_on_order_fills`, fills at the next price of the path.
 
 | Order type                        | Trigger                    | Fill price                                                                                                                               | Status                                                                                                                                 |
 | --------------------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1757,7 +1855,9 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
 - `strategy.exit` supports trailing exits using `trail_price` or `trail_points`
   for activation plus `trail_offset` for the ratcheting stop (**verified**:
   `strategy_exit_uses_profit_loss_and_trailing_comments_and_alerts`,
-  `strategy_short_trailing_exit_ratchets_across_bars`).
+  `strategy_short_trailing_exit_ratchets_across_bars`). An open that jumps in
+  the direction of the position moves the stop too, before the price moves on
+  (**verified**: `a_favorable_gap_moves_a_trailing_stop`).
 - Strategies run through the realtime rollback model while the broker's orders,
   fills, and position persist across ticks. Both one-shot runs and incremental
   sessions execute against appended realtime bars (**verified**:
@@ -1779,7 +1879,9 @@ value-asserting test in `crates/pinewasm_vm/src/tests.rs`. A row that no test pi
   orders pending from the previous bar at its first tick's price, and a new
   risk session that the bar opens starts at that tick. A batch run fills them
   at the bar's open, so a re-run commits the batch outcome when its ticks are
-  at the bar's own prices and its first tick is at the open. A risk session
+  at the bar's own prices and its first tick is at the open. A bar that the
+  [bar magnifier](#bar-magnifier) filled along its lower bars can differ, because
+  ticks are not magnified. A risk session
   the re-run bar opens counts the previous day once, at the re-run's open,
   and the replaced run's day is not counted. Later ticks on
   the re-run bar keep the broker's state, as on any realtime bar. A re-run
@@ -1842,7 +1944,8 @@ limit because each execution rebuilds the requested series
 `fill_and_regular_history_ticks_do_not_share_a_request_snapshot`).
 
 A complete `requestBars` feed or a `requestData` result supplied once per
-chart bar has no intrabar prices to replay. Reading either through
+chart bar has no intrabar prices to replay. (The lower bars of the
+[bar magnifier](#bar-magnifier) are not such a feed.) Reading either through
 `request.security` during historical tick replay stops with `Unsupported`.
 A `requestTimeClose` lane can set the publication clock while prices still
 come from the chart. Unused feeds, missing selectors and other `request.*`
@@ -2060,7 +2163,7 @@ the script through indexed accessor functions:
 | Option                     | Default               | Enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | -------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks. Every dispatch and honest extra charge decrements both counters before effects; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
+| `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks. Every dispatch and honest extra charge decrements both counters before effects, except that each lower bar of the [bar magnifier](#bar-magnifier) costs four instructions of this counter only; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
 | `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings and the SMA, WMA, extremum and pivot observation rings, each capped at the run length rounded up to a power of two (an incremental session charges their growth with the append that needs it), written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, the resolved input table with its string copies, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute (a security memo that replaces one dropped by a live tick charges only the growth; the engines of [request programs](#requested-expressions-that-run-as-programs) kept between live ticks count while they are kept), and each resolved request selector charges its bytes. Sparse table cells and log/alert/order growth reserve conservative cumulative bytes before effects, so clear/cancel churn cannot recycle the cap. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, alert-dedup state, the bar start kept for a re-run of the last committed bar and its broker checkpoint—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `vm_preallocation_budget_counts_the_run_input_table_at_exact_limit`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `an_append_whose_buffers_do_not_fit_changes_nothing`, `a_selected_length_decides_what_its_window_reserves`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, and the public-API every-bar order test `a_per_order_reservation_bounds_every_bar_orders` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`. A `request.security` expression that a live tick has read keeps its state for the next ones. Its memory stays reserved on ticks that do not read it |
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |

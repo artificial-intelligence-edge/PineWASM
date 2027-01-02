@@ -15412,6 +15412,72 @@ fn chart_strategies_hand_unreproducible_requests_to_the_interpreter() {
     strategy_run_matches(&program, &gaps, &RunOptions::default(), "na open and close");
 }
 
+/// A native run cannot walk lower bars, so a strategy with the bar magnifier
+/// and lower bars goes to the interpreter. Without the bars it stays native
+/// and reports what the interpreter reports. Another script ignores the bars.
+#[test]
+fn chart_strategies_leave_lower_bars_to_the_interpreter() {
+    let declared = compile_csil(
+        &CHART_GETTERS.replace("slippage = 2)", "slippage = 2, use_bar_magnifier = true)"),
+    );
+    let plain = compile_csil(CHART_GETTERS);
+    let mut overridden = RunOptions::default();
+    overridden.strategy.use_bar_magnifier = Some(true);
+    let data = walk_data(200, 4);
+    let mut lower = data.clone();
+    let (time, price) = (data.time[50], data.open[50]);
+    lower.request_bars.insert(
+        "10".into(),
+        pinewasm_vm::RequestTimeframeBars {
+            time: vec![time],
+            time_close: vec![time + 600_000],
+            open: vec![price],
+            high: vec![price],
+            low: vec![price],
+            close: vec![price],
+            volume: vec![1.0],
+        },
+    );
+    for (program, options) in [(&declared, &RunOptions::default()), (&plain, &overridden)] {
+        let outcome = strategy_run_matches(program, &data, options, "no lower bars");
+        let report = outcome.strategy.unwrap().bar_magnifier.expect("a report");
+        assert_eq!(report.timeframe.as_deref(), Some("10"));
+        assert_eq!(report.bars_without_data, 200);
+
+        let aot = compile_program(program).expect("lowers natively");
+        let mut vm = vm_host_for_bars(&aot, program, &lower, options, 200);
+        // A host that is used again decides the same.
+        for _ in 0..2 {
+            let why = vm.strategy_refusal().expect("lower bars");
+            assert!(why.contains("use_bar_magnifier"), "{why}");
+            assert_eq!(vm.drain_strategy(status::OK, 200), Err(why.to_string()));
+            vm.reset();
+        }
+    }
+    strategy_run_matches(&plain, &lower, &RunOptions::default(), "setting off");
+
+    // The bar that stops the run is counted.
+    let stops = compile_csil(
+        "//@version=6\nstrategy(\"S\", use_bar_magnifier = true)\n\
+         strategy.entry(\"L\", strategy.long)\n\
+         if bar_index == 1\n    runtime.error(\"stop\")\nplot(close)\n",
+    );
+    let outcome = strategy_run_matches(&stops, &data, &RunOptions::default(), "an error");
+    let report = outcome.strategy.unwrap().bar_magnifier.expect("a report");
+    assert_eq!(report.bars_without_data, 2);
+
+    // No request reads the lower bars.
+    let request = compile_csil(
+        "//@version=6\nindicator(\"I\")\n\
+         plot(request.security(syminfo.tickerid, input.timeframe(\"10\"), close))\n",
+    );
+    let aot = compile_program(&request).expect("lowers natively");
+    let expected = run(&request, &lower, &RunOptions::default());
+    let actual = run_aot(&aot, &request, &lower, &RunOptions::default());
+    let error = actual.host_error.expect("a request below the chart");
+    assert_eq!(error.message, expected.errors[0].message);
+}
+
 /// A host checks the bars it was built for, not the whole feed: a bar its
 /// closing tick would not show as supplied refuses a run that executes it,
 /// and one past the host's bar count changes nothing.

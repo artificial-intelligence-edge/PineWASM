@@ -765,6 +765,90 @@ if c[1] != a
     }
 }
 
+/// Bar 2 opens at 105, above the best price of 102, and falls at once. Its
+/// open moves the trailing stop to 103, so the position closes on that bar. A
+/// stop still at 100 would leave it open.
+#[test]
+fn a_favorable_gap_moves_a_trailing_stop_in_a_standalone_module() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 102.0, 100.0, 102.0),
+        (105.0, 105.0, 102.5, 102.5),
+        (102.5, 102.5, 102.5, 102.5),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"L\", strategy.long)\n    \
+        strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=200)\nplot(close)\n";
+    let out = StandaloneWasm::new(&compile_strategy_sliced(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluates");
+    let signals = posture_signals(&out, &bars, bars.len());
+    assert_eq!(posture_lane(&signals, &bars), [0, 1, 0, 0]);
+    assert_eq!(
+        interpreter_posture(source, &market_data(&bars)),
+        [0, 1, 0, 0]
+    );
+}
+
+/// A request carries no lower bars, so a module fills on the default price path,
+/// as the interpreter does without them. The path of bar 1 reaches the limit
+/// before the stop.
+#[test]
+fn a_standalone_strategy_with_the_bar_magnifier_fills_on_the_default_path() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 110.0, 89.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let mut results = Vec::new();
+    for setting in ["true", "false"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", use_bar_magnifier = {setting})\nif bar_index == 0\n    \
+             strategy.entry(\"L\", strategy.long)\n    \
+             strategy.exit(\"X\", \"L\", limit=108, stop=92)\nplot(strategy.netprofit)\n"
+        );
+        let interpreted = run(
+            &compile_csil(&source),
+            &market_data(&bars),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            interpreted.plots[0].values,
+            [0.0, 8.0, 8.0].map(Value::Float)
+        );
+        let request = request(&bars, "\"include_results\":true,");
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate(&request)
+            .expect("evaluates");
+        let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+        assert_eq!(out["plots"][0], serde_json::json!([0.0, 8.0, 8.0]));
+        results.push(out);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 /// A strategy's standalone artifact links the broker runtime, which carries
 /// its own copy of the pivot rule: an equal older bar is allowed, an equal
 /// newer bar is not.

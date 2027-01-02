@@ -1758,10 +1758,10 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (lower-timeframe bar magnifier data,
-/// synthetic-chart standard OHLC, and realtime tick scheduling) remain
-/// explicit metadata rather than being silently discarded; the runtime
-/// capability report documents whether the supplied feed can realize them.
+/// that require chart-host facilities (synthetic-chart standard OHLC and
+/// realtime tick scheduling) remain explicit metadata rather than being
+/// silently discarded; the runtime capability report documents whether the
+/// supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -1872,7 +1872,8 @@ pub struct StrategyInfo {
     /// Annual risk-free rate used by strategy performance ratios.
     #[serde(default = "default_strategy_risk_free_rate")]
     pub risk_free_rate: f64,
-    /// Request lower-timeframe intrabars for historical fill simulation.
+    /// Fill historical orders along the lower-timeframe bars that the host
+    /// supplies. The strategy result reports the bars that had none.
     #[serde(default)]
     pub use_bar_magnifier: bool,
     /// On synthetic charts, request host-supplied standard OHLC for fills.

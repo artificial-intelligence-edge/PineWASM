@@ -362,7 +362,7 @@ export interface HostFootprint {
   readonly rows?: ReadonlyArray<HostVolumeRow>;
 }
 
-/** Host-supplied same-symbol bars for one higher-timeframe request. */
+/** Host-supplied same-symbol bars for one higher-timeframe request, or for the bar magnifier. */
 export interface RequestTimeframeBars {
   readonly time: ReadonlyArray<IntegerInput>;
   readonly timeClose: ReadonlyArray<IntegerInput>;
@@ -389,6 +389,8 @@ export interface MarketData {
   readonly time?: ReadonlyArray<IntegerInput>;
   readonly timeClose?: ReadonlyArray<IntegerInput>;
   readonly requestTimeClose?: StringTable<ReadonlyArray<IntegerInput>>;
+  /** Bars by timeframe. Below the chart timeframe, only the one that the bar
+   * magnifier reads is accepted: `strategy.barMagnifier.timeframe` names it. */
   readonly requestBars?: StringTable<RequestTimeframeBars>;
   readonly requestFeeds?: StringTable<StringTable<RequestTimeframeBars>>;
   readonly tradingDay?: ReadonlyArray<IntegerInput>;
@@ -444,6 +446,7 @@ export interface StrategyRunOverrides {
   readonly currency?: string | null;
   readonly marginLong?: number | null;
   readonly marginShort?: number | null;
+  /** Fill historical orders along the lower bars in `requestBars`. */
   readonly useBarMagnifier?: boolean | null;
   readonly fillOrdersOnStandardOhlc?: boolean | null;
   readonly calcBarsCount?: number | null;
@@ -1057,6 +1060,20 @@ export interface StrategyOutcome {
   readonly maxDrawdownPercent?: number;
   readonly openEntryCommission?: number;
   readonly maxRunup: number;
+  /** Present only when `use_bar_magnifier` is on for the run. */
+  readonly barMagnifier?: BarMagnifierReport;
+}
+
+/** How many historical bars the bar magnifier could walk. A last bar that
+ * realtime ticks run again is in no count. */
+export interface BarMagnifierReport {
+  /** The `requestBars` key it reads. Absent when the chart timeframe has none. */
+  readonly timeframe?: string;
+  readonly barsMagnified: number;
+  /** Bars without lower bars: they kept the default price path. */
+  readonly barsWithoutData: number;
+  /** Bars whose lower bars have other prices: they kept the default path. */
+  readonly barsNotMatching: number;
 }
 
 export interface PlotTickSample {

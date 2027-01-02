@@ -264,6 +264,7 @@ mod broker {
 }
 mod array_get;
 mod array_math;
+mod bar_magnifier;
 mod constant_pow;
 mod display_binding;
 mod format;
@@ -331,6 +332,7 @@ mod vm_stack_push;
 /// Re-exported from `pinewasm_broker` at its public path.
 pub use pinewasm_broker::strategy_metrics;
 
+use bar_magnifier::{BarMagnifier, Path, PathPoint};
 use broker::Broker;
 use format::{
     default_num_string, parse_pine_number, str_repeat, str_replace_all, str_replace_nth,
@@ -423,6 +425,10 @@ pub struct MarketData {
     /// requests. Unlike `requestTimeClose`, these carry the requested bars'
     /// actual values, so `request.security` history can remain correct when
     /// chart bars are sparse or omit entire requested periods.
+    ///
+    /// The magnifier timeframe of the chart is accepted too, although it is
+    /// below the chart timeframe ("Bar magnifier" in docs/runtime.md). Only
+    /// the broker reads those bars, and they can cover a part of the chart.
     #[serde(default, rename = "requestBars")]
     pub request_bars: std::collections::HashMap<String, RequestTimeframeBars>,
     /// Named host bars for per-execution prices, keyed by exact symbol then timeframe.
@@ -1028,8 +1034,9 @@ impl Default for MarketData {
     }
 }
 
-/// Host supplied OHLCV bars for one requested timeframe. Arrays are ordered
-/// oldest first and must cover the full chart time range.
+/// Host supplied OHLCV bars for one timeframe. Arrays are ordered oldest first.
+/// Requested bars must cover the full chart time range. Bars for the bar
+/// magnifier can cover a part of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestTimeframeBars {
     /// Requested-bar open instants in epoch milliseconds.
@@ -1333,8 +1340,19 @@ impl MarketData {
                 )));
             }
             if key.0 < timeframe_in_seconds(&self.timeframe) {
+                let magnifier = bar_magnifier::magnifier_timeframe(&self.timeframe);
+                if magnifier.and_then(resample::host_timeframe_key) == Some(key) {
+                    validate_request_bars(&format!("requestBars `{tf}`"), feed)?;
+                    continue;
+                }
+                let accepted = magnifier.map_or(String::new(), |lower| {
+                    format!(
+                        ". The bar magnifier of a `{}` chart reads `{lower}`",
+                        self.timeframe
+                    )
+                });
                 return Err(malformed(format!(
-                    "requestBars timeframe `{tf}` is below the chart timeframe"
+                    "requestBars timeframe `{tf}` is below the chart timeframe{accepted}"
                 )));
             }
             validate_request_bars(&format!("requestBars `{tf}`"), feed)?;
@@ -1591,7 +1609,12 @@ fn merge_order_fill_alerts(alerts: &mut Vec<AlertEvent>, broker: &mut Broker) {
 /// The wire strategy section of a finished run: `broker`'s results marked
 /// at `final_close`. Shared by [`Vm::outcome`] and the AOT host's strategy
 /// drain, so a native chart run reports exactly what the interpreter would.
-fn strategy_outcome(initial_capital: f64, broker: Broker, final_close: f64) -> StrategyOutcome {
+fn strategy_outcome(
+    initial_capital: f64,
+    broker: Broker,
+    final_close: f64,
+    bar_magnifier: Option<BarMagnifierReport>,
+) -> StrategyOutcome {
     let outcome = broker.into_outcome(final_close);
     let metrics = outcome.metrics;
     StrategyOutcome {
@@ -1631,6 +1654,7 @@ fn strategy_outcome(initial_capital: f64, broker: Broker, final_close: f64) -> S
         max_drawdown_percent: Some(outcome.max_drawdown_percent),
         open_entry_commission: Some(outcome.open_entry_commission),
         max_runup: metrics.max_runup,
+        bar_magnifier,
     }
 }
 
@@ -2000,7 +2024,8 @@ pub struct StrategyRunOverrides {
     pub margin_long: Option<f64>,
     /// Required short-position margin percentage.
     pub margin_short: Option<f64>,
-    /// Whether historical fills consult lower-timeframe data when the host supplies it.
+    /// Whether historical fills follow the lower-timeframe bars that the host
+    /// supplies in [`MarketData::request_bars`].
     pub use_bar_magnifier: Option<bool>,
     /// Whether fills on synthetic chart types use standard OHLC prices.
     pub fill_orders_on_standard_ohlc: Option<bool>,
@@ -2561,6 +2586,31 @@ pub struct StrategyOutcome {
     /// `strategy.max_runup` — largest trade-anchored intrabar account
     /// run-up (>= 0).
     pub max_runup: f64,
+    /// What the bar magnifier did. Present only when `use_bar_magnifier` is
+    /// on for the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_magnifier: Option<BarMagnifierReport>,
+}
+
+/// What the bar magnifier did in the history of a run.
+///
+/// Every historical bar that the strategy ran on is in one of the three
+/// counts. A last bar that realtime ticks run again is in none. A chart
+/// timeframe without a magnifier timeframe leaves them zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarMagnifierReport {
+    /// The timeframe whose bars the magnifier reads from
+    /// [`MarketData::request_bars`]. Absent when the chart timeframe has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    /// Bars whose fills followed the supplied lower bars.
+    pub bars_magnified: u32,
+    /// Bars without a lower bar. They kept the default price path.
+    pub bars_without_data: u32,
+    /// Bars whose lower bars do not have the chart bar's open, high, low and
+    /// close. They kept the default price path.
+    pub bars_not_matching: u32,
 }
 
 /// Per-instruction profiling counters, present on the outcome only when
@@ -3601,6 +3651,9 @@ struct Vm {
     /// while the feed holds the ones reached so far (see
     /// [`Vm::with_complete_feed`]).
     replayed_history_bar: Option<ReplayedBar>,
+    /// The lower bars the broker walks and the count of the bars it walked,
+    /// when `use_bar_magnifier` is on.
+    bar_magnifier: Option<BarMagnifier>,
     /// The timeframe each `request.security` read resolved to, keyed by
     /// instruction offset. Inputs and the chart's timeframe are fixed for a
     /// run, so realtime ticks keep the entries.
@@ -3924,6 +3977,9 @@ struct CommittedBarStart {
     bar: usize,
     state: StateSnapshot,
     broker: Option<broker::BarStartCheckpoint>,
+    /// The bar magnifier's report before a history bar, because a re-run bar
+    /// is no longer history. `None` for a realtime bar, which is in no count.
+    magnified: Option<BarMagnifierReport>,
 }
 
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
@@ -6409,12 +6465,14 @@ impl Vm {
             Value::Na,
         );
         let heap = Heap::with_limit(options.max_collection_elements);
+        let mut run_data = data.clone();
+        let magnifier_bars = run_data.take_magnifier_bars();
         Ok(Vm {
             program: Arc::clone(&program_owner),
             daily_clock: data.daily_clock_key().cloned(),
             session_clock: session_flags::SessionClock::default(),
             market_hours: data.market_hours(),
-            data: data.clone(),
+            data: run_data,
             options: Arc::new(options.clone()),
             user_slots: layout.user_slots,
             slot_mask: layout.slot_mask,
@@ -6520,6 +6578,10 @@ impl Vm {
             requesting_chart: None,
             request_memo: RequestMemoReservation::default(),
             replayed_history_bar: None,
+            bar_magnifier: strategy_info
+                .as_ref()
+                .filter(|strategy| strategy.use_bar_magnifier)
+                .map(|_| BarMagnifier::new(&data.timeframe, magnifier_bars)),
             request_timeframes: HashMap::new(),
             request_feeds: request_selector::RequestFeeds::default(),
             pivot_hlc_memo: HashMap::new(),
@@ -6589,7 +6651,12 @@ impl Vm {
                     .broker
                     .as_mut()
                     .map(|broker| broker.bar_start_checkpoint(bar));
-                self.committed_bar_start = Some(CommittedBarStart { bar, state, broker });
+                self.committed_bar_start = Some(CommittedBarStart {
+                    bar,
+                    state,
+                    broker,
+                    magnified: self.bar_magnifier.as_ref().map(|it| it.report.clone()),
+                });
             }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
@@ -6824,6 +6891,7 @@ impl Vm {
                 strategy.initial_capital,
                 broker.expect("strategy scripts construct a broker"),
                 final_close,
+                self.bar_magnifier.as_ref().map(|it| it.report.clone()),
             )
         });
         let profile = self.profile.as_ref().map(|profile| {
@@ -17297,9 +17365,31 @@ impl Vm {
         }
     }
 
-    /// Execute one historical strategy bar as the broker emulator's four
-    /// ordered OHLC ticks. Script state rolls back to the bar-open snapshot
-    /// between executions (except `varip`), while broker orders/fills persist.
+    /// The prices the broker visits in history bar `bar`: those of the lower
+    /// bars when the bar magnifier has them, or the bar's own four.
+    fn history_path(&mut self, bar: usize) -> Result<Path, RuntimeError> {
+        let Some(magnifier) = self.bar_magnifier.as_mut() else {
+            return Ok(Path::of_chart_bar(&self.data, bar));
+        };
+        magnifier
+            .path(&self.data, bar, &mut self.instructions_remaining)
+            .map_err(|()| RuntimeError {
+                kind: RuntimeErrorKind::RunInstructionLimitExceeded,
+                message: format!(
+                    "run exceeded the cumulative limit of {} instructions",
+                    self.options.max_instructions_per_run
+                ),
+                bar_index: Some(bar as u32),
+                instruction_offset: None,
+                span: None,
+            })
+    }
+
+    /// Execute one historical strategy bar as the broker emulator's ordered
+    /// ticks: the bar's own four OHLC prices, or those of each of its lower
+    /// bars under the bar magnifier. Script state rolls back to the bar-open
+    /// snapshot between executions (except `varip`), while broker orders/fills
+    /// persist.
     /// This realizes `calc_on_order_fills` and the
     /// `calc_on_every_history_tick` flag without exposing future high/low data
     /// to an earlier tick.
@@ -17311,13 +17401,7 @@ impl Vm {
             self.data.close[bar],
             self.data.volume[bar],
         );
-        // Visit the extreme nearer the open first (PineWASM path model).
-        let high_first = (high - open).abs() <= (open - low).abs();
-        let path = if high_first {
-            [open, high, low, close]
-        } else {
-            [open, low, high, close]
-        };
+        let path = self.history_path(bar)?;
         // Close-only historical scripts never execute
         // before the closing vertex, so there is no script state to roll back.
         // Keep the full path for order-fill or every-history-tick recalculation.
@@ -17327,7 +17411,8 @@ impl Vm {
         let bar_snapshot = needs_rollback.then(|| self.snapshot(bar));
         let mut running_high = open;
         let mut running_low = open;
-        let mut previous_price = open;
+        // Whether the script ran since its state was last the bar's start.
+        let mut ran = false;
         self.replayed_history_bar = Some(ReplayedBar {
             bar,
             high,
@@ -17336,33 +17421,39 @@ impl Vm {
             volume,
         });
 
-        for (tick_index, price) in path.into_iter().enumerate() {
-            if tick_index > 0 {
+        for point in path {
+            let PathPoint { price, last, .. } = point;
+            if std::mem::take(&mut ran) {
                 if let Some(snapshot) = bar_snapshot.as_ref() {
                     self.restore(bar, snapshot)?;
                 }
             }
             running_high = running_high.max(price);
             running_low = running_low.min(price);
+            if last {
+                // Lower prices can stop a fraction of a tick short of them.
+                running_high = running_high.max(high);
+                running_low = running_low.min(low);
+            }
             // The broker consumes the path prices directly. Only script
             // execution observes the feed, so close-only strategies need no
             // intermediate OHLCV writes. Keep the closing write even for
             // those strategies: it preserves the path-derived extrema when
             // supplied OHLC values are not internally ordered.
-            if needs_rollback || tick_index == 3 {
+            if needs_rollback || last {
                 self.data.high[bar] = running_high;
                 self.data.low[bar] = running_low;
                 self.data.close[bar] = price;
-                self.data.volume[bar] = volume * (tick_index as f64 + 1.0) / 4.0;
+                self.data.volume[bar] = point.volume;
             }
-            self.bar_is_new = tick_index == 0;
-            self.bar_is_confirmed = tick_index == 3;
+            self.bar_is_new = point.first;
+            self.bar_is_confirmed = last;
 
             let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
-                broker.process_tick_segment(bar, previous_price, price)
+                broker.process_tick_segment(bar, point.previous, price)
             });
             if let Some(broker) = self.broker.as_mut() {
-                // Each historical call represents one available OHLC vertex.
+                // Each historical call represents one price of the path.
                 // Existing lots accumulate the path vertex by vertex, while a
                 // lot opened on this segment cannot inherit earlier extrema.
                 broker.observe_market(bar, price, price, price, price);
@@ -17374,8 +17465,9 @@ impl Vm {
                         broker.calc_on_order_fills(),
                     )
                 });
-            let regular_execution = every_history_tick || tick_index == 3;
-            if regular_execution || (fills > 0 && on_fill) {
+            let regular_execution = every_history_tick || last;
+            ran = regular_execution || (fills > 0 && on_fill);
+            if ran {
                 if let Some(broker) = self.broker.as_mut() {
                     broker.capture_script_snapshot(bar);
                 }
@@ -17419,7 +17511,7 @@ impl Vm {
                     self.data.high[bar] = running_high;
                     self.data.low[bar] = running_low;
                     self.data.close[bar] = price;
-                    self.data.volume[bar] = volume * (tick_index as f64 + 1.0) / 4.0;
+                    self.data.volume[bar] = point.volume;
                     if let Some(broker) = self.broker.as_mut() {
                         broker.record_snapshot(bar, price, price, price, price);
                     }
@@ -17445,7 +17537,7 @@ impl Vm {
                 )?;
             }
 
-            if tick_index == 3 {
+            if last {
                 let (process_close, on_fill) =
                     self.broker.as_ref().map_or((false, false), |broker| {
                         (broker.process_on_close(), broker.calc_on_order_fills())
@@ -17473,7 +17565,6 @@ impl Vm {
                     }
                 }
             }
-            previous_price = price;
         }
 
         self.data.high[bar] = high;
@@ -17538,11 +17629,13 @@ impl Vm {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
                     // The bar-start snapshot of the last committed bar, if this
                     // tick re-runs it. An append makes it stale.
-                    let (committed_start, committed_broker) = self
+                    let (committed_start, committed_broker, magnified) = self
                         .committed_bar_start
                         .take()
                         .filter(|start| !opening_new_bar && start.bar == bar)
-                        .map_or((None, None), |start| (Some(start.state), start.broker));
+                        .map_or((None, None, None), |start| {
+                            (Some(start.state), start.broker, start.magnified)
+                        });
                     if opening_new_bar {
                         self.append_bar(tick.time, tick.trading_day)?;
                     }
@@ -17597,6 +17690,11 @@ impl Vm {
                                     span: None,
                                 });
                             }
+                        }
+                        if let (Some(magnifier), Some(report)) =
+                            (self.bar_magnifier.as_mut(), magnified)
+                        {
+                            magnifier.report = report;
                         }
                     } else if bar > 0 {
                         // Re-running the last committed bar with no recorded
@@ -17800,6 +17898,7 @@ impl Vm {
                         bar,
                         state,
                         broker: self.open_bar_broker_start.take(),
+                        magnified: None,
                     })
                 } else {
                     None
@@ -18320,8 +18419,9 @@ pub(crate) struct AotVmState {
 /// tick (`calc_on_every_history_tick`), or only over a trailing window
 /// (`calc_bars_count`) changes which executions happen, so those settings
 /// refuse. They arrive through `options.strategy` too, so they are checked
-/// after the overrides apply.
-fn aot_strategy_refusal(info: &StrategyInfo) -> Option<&'static str> {
+/// after the overrides apply. So does `use_bar_magnifier` with lower bars in
+/// `data`: only the interpreter walks them.
+fn aot_strategy_refusal(info: &StrategyInfo, data: &MarketData) -> Option<&'static str> {
     if info.calc_on_order_fills {
         return Some("calc_on_order_fills recalculates the script after fills");
     }
@@ -18330,6 +18430,9 @@ fn aot_strategy_refusal(info: &StrategyInfo) -> Option<&'static str> {
     }
     if info.calc_bars_count > 0 {
         return Some("calc_bars_count skips the script on early bars");
+    }
+    if info.use_bar_magnifier && data.has_magnifier_bars() {
+        return Some("use_bar_magnifier walks lower-timeframe bars");
     }
     None
 }
@@ -18367,12 +18470,7 @@ fn closing_tick_shows_supplied_bar(data: &MarketData, bar: usize) -> bool {
     ) else {
         return false;
     };
-    let high_first = (high - open).abs() <= (open - low).abs();
-    let path = if high_first {
-        [open, high, low, close]
-    } else {
-        [open, low, high, close]
-    };
+    let path = bar_magnifier::ohlc_path(open, high, low, close);
     let (mut running_high, mut running_low) = (open, open);
     for price in path {
         running_high = running_high.max(price);
@@ -18415,7 +18513,7 @@ impl AotVmState {
         // The broker reads every lane, so a feed the interpreter would reject
         // (`MarketData::validate`) goes there for its structured error.
         let run_refusal = strategy_info.as_ref().and_then(|strategy| {
-            aot_strategy_refusal(strategy).or_else(|| {
+            aot_strategy_refusal(strategy, &data).or_else(|| {
                 data.validate()
                     .err()
                     .map(|_| "the market data is malformed")
@@ -18708,6 +18806,9 @@ impl Vm {
             requesting_chart: None,
             request_memo: st.request_memo,
             replayed_history_bar: None,
+            // A hosted run has no history loop: [`Vm::aot_strategy_outcome`]
+            // makes the report.
+            bar_magnifier: None,
             request_timeframes: std::mem::take(&mut st.request_timeframes),
             request_feeds: std::mem::take(&mut st.request_feeds),
             pivot_hlc_memo: std::mem::take(&mut st.pivot_hlc_memo),
@@ -18869,6 +18970,14 @@ impl Vm {
             strategy.initial_capital,
             broker,
             final_close,
+            // Lower bars refuse the run ([`aot_strategy_refusal`]), so no bar
+            // had them. The bar that stopped the run counts too.
+            strategy.use_bar_magnifier.then(|| {
+                BarMagnifierReport::without_data(
+                    &self.data.timeframe,
+                    (bars_executed + 1).min(bars),
+                )
+            }),
         ))
     }
 }
