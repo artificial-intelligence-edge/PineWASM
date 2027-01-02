@@ -844,10 +844,13 @@ struct Analyzer<'r> {
     /// (`W0004`). Kept apart from `branch_depth` because an expression arm
     /// does not make reassignments path-dependent.
     ternary_branch_depth: u32,
-    /// Depth of ternary operands being analyzed, whatever the condition's
-    /// qualifier. Global-only calls (`plot`, `hline`, `alertcondition`, ...)
-    /// may not appear there.
-    ternary_operand_depth: u32,
+    /// Depth of ternary arms and right sides of `and`/`or` being analyzed, whose
+    /// statements run only on some bars. A `plot` or `hline` call there goes to
+    /// `lifted_outputs`.
+    guarded_operand_depth: u32,
+    /// Plots in the operands being analyzed, with the statements of their arguments.
+    /// They run before the outermost operator, on every bar.
+    lifted_outputs: Vec<HirStmt>,
     /// Depth of ternary arms, right sides of `and`/`or` and conditions of
     /// later `switch` arms being analyzed, whatever decides them: a call
     /// there may be skipped.
@@ -1788,7 +1791,8 @@ impl<'r> Analyzer<'r> {
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
-            ternary_operand_depth: 0,
+            guarded_operand_depth: 0,
+            lifted_outputs: Vec::new(),
             conditional_operand_depth: 0,
             repeated_operand_depth: 0,
             conditional_stateful_context: None,

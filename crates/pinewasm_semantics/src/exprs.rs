@@ -277,6 +277,16 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// `na` as an ID of the type `ty`, where one may be missing.
+    pub(crate) fn missing_plot_id(ty: &Type, span: Span) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::ConstNa,
+            ty: ty.clone(),
+            qualifier: Qualifier::Const,
+            span,
+        }
+    }
+
     /// The `na` literal adopts the type its context expects; with no
     /// expectation it cannot be typed (`E0220`). An `Error` expectation
     /// means the context already failed — suppress the cascade.
@@ -1309,7 +1319,7 @@ impl<'r> Analyzer<'r> {
         // this function once per term.
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
-        let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
+        let mut first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
         // operator these must run only when the short-circuit does not skip the
@@ -1329,14 +1339,17 @@ impl<'r> Analyzer<'r> {
             let outer = self.enter_changing_control(&first);
             let saved = std::mem::take(&mut self.pending_stmts);
             let before_rhs = self.user_function_values;
+            self.guarded_operand_depth += 1;
             let rhs_hir = self.analyze_expr_in_conditional_context(
                 rhs,
                 Some(&Type::Bool),
                 ConditionalStatefulContext::LazyBoolean,
                 series_lhs,
             );
+            self.guarded_operand_depth -= 1;
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
             self.changing_controls = outer;
+            self.run_lifted_outputs(&mut first);
             self.request_branch_depth -= request_control;
             self.drop_skipped_default_origin(op, &first, before_rhs);
             rhs_hir
@@ -1695,7 +1708,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
         expected: Option<&Type>,
     ) -> HirExpr {
-        let cond_hir = self.analyze_expr_expecting(cond, Some(&Type::Bool));
+        let mut cond_hir = self.analyze_expr_expecting(cond, Some(&Type::Bool));
         if let Some(selected) = self.ternary_selected_arm(cond, &cond_hir, then_e, else_e) {
             return self.analyze_selected_ternary_arm(&cond_hir, selected, span, expected);
         }
@@ -1729,9 +1742,20 @@ impl<'r> Analyzer<'r> {
             outer
         };
         let before_second = self.user_function_values;
-        let second = self.analyze_ternary_arm(second_e, second_expected, series_condition);
+        let call_or_na = then_na != else_na
+            && matches!(first.0.ty, Type::Plot | Type::Hline)
+            && Self::is_plot_call_id(&first.0);
+        let second = if call_or_na {
+            (
+                Self::missing_plot_id(&first.0.ty, second_e.span()),
+                Vec::new(),
+            )
+        } else {
+            self.analyze_ternary_arm(second_e, second_expected, series_condition)
+        };
         self.changing_controls = around;
         self.keep_selected_default_origin(&cond_hir, else_first, before_first, before_second);
+        self.run_lifted_outputs(&mut cond_hir);
         self.finish_ternary(cond, cond_hir, first, second, else_first, span)
     }
 
@@ -1835,14 +1859,12 @@ impl<'r> Analyzer<'r> {
         if cond_hir.ty.is_error() || cond_hir.ty != Type::Bool {
             return self.error_expr(span);
         }
-        self.ternary_operand_depth += 1;
         let mut branch = self.analyze_expr_in_conditional_context(
             selected,
             expected,
             ConditionalStatefulContext::Ternary,
             false,
         );
-        self.ternary_operand_depth -= 1;
         branch.qualifier = branch.qualifier.join(cond_hir.qualifier);
         branch.span = span;
         branch
@@ -1950,14 +1972,14 @@ impl<'r> Analyzer<'r> {
     ) -> (HirExpr, Vec<HirStmt>) {
         let saved = std::mem::take(&mut self.pending_stmts);
         let earlier = self.earlier_changes.len();
-        self.ternary_operand_depth += 1;
+        self.guarded_operand_depth += 1;
         let value = self.analyze_expr_in_conditional_context(
             expr,
             expected,
             ConditionalStatefulContext::Ternary,
             series_condition,
         );
-        self.ternary_operand_depth -= 1;
+        self.guarded_operand_depth -= 1;
         // The other arm does not run after this one.
         self.earlier_changes.truncate(earlier);
         let statements = std::mem::replace(&mut self.pending_stmts, saved);
@@ -3041,6 +3063,17 @@ impl<'r> Analyzer<'r> {
             qualifier,
             span,
         })
+    }
+
+    /// Whether the plot or hline ID `value` is a call in its place, `na` beside one, or a
+    /// `?:` of them. These may be the branches of a `?:`, but a variable that holds an ID
+    /// may not.
+    fn is_plot_call_id(value: &HirExpr) -> bool {
+        // Only a call gives a constant ID, and only such a `?:` has an ID for its value.
+        matches!(
+            value.kind,
+            HirExprKind::ConstInt(_) | HirExprKind::ConstNa | HirExprKind::Ternary { .. }
+        )
     }
 
     /// Coerce one switch-arm value to the unified result type: an `na`-literal

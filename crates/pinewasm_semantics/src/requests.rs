@@ -2212,6 +2212,8 @@ impl<'r> Analyzer<'r> {
         // A request inside another one is refused whatever it holds, so one
         // analysis of it is enough. Two for each level would double with it.
         let nested = std::mem::replace(&mut self.inside_request, true);
+        // A plot in the expression stays in it, where it is refused.
+        let guarded = std::mem::take(&mut self.guarded_operand_depth);
         // Neither do two for a request of a library that is first used inside another one.
         // The second analysis there finds what the first one learned.
         let external = matches!(evaluator, Evaluator::Host | Evaluator::Either);
@@ -2255,6 +2257,7 @@ impl<'r> Analyzer<'r> {
             self.analyze_requested_program(expression_arg, span, shape, None)
         };
         self.inside_request = nested;
+        self.guarded_operand_depth = guarded;
         if nested {
             return requested;
         }

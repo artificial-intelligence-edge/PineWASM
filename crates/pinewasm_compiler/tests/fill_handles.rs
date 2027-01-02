@@ -188,13 +188,13 @@ p2 = plot(low)
 fill(p1, p2, color.red)
 ",
     );
-    // A plot call may not be a ternary operand, so neither branch makes an
-    // endpoint for `fill`.
-    let ternary = (
-        "E0254".to_string(),
-        "Cannot use \"plot\" in a ternary operand".to_string(),
+    assert_eq!(
+        errors,
+        vec![(
+            "E0205".to_string(),
+            "`fill` argument `plot1` does not name one `plot` call".to_string()
+        )]
     );
-    assert_eq!(errors, vec![ternary.clone(), ternary]);
 }
 
 #[test]

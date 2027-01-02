@@ -9,8 +9,9 @@
 //!   `title`, `overlay` and `dynamic_requests` by name;
 //! - when any declaration sets `dynamic_requests = false`, a `request.*()`
 //!   call may not run in a local scope;
-//! - `alertcondition()` is global-only, and global-only calls may not be
-//!   ternary operands;
+//! - `alertcondition()` is global-only, and a `plot()` or `hline()` call in an operand
+//!   of `?:`, `and` or `or` is drawn on every bar;
+//! - `na()` takes no plot or hline ID;
 //! - `timeframe_gaps` needs a `timeframe` argument;
 //! - a function may not reassign its parameters;
 //! - a field default is a literal, a built-in variable or constant, or an
@@ -284,7 +285,7 @@ fn requests_stay_global_when_a_declaration_turns_dynamic_requests_off() {
 }
 
 #[test]
-fn global_only_calls_stay_out_of_local_scopes_and_ternaries() {
+fn global_only_calls_stay_out_of_local_scopes() {
     assert_rejected(
         "indicator(\"A\")\nif close > open\n    alertcondition(close > open, \"Up\")\nplot(close)",
         "E0254",
@@ -298,14 +299,6 @@ fn global_only_calls_stay_out_of_local_scopes_and_ternaries() {
         "E0254",
     );
     assert_compiles("indicator(\"A\")\nalertcondition(close > open, \"Up\")\nplot(close)");
-    assert_rejected(
-        "indicator(\"A\")\np = close > open ? plot(close) : plot(open)\nplot(close)",
-        "E0254",
-    );
-    assert_rejected(
-        "indicator(\"A\")\nh = true ? hline(1) : hline(2)\nplot(close)",
-        "E0254",
-    );
 }
 
 /// The code and message of each error of a script, in order.
@@ -316,6 +309,222 @@ fn errors(body: &str) -> Vec<(String, String)> {
         .filter(|d| d.severity == Severity::Error)
         .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
         .collect()
+}
+
+/// The plots of a script that runs on four bars, whose close is 9, 11, 12 and 10.
+fn plotted(body: &str) -> Vec<Vec<f64>> {
+    let close = vec![9.0, 11.0, 12.0, 10.0];
+    let market = MarketData {
+        open: vec![10.0; 4],
+        high: close.iter().map(|value| value + 5.0).collect(),
+        low: vec![8.0; 4],
+        close,
+        volume: vec![1.0; 4],
+        time: (0..4).map(|bar| bar * 60_000).collect(),
+        ..MarketData::default()
+    };
+    let result = compile_and_run(
+        &format!("//@version=6\n{body}"),
+        &market,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != Severity::Error),
+        "{body}: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{body}: {:?}",
+        result.runtime_errors
+    );
+    let number = |value: &Value| match value {
+        Value::Float(value) => *value,
+        Value::Na => f64::NAN,
+        other => panic!("{body}: {other:?}"),
+    };
+    let plots = result.plots.iter();
+    plots
+        .map(|plot| plot.values.iter().map(number).collect())
+        .collect()
+}
+
+#[test]
+fn a_plot_call_in_an_operand_is_drawn_on_every_bar() {
+    let head = "indicator(\"A\")\nf(p) => close > open\n";
+    let high = [14.0, 16.0, 17.0, 15.0];
+    for (call, drawn) in [("plot(high)", high), ("hline(1)", [1.0; 4])] {
+        for body in [
+            format!("x = close > 10 and f({call})"),
+            format!("x = close > 10 or f({call})"),
+            format!("x = f({call}) and close > 10"),
+            format!("x = f({call}) or close > 10"),
+            format!("x = close > 10 and f(p = {call})"),
+            format!("x = close > 10 and not f({call})"),
+            format!("x = close > 10 and (close > 11 == f({call}))"),
+            format!("x = close > 10 and close > 11 and f({call})"),
+            format!("x = close > 10 and (close > 11 or f({call}))"),
+            format!("x = false and f({call})"),
+            format!("x = true or f({call})"),
+            format!("var x = close > 10 and f({call})"),
+            format!("x = false\nx := close > 10 and f({call})"),
+            format!("x = 0\nif close > 10 and f({call})\n    x := 1"),
+            format!("x = 0\nwhile x < 2 and f({call})\n    x += 1"),
+            format!("x = close > 10 and array.from({call}).size() == 1"),
+            format!("x = close > 10 ? f({call}) : false"),
+            format!("x = close > 10 ? false : f({call})"),
+            format!("x = close > 10 ? close > 11 and f({call}) : false"),
+            format!("x = close > 10 ? close > 11 ? f({call}) : false : false"),
+            format!("x = close > 10 ? {call} : na"),
+            format!("x = close > 10 ? na : {call}"),
+            format!("x = f(close > 10 ? {call} : na)"),
+        ] {
+            assert_eq!(plotted(&format!("{head}{body}")), [drawn], "{body}");
+        }
+        let both = format!("{head}x = close > 10 ? {call} : close > 11 ? {call} : {call}");
+        assert_eq!(plotted(&both), [drawn; 3]);
+    }
+    // The result of the operator is what it is without the plot.
+    assert_eq!(
+        plotted(&format!("{head}x = close > 11 and f(plot(high))\ny = close > 11 or f(plot(low))\nplot(x ? 1 : 0)\nplot(y ? 1 : 0)")),
+        [high, [8.0; 4], [0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]]
+    );
+}
+
+#[test]
+fn a_plot_in_an_operand_has_arguments_of_every_bar() {
+    let head = "indicator(\"A\")\nf(p) => true\ng(x) =>\n    var sum = 0.\n    sum += x\n    sum\n";
+    for (argument, drawn) in [
+        ("ta.cum(close)", [9.0, 20.0, 32.0, 42.0]),
+        ("g(close)", [9.0, 20.0, 32.0, 42.0]),
+        ("close > 11 and f(plot(low)) ? 1 : 0", [0.0, 0.0, 1.0, 0.0]),
+    ] {
+        let body = format!("{head}x = close > 11 and f(plot({argument}))");
+        let plots = plotted(&body);
+        assert!(plots.contains(&drawn.to_vec()), "{body}: {plots:?}");
+        let warnings = compile_src(&body).diagnostics;
+        assert!(warnings.is_empty(), "{body}: {warnings:?}");
+    }
+    // The left side runs first.
+    let body = format!("{head}a = array.from(1, 2)\nx = a.pop() == 2 and f(plot(a.size()))");
+    assert_eq!(plotted(&body), [[1.0; 4]]);
+    let body = format!("{head}a = array.from(1, 2)\nx = a.pop() == 2 ? f(plot(a.size())) : false");
+    assert_eq!(plotted(&body), [[1.0; 4]]);
+}
+
+#[test]
+fn a_plot_call_in_a_local_scope_or_a_request_is_refused_in_an_operand_too() {
+    for body in [
+        "x = false\nif close > 10\n    x := close > 11 and f(plot(high))",
+        "x = false\nif close > 10\n    x := close > 11 ? f(plot(high)) : false",
+        "g() => close > 11 and f(plot(high))\nx = g()",
+    ] {
+        assert_rejected(
+            &format!("indicator(\"A\")\nf(p) => close > open\n{body}"),
+            "E0254",
+        );
+    }
+    for expression in ["f(plot(high))", "close > 11 and f(plot(high))"] {
+        for before in ["", "close > 10 and "] {
+            assert_rejected(
+                &format!("indicator(\"A\")\nf(p) => close > open\nx = {before}request.security(syminfo.tickerid, \"D\", {expression})"),
+                "E0244",
+            );
+        }
+    }
+}
+
+#[test]
+fn output_calls_without_a_value_stay_out_of_and_or_operands() {
+    for call in [
+        "plotshape(true)",
+        "plotchar(true)",
+        "plotarrow(close)",
+        "plotcandle(open, high, low, close)",
+        "plotbar(open, high, low, close)",
+        "bgcolor(color.red)",
+        "barcolor(color.red)",
+        "fill(a, b)",
+        "alertcondition(true)",
+    ] {
+        for body in [
+            format!("close > 10 and {call}"),
+            format!("{call} or close > 10"),
+            format!("close > 10 and na({call})"),
+        ] {
+            assert_rejected(
+                &format!("indicator(\"A\")\na = plot(high)\nb = plot(low)\nx = {body}"),
+                "E0212",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_library_plot_is_not_in_the_operand_that_first_calls_the_library() {
+    let library = "//@version=6\nlibrary(\"L\")\nk(p) => close > 1\np = plot(close)\ng = k(p)\n\
+                   export f(float x) =>\n    g and x > 1\n";
+    for value in [
+        "L.f(close)",
+        "close > 10 and L.f(close)",
+        "L.f(close) or close > 10",
+        "close > 10 ? L.f(close) : false",
+    ] {
+        let result = compile_with_libraries(
+            &format!(
+                "//@version=6\nindicator(\"A\")\nimport user/L/1 as L\nx = {value}\nplotshape(x)\n"
+            ),
+            &[("user/L/1".to_string(), library.to_string())],
+            CompileOptions::default(),
+        );
+        assert!(result.success, "{value}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn na_takes_no_plot_or_hline_id() {
+    for (ty, call) in [("plot", "plot(high)"), ("hline", "hline(1)")] {
+        let expected = [(
+            "E0205".to_string(),
+            format!(
+                "`na` argument `x` must be a non-boolean value other than a plot or hline ID, found {ty}"
+            ),
+        )];
+        for body in [
+            format!("x = na({call})"),
+            format!("x = na(x = {call})"),
+            format!("p = {call}\nx = na(p)"),
+            format!("p = {call}\nq = p\nx = close > 10 and na(q)"),
+            format!("p = {call}\nx = na(p) ? 1 : 0"),
+            format!("p = {call}\nx = false\nif close > 10\n    x := na(p)"),
+            format!("f(p) => na(p)\nx = f({call})"),
+            format!(
+                "method missing(float v, p) => na(v) or na(p)\np = {call}\nv = close\nx = v.missing(p)"
+            ),
+        ] {
+            let source = format!("indicator(\"N\")\n{body}\nplot(close)");
+            assert_eq!(errors(&source), expected, "{source}");
+        }
+    }
+    // Drawing IDs and the other values that can be missing are still fine.
+    for value in [
+        "close[1]",
+        "bar_index",
+        "syminfo.ticker",
+        "color.red",
+        "label.new(bar_index, high)",
+        "line.new(bar_index, low, bar_index, high)",
+        "array.new_float()",
+        "map.new<string, float>()",
+    ] {
+        assert_compiles(&format!(
+            "indicator(\"N\")\nx = close > 10 and na({value})\nplotshape(x)"
+        ));
+    }
 }
 
 #[test]

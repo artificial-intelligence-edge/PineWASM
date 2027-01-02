@@ -1724,10 +1724,16 @@ Each branch body is an indented block. `else if` chains desugar to an
 - Redeclaring within the *same* scope is `E0211` (see above).
 - Name lookup searches scopes innermost-first.
 - Plot-family calls and `alertcondition()` are global-scope-only. Using one in
-  an `if` branch, loop, or user function, or a `plot()`/`hline()` call as a
-  ternary operand, is `E0254`; compute a conditional series locally and pass
-  that value to one top-level plot call. A user function is checked also when
-  [no call reaches it](#uncalled-functions).
+  an `if` branch, loop, or user function is `E0254`; compute a
+  conditional series locally and pass that value to one top-level plot call. A
+  user function is checked also when [no call reaches it](#uncalled-functions).
+  A `plot()` or `hline()` call at the top level may stand inside an operand of
+  `and` or `or` or a branch of `?:`, for example as an argument of a user
+  function. It runs on every bar and draws its value there, also where the
+  operand is skipped; its arguments run after the left operand or the condition.
+  A `plot()` or `hline()` call in the condition of a `switch` arm is different.
+  After the first arm, such a call does not run on a bar where an earlier arm matched, and its output is
+  empty there. Make the call on a line of its own before the `switch`.
 - A scope may declare at most 1,200 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
@@ -3831,7 +3837,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 
 | Function | Result | Notes |
 |---|---|---|
-| `na(value)` | `bool` | Returns true for unavailable values and empty strings. A Boolean operand is rejected. |
+| `na(value)` | `bool` | Returns true for unavailable values and empty strings. `bool`, `plot` and `hline` operands are rejected (`E0205`). |
 | `nz(source)` | source's type | `na` replaced by the default of the type: `0`, `0.0`, or fully transparent black for a color. `source` must be int, float, or color (`E0205`). |
 | `nz(source, replacement)` | source's type | `na` replaced by `replacement`, which must match the source's type — mixed int/float widens both to float; any other mix is `E0221`. |
 | `math.abs(x)` | int → int, float → float | Checked: `math.abs` of the most negative int is `na`. |
@@ -4627,7 +4633,7 @@ assignment.
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
-| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
+| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope |
 | E0255 | error | An indicator has no output, or a strategy has neither an output nor an order placement command. |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |

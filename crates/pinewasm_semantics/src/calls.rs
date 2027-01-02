@@ -1276,6 +1276,7 @@ impl<'r> Analyzer<'r> {
         let saved_changing_controls = std::mem::replace(&mut self.changing_controls, 0);
         let saved_conditional_stateful_context = self.conditional_stateful_context.take();
         let saved_ternary_branch_depth = std::mem::replace(&mut self.ternary_branch_depth, 0);
+        let saved_guarded_operand_depth = std::mem::replace(&mut self.guarded_operand_depth, 0);
         let saved_conditional_operand_depth =
             std::mem::replace(&mut self.conditional_operand_depth, 0);
         let saved_repeated_operand_depth = std::mem::replace(&mut self.repeated_operand_depth, 0);
@@ -1301,6 +1302,7 @@ impl<'r> Analyzer<'r> {
         self.changing_controls = saved_changing_controls;
         self.conditional_stateful_context = saved_conditional_stateful_context;
         self.ternary_branch_depth = saved_ternary_branch_depth;
+        self.guarded_operand_depth = saved_guarded_operand_depth;
         self.conditional_operand_depth = saved_conditional_operand_depth;
         self.repeated_operand_depth = saved_repeated_operand_depth;
         self.loop_depth = saved_loop_depth;
@@ -3730,7 +3732,7 @@ impl<'r> Analyzer<'r> {
                     ParamTypeRule::NumericOrColor => is_numeric(&hir.ty) || hir.ty == Type::Color,
                     ParamTypeRule::AnyValue => hir.ty != Type::Void,
                     ParamTypeRule::NonBooleanValue => {
-                        !matches!(hir.ty, Type::Void | Type::Bool)
+                        !matches!(hir.ty, Type::Void | Type::Bool | Type::Plot | Type::Hline)
                             && !hir.ty.is_text_format()
                             && !hir.ty.is_ticker_option()
                             && !hir.ty.is_merge_mode()
