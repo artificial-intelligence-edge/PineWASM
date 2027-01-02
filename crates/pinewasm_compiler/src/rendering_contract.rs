@@ -747,6 +747,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     "taRuntimeParameters",
                     json(pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION),
                 ),
+                (
+                    "taRuntimeLengths",
+                    json(pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION),
+                ),
             ]),
         ),
         (
@@ -1342,7 +1346,8 @@ mod tests {
                 "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION,
                 "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION,
                 "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
-                "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION
+                "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
+                "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION
             })
         );
         assert_eq!(

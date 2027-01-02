@@ -37,10 +37,11 @@ pub enum TaParamKind {
     SourceDefaulted(BuiltinSeries),
     /// `series bool` condition (`ta.barssince`, `ta.valuewhen`).
     Condition,
-    /// An int within `min..=max`, baked as-is; optional when `default` is
-    /// set. A literal, an input, or a calculation of them is baked; a
-    /// parameter whose [`TaParam::max_qualifier`] is weaker than `input` is
-    /// lowered onto a run-time window instead (`ta.ema`, `ta.wma`, ...).
+    /// An int within `min..=max`; optional when `default` is set. A literal,
+    /// an input, or a calculation of them that the program can carry is
+    /// baked. The call reads any other `simple` value when it runs. A length
+    /// whose [`TaParam::max_qualifier`] is `series` also has a run-time
+    /// window (`ta.wma`, `ta.highest`, ...).
     ConstInt {
         min: i64,
         max: i64,
@@ -68,16 +69,16 @@ pub enum TaParamKind {
 
 impl TaParamKind {
     /// The strongest qualifier this kind takes unless its parameter says
-    /// otherwise: runtime operands take `series`, an int fixed before the first
-    /// bar takes `input`, a float that is not a length takes `simple`, and a
-    /// bool must be a `true`/`false` literal.
+    /// otherwise: runtime operands take `series`, a number takes `simple`, and
+    /// a bool must be a `true`/`false` literal.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
                 Qualifier::Series
             }
-            TaParamKind::ConstFloat { .. } | TaParamKind::ConstPercent => Qualifier::Simple,
-            TaParamKind::ConstInt { .. } => Qualifier::Input,
+            TaParamKind::ConstInt { .. }
+            | TaParamKind::ConstFloat { .. }
+            | TaParamKind::ConstPercent => Qualifier::Simple,
             TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
         }
     }
@@ -2489,13 +2490,13 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "ta.highestbars",
             TaFunc::HighestBars,
             BuiltinSeries::High,
-            Qualifier::Input,
+            Qualifier::Simple,
         ),
         src_len_defaulted(
             "ta.lowestbars",
             TaFunc::LowestBars,
             BuiltinSeries::Low,
-            Qualifier::Input,
+            Qualifier::Simple,
         ),
         src_runtime_len("ta.mom", TaFunc::Mom, Qualifier::Series),
         src_runtime_len("ta.roc", TaFunc::Roc, Qualifier::Series),
@@ -2547,8 +2548,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                         max: 100_000,
                         default: None,
                     },
-                )
-                .accepting(Qualifier::Simple),
+                ),
             ],
         ),
         src_len("ta.rising", TaFunc::Rising),

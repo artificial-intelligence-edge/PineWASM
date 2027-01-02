@@ -3780,7 +3780,12 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         let rule = decl.func.engine_param_rule(param);
         self.want(1);
         self.consumed();
-        if matches!(rule, Some(Rule::IntRange { .. })) {
+        let int_bounds = match rule {
+            Some(Rule::IntRange { min, max }) => Some((min, max)),
+            Some(Rule::Length { min }) => Some((min, i64::from(pinewasm_csil::MAX_WINDOW_LENGTH))),
+            _ => None,
+        };
+        if int_bounds.is_some() {
             self.f.instruction(&I::F64Trunc);
         }
         self.f.instruction(&I::LocalSet(value));
@@ -3817,11 +3822,12 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 within(self, 0.0, 100.0);
                 true
             }
-            Some(Rule::IntRange { min, max }) => {
+            Some(Rule::IntRange { .. } | Rule::Length { .. }) => {
+                let (min, max) = int_bounds.expect("an int parameter has a range");
                 within(self, min as f64, max as f64);
                 true
             }
-            Some(Rule::Length { .. } | Rule::Bool01) | None => {
+            Some(Rule::Bool01) | None => {
                 return Err(AotError::InvalidProgram(format!(
                     "ta state {state} reads param {param} on each call"
                 )));
@@ -3843,7 +3849,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         self.f
             .instruction(&I::GlobalGet(base))
             .instruction(&I::LocalGet(value));
-        if matches!(rule, Some(Rule::IntRange { .. })) {
+        if int_bounds.is_some() {
             self.f
                 .instruction(&I::I64TruncSatF64S)
                 .instruction(&I::I64Store(address));

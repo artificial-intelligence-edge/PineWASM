@@ -483,6 +483,32 @@ fn a_loop_that_starts_at_a_size_a_position_or_a_time_is_removed() {
     assert_eq!(trade("for i = n to 9000000000000000\n    x = i"), trade(""));
 }
 
+/// An unused indicator call stays with the calculation of the length that it
+/// reads when it runs, so an illegal length still stops the script.
+#[test]
+fn an_unused_call_still_reads_its_calculated_length() {
+    for call in [
+        "ta.rsi(close, k)",
+        "ta.stdev(close, k)",
+        "ta.mom(close, k)",
+        "ta.sma(close, f(k))",
+    ] {
+        let body = format!(
+            "f(series int l) => l\nn = input.int(6)\nint k = n / 2\nunused = {call}\nplot(close)"
+        );
+        for (selected, stopped) in [(6, false), (0, true)] {
+            let options = RunOptions {
+                inputs: [(0, InputValue::Int(selected))].into(),
+                ..RunOptions::default()
+            };
+            let errors = run_with(&body, &options).runtime_errors;
+            let kinds: Vec<_> = errors.iter().map(|error| error.kind).collect();
+            let expected = [RuntimeErrorKind::InvalidTaLength];
+            assert_eq!(kinds, expected[..usize::from(stopped)], "{call} {selected}");
+        }
+    }
+}
+
 /// The loop would end, but the pass does not follow a value through an array,
 /// a field, a request or an indicator that gives back its source.
 #[test]

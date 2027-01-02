@@ -3940,7 +3940,13 @@ fn validate_ta_input_formulas(
         .ta_states
         .iter()
         .any(|decl| decl.runtime_params != 0);
-    let required = if runtime_parameters {
+    let runtime_lengths = program
+        .ta_states
+        .iter()
+        .any(pinewasm_hir::TaStateDecl::reads_length_on_call);
+    let required = if runtime_lengths {
+        Some(crate::TA_RUNTIME_LENGTH_ABI_VERSION)
+    } else if runtime_parameters {
         Some(crate::TA_RUNTIME_PARAMETER_ABI_VERSION)
     } else if dynamic {
         Some(crate::DYNAMIC_SECURITY_ABI_VERSION)
@@ -3952,6 +3958,11 @@ fn validate_ta_input_formulas(
         Some(crate::REQUEST_PROGRAM_ABI_VERSION)
     };
     match required {
+        _ if abi == crate::TA_RUNTIME_LENGTH_ABI_VERSION && !runtime_lengths => {
+            errors.push(ValidationError::Header(
+                "runtime ABI 9 requires a TA length read on the call".into(),
+            ));
+        }
         _ if abi == crate::TA_RUNTIME_PARAMETER_ABI_VERSION && !runtime_parameters => {
             errors.push(ValidationError::Header(
                 "runtime ABI 8 requires a TA parameter read on each call".into(),
@@ -4272,6 +4283,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::REQUEST_SELECTOR_ABI_VERSION,
             crate::DYNAMIC_SECURITY_ABI_VERSION,
             crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
+            crate::TA_RUNTIME_LENGTH_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {

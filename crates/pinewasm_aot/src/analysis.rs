@@ -5197,6 +5197,12 @@ impl<'p> TypeInference<'p> {
                     .ta_states
                     .get(*state as usize)
                     .ok_or_else(|| AotError::InvalidProgram(format!("ta state {state}")))?;
+                // The linked runtime allocates every window before the run.
+                if decl.sizes_window_on_call() {
+                    return Err(AotError::UnsupportedOpcode(
+                        crate::WINDOW_SIZED_ON_CALL.into(),
+                    ));
+                }
                 // The parameters read on each call lie on top.
                 let parameters = decl.runtime_params.count_ones();
                 for _ in 0..parameters {

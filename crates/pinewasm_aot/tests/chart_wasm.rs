@@ -752,6 +752,9 @@ fn request_programs_match_the_interpreter() {
         // Pivot levels, whose array counts toward the script's elements where no other
         // instruction of the request makes one.
         format!("{functions}var own = array.new_float(5, 1.0)\nown.set(0, close)\nlevels(kind, grows) =>\n    p = ta.pivot_point_levels(kind, bar_index % 3 == 0, grows)\n    [p.get(0), p.get(1), p.size()]\nplot(request.security(syminfo.tickerid, \"W\", ta.pivot_point_levels(\"DM\", timeframe.change(\"M\")).get(0)))\n[a, b, c] = request.security(syminfo.tickerid, \"W\", levels(\"Woodie\", false))\nplot(a)\nplot(b)\nplot(c)\n[d, e, h] = request.security(syminfo.tickerid, \"W\", levels(\"Traditional\", true), lookahead = barmerge.lookahead_on)\nplot(d)\nplot(e)\nplot(h)\nplot(request.security(syminfo.tickerid, \"W\", na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2) + own.sum())\n"),
+        // Lengths that a tree would keep at the default: one that the requested
+        // code reads, and one that sizes a window there.
+        format!("{functions}plot(request.security(syminfo.tickerid, \"W\", ta.rsi(close, (n + 5) / 2)))\nplot(request.security(syminfo.tickerid, \"W\", ta.stdev(close, (n + 5) / 2)))\nplot(request.security(syminfo.tickerid, \"W\", f(ta.sma(close, (n + 5) / 2))))\n"),
     ];
     // Text tells a whole int from a float, so a possible fraction written as
     // text stays on the interpreter, like any other `int / int`.
@@ -2808,6 +2811,110 @@ fn runtime_ta_parameters_match_the_interpreter() {
                     Agreement::Finished,
                     "{call} {selected:?}"
                 );
+            }
+        }
+    }
+}
+
+/// The same for a length that sizes no window. One module serves every
+/// selection, and hands an illegal one back at the call.
+#[test]
+fn runtime_ta_lengths_match_the_interpreter() {
+    let calls = [
+        ("a = ta.rma(close, n / 2)", "a"),
+        ("a = ta.rsi(close, n / 2)", "a"),
+        ("a = ta.atr(n / 2)", "a"),
+        ("a = ta.tsi(close, n / 2, n / 3)", "a"),
+        ("a = ta.kcw(close, n / 2, 2)", "a"),
+        (
+            "[a, b, c] = ta.macd(close, n / 3, n / 2, timeframe.multiplier + 2)",
+            "a + b * 2 + c * 3",
+        ),
+        ("[a, b, c] = ta.kc(close, n / 2, 2)", "a + b * 2 + c * 3"),
+        ("[a, b, c] = ta.dmi(n / 2, n / 3)", "a + b * 2 + c * 3"),
+        ("[a, b] = ta.supertrend(2, n / 2)", "a + b"),
+    ];
+    for (call, value) in calls {
+        let source =
+            format!("//@version=6\nindicator(\"P\")\nn = input.int(7)\n{call}\nplot({value})\n");
+        let program = compile_csil(&source);
+        assert_ne!(program.ta_states[0].runtime_params, 0, "{call}");
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        // The VM gives the module only the multiplier of the chart's timeframe.
+        for site in &module.layout.host_sites {
+            let read = &program.main().code[site.pc as usize];
+            assert!(
+                matches!(
+                    read,
+                    pinewasm_csil::CsilInstr::ReadBuiltin {
+                        source: pinewasm_hir::BuiltinSeries::TimeframeMultiplier,
+                        ..
+                    }
+                ),
+                "{call}: {read:?}"
+            );
+        }
+        for (selected, agreement) in [
+            (7, Agreement::Finished),
+            (12, Agreement::Finished),
+            (40, Agreement::Finished),
+            (0, Agreement::HandedBack),
+            (600_002, Agreement::HandedBack),
+        ] {
+            let options = RunOptions {
+                inputs: [(0, pinewasm_hir::InputValue::Int(selected))].into(),
+                ..RunOptions::default()
+            };
+            let data = synthetic_data(90);
+            let reference = run(&program, &data, &options);
+            let chart = run_chart(&module, &program, &data, &options);
+            assert_eq!(
+                assert_agrees(&reference, &chart, &source),
+                agreement,
+                "{call} {selected}"
+            );
+        }
+    }
+}
+
+/// `ta.wma`, `ta.mom` and `ta.roc` read a calculated length in a window that
+/// the module holds, in the script and in a request.
+#[test]
+fn calculated_window_lengths_match_the_interpreter() {
+    let hull =
+        "ta.wma(2 * ta.wma(close, n / 2) - ta.wma(close, n), math.round(math.sqrt(n)))".to_owned();
+    for call in [
+        "ta.wma(close, n / 2)".to_owned(),
+        "ta.mom(close, n / 2)".to_owned(),
+        "ta.roc(close, n / 2)".to_owned(),
+        format!("request.security(syminfo.tickerid, \"W\", {hull})"),
+        hull,
+    ] {
+        let source = format!("//@version=6\nindicator(\"P\")\nn = input.int(7)\nplot({call})\n");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let request = call.starts_with("request");
+        assert!(request || module.layout.host_sites.is_empty(), "{call}");
+        for (selected, agreement) in [
+            (7, Agreement::Finished),
+            (12, Agreement::Finished),
+            (40, Agreement::Finished),
+            (0, Agreement::HandedBack),
+            (600_002, Agreement::HandedBack),
+        ] {
+            let options = RunOptions {
+                inputs: [(0, pinewasm_hir::InputValue::Int(selected))].into(),
+                ..RunOptions::default()
+            };
+            let data = synthetic_data(90);
+            let reference = run(&program, &data, &options);
+            let chart = run_chart(&module, &program, &data, &options);
+            let found = assert_agrees(&reference, &chart, &source);
+            // The host runs the request, so it reports the stop itself.
+            if agreement == Agreement::Finished || !request {
+                assert_eq!(found, agreement, "{call} {selected}");
+            } else {
+                assert_ne!(found, Agreement::Finished, "{call} {selected}");
             }
         }
     }

@@ -676,8 +676,7 @@ fn a_damaged_program_is_refused() {
         let run = run_program(&damaged, &market(), &RunOptions::default());
         assert_eq!(run.runtime_errors[0].kind, RuntimeErrorKind::InvalidProgram);
     };
-    // A length sizes the state, so it is never read on each call.
-    refused(&|program| program.ta_states[0].runtime_params = 0b01);
+    // The stack holds one number for this call.
     refused(&|program| program.ta_states[0].runtime_params = 0b11);
     refused(&|program| program.ta_states[0].runtime_params = 0b1000_0000);
     refused(&|program| program.ta_states[0].runtime_params = 0);

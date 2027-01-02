@@ -160,14 +160,16 @@ name resolution, type checking, and qualifier checking, and produces a
   occurrence zero, saving the source once for the test and value. The call site becomes
   `HirExprKind::CallTaState { func, state, args }`, where `state` is a
   `TaStateId` into the program's `ta_states` table
-  (`TaStateDecl { func, params }`), allocated by semantics **in syntactic
-  order**, one per call site. Compile-time const parameters (window
+  (`TaStateDecl { func, params, runtime_params }`), allocated by semantics **in
+  syntactic order**, one per call site. Compile-time const parameters (window
   lengths, `ta.alma`'s offset/sigma as `f64` bit patterns, boolean flags
   as 0/1, `ta.valuewhen`'s occurrence, `ta.linreg`'s offset) are baked
   into the declaration's `params`; the runtime source operands (numeric
   sources coerced to float, bool conditions for `ta.barssince`/`ta.valuewhen`)
-  and the [parameters read on each call](#ta-parameters-read-on-each-call)
-  remain as argument expressions. No hidden slot is allocated for these fixed
+  remain as argument expressions. A number that
+  the call [reads when it runs](#ta-parameters-read-on-each-call) is an argument
+  expression too, with a placeholder in `params` and its bit in
+  `runtime_params`. No hidden slot is allocated for these fixed
   engine calls.
   A runtime offset on `ta.change`, `ta.mom` or `ta.roc` instead lowers from
   `TaCallDynamic` to `StoreUserSeriesCurrent` and `WindowStatisticDynamic`.
@@ -916,12 +918,13 @@ An `CsilProgram` contains:
   formulas (or with an inline `HtfExpr::TaFormula`) require runtime ABI 3
   or higher.
 - `ta_states` — engine-backed stateful call-site declarations
-  (`TaStateDecl { func, params }`), indexed by the state id that
+  (`TaStateDecl { func, params, runtime_params }`), indexed by the state id that
   `CALL_TA { state }` carries; rendered as `TA_STATE i func [params]` in
   the text dump. One entry per syntactic call site, in syntactic order;
   the validator requires each entry to be referenced by **at most one**
   instruction (per-call-site state is never shared). `params` holds the
-  function's compile-time const parameters in signature order: window
+  function's const parameters in signature order (a placeholder for one
+  [read on the call](#ta-parameters-read-on-each-call)): window
   lengths and int arguments (`ta.pivothigh`/`ta.pivotlow`'s
   leftbars/rightbars, ...) as plain `i64`s, boolean flags as 0/1, and
   float parameters (`ta.alma`'s offset and sigma, `ta.sar`'s
@@ -1122,18 +1125,37 @@ The values are floats, in parameter order, above the operands of the function.
 The entry in `params` is then a legal placeholder. The serialized form leaves
 the field out when it is zero, so a program without such a parameter keeps its
 form. Only the parameters that `TaStateDecl::runtime_param_name` names may be
-read this way: a length never is, because it sizes the state of the call. The
+read this way: every number except the widths of a pivot. The
 validator also refuses a bit whose parameter is bound to an input.
 
 Before the state advances, each value is checked by the rule of its parameter.
-A value out of range stops the run with `InvalidTaLength`. A `ta.linreg` offset
+A value out of range stops the run with `InvalidTaLength`. An int parameter
 takes the whole part. `na` passes only for `ta.bb`/`ta.bbw`/`ta.kc`/`ta.kcw`
 `mult`, the `ta.supertrend` factor and the `ta.alma` offset. A
 `ta.supertrend` call without a factor pushes two `na` values, advances its
 average true range and keeps its bands.
 
-A program with such a call requires runtime ABI 8, and the validator rejects
-ABI 8 without one. The version is exposed as
+Where the first parameter sizes a window (`TaStateDecl::sizes_window_on_call`),
+the first call allocates it for the value that it reads. The call checks its
+parameters, charges its instructions, reserves the memory and then allocates. It
+costs `TaFunc::engine_cost` of the values that it reads. The call that allocates
+costs one more unit for each value of the window and of its working copy. It
+reserves the bytes that the literal call reserves before the run. The rollback copy
+of a live bar is outside the memory limit for both. After a rollback, a call allocates and costs that again, but reserves only what a
+longer window adds. A later call that reads another size stops the run with
+`InvalidTaLength`: the compiler lets only a `simple` value size a window. Compiled
+modules do not run such a call. `compile_program_to_wasm` returns a hosted module
+for it, and a standalone module is refused. The compiler gives no such call to
+`ta.wma`, `ta.mom` or `ta.roc`: their lengths take the run-time window of
+`WINDOW_TA.WMA_DYNAMIC` and its siblings, which every module runs and which
+needs no newer ABI.
+
+A program with a call that reads a length, or the `occurrence` of `ta.valuewhen`,
+requires runtime ABI 9 (`TaStateDecl::reads_length_on_call`). One whose calls read
+only other parameters requires ABI 8. The validator rejects either number on a
+program that does not need it. A reader that knows only ABI 8 takes no lengths
+there, so it reports the first kind as too new. The versions are exposed as
+`renderingContract().programRuntimeAbi.taRuntimeLengths` and
 `renderingContract().programRuntimeAbi.taRuntimeParameters`. In the text dump
 the entry reads `TA_STATE i func [params] runtime:p`.
 

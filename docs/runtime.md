@@ -295,7 +295,11 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   state** for recursive/O(1) functions (`ta.ema`/`ta.rma` seed-then-
   recurse accumulators, `ta.cum`'s running total, `ta.crossover`'s
   previous operands, ...). Ring storage is planned and charged against the
-  run's memory limit before allocation. `ta.highest`, `ta.lowest`,
+  run's memory limit before allocation. A site that reads its length when it runs
+  gets its window on its first call, charged as a literal of that length
+  is. A window that a live tick rolls back and makes again is charged once
+  (`memory_follows_the_real_length`,
+  `a_window_made_again_on_every_tick_is_charged_once`). `ta.highest`, `ta.lowest`,
   `ta.highestbars`, and `ta.lowestbars` use a bounded monotonic candidate
   cache for lengths of at least 32. Its 24 indices fit inside the existing
   state allocation. For a bar offset or a fixed pivot, each value also needs
@@ -2726,11 +2730,16 @@ selector.
   resolve `input.source` and `input.int` length overrides once per run before
   resampling, including lengths calculated from int inputs (`n * 2`,
   `a + b`, `math.max(n, 1)`, an alias or helper parameter) and the length of
-  `ta.atr` (a negated input, `ta.atr(-n)`, keeps the default, with `W0010`). A
+  `ta.atr`. An expression with any other calculated length, such as `n / 2`, runs
+  as a [program](#requested-expressions-that-run-as-programs), which follows the
+  inputs too. In the end of a `for`, or in a loop that changes what the
+  expression reads, it cannot, and keeps the default, with `W0010`. A
   request for another symbol reads a host series chosen by a fixed selector,
   so a calculated length there keeps the value the defaults give and the
-  compiler reports `W0010`. A symbol that the run works out can be either: the
-  length follows the inputs when it is the chart's own. Cross-script plot selections cannot be resampled and return an
+  compiler reports `W0010`. A symbol that the run works out can be either. When it is
+  the chart's own, a length such as `n * 2` follows the inputs. One such as `n / 2`
+  keeps the default or is `E0244`, because this request cannot run as a program.
+  Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
 - **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
   boolean and has no other effect. In the Pine reference, `false`, the default,
@@ -2986,14 +2995,15 @@ is in the browser guide.
 
 **The expression.** The symbol can be another one than the chart's, so the
 expression must be one that a host can evaluate as well. Any other is `E0244`.
-On the chart's own bars a calculated length follows the inputs, and one outside
-its range stops the run. In a host's series it keeps the value that the inputs'
-defaults give, whatever the run selects, and the compiler warns with `W0010`
+On the chart's own bars a length that the program can carry, such as `n + 1` or
+`n * 2`, follows the inputs, and one outside its range stops the run. In a host's
+series it keeps the value that the inputs' defaults give, whatever the run selects,
+and so does a length such as `n / 2` on any bars. The compiler warns with `W0010`
 (`a_calculated_length_counts_only_when_the_chart_is_read`).
 
 **Loops.** A fixed request keeps its symbol and timeframe for the run, so it reads
 the same series on every pass of a loop. These have the value from before the
-loop, as on TradingView, also when the loop changes a variable of them
+loop, also when the loop changes a variable of them
 (`a_loop_keeps_the_value_that_an_older_form_had_before_it`):
 
 - a literal or `na`, or what the compiler works out from literals with operators and
@@ -3171,7 +3181,7 @@ constant lengths is rewritten. On the chart's own symbol the other forms run as
 [programs](#requested-expressions-that-run-as-programs): input lengths, a
 chart-level `ta.macd` component read through a request, and a helper that
 destructures or returns the tuple. A request for another symbol cannot take
-input lengths (`E0244`). For either symbol, a length that divides, rounds or casts
+input lengths (`E0244`). There, a length that divides, rounds or casts
 an input is rewritten like a constant and keeps the value that the input's default
 gives, with `W0010`.
 
@@ -3341,8 +3351,12 @@ values that the same code plots on a chart of that timeframe
 - **Lengths.** A `ta.*` length follows the chosen inputs as on the chart. One that
   is checked when its call runs is checked there, so an input of 0 can turn off
   `n > 0 ? ta.sma(close, n) : close`, also as the default, and a call that is
-  reached with an illegal length stops the script
-  (`every_guarded_length_skips_and_follows_in_a_request`,
+  reached with an illegal length stops the script. An expression that a tree can
+  hold runs as a program as well if the tree would keep a length at the value of
+  the inputs' defaults, such as `ta.rsi(close, n / 2)`. A standalone module refuses
+  it then, as it does every program
+  (`a_request_for_the_charts_symbol_follows_the_input`,
+  `a_request_that_a_loop_repeats_keeps_the_default`, `every_guarded_length_skips_and_follows_in_a_request`,
   `a_program_reads_a_calculated_length_when_the_call_runs`).
 - **The result.** A float, an int or a bool, or a tuple of them. An int keeps the
   fraction of an `int / int`, as it does on the chart. An int travels as a float,
@@ -3440,7 +3454,7 @@ A [per-execution price](#prices-selected-on-each-execution) can read a different
 symbol or timeframe on each pass. With fixed selectors, a requested expression
 runs once for each requested bar, so every pass gets the same values. The expression can
 hold what a loop itself cannot (`E0222`), such as `ta.ema`, and any other `ta.*` call: a request of
-`ta.sma(close, 5)` in a loop is accepted, as on TradingView, and has the values that it
+`ta.sma(close, 5)` in a loop is accepted and has the values that it
 has outside of the loop (`a_loop_can_request_what_it_does_not_change`).
 
 An expression that depends on something that the loop changes would need other values on
@@ -3525,10 +3539,10 @@ for i = 1 to 3
   the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
-- **TradingView.** Its error CE10052 refuses loop variables and mutable variables from the
-  loop's own scope in a requested expression. What it does with a variable from outside
-  the loop that the loop changes has not been measured. A timeframe that the loop changes
-  below the call was measured: it has its value from before the loop there as well.
+- **The Pine manual.** It does not allow a requested expression that depends on the
+  variables of a loop. It does not say what happens with a variable from outside the loop
+  that the loop changes, or with a symbol or a timeframe that the loop changes below the
+  call. The rules above for these cases are **assumed**.
 
 ## `request.*` external-data interfaces
 

@@ -125,6 +125,12 @@ pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 /// of leaving the values on the stack and running the placeholders.
 pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
 
+/// A TA call that reads a length, or the occurrence of `ta.valuewhen`, when it
+/// runs ([`TaStateDecl::reads_length_on_call`]) requires this ABI. It includes
+/// everything the lower versions allow. Readers of version 8 accept only the
+/// other parameters there.
+pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,

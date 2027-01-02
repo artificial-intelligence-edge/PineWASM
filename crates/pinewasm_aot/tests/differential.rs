@@ -5728,6 +5728,123 @@ fn runtime_ta_parameters_match_the_interpreter() {
     }
 }
 
+/// The functions that keep no window read a calculated length in native code.
+#[test]
+fn runtime_lengths_without_a_window_match_the_interpreter() {
+    let source = "indicator(\"P\")\nn = input.int(7)\nk = n / 3\n\
+        plot(ta.rma(close, n / 2))\nplot(ta.rsi(close, n / 2))\nplot(ta.atr(k))\n\
+        plot(ta.tsi(close, n / 2, k * 2))\nplot(ta.kcw(close, n / 2, 2))\n\
+        [m, s, h] = ta.macd(close, n / 2, n * 9 / 5, k)\nplot(m)\nplot(s)\nplot(h)\n\
+        [c, ku, kl] = ta.kc(close, n / 2, 2, false)\nplot(c)\nplot(ku)\nplot(kl)\n\
+        [p, q, x] = ta.dmi(n / 2, k)\nplot(p)\nplot(q)\nplot(x)\n\
+        [t, d] = ta.supertrend(2, n / 2)\nplot(t)\nplot(d)\n";
+    let program = compile_csil(source);
+    assert!(program
+        .ta_states
+        .iter()
+        .all(|call| call.runtime_params != 0));
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    for bars in [1, 6, 120] {
+        differential(source, &synthetic_data(bars));
+    }
+}
+
+/// `ta.wma`, `ta.mom` and `ta.roc` read a calculated length in a run-time
+/// window that every module holds. The values are those of the literal length.
+#[test]
+fn a_calculated_length_uses_the_native_run_time_window() {
+    let script = |setup: &str, half: &str, whole: &str, root: &str| {
+        format!(
+            "//@version=6\nindicator(\"W\")\n{setup}\nx = bar_index % 11 == 7 ? na : close\n\
+             avg(float s, int l) => ta.wma(s, l)\n\
+             plot(ta.wma(x, {half}))\nplot(ta.mom(x, {half}))\nplot(ta.roc(x, {half}))\n\
+             plot(close > open ? ta.wma(x, {half}) : na)\nplot(avg(high, {half}) - avg(low, {root}))\n\
+             plot(ta.wma(2 * ta.wma(close, {half}) - ta.wma(close, {whole}), {root}))\n"
+        )
+    };
+    let source = script("n = input.int(6)", "n / 2", "n", "math.round(math.sqrt(n))");
+    let program = compile_csil(&source);
+    assert!(program
+        .ta_states
+        .iter()
+        .all(|call| call.runtime_params == 0));
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    let artifact = compile_program_to_wasm(&program).expect("compiles");
+    assert_eq!(artifact.layout.execution_mode, ExecutionMode::Native);
+    let selected = |value: i64| RunOptions {
+        inputs: [(0, pinewasm_hir::InputValue::Int(value))].into(),
+        ..RunOptions::default()
+    };
+    for bars in [1, 6, 120] {
+        let data = synthetic_data(bars);
+        // With the default, in a standalone module too.
+        runtime_averages_match(&source, &data, &RunOptions::default(), "calculated");
+        for (length, root) in [(6, 2), (9, 3), (40, 6)] {
+            let context = format!("{length} over {bars}");
+            let read = run(&program, &data, &selected(length));
+            assert!(read.errors.is_empty(), "{context}: {:?}", read.errors);
+            let actual = run_aot(&artifact, &program, &data, &selected(length));
+            assert_eq!(actual.status, status::OK, "{context}");
+            assert_outcomes_match(&read, &actual, data.bars(), &context);
+            let literal = script(
+                "",
+                &(length / 2).to_string(),
+                &length.to_string(),
+                &root.to_string(),
+            );
+            let literal = run(&compile_csil(&literal), &data, &RunOptions::default());
+            assert_eq!(read.plots, literal.plots, "{context}");
+        }
+    }
+}
+
+/// A length that sizes a window when the call runs uses the hosted interpreter
+/// in a module, and keeps a standalone module refused with the reason.
+#[test]
+fn a_window_sized_on_call_uses_hosted_wasm() {
+    for call in [
+        "ta.stdev(close, n / 2)",
+        "ta.linreg(close, n / 2, 0)",
+        "ta.hma(close, n / 2)",
+        "ta.valuewhen(close > open, close, n / 2)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator(\"W\")\nn = input.int(6)\nplot({call})\n"
+        ));
+        let refused = |error: &AotError| {
+            matches!(error, AotError::UnsupportedOpcode(reason)
+                if reason.starts_with("CallTa") && reason.contains("when the call runs"))
+        };
+        assert!(refused(&compile_program(&program).unwrap_err()), "{call}");
+        let artifact = compile_program_to_wasm(&program).expect("uses the hosted VM");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::InterpreterHosted
+        );
+        let data = synthetic_data(40);
+        for selected in [6, 14] {
+            let options = RunOptions {
+                inputs: [(0, pinewasm_hir::InputValue::Int(selected))].into(),
+                ..RunOptions::default()
+            };
+            let expected = run(&program, &data, &options);
+            assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+            let actual = execute_hosted_wrapper(&artifact, &program, &data, &options);
+            assert_eq!(actual.plots, expected.plots, "{call}");
+        }
+        let standalone = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+        );
+        assert!(refused(&standalone.unwrap_err()), "{call}");
+    }
+}
+
 #[test]
 fn max_bars_back_calls_in_functions_match_interpreter() {
     for body in [

@@ -27,6 +27,8 @@ use crate::{missing_value, MarketData};
 /// Sized once from the declarations (every ring capacity is a baked const
 /// param), so a run never reallocates and a realtime snapshot is a plain
 /// clone of its fixed-capacity vectors, including exact color capture values.
+/// The one exception is a site that reads its length when it runs: it gets a
+/// table of its own, in `sized`, on its first call.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaStates {
     decls: Vec<Decl>,
@@ -34,6 +36,18 @@ pub(crate) struct TaStates {
     cells: Vec<f64>,
     scratch: Vec<f64>,
     color_captures: Vec<Option<ColorCaptures>>,
+    /// The sites that size their window when they first run
+    /// ([`TaStateDecl::sizes_window_on_call`]), each a table of one. Empty
+    /// where the program has no such site.
+    sized: Vec<Option<SizedSite>>,
+}
+
+/// A site whose window was allocated when its call first ran.
+#[derive(Debug, Clone)]
+struct SizedSite {
+    /// The parameter that sized it.
+    size: i64,
+    table: TaStates,
 }
 
 /// Slots mirror the numeric engine's bounded capture ring. Engine cells carry
@@ -89,7 +103,59 @@ impl TaStates {
     /// treats as its defaults. No current engine signature is that wide, and
     /// `every_engine_signature_fits_the_decl_table` keeps it that way.
     pub(crate) fn new(decls: &[TaStateDecl]) -> TaStates {
-        ta_site::fresh_table::<_, _, EngineInit>(decls)
+        let mut table: TaStates = ta_site::fresh_table::<_, _, EngineInit>(decls);
+        if decls.iter().any(TaStateDecl::sizes_window_on_call) {
+            table.sized = vec![None; decls.len()];
+        }
+        table
+    }
+
+    /// The bytes that [`Self::new`] adds for sites that size their window when
+    /// they run, without the windows.
+    pub(crate) fn sized_header_bytes(decls: &[TaStateDecl]) -> Option<usize> {
+        if !decls.iter().any(TaStateDecl::sizes_window_on_call) {
+            return Some(0);
+        }
+        let site = std::mem::size_of::<Option<SizedSite>>() + std::mem::size_of::<usize>();
+        decls.len().checked_mul(site)
+    }
+
+    /// The parameter that sized the window of site `index`, if it has one yet.
+    pub(crate) fn window_size(&self, index: u32) -> Option<i64> {
+        Some(self.sized.get(index as usize)?.as_ref()?.size)
+    }
+
+    /// Allocate the window of site `index` for `decl`, which has the
+    /// parameters of this call and reads none.
+    pub(crate) fn size_window(&mut self, index: u32, decl: &TaStateDecl) {
+        if let Some(site) = self.sized.get_mut(index as usize) {
+            *site = Some(SizedSite {
+                size: decl.params.first().copied().unwrap_or(0),
+                table: Self::new(std::slice::from_ref(decl)),
+            });
+        }
+    }
+
+    /// Install what this call of site `index`, which has a window, read beside
+    /// the parameter that sizes it.
+    pub(crate) fn set_beside_window(&mut self, index: u32, decl: &TaStateDecl, call: &CallParams) {
+        let (table, place) = self.site(index);
+        for param in decl.runtime_param_indexes().filter(|param| *param != 0) {
+            if let Some(bits) = call.as_slice().get(param as usize) {
+                table.set_param(place, param, *bits);
+            }
+        }
+    }
+
+    /// The table that holds site `index`, and its place there.
+    fn site(&mut self, index: u32) -> (&mut Self, u32) {
+        if self.window_size(index).is_none() {
+            return (self, index);
+        }
+        match &mut self.sized[index as usize] {
+            Some(site) => (&mut site.table, 0),
+            None => unreachable!("the site has a window"),
+        }
     }
 
     /// Re-initialize every site (a fresh run over the same program).
@@ -136,17 +202,7 @@ impl TaStates {
         values: &[Value],
     ) -> Result<(), RuntimeParamError> {
         for (param, value) in decl.runtime_param_indexes().zip(values) {
-            let number = match value {
-                Value::Float(value) => *value,
-                Value::Int(value) => *value as f64,
-                Value::Na => f64::NAN,
-                other => return Err(RuntimeParamError::Type(other.type_name())),
-            };
-            let bits = decl
-                .func
-                .engine_param_rule(param)
-                .and_then(|rule| crate::ta_params::runtime_param_bits(rule, number))
-                .ok_or(RuntimeParamError::Range { param, number })?;
+            let bits = runtime_param(decl, param, value)?;
             self.set_param(index, param, bits);
         }
         Ok(())
@@ -206,6 +262,54 @@ impl TaStates {
     }
 }
 
+/// The stored form of parameter `param` that a call read as `value`.
+fn runtime_param(decl: &TaStateDecl, param: u32, value: &Value) -> Result<i64, RuntimeParamError> {
+    let number = match value {
+        Value::Float(value) => *value,
+        Value::Int(value) => *value as f64,
+        Value::Na => f64::NAN,
+        other => return Err(RuntimeParamError::Type(other.type_name())),
+    };
+    decl.func
+        .engine_param_rule(param)
+        .and_then(|rule| crate::ta_params::runtime_param_bits(rule, number))
+        .ok_or(RuntimeParamError::Range { param, number })
+}
+
+/// The parameters of one call: those of the declaration, with the ones that
+/// the call read, given in the order `CALL_TA` takes them, in place of their
+/// placeholders.
+pub(crate) struct CallParams {
+    params: [i64; pinewasm_ta::MAX_PARAMS],
+    len: usize,
+}
+
+impl CallParams {
+    pub(crate) fn read(decl: &TaStateDecl, values: &[Value]) -> Result<Self, RuntimeParamError> {
+        let len = decl.params.len().min(pinewasm_ta::MAX_PARAMS);
+        let mut params = [0; pinewasm_ta::MAX_PARAMS];
+        params[..len].copy_from_slice(&decl.params[..len]);
+        for (param, value) in decl.runtime_param_indexes().zip(values) {
+            let bits = runtime_param(decl, param, value)?;
+            if let Some(slot) = params[..len].get_mut(param as usize) {
+                *slot = bits;
+            }
+        }
+        Ok(Self { params, len })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[i64] {
+        &self.params[..self.len]
+    }
+}
+
+/// The values that a table of `decl` alone keeps, and those it works with.
+pub(crate) fn window_cells(decl: &TaStateDecl) -> u64 {
+    Decl::new(decl.func, &decl.params).map_or(0, |decl| {
+        u64::from(cells_for(&decl)) + u64::from(scratch_for(&decl))
+    })
+}
+
 /// Why a call cannot use a parameter it read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum RuntimeParamError {
@@ -222,8 +326,11 @@ impl RuntimeParamError {
         let wanted = match decl.func.engine_param_rule(param) {
             Some(Rule::FloatBits { positive: true }) => "greater than zero".to_owned(),
             Some(Rule::Percent) => "between 0 and 100".to_owned(),
-            Some(Rule::IntRange { min, max }) => format!("between {min} and {max}"),
-            _ => "a number".to_owned(),
+            Some(rule) => match crate::ta_params::int_bounds(rule) {
+                Some((min, max)) => format!("between {min} and {max}"),
+                None => "a number".to_owned(),
+            },
+            None => "a number".to_owned(),
         };
         let found = if number.is_nan() {
             "na".to_owned()
@@ -482,6 +589,7 @@ impl<'a> ta_site::SiteInit<&'a [TaStateDecl], TaStates> for EngineInit {
             Vec::new()
         };
         TaStates {
+            sized: Vec::new(),
             color_captures,
             states: vec![State::Invalid; decls.len()],
             cells: vec![f64::NAN; layout.cells as usize],
@@ -709,6 +817,7 @@ pub(crate) fn advance(
     if decl.func.is_tuple() {
         return Ok(None);
     }
+    let (states, index) = states.site(index);
     if decl.func == TaFunc::ValueWhenColor {
         if !matches!(args.first(), Some(Value::Bool(_) | Value::Na))
             || !matches!(args.get(1), Some(Value::Color { .. } | Value::Na))
@@ -764,6 +873,7 @@ pub(crate) fn advance_tuple(
     if !decl.func.is_tuple() {
         return Ok(None);
     }
+    let (states, index) = states.site(index);
     let packed = pack(decl.func, args)?;
     if decl.func == TaFunc::Supertrend && states.missing_factor(index) {
         return Ok(states.advance_without_factor(index, data, bar));

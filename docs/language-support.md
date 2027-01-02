@@ -1063,23 +1063,14 @@ sign = switch          // subjectless: arms are bool conditions
   exactly in some shapes and carries any other kept quotient as float code,
   on the chart tier and in standalone export alike
   (local regression tests); on the chart
-  tier, a script that formats such a value as text stays interpreter-hosted. A
-  fixed-length-only builtin such as `ta.hma` or `ta.rma` takes a literal, a
-  known int binding, an `input.int`, or a calculation of them that is fixed at
-  compile time, such as `ta.rma(src, int(len / 2))` or
-  `ta.hma(src, math.round(math.sqrt(len)))` (see
-  [Calculated fixed arguments](#calculated-fixed-arguments)). A calculated
-  length reads the whole part, so `7 / 2` as a length is `3`. An input
-  reaches such a calculation only through a variable that holds it
-  (`x = input.int(20)`, then `x / 2`). A length calculated with `+`, `-`,
-  `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the selected
-  inputs (see the `ta.*` length rules below); any other calculation, such as
-  `x / 2`, keeps the input default and reports `W0010`, or is `E0219` if it
-  uses `nz`. An `input.*` call written inside the calculation
-  (`ta.rma(src, input.int(20) / 2)`) is not folded and stays `E0219`.
-  `ta.wma`, `ta.mom` and `ta.roc` try a fixed length first. They read at run
-  time an `int` length with no compile-time value, such as
-  `bar_index % 3 + 2` or `input.int(20) / 2`, and some lengths that use `nz`.
+  tier, a script that formats such a value as text stays interpreter-hosted. The
+  length of a builtin such as `ta.hma` or `ta.rma` takes any `simple int`, such
+  as `ta.rma(src, len / 2)` or `ta.hma(src, math.round(math.sqrt(len)))`, and
+  follows the selected inputs (see
+  [Parameters read on each call](#parameters-read-on-each-call)). A calculated
+  length reads the whole part, so `7 / 2` as a length is `3`. `ta.wma`,
+  `ta.mom` and `ta.roc` also take a length that changes between bars, such as
+  `bar_index % 3 + 2`.
   Documented runtime-length forms, including `ta.sma`, follow their own
   current-bar integer-length rules below.
 - **Division or remainder by zero produces `na`**, for both int and float
@@ -1496,7 +1487,7 @@ body once for each value the counter takes.
   produces `E0222`. That includes one whose source or length the loop
   changes, one that reads a collection, and one of a `var` that the function
   itself updates. To use its initial value explicitly, store the result
-  before the loop. The [pivot width restrictions](#calculated-fixed-arguments)
+  before the loop. The [pivot width restrictions](#pivot-widths)
   also apply in helper functions called from the end. See the
   [pivot and length tests](../crates/pinewasm_compiler/tests/pivot_widths.rs).
 - **The counter is a fresh loop-local variable.** It lives in a new scope for
@@ -1637,7 +1628,7 @@ In a loop, `ta.wma`, `ta.highest` and `ta.lowest` read their length each time
 they run, also when it is constant. This has three effects:
 
 - A length calculated from an input, such as `ta.wma(close, n / 2)`, follows the
-  selected input. Outside a loop that call keeps the input default (`W0010`).
+  selected input, as it does outside a loop.
 - An illegal length from an input stops the run where the call runs. The message
   does not name the input.
 - Each call reserves a window for the whole run (up to 100,000 bars), not for its
@@ -1684,7 +1675,7 @@ and may then advance more than once per bar, when the condition needs no
 statements of its own, or when the call comes after `and`, `or` or `?:` and
 nothing that those statements read changes in the loop. A pivot with fixed
 widths records one more value for each check there. One whose widths are
-[read on each execution](#calculated-fixed-arguments) keeps one value per bar, so
+[read on each execution](#pivot-widths) keeps one value per bar, so
 each check gets the pivot for its own widths
 ([`a_pivot_that_a_check_changes_is_refused_in_a_function_of_the_condition`](../crates/pinewasm_compiler/tests/pivot_widths.rs)).
 
@@ -2769,30 +2760,39 @@ Shared rules:
   (`ta.sma(close, n + 1)`, `ta.rsi(close, n * 2)`,
   `ta.highest(high, n + 2)`, `math.sum(close, a + b)`) follows the selected
   inputs too. The program carries the calculation, and each run evaluates it
-  with checked integer arithmetic. A selection that overflows, divides by
+  with checked integer arithmetic. The call reads a length from any other
+  `simple` calculation when it runs, such as `ta.rsi(close, n / 2)` (see
+  [Parameters read on each call](#parameters-read-on-each-call)). A selection that overflows, divides by
   zero or puts the length out of range rejects the run, or stops it at the
   call where the length is checked there. The same holds
   inside `request.security()` on the chart's own symbol. There, an expression
-  that runs as a
-  [program](runtime.md#requested-expressions-that-run-as-programs) reads every
-  length as the chart does. A few places still
+  with a length that the request itself cannot recalculate runs as a
+  [program](runtime.md#requested-expressions-that-run-as-programs), which reads
+  every length as the chart does. A few places still
   keep the length that the inputs' defaults give, and each one warns
-  `W0010`: a request for another symbol (its host series is chosen by a
-  fixed key before the run), also when the run works the symbol out and finds
-  another one than the chart's; a calculation of more than 32 operations or
-  with a constant above 2^53 - 1; a calculated `ta.ema` length that
-  reads a `series` name, such as a `series int` helper parameter; and a
-  negated input as a requested `ta.atr` length (`ta.atr(-n)`), outside a
-  program. A function with a fixed length also keeps the defaults' value, with
-  `W0010`, for a calculation that divides, rounds or casts
-  (`ta.rsi(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`; see
-  [Calculated fixed arguments](#calculated-fixed-arguments)), while a
-  run-time-length function such as `ta.sma` or `ta.change` reads it on each
-  bar. `ta.mom` and `ta.roc` accept a run-time length, but they also keep the
-  defaults' value for such a calculation, with `W0010`, unless it uses `nz`.
-  Pass the input directly to keep such a length adjustable. Wrong argument
-  counts are `E0204`, and non-numeric sources are `E0205`. See compatibility
-  note 14.
+  `W0010`:
+
+  - a request for another symbol (its host series is chosen by a
+    fixed key before the run), also when the run works the symbol out and finds
+    another one than the chart's;
+  - a length that the program cannot carry, such as `n / 2`, in a request whose
+    symbol the run works out, also when that is the chart's own. Such a request
+    never runs as a program;
+  - such a length in a request for the chart's own symbol that stands in the
+    end of a `for`, or in a loop that changes what the expression reads. A
+    program cannot run there.
+
+  `ta.sma`, `ta.change`, `ta.wma`, `ta.mom` and `ta.roc` read a length when the
+  call runs if the program cannot carry its calculation: one that divides,
+  rounds or casts (`n / 2`), of more than 32 operations, with a constant above
+  2^53 - 1, or over a `series int` helper parameter. The run-time window of
+  each function except `ta.change` is as long as the run (up to 100,000 bars),
+  so many of these calls in a long run can reach the memory limit
+  (`VmMemoryLimitExceeded`). A length that the program carries needs only its
+  own window.
+
+  Pass the input directly to keep such a length adjustable. Wrong argument counts
+  are `E0204`, and non-numeric sources are `E0205`. See compatibility note 14.
 - **Changing offsets.** `ta.change`, `ta.mom` and `ta.roc` accept a
   `series int` length. Omitting it on `ta.change` selects one bar.
   The interpreter and both native WebAssembly routes read the current
@@ -2820,20 +2820,10 @@ Shared rules:
   after the preceding effects. A literal or constant out of range is still
   `E0219`, also behind a guard.
 
-  The call can check a calculated length only if the program carries the
-  calculation. Otherwise the length is still checked at the inputs' defaults,
-  and an illegal default is `E0219`, also behind a guard:
-
-  - in every function, a calculation that reads a `series int` helper
-    parameter (`f(series int l) => ta.sma(close, l)`, called as `f(n * 2)`).
-    `f(n)`, which passes the input itself, is checked at the call;
-  - in every function except `ta.ema`, a calculation of more than 32
-    operations or with a constant above 2^53 - 1;
-  - in a function without a run-time length, such as `ta.rsi`, and in
-    `ta.wma`, `ta.mom` and `ta.roc`, a calculation that divides, rounds, casts
-    or uses `math.abs` or `math.sqrt` (`n / 2`);
-  - in those functions and `ta.ema`, an input held in a variable declared
-    `series int` (`series int l = n`).
+  A length that the call reads when it runs is checked only there. Where a call
+  keeps the length of the inputs' defaults, an illegal default is `E0219`, also
+  behind a guard. `ta.ema` needs a `simple int`, so an input held in a variable
+  declared `series int` (`series int l = n`) is `E0219` there, whatever its default is.
 
   Every other parameter is checked before the first bar. So with
   `len = input.int(20, minval=1)`, a selection above 100000 rejects a run of
@@ -2868,26 +2858,22 @@ Shared rules:
     `-`, `*` or a sign.
 
   `ta.change`, `ta.mom` and `ta.roc` also read the length when the call runs
-  if one of these is true. `ta.mom`, `ta.roc` and `ta.wma` have one exception:
-  a calculation that cannot be carried, has no `nz` and reads no `var` that a
-  later `:=` changes, such as `math.max(n / 2, 1)`, keeps the defaults' value,
-  with `W0010`. An illegal default is then `E0219`.
+  if one of these is true.
 
   A length that is read when the call runs is also checked only then, so a
   selection of 0 can turn off `n > 0 ? ta.sma(close, nz(n)) : close`. A carried
   length follows the rule above: with `math.max(n, 1)` in that script,
   a selection above 100000 rejects the run even if no bar makes the call, while
   `n > 0 ? ta.rsi(close, math.min(n, 50)) : close` accepts a selection of 0.
-  `ta.wma` always carries a length that uses `math.max` or `math.min` without
-  `nz`.
+  Without `nz`, `ta.wma` reads a length that uses `math.max` or `math.min` when
+  the call runs only if the calculation cannot be carried.
 
   `nz` is carried only over inputs, constants and their `math.max` or
   `math.min`. A sign, `+`, `-`, `*` or `%` in its argument can overflow or
   divide by zero for another selection. `nz` then gives its replacement, which
-  the carried calculation cannot do. A function that has only a fixed length
-  keeps the defaults' value for such a length, with `W0010`
-  (`ta.rsi(close, nz(n + 1))`), and rejects `nz` in a calculation that divides,
-  rounds or casts (`nz(n) / 2`) with `E0219`.
+  the carried calculation cannot do. The call reads such a length when it runs
+  (`ta.rsi(close, nz(n + 1))`), and also one with `nz` in a calculation that
+  divides, rounds or casts (`nz(n) / 2`).
 - **One hidden slot per call site.** Each syntactic `ta.*` call site owns
   one hidden, non-persistent series slot (`%h0`, `%h1`, ... — the same
   machinery as materialized history): when the site executes, it stores the
@@ -2921,10 +2907,10 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `fixnan(source)` | int, float or color | Carries the last present value at this call site, with `na` until one exists. Color values retain fractional transparency. Numeric state uses an f64 cell, so integers beyond the exact f64 range can lose precision. |
 | `math.sum(source, length)` | float | Sum of the last `length` non-`na` observations. The sum is `na` until the window fills. A later missing source leaves the sum unchanged. |
 | `ta.ema(source, length)` | float | Exponential MA, `alpha = 2 / (length + 1)`; seeds with the sma of the first `length` non-na values (*assumed* seeding). |
-| `ta.rma(source, length)` | float | Wilder's smoothing, `alpha = 1 / length`; same seeding. `length` may be a [calculated fixed](#calculated-fixed-arguments) int. |
-| `ta.wma(source, length)` | float | Linearly weighted MA: weights 1 (oldest) .. `length` (newest), denominator `length·(length+1)/2`. Integer lengths may vary by bar, including through library exports and helper parameters. A length with a compile-time value (a literal, a known binding, a [calculated fixed](#calculated-fixed-arguments) int, a value folded from input defaults, or a selected `input.int`) keeps the fixed form; any other `int` length is read on each execution and must be in 1..=100000 (else `InvalidTaLength` at that bar). Both forms use the most recent `length` present observations. A missing source leaves the window unchanged. The result is `na` until the window fills or if the result is non-finite. Each run-time call site reserves its window before bar 0. The window is sized for the number of bars in the run, up to the largest allowed length. On a run of more than 65,536 bars that is about 2.1 MB of VM memory for each call site. Under the default `max_vm_bytes_per_run` (256 MiB) a script can then hold at most 127 such call sites, and fewer in practice, because the bars and other state count too (for example 122 at 66,000 bars). A script with more fails with `VmMemoryLimitExceeded`. A shorter run can hold more. Chart and standalone WebAssembly run it natively and reserve about 1 MiB for each call site. |
+| `ta.rma(source, length)` | float | Wilder's smoothing, `alpha = 1 / length`; same seeding. |
+| `ta.wma(source, length)` | float | Linearly weighted MA: weights 1 (oldest) .. `length` (newest), denominator `length·(length+1)/2`. Integer lengths may vary by bar, including through library exports and helper parameters. A length with a compile-time value (a literal, a known binding, a [calculated fixed](#calculated-fixed-arguments) int, or a selected `input.int`) keeps the fixed form. Every other `int` length takes the run-time form: a calculation of inputs that the program cannot carry, such as `n / 2`, `math.round(math.sqrt(n))` or `nz(n + 1)`, a ternary or a function result. So the usual Hull average `ta.wma(2 * ta.wma(src, n / 2) - ta.wma(src, n), math.round(math.sqrt(n)))` follows the selected input. In this form the length is read on each execution and must be in 1..=100000 (else `InvalidTaLength` at that bar). Both forms use the most recent `length` present observations. A missing source leaves the window unchanged. The result is `na` until the window fills or if the result is non-finite. Each run-time call site reserves its window before bar 0. The window is sized for the number of bars in the run, up to the largest allowed length: about 0.5 MB of VM memory for 20,000 bars, and about 2.1 MB for more than 65,536 bars. Under the default `max_vm_bytes_per_run` (256 MiB) a run of more than 65,536 bars can hold at most 127 such call sites, and fewer in practice, because the bars and other state count too (for example 122 at 66,000 bars). A script with more fails with `VmMemoryLimitExceeded`. A shorter run can hold more. Chart and standalone WebAssembly run it natively and reserve about 1 MiB for each call site. |
 | `ta.vwma(source, length)` | float | `sma(source · volume, length) / sma(volume, length)`, with independent non-`na` observation histories for numerator and denominator. A missing source skips its weighted observation but does not mask an otherwise present volume from the denominator; zero denominator → `na`. Integer lengths may vary by bar or come through user-defined fields; the dynamic form is two run-time averages, which chart and standalone WebAssembly run natively with about 2 MiB reserved for each call. The [independent-history tests](../crates/pinewasm_ta/tests/vwma_independent.rs) cover this rule. |
-| `ta.hma(source, length)` | float | Hull MA: `wma(2·wma(source, length/2) − wma(source, length), floor(sqrt(length)))`. The fraction of `length/2` is dropped as well, so a length of 15 averages over 15, 7 and then 3 bars. `length` ≥ 2, and may be a [calculated fixed](#calculated-fixed-arguments) int. Only a present source advances the inner and outer windows. |
+| `ta.hma(source, length)` | float | Hull MA: `wma(2·wma(source, length/2) − wma(source, length), floor(sqrt(length)))`. The fraction of `length/2` is dropped as well, so a length of 15 averages over 15, 7 and then 3 bars. `length` ≥ 2. Only a present source advances the inner and outer windows. |
 | `ta.swma(source)` | float | Symmetric 4-bar weighted MA: `x[3]/6 + 2·x[2]/6 + 2·x[1]/6 + x[0]/6`. |
 | `ta.alma(series, length, offset, sigma, floor = false)` | float | Arnaud Legoux MA: `m = offset·(length−1)` when `floor` is false, or `m = floor(offset·(length−1))` when true; `s = length/sigma`; gaussian weights `exp(−(i−m)²/(2s²))` over the window (i = 0 oldest), normalized. Both forms are value-tested. `offset` and `sigma` accept [`simple` numbers](#parameters-read-on-each-call), such as `ta.alma(src, 9, 1.7 / 2, 2 * 3)`. |
 | `ta.rsi(source, length)` | float | `100·up/(up+down)` where up/down are `rma`s of the positive/negative parts of the bar-to-bar change. Bounded [0, 100]; all-flat windows (0/0) are `na` (*assumed*). Warm-up: `length` changes, i.e. `length + 1` source values. |
@@ -2962,11 +2948,13 @@ Signatures and formulas (nuances not pinned by tests are marked *assumed*):
 | `ta.rci(source, length)` | float | Rank correlation index in [−100, 100]: Spearman's rank correlation between the source and the bar index over the window; tied prices share average ranks (*assumed*). A flat window (zero rank variance) is `na`. |
 | `ta.bbw(source, length, mult)` | float | Bollinger Bands width in percent units: `((basis + dev) − (basis − dev)) / basis · 100` with `basis = sma(source, length)`, `dev = mult · stdev(source, length)` (population). The window counts the last `length` non-`na` observations as `ta.bb` does. A zero basis is `na`. The finite [BBW unit test](../crates/pinewasm_compiler/tests/requested_float_comparison_policy.rs) keeps the factor 100; KCW uses ratio units instead. |
 | `ta.kcw(source, length, mult, useTrueRange = true)` | float | Keltner Channels width as a ratio: `2·mult·r / basis`, with `basis = ema(source, length)` and `r = ema(span, length)`, where `span` is the true range (the `handle_na = false` form — `na` on bar 0) or `high − low` when `useTrueRange` is `false`. A zero basis is `na`; the result is not multiplied by 100. Existing smoothing and warm-up policies are unchanged. |
-| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Calculated fixed arguments](#calculated-fixed-arguments)). A float width drops its fraction, so 2.7 is 2. A width that is `na` or outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar; a constant outside that range is refused (`E0219`). |
+| `ta.pivothigh(source = high, leftbars, rightbars)` / `ta.pivotlow(source = low, leftbars, rightbars)` | float | Use the newest `leftbars + rightbars + 1` present observations from this call, with the same warm-up and tie rule as the extrema above. Report the winning source value only if it came from exactly `rightbars` chart bars ago. For example, on every bar `ta.pivothigh(x, 3, 2)` gives `ta.highestbars(x, 6) == -2 ? x[2] : na`. A skipped call adds no observation and still reports `W0004` in a series-controlled `if`. `leftbars` and `rightbars` are `series int`: a width that is not fixed for the run is worked out on every execution, and one that changes from bar to bar decides that bar with its own widths (see [Pivot widths](#pivot-widths)). A float width drops its fraction, so 2.7 is 2. A width that is `na` or outside 0 to 100,000 where the call runs stops the run (`InvalidTaLength`) on that bar; a constant outside that range is refused (`E0219`). |
 
 #### Calculated fixed arguments
 
-Engine parameters fixed at compile time (window lengths of the fixed-length
+The numeric parameters of the engine functions and pivot widths accept, besides
+a literal or a direct input, an expression whose value is fixed at compile time.
+A call [reads every other `simple` value when it runs](#parameters-read-on-each-call).
 A pivot has [its own rules](#pivot-widths). The `num` of a
 `max_bars_back(var, num)` call accepts the same expressions, so
 `max_bars_back(close, 1201 / 2)` requests 600 bars; it must still be
@@ -2994,12 +2982,14 @@ fraction unless the division is exact, int arithmetic is checked, and
 rounding is half away from zero. A value the program would compute as `na`
 (division by zero, an int overflow, a rounded value outside the int range)
 is `E0219`, and so is a length that is not an int expression
-(`ta.wma(src, n * 0.5)`), except for a pivot width. A length reads the whole
-part of a kept fraction.
+(`ta.wma(src, n * 0.5)`), except for a pivot width. If only the inputs' defaults
+give `na` (`20 / n` with a default of 0), the call reads the length when it runs.
+A length reads the whole part of a kept fraction.
 The usual range checks apply to the result.
 
 Calls to user, library or method functions are never folded, even when
-they return a constant, because they can have side effects. Neither are
+they return a constant, because they can have side effects. The call reads their
+result when it runs. Neither are
 `input.*` calls written inside the expression, ternaries, `series` values,
 tuple elements, and variables reassigned with `:=` or a compound operator,
 in any branch or loop. When a `var` can change after the call, a function
@@ -3011,24 +3001,21 @@ length of `ta.ema`, `ta.rsi` or `ta.stdev`, can instead produce `E0252`.
 An int length calculated from input variables with only
 `+`, `-`, `*`, `%`, signs, `math.max`, `math.min` and `nz` follows the
 selected inputs (see the `ta.*` length rules in
-[The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)). Any other value
-length calculated from an input variable, such as `n / 2` or a rounded length,
-keeps the input default and reports `W0010`. With `nz` in it, such a length is
-`E0219`.
+[The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)). The call
+reads any other length calculated from an input variable, such as `n / 2` or a
+rounded length, when it runs.
 
-`ta.wma` is the exception for a length outside the fold: an `int` length
-with no compile-time value (a call, an `input.*` call written inside the
-expression, a ternary, a `series` or reassigned value, a tuple element) is
-read on each execution instead of reporting `E0219`. The fold runs first,
-so a length it folds never takes that run-time form. A calculation it folds
-to `na` is `E0219`. One it folds out of range is `E0219` too, unless the
-program carries the calculation and the call checks it: see "Lengths checked
-when the call runs" in
-[The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). A length
+`ta.wma`, `ta.mom` and `ta.roc` also take an `int` length outside the fold that
+changes between bars. They read each `int` length with no compile-time value (a call, an `input.*` call
+written inside the expression, a ternary, a `series` or reassigned value, a tuple
+element) on each execution, in their run-time form. A calculation of inputs that
+the program cannot carry, such as `n / 2`, takes that form too. A calculation of
+constants never does, and one that folds to `na` or out of range is `E0219`. A length
 that uses `nz` can take the run-time form as well, by the `ta.*` length rules.
 
-`ta.pivothigh` and `ta.pivotlow` are the same kind of exception for their
-widths. A call keeps the fixed form, which every engine runs, when both widths
+##### Pivot widths
+
+`ta.pivothigh` and `ta.pivotlow` take widths that change between bars too. A call keeps the fixed form, which every engine runs, when both widths
 are fixed for the run. Otherwise both widths are read on each execution and
 decided by the rule of the fixed form.
 
@@ -3082,10 +3069,12 @@ source or widths, the call in the end is refused
 In a `while` condition, and in a function that it calls, a pivot follows [the rules of the
 other `ta.*` calls](#statements-and-scoping).
 
-A fixed width follows the rules of a function that has only a fixed length, also
-with `nz`, `math.max` or `math.min`, in a call that can be skipped and in a
-`while` condition. So `nz(n + 1)` keeps the value the input defaults give
-(`W0010`), and a constant outside 0 to 100,000, `nz(-1)` included, is `E0219`.
+A fixed width that is calculated from an input follows the selected input if the
+program can carry the calculation (`+`, `-`, `*`, `%`, signs, `math.max`,
+`math.min`, and `nz` of an input). Any other one, such as `n / 2` or
+`nz(n + 1)`, keeps the value the input defaults give (`W0010`), or is `E0219`
+where that value is illegal. A constant outside 0 to 100,000, `nz(-1)` included,
+is `E0219`.
 An input width beside a width read on each execution is read the same way, so a
 selected value out of range stops the run on the first bar the call runs.
 
@@ -3113,11 +3102,17 @@ Tests: [`ta_calculated_fixed_arguments.rs`](../crates/pinewasm_compiler/tests/ta
 
 #### Parameters read on each call
 
-The numeric parameters of these functions that are not lengths take every value
-up to the qualifier that the [Pine reference](https://www.tradingview.com/pine-script-reference/v6/) gives them:
+The numeric parameters of these functions take every value up to this
+qualifier. It is the one that the [Pine reference](https://www.tradingview.com/pine-script-reference/v6/) gives them, except that
+the reference also lets some of the lengths change between bars:
 
 | Parameter | Qualifier | Values a call accepts | `na` |
 |---|---|---|---|
+| `length` of `ta.rma`, `ta.rsi`, `ta.atr`, `ta.kc` and `ta.kcw`, `atrPeriod` of `ta.supertrend`, both lengths of `ta.tsi` and `ta.dmi`, and the three of `ta.macd` | `simple int` | 1 to 100,000 | stops the run |
+| `length` of `ta.hma` | `simple int` | 2 to 100,000 | stops the run |
+| `length` of `math.sum`, `ta.alma`, `ta.bb`, `ta.bbw`, `ta.cci`, `ta.cmo`, `ta.cog`, `ta.correlation`, `ta.dev`, `ta.falling`, `ta.highestbars`, `ta.linreg`, `ta.lowestbars`, `ta.mfi`, `ta.percentile_linear_interpolation`, `ta.percentile_nearest_rank`, `ta.percentrank`, `ta.rci`, `ta.rising`, `ta.stdev`, `ta.stoch`, `ta.variance` and `ta.wpr` | `simple int` here | 1 to 100,000 | stops the run |
+| `length` of `ta.mom` and `ta.roc` | `series int` | 1 to 100,000 | stops the run |
+| `occurrence` of `ta.valuewhen` | `simple int` | 0 to 100,000 | stops the run |
 | `mult` of `ta.bb`, `ta.bbw`, `ta.kc` and `ta.kcw` | `simple` | any number | the bands or the width are `na`; the middle line is not affected |
 | `factor` of `ta.supertrend` | `series` | any number | both results are `na` on that bar |
 | `offset` of `ta.alma` | `simple` | any number | the result is `na` |
@@ -3128,14 +3123,17 @@ up to the qualifier that the [Pine reference](https://www.tradingview.com/pine-s
 
 A literal, a value that the compiler can calculate from constants and an
 unchanged input keep the fixed form of the call. The call reads any other value
-each time it runs. So `ta.bb(close, 20, input.float(2.0) * 1.5)` follows the
+each time it runs. An int that is calculated from inputs with `+`, `-`, `*`,
+`%`, signs, `math.max`, `math.min` and `nz` keeps the fixed form too, if the
+program can carry the calculation. So `ta.rsi(close, input.int(14) / 2)` and
+`ta.bb(close, 20, input.float(2.0) * 1.5)` follow the
 selected input, `ta.bb(close, 20, float(timeframe.multiplier) / 30.0)` uses the
 chart of the run, and `ta.supertrend(close > open ? 2 : 3, 10)` uses the factor
 of the bar. A `series` value for a `simple` parameter is `E0219`, and so is a
 value that the compiler can calculate from constants, such as `-0.5 * 2`, if it
-is out of range. The compiler does not calculate every function of constants. A
-call such as `math.log(0.0)` is read when the `ta` call runs, so the rules below
-apply to its result. A `simple` parameter whose variable can change between bars
+is out of range. The compiler does not calculate every constant. A call such as
+`math.log(0.0)`, a ternary, a function result or an `int` variable that holds
+`na` is read when the `ta` call runs, so the rules below apply to it. A `simple` parameter whose variable can change between bars
 is `E0219` or `E0252`.
 
 A value that is out of range where the call runs stops the run on that bar
@@ -3150,17 +3148,45 @@ stops the run. On a bar without a factor, `ta.supertrend` keeps its bands for
 the next bar, as on a bar without prices, and its average true range takes the
 bar in.
 
-The `occurrence` of `ta.valuewhen` sizes the values that the call keeps, so it
-follows the rules of a fixed length. The `simple bool` settings, such as `floor`
+An int parameter uses the whole part of an int that keeps a fraction. A float,
+such as `n * 0.5`, is `E0219` for it.
+
+A length or an `occurrence` that sizes the values that a call keeps is read when
+the call first runs. The call then allocates a window of that size, so memory and
+instructions follow the real length. The functions in the first row of the table
+keep no window.
+
+`ta.wma`, `ta.mom` and `ta.roc` do not use such a window. They read every length
+that the program cannot carry in their
+[run-time window](#the-ta-namespace--stateful-built-in-functions), which also
+takes a length that changes between bars. It is reserved before the first bar
+and is as long as the run, up to 100,000 bars. All compiled modules run it.
+
+One limit is left. A request for
+another symbol, and some requests in loops, keep the length that the inputs'
+defaults give, with `W0010` (see
+[The `ta` namespace](#the-ta-namespace--stateful-built-in-functions)).
+
+The `simple bool` settings, such as `floor`
 of `ta.alma` and `useTrueRange` of `ta.kc`, still take only `true` or `false`.
 
 Native, linked chart and standalone modules read these parameters in their own
-code. A module hands the run to the interpreter where a value is out of range,
+code, except a length or an `occurrence` that sizes a window. For a call with
+one of those, `compileProgramToWasm` returns a module that runs the script in the
+interpreter, and a standalone module is refused. A native module hands the run to the interpreter where a value is out of range,
 and also where the `ta.supertrend` factor is `na`. A standalone module has no
-interpreter, so it fails that evaluation. These programs need runtime ABI 8
+interpreter, so it fails that evaluation. Programs that read a length or an
+`occurrence` this way need runtime ABI 9, and those that read only other
+parameters need 8. The run-time windows need neither
 (see [`ir.md`](ir.md)).
 
-Tests: [`runtime_ta_parameters.rs`](../crates/pinewasm_compiler/tests/runtime_ta_parameters.rs),
+Tests: [`runtime_ta_lengths.rs`](../crates/pinewasm_compiler/tests/runtime_ta_lengths.rs),
+[`runtime_ta_parameters.rs`](../crates/pinewasm_compiler/tests/runtime_ta_parameters.rs),
+[`runtime_ta_lengths_match_the_interpreter`](../crates/pinewasm_aot/tests/chart_wasm.rs),
+[`a_window_sized_on_call_uses_hosted_wasm`](../crates/pinewasm_aot/tests/differential.rs),
+[`a_calculated_length_uses_the_native_run_time_window`](../crates/pinewasm_aot/tests/differential.rs),
+[`calculated_window_lengths_match_the_interpreter`](../crates/pinewasm_aot/tests/chart_wasm.rs),
+[`run_time_windows_follow_each_evaluation`](../crates/pinewasm_aot/tests/standalone_wasm.rs),
 [`runtime_ta_parameters_match_the_interpreter`](../crates/pinewasm_aot/tests/chart_wasm.rs),
 [`runtime_ta_parameters_follow_each_evaluation`](../crates/pinewasm_aot/tests/standalone_wasm.rs).
 
@@ -3203,9 +3229,8 @@ Each is a normal engine call site (one `CALL_TA`, one `ta_states` entry, its
 own per-call-site state); the only difference is that its `CALL_TA` pushes
 `engine_result_arity()` values instead of one (see [`ir.md`](ir.md)). The
 const arguments follow the same `1..=100000` window-length rule as every other
-engine function: an int literal or a [calculated fixed](#calculated-fixed-arguments)
-int expression (`E0219` otherwise). The `mult` and `factor` parameters are
-[read on each call](#parameters-read-on-each-call) unless they are fixed. Nuances not pinned by tests are marked *assumed*; each is verified by an identity
+engine function. They are fixed or
+[read when the call runs](#parameters-read-on-each-call). Nuances not pinned by tests are marked *assumed*; each is verified by an identity
 or a hand-computed trace against an already-tested primitive.
 
 | Function | Returns | Semantics |
@@ -3875,7 +3900,7 @@ assignment.
 | E0216 | error | Function name used as a value without calling it |
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
-| E0219 | error | Invalid compile-time-fixed argument to a stateful builtin. Callees requiring fixed window lengths accept an in-range int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); and [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; an int length also accepts `nz` together with `+ - * %`, signs, `math.min` and `math.max`. Their reassigned/series values, expressions outside that fold (user, library, method and `input.*` calls, ternaries, series, reassigned values), float-typed lengths other than pivot widths, values the program computes as `na`, and out-of-range values are rejected. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead, if it is an input itself or a calculation the program carries: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime; `ta.wma` takes that form only for an int length with no compile-time value or with `nz`, so any other calculated fixed length that folds to `na`, or out of range without a carried calculation, is still `E0219`. Pivot widths written as constants and the `occurrence` of `ta.valuewhen` keep their own range rules and also accept a calculated fixed value. Boolean flags take only `true` or `false`. The [numeric parameters that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings and the ALMA offset and sigma, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. |
+| E0219 | error | Invalid argument to a parameter of a stateful builtin that does not change during the run. A length accepts every in-range `simple int`: an int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; and every other one, which [the call reads when it runs](#parameters-read-on-each-call). A `series` value where the length cannot change between bars, a float-typed length other than a pivot width, and a calculation of constants that the compiler can work out and that is `na` or out of range (`1 / 0`, `nz(-1)`) are rejected. Another constant form, such as a ternary, a function result or an `int` variable that holds `na`, is checked when the call runs (`InvalidTaLength`). The `num` of `max_bars_back` and a call inside a request for another symbol accept only the fixed forms. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma`, `ta.change` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime. Pivot widths written as constants keep their own range rules. Boolean flags take only `true` or `false`. The [numeric parameters that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings and the ALMA offset and sigma, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. |
 | E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful call other than [those that keep one value per bar](#stateful-calls-in-a-loop-body) inside a `for`/`while` body, or a stateful call among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
@@ -3920,7 +3945,7 @@ assignment.
 | W0007 | warning | More warnings than a compile reports. The first 1,000 are listed and this one, after them, says that the rest were left out. It has no label |
 | W0008 | warning | A stateful builtin or a function reading its own history appears on the lazily evaluated right-hand side of `and` or `or`, so some bars can skip it and its history can drift. Evaluate the call once before the boolean expression and reference its result. |
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
-| W0010 | warning | A compile-time argument of a stateful call, such as a window length, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Integer lengths calculated with `+`, `-`, `*`, `%`, signs, `math.max`, `math.min`, `nz`, aliases and helper parameters follow the selected inputs on the chart and in requests on the chart's own symbol, so for them this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there the length keeps the default only when it is another symbol than the chart's), for a calculation of more than 32 operations or with a constant above 2^53 - 1, for `nz` of a calculation with a sign, `+`, `-`, `*` or `%` (`ta.rsi(close, nz(n + 1))`), for a calculated `ta.ema` length that reads a `series` name such as a `series int` helper parameter, for a direct `ta.atr` input inside a request for another symbol, and for a negated input as a `ta.atr` length (`ta.atr(-n)`) inside a request that does not run as a [program](runtime.md#requested-expressions-that-run-as-programs). In a fixed parameter, other calculations from an input keep the default and report it: division, rounding and casts (`ta.wma(close, n / 2)`, `ta.wma(close, math.round(math.sqrt(n)))`). The [numeric parameters that are not lengths](#parameters-read-on-each-call) follow every calculation. A function that can read a length with `math.max`, `math.min` or `nz` when the call runs, such as `ta.sma`, does that instead, on the chart and in a request that runs as a program. Reported once for each argument and value, and for a request only when the script has no error. |
+| W0010 | warning | An int argument of a stateful call, such as a window length, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Calculated lengths follow the selected inputs on the chart and in requests on the chart's own symbol, so this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there a length that the program can carry, such as `n + 1`, keeps the default only when it is another symbol than the chart's, and one such as `n / 2` always does), for a direct `ta.atr` input inside a request for another symbol, for a length such as `n / 2` or a negated `ta.atr` length (`ta.atr(-n)`) in a request that cannot run as a [program](runtime.md#requested-expressions-that-run-as-programs) because of the loop around it, and for a [pivot width](#pivot-widths) such as `n / 2`. Reported once for each argument and value, and for a request only when the script has no error. |
 | W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
@@ -4100,9 +4125,9 @@ status.
     `input.int` declarations, aliases, and simple-int helper parameters retain
     their input dependency. Host overrides resize slot-based `ta.sma` /
     `ta.change` windows and engine-backed integer parameters, including
-    `math.sum`, without recompiling. Fixed-length-only forms reject general
-    integer expressions and series lengths with `E0219`; documented dynamic
-    forms such as `ta.sma` and `ta.wma` accept runtime integer lengths with their stated
+    `math.sum`, without recompiling. Most lengths take any `simple int` and
+    reject one that changes between bars with `E0219`; documented dynamic
+    forms such as `ta.sma` and `ta.wma` accept that too, with their stated
     native/hosted limits. Input-backed lengths inside `request.security` on the
     chart's own symbol work for every `ta.*` function; for another symbol they
     are `E0244` or keep the default (`W0010`). Literal and

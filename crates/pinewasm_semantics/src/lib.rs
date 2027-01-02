@@ -395,6 +395,13 @@ struct Analyzer<'r> {
     /// The formula over inputs of each run-time `ta.ema` length above, when
     /// the length has one.
     input_formula_ema_lengths: HashMap<SeriesSlot, Vec<pinewasm_hir::TaFormulaOp>>,
+    /// Of each int that a TA call reads when it runs ([`ta::IntArgument::OnCall`]
+    /// and [`ta::IntArgument::Runtime`]), the value the input defaults give, if
+    /// they give a legal one. A request for another symbol keeps it.
+    input_default_lengths: HashMap<pinewasm_hir::TaInputTarget, i64>,
+    /// Whether the requested expression being analyzed keeps an int argument at
+    /// the value the input defaults give.
+    request_keeps_default: std::cell::Cell<bool>,
     /// TA arguments that a `request.*()` expression lowered with the value
     /// the input defaults give. Lowering can visit one site more than once,
     /// so each is reported once (`W0010`) when analysis ends.
@@ -1461,6 +1468,8 @@ impl<'r> Analyzer<'r> {
             ints_folded_through_calls: HashSet::new(),
             input_default_ema_lengths: HashMap::new(),
             input_formula_ema_lengths: HashMap::new(),
+            input_default_lengths: HashMap::new(),
+            request_keeps_default: std::cell::Cell::new(false),
             request_default_lengths: std::cell::RefCell::new(Vec::new()),
             request_lowering: std::cell::Cell::default(),
             request_large_int: std::cell::Cell::default(),

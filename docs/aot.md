@@ -605,7 +605,7 @@ the standalone WebAssembly exports, JSON protocol, parameter bounds, and
 256 MiB memory maximum are unchanged.
 
 A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.mom`, `ta.roc`, `ta.highest` or
-`ta.lowest` whose length is read on each bar keeps a separate observation
+`ta.lowest` whose length is read when the call runs keeps a separate observation
 window (two for `ta.vwma`). The slot itself needs only its current value.
 Each window normally reserves 131,072 cells, or 1 MiB. This covers the
 100,001 observations needed for momentum and rate of change at the maximum
@@ -1174,9 +1174,10 @@ joins none), and `runtime.error`, a request whose
 of the chart whose length follows inputs stays in place, with the check of that length,
 unless the call reads the length on each bar. What else only erased code read goes with
 it: a request, also one that the module cannot serve, a pivot whose widths are read on
-each execution, which the tier cannot run, the table row of a length, and the runtime ABI
+each execution or a call that sizes its window when it runs, which the tier cannot run,
+the table row of a length, and the runtime ABI
 that they needed. The slice of a strategy keeps every plot (see below), so there a plotted
-pivot of that kind refuses the module. The sliced program is re-validated, and if an indicator's
+pivot or window of that kind refuses the module. The sliced program is re-validated, and if an indicator's
 slice does not compile the whole program is compiled as before. A strategy's slice is its
 last attempt (see below), so its refusal is the one reported.
 
