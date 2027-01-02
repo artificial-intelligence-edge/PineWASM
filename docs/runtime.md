@@ -1817,6 +1817,26 @@ apply to each lower bar in turn. A market order that the closing calculation pla
   `max(1, pyramiding)`; values `0` and `1` therefore allow one lot, while `2`
   allows two. The over-cap entry is dropped (**verified**:
   `pyramiding_zero_and_one_allow_one_entry_while_two_allows_two`).
+  A waiting entry takes a place too, until it fills or is cancelled
+  (**verified**: `prior_execution_pending_entry_reserves_pyramiding_capacity`).
+  `strategy.cancel` and `strategy.cancel_all` free the place at once. A script
+  can therefore cancel its waiting entry and place it again in the same
+  calculation, on every bar or tick (**verified**:
+  `an_entry_that_is_cancelled_and_placed_again_on_every_bar_stays_in_the_book`,
+  `only_the_cancelled_order_gives_its_place_back`,
+  `every_run_of_a_bar_can_cancel_and_place_the_entry`,
+  `live_ticks_can_cancel_and_place_the_entry`). An open trade keeps its place
+  (**verified**: `a_cancel_does_not_give_back_the_place_of_an_open_trade`).
+  Other changes free a place for an entry with `limit` or `stop` only when the
+  next calculation begins. An example is a close with `immediately = true`.
+  Another is a call that turns the waiting entry to the other direction, or
+  into a `strategy.order` with the same id. Until then, such an entry in the
+  same calculation is dropped without a message. To use the place at once,
+  cancel the waiting entry instead of changing it. A market entry uses the
+  count at the time of its call (**verified**:
+  `a_place_that_is_freed_without_a_cancel_is_free_in_the_next_run`). The tests
+  for cancelled entries are in
+  `crates/pinewasm_vm/src/tests/strategy_cancelled_entries.rs`.
   `strategy.order` ignores this cap (**verified**:
   `strategy_order_ignores_pyramiding_and_splits_reversal_quantity`).
 - **`strategy.order` with an id in use.** If an unfilled `strategy.order` or
