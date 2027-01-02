@@ -1410,6 +1410,15 @@ flow skips the statement the variable's cell for that bar stays `na`.
   the declaration is `E0211`. Reads the
   compiler adds itself, such as `chart.point.now()`'s `close`, still read
   the built-in.
+- A variable or parameter that holds a built-in object may have the name of a
+  namespace (`var label = label.new(...)`). It
+  [does not hide](https://www.tradingview.com/pine-script-docs/language/variable-declarations/)
+  the values of that namespace: `label.x` is the object's field if the
+  type has one, and otherwise the built-in variable, constant or drawing list
+  with that whole name (`label.style_label_left`, `label.all`). The type and the
+  namespace may differ (*assumed*): `line = label.new(...)` leaves
+  `line.style_dashed` readable. A variable of a user-defined type does hide the
+  namespace, so `syminfo.mintick` is `E0237` after `syminfo = MyType.new()`.
 - Assigning a genuinely `void` call (for example, `x = array.clear(a)`) is
   `E0212`; `plot` and `hline` instead return compile-time handles that may be
   bound and passed to `fill`.
@@ -1620,7 +1629,10 @@ variable:
 - This persistent summary is bounded. Unsupported closed guards retain the
   previous early qualifier and series-on-write treatment, and helper/loop
   handling is not a general interprocedural solver. Some Boolean recurrence
-  diagnostics remain conservatively `series`. Exact source cases
+  diagnostics remain conservatively `series`. The summary does not know the types
+  of variables. A guard that reads a built-in constant behind a variable with the
+  name of its namespace (`label.style_none` after `label = label.new(...)`) is
+  therefore a series guard here. Exact source cases
   and runtime offset cases are covered in
   [persistent write regressions](../crates/pinewasm_compiler/tests/persistent_write_qualifiers.rs).
 - When a complete summary proves a potentially carried read before a later write
@@ -2105,6 +2117,14 @@ Other rules:
   is `E0224` ("cannot tell which overload"); assigning that argument to a
   typed variable first resolves it. One overload may call another of the same
   name; that is not recursion. A call no overload can take is `E0224`.
+- **Names of built-ins.** A function may have the name of a built-in variable
+  that is not also a built-in function: `open`, `high`, `low`, `close`, `volume`,
+  `hl2`, `hlc3`, `ohlc4`, `hlcc4`, `bar_index`, `last_bar_index`,
+  `last_bar_time`, `time_tradingday`, `timenow`, `bid` and `ask`. `high()` then
+  calls the function. `high` without parentheses stays the built-in variable, also
+  inside the function, and there is no warning (*assumed*). The name of a built-in
+  function (`time`, `year`, `nz`, `plot`) or of a cast (`int`, `color`, `label`)
+  is `E0211`.
 - **Definitions are top-level only** (`E0224` inside a block); a **duplicate
   parameter name**, or a second definition with the **same name and
   signature** (parameter count and declared types), is `E0224`.
@@ -2398,6 +2418,16 @@ a `matrix<T>` field has no test, so no claim is made for it (see
   that imports the library. `Name.copy(obj)`, or `obj.copy()`, is a
   **shallow copy**: a NEW handle whose field values are copied from `obj`
   (independent of the original).
+- **A variable with the name of its type.** After `var foo = foo.new()`,
+  `foo.run()` calls the method `run` on the variable, and a list named `foo` has
+  its built-in methods (`foo.push(foo.new())`). `foo.new(...)` and `foo.copy(obj)`
+  always stay the functions of the type, so write `foo.copy(foo)` to copy the
+  variable: `foo.copy()` is an error. Without a variable of that name in scope,
+  `foo.run()` is `E0237`.
+  This holds for types that a script or library declares, unless the type has the
+  name of a built-in namespace (`type math`). With a variable named like a
+  drawing type, `footprint` or `volume_row`, `label.m()` still means the
+  namespace.
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
   Both chain through nested objects (`outer.child.x`, `node.next.next.val`). A
   field write coerces `value` to the field type (an `int` widens to a `float`
@@ -2470,9 +2500,8 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `box.all.last()` and `label.all.first().delete()`. The list is read once,
   before the arguments run. If a function parameter `line` holds an object of
   your own type, `line.all` is read as a field of that object. (A variable of
-  your own type cannot have that name.) The same holds for a parameter or a
-  variable `line` that holds a drawing. A drawing has no such field, so
-  `line.all` is then `E0237`.
+  your own type cannot have that name.) A parameter or a variable `line` that
+  holds a drawing has no such field, so `line.all` is still the list.
 - **Chaining.** A method can operate on a call result, for example
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the
@@ -4372,7 +4401,7 @@ assignment.
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `barmerge_gaps`, `barmerge_lookahead`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`;  computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
-| E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
+| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a user function with the name of a built-in function or a cast |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
 | E0214 | error | An `indicator(...)` declaration appears in local scope |

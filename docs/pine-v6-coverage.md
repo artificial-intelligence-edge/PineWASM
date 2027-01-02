@@ -46,7 +46,7 @@ Computed from the rows below (one row = one feature; recount when editing).
 | 1.1 Directives & declarations | 0 | 14 | 0 | 12 | 26 |
 | 1.2 Types | 0 | 2 | 0 | 16 | 18 |
 | 1.3 Type qualifiers | 0 | 1 | 0 | 4 | 5 |
-| 1.4 Declarations & mutability | 0 | 0 | 0 | 14 | 14 |
+| 1.4 Declarations & mutability | 0 | 0 | 0 | 17 | 17 |
 | 1.5 Operators | 0 | 0 | 0 | 10 | 10 |
 | 1.6 Control flow | 0 | 3 | 0 | 8 | 11 |
 | 1.7 User-defined functions | 0 | 1 | 0 | 9 | 10 |
@@ -83,7 +83,7 @@ Computed from the rows below (one row = one feature; recount when editing).
 | 2.29 Misc constant namespaces | 0 | 0 | 0 | 39 | 39 |
 | 2.30 Newer v6 namespaces | 0 | 3 | 0 | 17 | 20 |
 | 3. Runtime idiosyncrasies | 0 | 1 | 0 | 13 | 14 |
-| **Total** | **0** | **134** | **3** | **695** | **832** |
+| **Total** | **0** | **134** | **3** | **698** | **835** |
 
 The counts describe evidence coverage for the scope stated in each row; they are not a
 percentage-complete or overall coverage score. The partial rows identify concrete
@@ -178,6 +178,9 @@ remain in some verified rows where the implemented behavior itself is value-test
 | `method` and type keywords as names | verified | [`method_is_a_name_outside_method_definitions`](../crates/pinewasm_parse/src/tests.rs), [`var_declaration_may_name_a_type_keyword`](../crates/pinewasm_parse/src/tests.rs), [`type_keyword_names_are_ordinary_variables`](../crates/pinewasm_semantics/src/tests.rs) | `method` is a keyword only in `method name(` (`method = input.string(...)` declares a variable), and `int`/`float`/`bool`/`string` name variables where no type can be meant (`var int = 1`, `string string = "a"`). |
 | Function and method parameters shadow built-in values | verified | [`function_parameter_can_shadow_builtin_volume`](../crates/pinewasm_semantics/src/tests.rs), [`method_parameter_can_shadow_builtin_volume`](../crates/pinewasm_semantics/src/tests.rs), [`function_parameter_named_volume_uses_argument_not_builtin_series`](../crates/pinewasm_vm/src/tests.rs), [`method_parameter_named_volume_uses_argument_not_builtin_series`](../crates/pinewasm_vm/src/tests.rs) | References in the body resolve to the argument, and a variable may shadow one too (see the next row). This row covers the builtin-name shape, not every shadowing diagnostic. |
 | Variables shadow built-in variables | verified | [`a_variable_may_shadow_a_built_in_with_a_warning`](../crates/pinewasm_compiler/tests/v6_shadowing_copy_and_fill.rs), [`the_compiler_still_reads_a_shadowed_built_in_for_its_own_defaults`](../crates/pinewasm_compiler/tests/v6_shadowing_copy_and_fill.rs), [`a_built_in_cannot_be_both_used_and_shadowed`](../crates/pinewasm_compiler/tests/v6_shadowing_copy_and_fill.rs), [`a_variable_that_shadows_a_built_in_may_be_reassigned`](../crates/pinewasm_compiler/tests/v6_shadowing_copy_and_fill.rs) | A declaration such as `float close = open` shadows the built-in for the rest of its scope, with warning `W0006`. A script that also uses the name for the built-in, in any scope, is `E0211`. Reads the compiler adds itself still read the built-in. The shadowing variable may be reassigned with `:=` or a compound assignment. |
+| User functions named like built-in variables | verified | [`a_function_may_have_the_name_of_a_built_in_variable`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`such_a_function_works_in_every_form_of_call`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`the_name_of_the_function_changes_no_result`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`a_library_may_export_such_functions`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`a_user_function_may_have_the_name_of_a_built_in_that_is_only_a_variable`](../crates/pinewasm_semantics/src/tests.rs) | `high() => ...` defines a function that `high()` calls. `high` without parentheses stays the built-in variable, also in the function. This holds for the built-in variables that are not also built-in functions. The name of a built-in function or a cast is `E0211`. |
+| Drawing variables named like a namespace | verified | [`a_drawing_variable_does_not_hide_the_constants_of_its_namespace`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`a_drawing_parameter_does_not_hide_them_either`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`a_drawing_variable_does_not_hide_the_list_of_its_namespace`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`the_constants_stay_compile_time_constants`](../crates/pinewasm_compiler/tests/built_in_names.rs) | After `var label = label.new(...)`, `label.style_label_left` and `label.all` stay the built-in values. A field of the object comes first. A variable of a user-defined type does hide the namespace. |
+| Variables named like their user-defined type | verified | [`a_variable_with_the_name_of_its_type_has_its_methods`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`such_a_call_evaluates_its_operands_from_left_to_right`](../crates/pinewasm_compiler/tests/built_in_names.rs), [`methods_that_the_variable_does_not_have_are_errors`](../crates/pinewasm_compiler/tests/built_in_names.rs) | `foo.run()` is a method call on the variable `foo`. `foo.new(...)` and `foo.copy(obj)` stay the functions of the type `foo`, so `foo.copy()` without an argument is an error. |
 
 ### 1.5 Operators
 

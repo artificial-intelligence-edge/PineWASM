@@ -521,9 +521,11 @@ impl DocumentAnalysis {
         rename: Option<(&LocalSymbol, &str)>,
     ) -> Option<&'a LocalSymbol> {
         let current_container = self.enclosing_callable(byte_offset);
-        let member_access = self
-            .identifier_at(byte_offset)
-            .is_some_and(|(_, span)| self.preceded_by_dot(span.start));
+        let span = self.identifier_at(byte_offset).map(|(_, span)| span);
+        let member_access = span.is_some_and(|span| self.preceded_by_dot(span.start));
+        // `high` is the built-in variable and `high()` the user's function.
+        let over_builtin = is_builtin_series_name(name);
+        let called = over_builtin && span.is_some_and(|span| self.is_called(span));
         self.symbols
             .iter()
             .filter(|symbol| match rename {
@@ -541,6 +543,9 @@ impl DocumentAnalysis {
                     return false;
                 }
                 if member_symbol && !member_access && !at_declaration {
+                    return false;
+                }
+                if over_builtin && symbol.kind == LocalSymbolKind::Function && !called {
                     return false;
                 }
                 let always_visible = matches!(
@@ -565,6 +570,7 @@ impl DocumentAnalysis {
             })
             .max_by_key(|symbol| {
                 (
+                    called && symbol.kind == LocalSymbolKind::Function,
                     u8::from(symbol.container.as_deref() == current_container),
                     symbol.scope.depth,
                     symbol.span.start,
@@ -663,10 +669,11 @@ impl DocumentAnalysis {
         Some((item, span))
     }
 
+    /// Whether the name at `name` is that of a call or of a function definition. A
+    /// `(` on the next line starts another statement.
     fn is_called(&self, name: Span) -> bool {
-        self.source
-            .get(name.end as usize..)
-            .is_some_and(|rest| rest.trim_start().starts_with('('))
+        let next = self.tokens.partition_point(|t| t.span.start < name.end);
+        (self.tokens.get(next)).is_some_and(|token| token.kind == TokenKind::LParen)
     }
 
     /// The overloads that a call of the built-in `name` means in this script, where a
@@ -740,7 +747,15 @@ impl DocumentAnalysis {
                 .chain(remaining)
                 .filter(|symbol| self.visible_for_completion(symbol, byte_offset))
             {
-                if seen.insert(symbol.name.clone()) {
+                // Such a function does not hide the variable of its name.
+                let beside_builtin = symbol.kind == LocalSymbolKind::Function
+                    && is_builtin_series_name(&symbol.name);
+                let key = if beside_builtin {
+                    format!("{}(", symbol.name)
+                } else {
+                    symbol.name.clone()
+                };
+                if seen.insert(key) {
                     output.push(CompletionCandidate::Local(symbol));
                 }
             }
@@ -863,11 +878,11 @@ pub fn is_builtin_series_name(name: &str) -> bool {
 }
 
 /// Match the semantic analyzer's `collect_functions` reservation rule exactly:
-/// user functions cannot replace a registered callable/value or a cast.
+/// user functions cannot replace a registered function, a constant or a cast. They
+/// may have the name of a variable that is not also a function (`high`).
 pub fn is_reserved_user_function_name(name: &str) -> bool {
     let registry = BuiltinRegistry::standard_ref();
     registry.lookup_function(name).is_some()
-        || registry.lookup_series(name).is_some()
         || registry.lookup_constant(name).is_some()
         || cast_result_type(name).is_some()
 }
@@ -1943,6 +1958,35 @@ mod tests {
             })
             .count();
         assert_eq!(offered, 1);
+    }
+
+    #[test]
+    fn a_function_named_like_a_built_in_variable_is_referenced_only_by_its_calls() {
+        let edited = |source: &str, from: &str, to: &str| {
+            let analysis = DocumentAnalysis::new("names.pine", source, Vec::new());
+            let offset = source.find(from).unwrap() as u32;
+            let mut spans = crate::query::checked_rename(&analysis, offset, to).unwrap();
+            spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+            let mut text = source.to_string();
+            for span in spans {
+                text.replace_range(span.start as usize..span.end as usize, to);
+            }
+            text
+        };
+        let named =
+            "high() => high + 1\nf(high) => high() + high\nx = high\n(high())\nplot(high (  ))\n";
+        let plain = "hh() => high + 1\nf(high) => hh() + high\nx = high\n(hh())\nplot(hh (  ))\n";
+        assert_eq!(edited(named, "high", "hh"), plain);
+        // A function may take such a name, also where the script reads the built-in.
+        assert_eq!(edited(plain, "hh", "high"), named);
+        // The parameter keeps its own references.
+        assert_eq!(
+            edited(named, "high) =>", "p"),
+            named.replace("f(high) => high() + high", "f(p) => high() + p")
+        );
+        let analysis = DocumentAnalysis::new("names.pine", named, Vec::new());
+        let read = named.find("high + 1").unwrap() as u32;
+        assert!(analysis.local_symbol_at(read).is_none());
     }
 
     #[test]

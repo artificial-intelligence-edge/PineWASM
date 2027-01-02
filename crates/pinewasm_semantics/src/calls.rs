@@ -447,7 +447,7 @@ impl<'r> Analyzer<'r> {
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
-                    _ => return self.unknown_type_function(type_name, method, args, callee, span),
+                    _ => return self.analyze_type_member_call(type_name, callee, args, span),
                 }
             }
         }
@@ -635,6 +635,37 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Analyze `Type.member(...)` with a member other than `new` and `copy`: a method
+    /// call on a variable with the name of the type, or an error. Not part of
+    /// `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_type_member_call(
+        &mut self,
+        type_name: &str,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let (prefix, member) = callee.name.rsplit_once('.').unwrap_or_default();
+        if self.type_called_by(prefix, member).is_none() {
+            if let Some(result) = self.try_method_call(callee, args, span) {
+                return result;
+            }
+        }
+        let in_namespace = self.lookup_variable(prefix).is_some()
+            && self.registry.is_builtin_type_or_namespace(prefix);
+        self.report_unknown_type_member(
+            type_name,
+            member,
+            callee.span,
+            in_namespace.then_some(prefix),
+        );
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
+    }
+
     /// Report a call of a name that no function has (`E0202`). `declared_below`
     /// tells that a global of that name is declared below the calling function.
     pub(crate) fn report_unknown_function(&mut self, callee: &ast::Ident, declared_below: bool) {
@@ -653,16 +684,32 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Report a call `Type.member(...)` other than `new` and `copy` (`E0237`).
-    pub(crate) fn report_unknown_type_member(&mut self, type_name: &str, member: &str, span: Span) {
-        self.error(
+    /// `namespace` is the name of a variable and of a built-in namespace, if the
+    /// type has such a name.
+    pub(crate) fn report_unknown_type_member(
+        &mut self,
+        type_name: &str,
+        member: &str,
+        span: Span,
+        namespace: Option<&str>,
+    ) {
+        let mut diag = Diagnostic::error(
             codes::E0237,
             format!(
                 "type `{}` has no method `{member}`",
                 ObjectTypeDecl::display_name(type_name)
             ),
+        )
+        .with_label(
             span,
             "a user-defined type supports `.new(...)` and `.copy(obj)`",
         );
+        if let Some(name) = namespace {
+            diag = diag.with_note(format!(
+                "`{name}` is also the name of a built-in namespace; rename the variable to call its methods"
+            ));
+        }
+        self.diagnostics.push(diag);
     }
 
     /// Report an output call outside the global scope (`E0254`).
@@ -964,7 +1011,7 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         span: Span,
     ) -> HirExpr {
-        self.report_unknown_type_member(type_name, function, callee.span);
+        self.report_unknown_type_member(type_name, function, callee.span, None);
         for arg in args {
             let _ = self.analyze_expr(&arg.value);
         }

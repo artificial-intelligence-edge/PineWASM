@@ -291,7 +291,7 @@ pub fn checked_rename(
             "`{new_name}` is reserved by the compiler as a built-in callable"
         ));
     }
-    if is_builtin_series_name(new_name) {
+    if symbol.kind != LocalSymbolKind::Function && is_builtin_series_name(new_name) {
         return Err(format!(
             "`{new_name}` is reserved by the compiler as a built-in series"
         ));

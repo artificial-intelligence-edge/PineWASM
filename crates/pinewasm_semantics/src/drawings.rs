@@ -75,6 +75,45 @@ impl<'r> Analyzer<'r> {
         self.read_object_field(receiver, &field.name, span)
     }
 
+    /// Whether `name`, whose first part is a variable of type `type_name` and the
+    /// rest `path`, is a value of a built-in namespace: the type is a built-in one
+    /// without such a field, and the whole name is a built-in variable, a constant or
+    /// a drawing list. A variable of a user-defined type hides the namespace.
+    pub(crate) fn names_built_in_value_behind(
+        &self,
+        type_name: &str,
+        path: &str,
+        name: &str,
+    ) -> bool {
+        let field = path.split('.').next().unwrap_or(path);
+        !self.is_declared_type(type_name)
+            && (self.types.get(type_name)).is_some_and(|info| info.field(field).is_none())
+            && (self.builtin_receiver_type(name).is_some()
+                || name
+                    .strip_suffix(".all")
+                    .and_then(DrawKind::from_tag)
+                    .is_some_and(DrawKind::is_registered))
+    }
+
+    /// Whether a script or library declares the object type. Built-in types
+    /// (`label`, `footprint`) have no place in a source.
+    fn is_declared_type(&self, type_name: &str) -> bool {
+        (self.types.get(type_name)).is_some_and(|info| info.name_span != Span::dummy())
+    }
+
+    /// The type whose own function `prefix.member(...)` calls, if `prefix` names an
+    /// object type. A variable with the name of a user-defined type takes every
+    /// member but `new` and `copy`: `foo.run()` is then a method call on `foo`. Under
+    /// the name of a built-in namespace (`type math`), `math.max()` would be unclear.
+    pub(crate) fn type_called_by(&self, prefix: &str, member: &str) -> Option<String> {
+        let type_name = self.object_type_name(prefix)?;
+        let on_variable = !matches!(member, "new" | "copy")
+            && self.lookup_variable(prefix).is_some()
+            && self.is_declared_type(&type_name)
+            && !self.registry.is_builtin_type_or_namespace(prefix);
+        (!on_variable).then_some(type_name)
+    }
+
     fn read_object_field(&mut self, current: HirExpr, segment: &str, span: Span) -> HirExpr {
         if current.ty.is_error() {
             return current;

@@ -420,12 +420,15 @@ impl<'r> Analyzer<'r> {
         }
         // Object field read `obj.field` (and chained `obj.child.field`): the head
         // segment names an object-typed variable; each following segment is a
-        // field access. Detected before the series/constant lookups so a dotted
-        // name whose head is a local object never collides with a namespace.
+        // field access. Detected before the series/constant lookups, so a field
+        // wins over a built-in value. A drawing named like a namespace does not
+        // hide the values of that namespace (`label.style_label_left`).
         if let Some((head, rest)) = ident.name.split_once('.') {
             if let Some(id) = self.lookup_variable(head) {
-                let head_ty = self.symbols[id.0 as usize].ty.clone();
-                if matches!(head_ty, Type::Object(_)) {
+                let head_ty = &self.symbols[id.0 as usize].ty;
+                if matches!(head_ty, Type::Object(type_name)
+                    if !self.names_built_in_value_behind(type_name, rest, &ident.name))
+                {
                     return self.analyze_field_read(id, rest, offset, ident.span);
                 }
             }

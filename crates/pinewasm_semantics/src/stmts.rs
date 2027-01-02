@@ -1096,7 +1096,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Collect the top-level function definitions into [`Self::functions`],
-    /// validating each: redefining a built-in is `E0211`, a second definition
+    /// validating each: redefining a built-in function or a cast is `E0211` (a
+    /// built-in variable is no function, so `high() => ...` is allowed and
+    /// `high` alone stays the built-in), a second definition
     /// with the same name and the same signature (parameter count and
     /// declared types) is `E0224`, and a duplicate parameter name within one
     /// definition is `E0224`. Definitions whose signatures differ are
@@ -1120,7 +1122,6 @@ impl<'r> Analyzer<'r> {
                 continue;
             }
             if self.registry.lookup_function(&def.name.name).is_some()
-                || self.registry.lookup_series(&def.name.name).is_some()
                 || self.registry.lookup_constant(&def.name.name).is_some()
                 || is_cast_name(&def.name.name)
             {

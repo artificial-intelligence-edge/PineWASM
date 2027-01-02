@@ -228,11 +228,11 @@ The [coverage matrix][coverage-url] lists PineWASM's Pine Script® v6 feature ro
 
 | Status | Meaning | Count |
 | --- | --- | ---: |
-| `verified` | Stated behavior has an end-to-end runtime-value assertion | **695** |
+| `verified` | Stated behavior has an end-to-end runtime-value assertion | **698** |
 | `supported` | Compiler-level test only | **3** |
 | `partial` | Part of the surface works; the row states the boundary | **134** |
 | `unsupported` | Not implemented; using it produces a diagnostic | 0 |
-|  | **Total enumerated rows** | **832** |
+|  | **Total enumerated rows** | **835** |
 
 `verified` means a test asserts the values the script produces at run time. A `partial` row
 states exactly where support stops. Where the language specification leaves behavior open,
