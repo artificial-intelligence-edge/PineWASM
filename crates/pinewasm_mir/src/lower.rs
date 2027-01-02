@@ -205,6 +205,10 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
 /// entry to the end must visit it. This is a sufficient test, including in
 /// cyclic graphs: a backward edge cannot be the first crossing. The walk is
 /// iterative, linear in the MIR, and does not enumerate paths.
+///
+/// The right side of `and` or `or` can be skipped too, but no edge shows it:
+/// its instructions follow a [`MirInstr::LazyBoolGuard`] up to the `Binary`
+/// that takes the same left value. A store between the two keeps its carry.
 fn exclude_unconditional_stores(
     blocks: &[crate::MirBlock],
     entry: BlockId,
@@ -246,15 +250,29 @@ fn exclude_unconditional_stores(
         position[id.0 as usize] = index;
     }
     let mut furthest = 0;
+    let mut open_guards = std::collections::HashSet::new();
     for (index, id) in order.into_iter().enumerate() {
         let block = &blocks[id.0 as usize];
-        if index >= furthest {
-            for instr in &block.instrs {
-                if let MirInstr::StoreUserSeriesCurrent { slot, .. } = instr {
+        for instr in &block.instrs {
+            match instr {
+                MirInstr::LazyBoolGuard { lhs, .. } => {
+                    open_guards.insert(*lhs);
+                }
+                MirInstr::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    lhs,
+                    ..
+                } => {
+                    open_guards.remove(lhs);
+                }
+                MirInstr::StoreUserSeriesCurrent { slot, .. }
+                    if index >= furthest && open_guards.is_empty() =>
+                {
                     if let Some(flag) = history.get(slot.0 as usize) {
                         flag.set(false);
                     }
                 }
+                _ => {}
             }
         }
         if matches!(block.terminator, Terminator::Return { .. }) {
@@ -1113,7 +1131,7 @@ struct HirHost<'h> {
     risk_directives: &'h [HirStmt],
     /// Explicit history sites, including inlined parameters. Record these
     /// while lowering the expression, before a read becomes indistinguishable
-    /// from an internal TA access to a previous bar.
+    /// from the window of a TA call that counts its own executions.
     history: Vec<std::cell::Cell<bool>>,
 }
 
@@ -1273,6 +1291,18 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
                 slot, offset: 1.., ..
             }
             | HirExprKind::MaterializeHistoryDynamic { slot, .. } => Some(*slot),
+            // `ta.change` reads its source's past value by the same rule.
+            // `ta.valuewhen` stands for that read alone.
+            HirExprKind::TaCall {
+                func: TaFunc::Change,
+                slot,
+                ..
+            }
+            | HirExprKind::TaCallDynamic {
+                func: TaFunc::Change | TaFunc::ValueWhen,
+                slot,
+                ..
+            } => Some(*slot),
             _ => None,
         };
         if let Some(flag) = read.and_then(|slot| self.history.get(slot.0 as usize)) {
@@ -1598,6 +1628,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
                         | TaFunc::RangeInt
                         | TaFunc::Wma
                         | TaFunc::Change
+                        | TaFunc::ValueWhen
                         | TaFunc::Mom
                         | TaFunc::Roc => MirInstr::WindowStatisticDynamic {
                             dst,
@@ -2453,6 +2484,74 @@ mod history_carry_tests {
     use super::*;
     use crate::{MirBlock, SeriesSlot};
     use std::cell::Cell;
+
+    /// The right side of `and` or `or` can be skipped inside one block, and
+    /// across the blocks of a ternary in it.
+    #[test]
+    fn a_store_behind_a_lazy_guard_keeps_its_carry() {
+        let span = Span::dummy();
+        let store = |slot| MirInstr::StoreUserSeriesCurrent {
+            slot: SeriesSlot(slot),
+            value: ValueId(9),
+            span,
+        };
+        let guard = |op, lhs| MirInstr::LazyBoolGuard {
+            op,
+            lhs: ValueId(lhs),
+            span,
+        };
+        let combine = |op, lhs| MirInstr::Binary {
+            dst: ValueId(9),
+            op,
+            lhs: ValueId(lhs),
+            rhs: ValueId(9),
+            is_int: false,
+            is_string: false,
+            span,
+        };
+        let block = |id, instrs, terminator| MirBlock {
+            id: BlockId(id),
+            instrs,
+            terminator,
+        };
+        let jump = || Terminator::Jump {
+            target: BlockId(3),
+            span,
+        };
+        let blocks = [
+            block(
+                0,
+                vec![store(0), guard(BinOp::And, 1), store(1)],
+                Terminator::Branch {
+                    cond: ValueId(9),
+                    then_block: BlockId(1),
+                    else_block: BlockId(2),
+                    span,
+                },
+            ),
+            block(1, vec![store(2)], jump()),
+            block(2, vec![], jump()),
+            block(
+                3,
+                vec![
+                    store(3),
+                    guard(BinOp::Or, 2),
+                    store(4),
+                    combine(BinOp::Or, 2),
+                    store(5),
+                    combine(BinOp::And, 1),
+                    store(6),
+                ],
+                Terminator::Return { span },
+            ),
+        ];
+        let history = [const { Cell::new(true) }; 7];
+        exclude_unconditional_stores(&blocks, BlockId(0), &history);
+        assert_eq!(
+            history.map(|carry| carry.get()),
+            [false, true, true, true, true, true, false]
+        );
+    }
 
     /// Enumerate every four-block graph with zero, one or two distinct
     /// successors per block. A block writes its own slot. Removing a block

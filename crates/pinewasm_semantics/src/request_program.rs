@@ -2108,7 +2108,8 @@ impl Renumbered {
         })
     }
 
-    /// Note the states and hidden slots of an indicator call.
+    /// Note the states and hidden slots of an indicator call. A `ta.roc` that
+    /// some bars can skip keeps its source in the slot of a history read.
     fn note(&mut self, expr: &HirExpr) {
         match &expr.kind {
             HirExprKind::CallTaState { state, .. } => {
@@ -2116,7 +2117,8 @@ impl Renumbered {
             }
             HirExprKind::TaCall { slot, .. }
             | HirExprKind::TaCallDynamic { slot, .. }
-            | HirExprKind::TaPivotDynamic { slot, .. } => {
+            | HirExprKind::TaPivotDynamic { slot, .. }
+            | HirExprKind::MaterializeHistory { slot, .. } => {
                 self.symbols.number(slot.0);
             }
             _ => {}

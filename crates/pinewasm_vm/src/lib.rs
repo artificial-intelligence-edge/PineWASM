@@ -15934,8 +15934,8 @@ impl Vm {
     }
 
     /// Push the slot's cell `length` bars back as it is, for the subtraction
-    /// or comparison of a `ta.change` whose source is an int or a bool. A bar
-    /// before the first one is `na`.
+    /// or comparison of a `ta.change` whose source is an int or a bool, or for
+    /// a `ta.roc` that some bars can skip. A bar before the first one is `na`.
     fn exec_past_cell(
         &mut self,
         slot: u32,
@@ -16170,7 +16170,8 @@ impl Vm {
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {
-                // Only `ta.change` reads its source's hidden slot back.
+                // Only `ta.change`, and a `ta.mom` or `ta.roc` that some bars
+                // can skip, read their source's hidden slot back.
                 if *offset != 0 {
                     if let Some(binding) = self.invalid_ta_calls.change(*slot).copied() {
                         return Err(self.invalid_ta_length(program, &binding, pc));

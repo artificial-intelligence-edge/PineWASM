@@ -612,7 +612,8 @@ A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.mom`, `ta.roc`, `ta.highest` or
 window (two for `ta.vwma`). The slot itself needs only its current value.
 Each window normally reserves 131,072 cells, or 1 MiB. This covers the
 100,001 observations needed for momentum and rate of change at the maximum
-offset. A changing `ta.change` offset uses the slot's bar history instead.
+offset. A changing `ta.change` offset uses the slot's bar history instead, and
+so do `ta.mom` and `ta.roc` where a changing condition can skip them.
 
 At 250 full-sized windows the six builtin lanes and the windows alone would
 fill the 256 MiB standalone memory at 131,072 bars. With that many windows

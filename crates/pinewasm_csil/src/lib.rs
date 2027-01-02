@@ -971,7 +971,8 @@ pub enum CsilInstr {
     /// `ta.mom` and `ta.roc` use a per-site ring for the endpoints `length`
     /// executions apart, missing ones included. The `ta.valuewhen` tags
     /// ([`reads_past_cell`]) push the cell `length` bars back as it is, for
-    /// a `ta.change` whose int or bool source must not pass through a float.
+    /// a `ta.change` whose int or bool source must not pass through a float,
+    /// and for a `ta.roc` that some bars can skip.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,

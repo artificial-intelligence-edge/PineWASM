@@ -331,6 +331,14 @@ impl<'r> Analyzer<'r> {
         !self.assignment_controls.is_empty() || self.conditional_operand_depth > 0
     }
 
+    /// Whether a condition that can change from bar to bar decides if the call
+    /// being analyzed runs: the calls that report `W0004` or `W0008`. A branch
+    /// that an input or a constant controls runs on every bar or on none, so
+    /// unlike [`Self::call_may_be_skipped`] this does not count it.
+    fn call_can_skip_bars(&self) -> bool {
+        self.in_conditional_branch() || self.conditional_stateful_context.is_some()
+    }
+
     /// A lower bound of a length formula over the values its inputs can be
     /// set to, from their declared `minval` or `options`. `None` is no known
     /// bound, which orders below every integer, or a remainder whose divisor
@@ -1058,6 +1066,9 @@ impl<'r> Analyzer<'r> {
         if ta == TaFunc::Wma && args.len() == 2 && self.loop_depth > 0 {
             return self.analyze_looped_wma(func, args, span);
         }
+        if matches!(ta, TaFunc::Mom | TaFunc::Roc) && self.call_can_skip_bars() {
+            return self.analyze_skipped_lag(func, ta, args, span);
+        }
         // A tuple-returning function is only valid as a destructuring RHS.
         if ta.is_tuple() {
             self.diagnostics.push(
@@ -1570,6 +1581,130 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         }
+    }
+
+    /// `ta.mom` or `ta.roc` behind a condition that can skip bars. Like
+    /// `source[length]`, the past value is the last one the call stored as of
+    /// `length` bars ago, so the call reads the history of a slot. The engine
+    /// state of the other form counts the bars that ran the call.
+    ///
+    /// Momentum is the difference that `ta.change` calculates. The rate of
+    /// change needs the past value twice, and a length that follows an input
+    /// may size only one read, so a second slot holds that value for the bar.
+    #[inline(never)]
+    fn analyze_skipped_lag(
+        &mut self,
+        func: &BuiltinFunction,
+        ta: TaFunc,
+        args: &[&ast::Expr],
+        span: Span,
+    ) -> HirExpr {
+        if !self.check_engine_call(func, args, span) {
+            return self.error_expr(span);
+        }
+        let param = &func.ta_engine.as_ref().expect("checked signature")[1];
+        let TaParamKind::ConstInt { min, max, .. } = param.kind else {
+            unreachable!("the second parameter of a lag is its length");
+        };
+        let source = self.ta_source_argument(func.name, "source", args[0]);
+        let mode = IntArgumentMode {
+            allow_runtime: true,
+            validate_direct_input_on_call: false,
+            pivot_width: false,
+            simple_runtime: true,
+            window_equals_fixed: true,
+        };
+        let length = self.ta_int_argument(func.name, param.name, args[1], min..=max, true, mode);
+        let Some((source, _)) = source else {
+            return self.error_expr(span);
+        };
+        let float = |kind| HirExpr {
+            kind,
+            ty: Type::Float,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let read = |slot: SeriesSlot| {
+            float(HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset: 0,
+            })
+        };
+        let slot = self.allocate_synthetic_slot(Type::Float, span);
+        let length = match length {
+            IntArgument::Rejected => return self.error_expr(span),
+            IntArgument::Fixed(length, input) => {
+                if let Some(input) = input {
+                    self.push_ta_param_input(
+                        input,
+                        pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
+                        args[1].span(),
+                        func.name,
+                        param.name,
+                    );
+                }
+                Ok(length as u32)
+            }
+            // No request for another symbol evaluates a call that can be
+            // skipped, so none needs the default.
+            IntArgument::Runtime(length, _) => Err(Box::new(length)),
+            IntArgument::OnCall(..) => unreachable!("the history read takes every length"),
+        };
+        self.warn_if_not_executed_every_bar(
+            &format!("`{}` call", func.name),
+            "this call's series state",
+            span,
+        );
+        if ta == TaFunc::Mom {
+            let func = TaFunc::Change;
+            let source = Box::new(source);
+            return float(match length {
+                Ok(length) => HirExprKind::TaCall {
+                    func,
+                    slot,
+                    source,
+                    length,
+                },
+                Err(length) => HirExprKind::TaCallDynamic {
+                    func,
+                    slot,
+                    source,
+                    length,
+                },
+            });
+        }
+        debug_assert_eq!(ta, TaFunc::Roc);
+        let binary = |op, lhs, rhs| {
+            float(HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        };
+        let past = self.allocate_synthetic_slot(Type::Float, span);
+        // Each form stores the source, then gives the value `length` bars
+        // back. Loop tests and requests know both as calls that keep state.
+        let source = Box::new(source);
+        let earlier = float(match length {
+            Ok(offset) => HirExprKind::MaterializeHistory {
+                slot,
+                expr: source,
+                offset,
+            },
+            Err(length) => HirExprKind::TaCallDynamic {
+                func: TaFunc::ValueWhen,
+                slot,
+                source,
+                length,
+            },
+        });
+        let change = binary(BinOp::Sub, read(slot), read(past));
+        let hundred = float(HirExprKind::ConstFloat(100.0));
+        let scaled = binary(BinOp::Mul, hundred, change);
+        float(HirExprKind::EvalSequence {
+            bindings: vec![(past, earlier)],
+            result: Box::new(binary(BinOp::Div, scaled, read(past))),
+        })
     }
 
     fn analyze_simple_length_ema(
