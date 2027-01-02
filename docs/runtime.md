@@ -1502,7 +1502,13 @@ semantics remain tracked in the coverage matrix.
 Most are display/metadata-only in this headless VM (a matrix note flags each):
 `shorttitle`/`overlay`/`format`/`precision`/`scale`/`timeframe`/`timeframe_gaps`/
 `explicit_plot_zorder`/`calc_bars_count`/`behind_chart`. `timeframe_gaps` is
-accepted only with a `timeframe` argument. `dynamic_requests = false` keeps
+accepted only with a `timeframe` argument. In `indicator(...)` and
+`strategy(...)`, `format` takes `format.inherit`, `format.price`,
+`format.volume` or `format.percent`. Any other string, `format.mintick`
+included, is `E0219`. A value that the compiler does not work out for a
+declaration is `E0205`, even if it would be one of the four. Examples are the
+result of a `switch` or `if`, a variable that is assigned again and a name from
+a tuple. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and
 timeframes, as it does for `strategy(...)` and `library(...)`. An input or
 chart property can cause `and` or `or` to skip the right operand. A request
