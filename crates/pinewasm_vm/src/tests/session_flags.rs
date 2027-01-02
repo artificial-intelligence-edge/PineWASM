@@ -93,6 +93,7 @@ fn session_flags_use_exchange_midnight_and_do_not_depend_on_future_ticks() {
             trading_day: None,
             time_now: None,
             is_bar_close,
+            standard_ohlc: None,
         }]);
         assert_flags(&out, &[1., 0., 1.], &[0., 1., 0.]);
     }

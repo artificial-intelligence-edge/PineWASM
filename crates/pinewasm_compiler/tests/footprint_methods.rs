@@ -340,6 +340,7 @@ fn live_ticks_read_the_methods_like_the_functions() {
         trading_day: None,
         is_bar_close,
         time_now: None,
+        standard_ohlc: None,
     };
     let options = RunOptions {
         realtime: Some(RealtimeSim {

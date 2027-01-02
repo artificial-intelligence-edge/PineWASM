@@ -49,6 +49,7 @@ fn update(price: f64, volume: f64) -> Tick {
         trading_day: None,
         time_now: None,
         is_bar_close: false,
+        standard_ohlc: None,
     }
 }
 
@@ -310,6 +311,7 @@ plot(r)
                 trading_day: None,
                 time_now: None,
                 is_bar_close: i == 3,
+                standard_ohlc: None,
             };
             let live = session.advance(&[tick]);
             assert_eq!(
@@ -581,6 +583,7 @@ plot(r)
                     trading_day: None,
                     time_now: None,
                     is_bar_close: i == 3,
+                    standard_ohlc: None,
                 });
             }
         }

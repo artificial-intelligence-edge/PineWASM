@@ -506,6 +506,7 @@ fn a_realtime_tick_sorts_the_confirmed_order_again() {
                 trading_day: None,
                 time_now: None,
                 is_bar_close: place + 1 == prices.len(),
+                standard_ohlc: None,
             })
             .collect();
         let options = RunOptions {

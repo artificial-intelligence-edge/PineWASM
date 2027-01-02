@@ -144,6 +144,7 @@ fn a_session_keeps_the_names_of_history() {
     let mut session =
         IncrementalSession::new(&program(source, &[]), &data, &RunOptions::default()).unwrap();
     let tick = |price: f64, is_bar_close| Tick {
+        standard_ohlc: None,
         bar_index: BARS - 1,
         open: 100.0,
         high: 200.0,

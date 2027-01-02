@@ -326,6 +326,7 @@ fn absent_and_matching_periods_keep_chart_behavior_and_unavailable_inputs_fail_c
     let opts = RunOptions {
         realtime: Some(RealtimeSim {
             ticks: vec![Tick {
+                standard_ohlc: None,
                 bar_index: 3,
                 open: 1.,
                 high: 1.,

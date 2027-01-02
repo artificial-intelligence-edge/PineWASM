@@ -505,6 +505,9 @@ selects `""`, or a
 that is the chart's own) reads the chart's own bars and does not read either lane.
 Realtime append requires rebuilding the complete snapshot. — **verified**:
 `security_uses_complete_host_htf_bars_when_chart_history_is_sparse`.
+- [`standardOhlc`](#actual-prices-for-orders) — optional actual prices of a
+  Heikin Ashi chart's bars, for the orders of a strategy that sets
+  `fill_orders_on_standard_ohlc`.
 - [`requestFeeds`](#prices-selected-on-each-execution) — optional bars for
   named symbols, keyed by symbol and timeframe, for price requests whose
   symbol or timeframe can change during a run.
@@ -1942,6 +1945,7 @@ The defaults in this table are PineWASM's own choices.
 | `margin_long`             | `100.0`     | honored — percentage of a long position's value that equity must cover; `0` turns the check off                        |
 | `margin_short`            | `100.0`     | honored — the same for short positions                                                                                 |
 | `use_bar_magnifier`       | `false`     | honored on historical bars that have lower bars — see [bar magnifier](#bar-magnifier) (interpreter only)               |
+| `fill_orders_on_standard_ohlc` | `false` | honored when the host supplies `standardOhlc` ([actual prices for orders](#actual-prices-for-orders))                  |
 | `close_entries_rule`      | `"FIFO"`    | honored — `"FIFO"` closes the oldest entry first, `"ANY"` the entry that the exit names                                |
 | `backtest_fill_limits_assumption` | `0` | honored — ticks by which the price must pass a limit before it fills, on historical bars and live ticks                |
 | `calc_on_every_history_tick` | `false`  | honored — `true` runs the strategy at the open, high, low and close of each historical bar (interpreter only)          |
@@ -2079,7 +2083,9 @@ The broker walks the lower bars in order:
   bars after it do not count. Other lower bars are ignored (**assumed**).
 - The lower bars must have the open, high, low and close of the chart bar.
   Prices less than half a `mintick` apart are the same price, and the broker
-  then uses the chart's (**assumed**).
+  then uses the chart's (**assumed**). When orders fill at
+  [actual prices](#actual-prices-for-orders), the lower bars must have those
+  prices instead (`lower_bars_go_with_the_prices_that_orders_fill_at`).
 
 A bar that has no lower bars, or whose lower bars have other prices, keeps the
 default price path. `strategy.barMagnifier` in the result counts both cases, so
@@ -2171,6 +2177,52 @@ calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
 4. Record the bar's equity: `initial_capital + realized + open PnL` marked to
    the close, or to the last known price if the close is
    [missing](#bars-and-ticks-without-a-price).
+
+The bar is the chart's own bar, unless the strategy uses
+[actual prices](#actual-prices-for-orders).
+
+#### Actual prices for orders
+
+The bars of a Heikin Ashi chart are averages, so nobody could trade at their
+prices. [`fill_orders_on_standard_ohlc=true`](https://www.tradingview.com/pine-script-reference/v6/#fun_strategy)
+makes a strategy on such a chart fill its orders at the actual prices. The host
+supplies them as `MarketData.standardOhlc`: four arrays, `open`, `high`, `low`
+and `close`, with one entry for each chart bar. The host override
+`strategy.fillOrdersOnStandardOhlc` replaces the script's setting.
+
+- Without `standardOhlc`, orders fill at the chart's bars, and there is no
+  message. With the setting off, and for an indicator, the prices have no
+  effect.
+- The script still sees the chart's bars: `open`, `high`, `low`, `close`,
+  their history, `ta.*` and requests do not change. An order price that the
+  script takes from a Heikin Ashi bar can therefore already be past the actual
+  price, and then the order fills at once.
+- All broker work uses the actual prices, not only the fills: the check of
+  limits and stops, order sizes in cash or percent, open profit, equity,
+  drawdown, run-up, margin and the risk rules (**assumed**).
+- Both bars have the same four steps, and each has its own order of high and
+  low. A script that runs inside a bar sees step 3 of the chart's bar while the
+  broker is at step 3 of the actual bar (**assumed**). A calculation after a
+  fill still sees the whole chart bar. In a bar that the
+  [bar magnifier](#bar-magnifier) walks, each of the chart bar's four steps
+  lasts for a quarter of the lower prices (**assumed**).
+- An immediate close fills at the actual price of the current step
+  (**assumed**).
+- A price can be missing (`null` or `NaN`) only on a bar whose chart `close` is
+  missing (**assumed**). Such a bar behaves like a chart bar without prices.
+  Any other missing price, an infinite price and an array of another length are
+  `MalformedMarketData`, also when the run does not use the prices. A compiled
+  chart module declines them in the same way.
+- PineWASM does not check the chart type during the run (**assumed**). Supply
+  `standardOhlc` only for a Heikin Ashi chart.
+
+For the same rules on live ticks, see
+[Realtime tick execution](#realtime-tick-execution). The tests are in
+`crates/pinewasm_compiler/tests/standard_ohlc_fills.rs`, among them
+`a_script_that_reads_no_price_runs_as_on_the_actual_bars`. The
+`chart_strategies_fill_at_standard_prices_like_the_interpreter` test in
+`crates/pinewasm_aot/tests/differential.rs` holds compiled chart modules to the
+same results.
 
 #### Fill-rule assumptions table
 
@@ -2496,10 +2548,11 @@ The script still runs on these bars and ticks as it does on any other.
   the re-run bar keep the broker's state, as on any realtime bar. A re-run
   that ends on a forming tick leaves the bar open again, as an appended bar
   is before its closing tick: `open_profit` marks the open position at that
-  tick's close, after the fills of the re-run's ticks so far, and the equity
-  and margin lanes hold no entry for the bar until its closing tick. The
-  replaced run's entries for the bar are gone, in a one-shot run as in a
-  session
+  tick's close, or its [actual close](#actual-prices-for-orders) when orders
+  fill at actual prices, after the fills of the re-run's ticks so far, and
+  the equity and margin lanes hold no entry for the bar until its closing
+  tick. The replaced run's entries for the bar are gone, in a one-shot run as
+  in a session
   (**verified**: the tests in
   `crates/pinewasm_vm/src/tests/vm_session_group/strategy_rerun.rs`, among
   them `a_rerun_that_begins_a_new_risk_session_counts_the_previous_losing_day_once`,
@@ -2694,8 +2747,10 @@ the script through indexed accessor functions:
   `entry_bar_index`/`exit_bar_index`, `entry_time`/`exit_time` (the bar's epoch
   ms, mapped through the feed's time axis), `entry_id`/`exit_id`,
   `entry_comment`/`exit_comment`. Open-trade `profit` is marked to the current
-  close; `max_runup`/`max_drawdown` track the best/worst per-lot excursion using
-  each bar's high/low and are preserved onto closed trades. The corresponding
+  close, or to the [actual close](#actual-prices-for-orders) when orders fill at
+  actual prices; `max_runup`/`max_drawdown` track the best/worst per-lot
+  excursion using the high/low of the same bars and are preserved onto closed
+  trades. The corresponding
   `profit_percent`, `max_runup_percent`, and `max_drawdown_percent` accessors
   divide those account-currency amounts by entry notional and multiply by 100.
   Accessors are `CALL_PURE` tags (no new opcode) and, like the getters, are
@@ -2965,7 +3020,7 @@ Some `RuntimeErrorKind`s (the [Rust API guide](rust-api.md) lists all of them):
 
 | Kind                          | Raised when                                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `MalformedMarketData`         | OHLCV arrays have unequal lengths, or `mintick` is non-finite or not positive (checked before bar 0; `bar_index`/`span` are absent) — **verified**: `malformed_market_data_is_a_structured_error`, `invalid_mintick_is_a_structured_error`                                                                                                             |
+| `MalformedMarketData`         | OHLCV arrays have unequal lengths, `mintick` is non-finite or not positive, or `standardOhlc` breaks the rules for [actual prices](#actual-prices-for-orders) (checked before bar 0; `bar_index`/`span` are absent) — **verified**: `malformed_market_data_is_a_structured_error`, `invalid_mintick_is_a_structured_error`, `malformed_actual_prices_are_refused_for_every_script`. Also a [realtime tick](#realtime-tick-execution) whose time or actual prices do not go with the history (`bar_index` is the tick's bar) — **verified**: `overflowing_market_timestamps_are_structured_failures`, `a_run_on_actual_prices_needs_them_on_every_tick` |
 | `InstructionLimitExceeded`    | a bar exceeds `max_instructions_per_bar`                                                                                                                                                                                                                                                                                                               |
 | `RunInstructionLimitExceeded` | the complete run exceeds `max_instructions_per_run`                                                                                                                                                                                                                                                                                                    |
 | `VmMemoryLimitExceeded`       | predictable or dynamic VM-owned state exceeds `max_vm_bytes_per_run`, or its checked size arithmetic overflows                                                                                                                                                                                                                                         |
@@ -3014,8 +3069,14 @@ the last committed bar (re-run it) or the append index `bars` (open a fresh
 realtime bar); any other index is a structured `InvalidProgram` error (not a panic). While a bar is
 open, the only valid index is that bar: a tick that would re-run or append
 another bar before the open bar's `is_bar_close` tick is the same error, so an
-open bar is never abandoned uncommitted. For each tick the
-driver:
+open bar is never abandoned uncommitted.
+
+A tick can also carry `standard_ohlc`, the [actual prices](#actual-prices-for-orders)
+of its bar so far. When orders fill at actual prices, a tick without them stops
+the run. A tick that has them stops the run when the history has none. Both are
+`MalformedMarketData`, before the tick changes anything (**assumed**). Runs that
+do not use actual prices ignore the field
+(`a_run_on_actual_prices_needs_them_on_every_tick`). For each tick the driver:
 
 1. **Opens or re-runs the bar.** The first tick on a bar opens it: it appends
    a bar if `bar_index == bars`, carries persistent (`var`/`varip`) slots

@@ -2457,6 +2457,63 @@ fn built_in_field_defaults_match_the_interpreter_in_linked_charts() {
     }
 }
 
+/// Orders fill at the host's actual prices inside a linked chart module, and
+/// malformed ones send the run to the interpreter.
+#[test]
+fn standard_prices_fill_orders_like_the_interpreter() {
+    let mut data = synthetic_data(64);
+    // Other prices than the chart's: every order fills somewhere else.
+    let moved = |lane: &[f64]| lane.iter().map(|price| price * 1.5 - 40.0).collect();
+    data.standard_ohlc = Some(pinewasm_vm::StandardOhlc {
+        open: moved(&data.open),
+        high: moved(&data.high),
+        low: moved(&data.low),
+        close: moved(&data.close),
+    });
+    let options = RunOptions::default();
+    for settings in ["", ", process_orders_on_close=true"] {
+        let source = |fills: &str| {
+            format!(
+                "//@version=6\nstrategy(\"Standard\", initial_capital=10000, fill_orders_on_standard_ohlc={fills}{settings})\nif bar_index % 10 == 2\n    strategy.entry(\"S\", strategy.short, qty=2)\nif bar_index % 10 == 5\n    strategy.entry(\"L\", strategy.long, limit=112)\nstrategy.exit(\"X\", \"S\", profit=50, loss=50)\nif bar_index % 10 == 9\n    strategy.close(\"L\", immediately=true)\nplot(close)\nplot(strategy.equity)\n"
+            )
+        };
+        let program = compile_csil(&source("true"));
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, 64, settings);
+        let own = run(&compile_csil(&source("false")), &data, &options);
+        assert_ne!(reference.strategy, own.strategy, "{settings}");
+    }
+
+    // An indicator places no orders, so the prices change nothing.
+    let indicator = "//@version=6\nindicator(\"Own\")\nplot(close)\n";
+    let program = compile_csil(indicator);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let chart = run_chart(&module, &program, &data, &options);
+    let own = MarketData {
+        standard_ohlc: None,
+        ..data.clone()
+    };
+    assert_run_matches(&run(&program, &own, &options), &chart, 64, "indicator");
+
+    // Malformed ones are refused, as by the interpreter.
+    data.standard_ohlc.as_mut().unwrap().high[7] = f64::INFINITY;
+    let strategy =
+        "//@version=6\nstrategy(\"Fit\")\nif bar_index == 2\n    strategy.entry(\"L\", strategy.long)\nplot(close)\n";
+    for source in [indicator, strategy] {
+        let program = compile_csil(source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let expected = &run(&program, &data, &options).errors[0].message;
+        let mut refused = Chart::new(&module);
+        assert_eq!(refused.prepare(64), status::OK);
+        assert_eq!(
+            &refused.init(&request(&data, &options, 64)).unwrap_err(),
+            expected
+        );
+    }
+}
+
 /// A close of a whole lot leaves nothing open in a linked chart module.
 #[test]
 fn whole_lots_close_like_the_interpreters() {

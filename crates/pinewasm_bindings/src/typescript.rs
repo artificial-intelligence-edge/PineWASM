@@ -382,6 +382,22 @@ export interface RequestTimeframeBars {
   readonly volume: ReadonlyArray<number>;
 }
 
+/** Actual prices of the chart bars, one entry per bar, for a Heikin Ashi chart. */
+export interface StandardOhlc {
+  readonly open: ReadonlyArray<number>;
+  readonly high: ReadonlyArray<number>;
+  readonly low: ReadonlyArray<number>;
+  readonly close: ReadonlyArray<number>;
+}
+
+/** Actual prices of the bar of one tick. */
+export interface StandardPrices {
+  readonly open: number;
+  readonly high: number;
+  readonly low: number;
+  readonly close: number;
+}
+
 export interface RequestedFeed {
   readonly symbol: string;
   readonly timeframe: string;
@@ -411,6 +427,7 @@ export interface MarketData {
    * magnifier reads is accepted: `strategy.barMagnifier.timeframe` names it. */
   readonly requestBars?: StringTable<RequestTimeframeBars>;
   readonly requestFeeds?: StringTable<StringTable<RequestTimeframeBars>>;
+  readonly standardOhlc?: StandardOhlc | null;
   readonly tradingDay?: ReadonlyArray<IntegerInput>;
   readonly timeframe?: string;
   readonly syminfo?: SymbolInfo;
@@ -438,6 +455,7 @@ export interface Tick {
    * follows RunOptions.timeNow.
    */
   readonly timeNow?: IntegerInput | null;
+  readonly standardOhlc?: StandardPrices | null;
   readonly tradingDay?: IntegerInput | null;
   readonly isBarClose: boolean;
 }
@@ -2417,6 +2435,8 @@ mod rendering_contract_tests {
         ("MarketData", "pinewasm_vm::MarketData"),
         ("SymbolInfo", "SymInfo"),
         ("RequestTimeframeBars", "RequestTimeframeBars"),
+        ("StandardOhlc", "StandardOhlc"),
+        ("StandardPrices", "StandardPrices"),
         ("HostFootprint", "HostFootprint"),
         ("HostVolumeRow", "HostVolumeRow"),
         ("UpcomingEvents", "UpcomingEvents"),

@@ -441,6 +441,7 @@ fn live_ticks_replace_a_bar_without_a_length() {
                 trading_day: None,
                 is_bar_close,
                 time_now: None,
+                standard_ohlc: None,
             }]);
             assert!(live.runtime_errors.is_empty(), "{:?}", live.runtime_errors);
             for (index, call) in CALLS.iter().enumerate() {

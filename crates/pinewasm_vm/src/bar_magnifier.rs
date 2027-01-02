@@ -6,7 +6,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::{resample, timeframe_in_seconds, BarMagnifierReport, MarketData, RequestTimeframeBars};
+use crate::{
+    resample, timeframe_in_seconds, BarMagnifierReport, MarketData, RequestTimeframeBars,
+    StandardPrices,
+};
 
 /// Instructions charged for each lower bar, one for each of its prices.
 const UNITS_PER_LOWER_BAR: u64 = 4;
@@ -136,15 +139,24 @@ impl BarMagnifier {
             .checked_mul(UNITS_PER_LOWER_BAR)
             .and_then(|work| instructions.checked_sub(work))
             .ok_or(())?;
+        // The broker fills along the lower bars, so they have to agree with the
+        // prices it uses, also when the chart shows others.
+        let StandardPrices {
+            open,
+            high,
+            low,
+            close,
+        } = data.broker_bar(bar);
         let path = LowerPath {
             feed: Arc::clone(feed),
+            count: bars.len(),
             next: 0,
             reached: None,
             finished_volume: 0.0,
-            open: data.open[bar],
-            high: data.high[bar],
-            low: data.low[bar],
-            close: data.close[bar],
+            open,
+            high,
+            low,
+            close,
             volume: data.volume[bar],
             same: data.mintick / 2.0,
             bars,
@@ -179,6 +191,10 @@ pub(crate) struct PathPoint {
     pub(crate) price: f64,
     /// The bar's volume up to this price.
     pub(crate) volume: f64,
+    /// Which of the chart bar's own four steps this is, 0 to 3, for a script
+    /// that sees other prices than the broker. Lower prices are spread evenly
+    /// over the four steps.
+    pub(crate) step: usize,
     pub(crate) first: bool,
     pub(crate) last: bool,
 }
@@ -197,13 +213,9 @@ pub(crate) enum Path {
 
 impl Path {
     pub(crate) fn of_chart_bar(data: &MarketData, bar: usize) -> Path {
+        let prices = data.broker_bar(bar);
         Path::Chart {
-            prices: ohlc_path(
-                data.open[bar],
-                data.high[bar],
-                data.low[bar],
-                data.close[bar],
-            ),
+            prices: ohlc_path(prices.open, prices.high, prices.low, prices.close),
             volume: data.volume[bar],
             next: 0,
         }
@@ -230,6 +242,7 @@ impl Iterator for Path {
                     previous: known.copied().unwrap_or(price),
                     price,
                     volume: *volume * (index as f64 + 1.0) / 4.0,
+                    step: index,
                     first: index == 0,
                     last: index == 3,
                 })
@@ -240,9 +253,11 @@ impl Iterator for Path {
 }
 
 /// The lower bars of one chart bar, read by index, with the chart bar's own
-/// prices.
+/// prices: the actual ones when the broker uses those.
 pub(crate) struct LowerPath {
     feed: Arc<RequestTimeframeBars>,
+    /// How many lower bars there are.
+    count: usize,
     bars: Range<usize>,
     /// The next price, 0 to 3, of the first bar in `bars`.
     next: usize,
@@ -271,7 +286,7 @@ impl LowerPath {
     }
 
     /// Whether the lower bars have the open, high, low and close of the chart
-    /// bar. Bars that miss a part of it, are adjusted in another way or cover
+    /// bar, as the broker sees it. Bars that miss a part of it, are adjusted in another way or cover
     /// other trading hours would give fills at prices the chart does not show.
     fn matches(&self) -> bool {
         let same = |a: f64, b: f64| (a - b).abs() < self.same;
@@ -333,6 +348,7 @@ impl LowerPath {
         };
         // Nothing trades between two lower bars.
         let previous = self.reached.filter(|_| index > 0).unwrap_or(price);
+        let visited = (self.count - self.bars.len()) * 4 + index;
         self.reached = Some(price);
         self.next = (index + 1) % 4;
         if self.next == 0 {
@@ -343,6 +359,7 @@ impl LowerPath {
             previous,
             price,
             volume,
+            step: visited / self.count,
             first,
             last,
         })

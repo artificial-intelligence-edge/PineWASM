@@ -5,7 +5,7 @@ use super::super::{compile, floats};
 use crate::bar_magnifier::magnifier_timeframe;
 use crate::{
     run, BarMagnifierReport, IncrementalSession, MarketData, RealtimeSim, RequestTimeframeBars,
-    RunOptions, RunOutcome, RuntimeErrorKind, Tick,
+    RunOptions, RunOutcome, RuntimeErrorKind, StandardOhlc, Tick,
 };
 
 const HOUR: i64 = 3_600_000;
@@ -375,6 +375,57 @@ fn a_request_sees_the_path_so_far() {
             after
         ]
     );
+}
+
+/// On a Heikin Ashi chart whose orders fill at the actual prices, the lower
+/// bars are actual ones too: they have to match those prices, not the chart's,
+/// and the broker walks them. The script still sees the chart bar's own four
+/// prices, each for a quarter of the lower prices.
+#[test]
+fn lower_bars_go_with_the_prices_that_orders_fill_at() {
+    const ACTUAL: &str = ", use_bar_magnifier=true, fill_orders_on_standard_ohlc=true";
+    let actual = magnified(DIP_FIRST, &DIP_FIRST_HOURS);
+    let mut chart = magnified((97.0, 110.0, 89.0, 99.0), &DIP_FIRST_HOURS);
+    chart.standard_ohlc = Some(StandardOhlc {
+        open: actual.open.clone(),
+        high: actual.high.clone(),
+        low: actual.low.clone(),
+        close: actual.close.clone(),
+    });
+    let whole = |outcome: &RunOutcome| serde_json::to_value(&outcome.strategy).unwrap();
+    for calculation in [
+        "",
+        ", process_orders_on_close=true",
+        ", calc_on_order_fills=true",
+        ", calc_on_every_history_tick=true",
+        ", calc_on_every_history_tick=true, calc_on_order_fills=true",
+    ] {
+        let source = script(&format!("{ACTUAL}{calculation}"), &[LONG, BRACKET]);
+        let result = outcome(&source, &chart);
+        assert_eq!(counts(&result), (1, 2, 0), "{calculation}");
+        assert_eq!(exit_price(&result), 92.0, "{calculation}");
+        assert_eq!(whole(&result), whole(&outcome(&source, &actual)));
+        // Without the actual prices the same lower bars are not the chart's.
+        let source = script(&format!("{ON}{calculation}"), &[LONG, BRACKET]);
+        assert_eq!(counts(&outcome(&source, &chart)), (0, 2, 1));
+    }
+    // Lower bars that have the chart's prices are not the actual ones.
+    let own = [(97.0, 110.0, 89.0, 99.0)];
+    chart.request_bars.insert("60".into(), hours(1, &own));
+    let result = outcome(&script(ACTUAL, &[LONG, BRACKET]), &chart);
+    assert_eq!(counts(&result), (0, 2, 1));
+    assert_eq!(exit_price(&result), 108.0);
+
+    chart.request_bars = actual.request_bars;
+    let source = format!(
+        "//@version=6\nstrategy(\"S\"{ACTUAL}, calc_on_every_history_tick=true)\n\
+         if bar_index == 1\n    log.info(\"{{0}} {{1}} {{2}}\", high, low, close)\n\
+         plot(close)\n"
+    );
+    let result = outcome(&source, &chart);
+    let messages: Vec<_> = result.logs.iter().map(|log| &log.message).collect();
+    let steps = ["97 97 97", "97 89 89", "110 89 110", "110 89 99"];
+    assert_eq!(messages, steps.map(|step| [step; 3]).concat());
 }
 
 /// The run after a fill places the bracket. The entry fills at the first
@@ -795,6 +846,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 

@@ -966,6 +966,7 @@ fn an_error_in_a_window_counts_from_its_start() {
 
 fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
     Tick {
+        standard_ohlc: None,
         bar_index: bar,
         open: data.open[bar],
         high: data.open[bar].max(close) + 1.0,

@@ -212,6 +212,16 @@ fn trim_rows(data: &mut MarketData, start: usize) {
     }
     trim(&mut data.bid, start);
     trim(&mut data.ask, start);
+    if let Some(standard) = &mut data.standard_ohlc {
+        for lane in [
+            &mut standard.open,
+            &mut standard.high,
+            &mut standard.low,
+            &mut standard.close,
+        ] {
+            trim(lane, start);
+        }
+    }
     for lane in data.request_data.values_mut() {
         trim(lane, start);
     }

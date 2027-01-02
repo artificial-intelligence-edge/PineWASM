@@ -861,6 +861,7 @@ fn live(whole: &MarketData, history: usize, ticks: usize) -> (MarketData, RunOpt
                 trading_day: None,
                 time_now: None,
                 is_bar_close: last,
+                standard_ohlc: None,
             }
         })
         .collect();

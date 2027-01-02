@@ -149,6 +149,7 @@ fn quota_aliasing_does_not_grant_access_to_a_fresh_live_pair() {
     let opts = RunOptions {
         realtime: Some(RealtimeSim {
             ticks: vec![Tick {
+                standard_ohlc: None,
                 bar_index: 1,
                 open: 2.,
                 high: 2.,

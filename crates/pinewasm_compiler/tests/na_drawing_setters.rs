@@ -731,6 +731,7 @@ plot(array.size(line.all))
         trading_day: None,
         is_bar_close: last,
         time_now: None,
+        standard_ohlc: None,
     };
     let result = run_program(
         &program(&script(body)),

@@ -357,9 +357,11 @@ the slots forward, runs the heap collection check of §13 (so a collection
 sees the same roots as in an unsplit bar) and runs the first piece.
 For a standalone strategy, the wrapper runs the broker's pre-script phase
 before the piece tree and its post-script close pass and equity sample
-after the tree returns 0. A nonzero stop returns immediately, unchanged,
-without running that post-script phase. A normal CSIL `Return` leaves the
-body and still completes the post-script phase.
+after the tree returns 0. The broker fills at the bars the module receives,
+also when the script sets `fill_orders_on_standard_ohlc`. A nonzero stop
+returns immediately, unchanged, without running that post-script phase. A
+normal CSIL `Return` leaves the body and still completes the post-script
+phase.
 The pieces sit after the heap helpers and before the stop functions, so
 `bar_step` stays last for chart artifacts and just before the consumer
 entry point for standalone artifacts. Engine compilation, tiering,

@@ -332,6 +332,7 @@ fn realtime_ticks_read_committed_bars_at_full_depth() {
         trading_day: None,
         time_now: None,
         is_bar_close: last,
+        standard_ohlc: None,
     };
     let mut ticks = Vec::new();
     for bar in HISTORY..HISTORY + 3 {

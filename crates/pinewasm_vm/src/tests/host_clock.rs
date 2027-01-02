@@ -26,6 +26,7 @@ fn tick(bar_index: usize, time_now: Option<i64>, is_bar_close: bool) -> Tick {
         trading_day: None,
         time_now,
         is_bar_close,
+        standard_ohlc: None,
     }
 }
 

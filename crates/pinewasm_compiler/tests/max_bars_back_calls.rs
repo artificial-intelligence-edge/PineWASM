@@ -71,6 +71,7 @@ fn execute_live(source: &str, libraries: &[(String, String)]) -> RunResult {
             low: whole.low[bar],
             close: whole.close[bar],
             volume: whole.volume[bar],
+            standard_ohlc: None,
             trading_day: None,
             is_bar_close: true,
             time_now: None,
@@ -247,6 +248,7 @@ fn live_ticks_read_the_committed_bars() {
         trading_day: None,
         is_bar_close: last,
         time_now: None,
+        standard_ohlc: None,
     };
     let ticks = (BARS..BARS + 3)
         .flat_map(|bar| [tick(bar, 7.0, false), tick(bar, close(bar), true)])

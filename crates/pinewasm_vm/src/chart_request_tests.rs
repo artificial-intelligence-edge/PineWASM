@@ -1,4 +1,4 @@
-use super::{chart_request_json, MarketData, RunOptions, Tick};
+use super::{chart_request_json, MarketData, RunOptions, StandardOhlc, Tick};
 use serde_json::{json, Value};
 
 fn feed() -> MarketData {
@@ -175,5 +175,44 @@ fn time_now_round_trips_in_json() {
         tick["timeNow"] = invalid.clone();
         assert!(read_options(&options).is_err(), "{invalid}");
         assert!(read_tick(&tick).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn chart_standard_prices_keep_missing_and_infinite_values() {
+    let lane = |sample: f64| vec![1.5, sample];
+    let mut data = MarketData {
+        open: vec![1.0, 1.0],
+        high: vec![1.0, 1.0],
+        low: vec![1.0, 1.0],
+        close: vec![1.0, f64::NAN],
+        volume: vec![1.0, 1.0],
+        standard_ohlc: Some(StandardOhlc {
+            open: lane(f64::NAN),
+            high: lane(f64::NAN),
+            low: lane(-0.0),
+            close: lane(2.25),
+        }),
+        ..MarketData::default()
+    };
+    let round_trip = |data: &MarketData| -> MarketData {
+        let request: Value =
+            serde_json::from_str(&chart_request_json(data, &RunOptions::default(), 2)).unwrap();
+        serde_json::from_value(request["data"].clone()).unwrap()
+    };
+    let decoded = round_trip(&data);
+    decoded.validate().unwrap();
+    let actual = decoded.standard_ohlc.unwrap();
+    assert!(actual.open[1].is_nan() && actual.high[1].is_nan());
+    assert_eq!(actual.low[1].to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(actual.close, [1.5, 2.25]);
+
+    // An infinite price must not become a missing one: the interpreter
+    // refuses it, so the linked module has to refuse it too.
+    for sample in [f64::INFINITY, f64::NEG_INFINITY] {
+        data.standard_ohlc.as_mut().unwrap().high[1] = sample;
+        let decoded = round_trip(&data);
+        assert_eq!(decoded.standard_ohlc.as_ref().unwrap().high[1], sample);
+        assert!(decoded.validate().is_err());
     }
 }

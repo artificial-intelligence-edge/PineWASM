@@ -328,6 +328,7 @@ fn live_ticks_give_the_values_of_a_run_over_the_finished_bars() {
             trading_day: None,
             time_now: None,
             is_bar_close: closes_bar,
+            standard_ohlc: None,
         }]);
         assert!(
             result.runtime_errors.is_empty(),

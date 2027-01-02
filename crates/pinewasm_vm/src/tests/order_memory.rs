@@ -465,6 +465,7 @@ fn live_ticks_that_replace_an_order_reserve_nothing_more() {
         trading_day: None,
         time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     };
     let held = session.vm.order_memory_reserved;
     assert_eq!(held, reserved(&source, 500));

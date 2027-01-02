@@ -17,6 +17,7 @@ fn tick(i: usize) -> Tick {
         low: price,
         close: price,
         volume: price,
+        standard_ohlc: None,
         time: time(i),
         trading_day: None,
         is_bar_close: true,
@@ -528,6 +529,7 @@ fn live_ticks(data: &MarketData, days: bool) -> RunOptions {
             let open = if bar == last { data.open[last] } else { 104. };
             let time = data.time[last] + (bar - last) as i64 * step;
             ticks.push(Tick {
+                standard_ohlc: None,
                 bar_index: bar,
                 open,
                 high: close.max(open) + 1.,

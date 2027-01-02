@@ -444,6 +444,16 @@ pub struct MarketData {
     )]
     pub request_feeds:
         std::collections::HashMap<String, std::collections::HashMap<String, RequestTimeframeBars>>,
+    /// Actual prices of the chart bars, for a Heikin Ashi chart. A strategy
+    /// that sets `fill_orders_on_standard_ohlc` fills its orders at them; the
+    /// script still sees the chart's own bars. Absent: orders fill at the
+    /// chart's bars. Each array has one entry per chart bar.
+    #[serde(
+        default,
+        rename = "standardOhlc",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub standard_ohlc: Option<StandardOhlc>,
     /// Host-supplied trading-day identity for each bar, expressed as the
     /// epoch-millisecond start of that symbol trading day. Empty uses the
     /// deterministic exchange-timezone calendar fallback. A supplied lane
@@ -973,6 +983,7 @@ mod chart_request_tests;
 /// object, which the caller's `Map` cannot do by itself, and JSON has no
 /// spelling for an infinite primary sample, so `"Infinity"` and
 /// `"-Infinity"` stand in for it. A NaN sample is written as `null`. The
+/// arrays of `standardOhlc` are written the same way. The other
 /// auxiliary lanes (`requestData`, `requestFeeds`, `requestBars`, `securityLowerTfData`, `bid`,
 /// `ask`, and the footprint fields) take
 /// no token, so a non-finite value there makes the loader decline the run
@@ -1007,15 +1018,8 @@ pub fn chart_request_json(data: &MarketData, options: &RunOptions, bars: usize) 
             }
         }
     }
-    let lanes = [
-        ("open", &data.open),
-        ("high", &data.high),
-        ("low", &data.low),
-        ("close", &data.close),
-        ("volume", &data.volume),
-    ];
-    for (name, lane) in lanes {
-        if let Some(samples) = value["data"][name].as_array_mut() {
+    fn write_infinities(samples: &mut serde_json::Value, lane: &[f64]) {
+        if let Some(samples) = samples.as_array_mut() {
             for (sample, &number) in samples.iter_mut().zip(lane) {
                 if number == f64::INFINITY {
                     *sample = "Infinity".into();
@@ -1023,6 +1027,25 @@ pub fn chart_request_json(data: &MarketData, options: &RunOptions, bars: usize) 
                     *sample = "-Infinity".into();
                 }
             }
+        }
+    }
+    for (name, lane) in [
+        ("open", &data.open),
+        ("high", &data.high),
+        ("low", &data.low),
+        ("close", &data.close),
+        ("volume", &data.volume),
+    ] {
+        write_infinities(&mut value["data"][name], lane);
+    }
+    if let Some(standard) = &data.standard_ohlc {
+        for (name, lane) in [
+            ("open", &standard.open),
+            ("high", &standard.high),
+            ("low", &standard.low),
+            ("close", &standard.close),
+        ] {
+            write_infinities(&mut value["data"]["standardOhlc"][name], lane);
         }
     }
     value.to_string()
@@ -1042,6 +1065,7 @@ impl Default for MarketData {
             request_time_close: std::collections::HashMap::new(),
             request_bars: std::collections::HashMap::new(),
             request_feeds: std::collections::HashMap::new(),
+            standard_ohlc: None,
             trading_day: Vec::new(),
             timeframe: default_timeframe(),
             syminfo: SymInfo::default(),
@@ -1083,6 +1107,96 @@ pub struct RequestTimeframeBars {
     /// Requested-bar volumes.
     #[serde(default)]
     pub volume: Vec<f64>,
+}
+
+/// Actual prices of the chart bars ([`MarketData::standard_ohlc`]), one entry
+/// per chart bar. JSON accepts `null` for a missing price.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandardOhlc {
+    /// Actual opening prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub open: Vec<f64>,
+    /// Actual high prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub high: Vec<f64>,
+    /// Actual low prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub low: Vec<f64>,
+    /// Actual closing prices.
+    #[serde(deserialize_with = "primary_samples::deserialize")]
+    pub close: Vec<f64>,
+}
+
+impl StandardOhlc {
+    fn at(&self, bar: usize) -> StandardPrices {
+        StandardPrices {
+            open: self.open[bar],
+            high: self.high[bar],
+            low: self.low[bar],
+            close: self.close[bar],
+        }
+    }
+
+    fn set(&mut self, bar: usize, prices: StandardPrices) {
+        self.open[bar] = prices.open;
+        self.high[bar] = prices.high;
+        self.low[bar] = prices.low;
+        self.close[bar] = prices.close;
+    }
+
+    /// Add a bar, whose prices the caller sets.
+    fn grow(&mut self) {
+        for lane in [
+            &mut self.open,
+            &mut self.high,
+            &mut self.low,
+            &mut self.close,
+        ] {
+            lane.push(0.0);
+        }
+    }
+}
+
+/// Actual prices of one bar ([`Tick::standard_ohlc`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StandardPrices {
+    /// Actual opening price.
+    pub open: f64,
+    /// Actual high price.
+    pub high: f64,
+    /// Actual low price.
+    pub low: f64,
+    /// Actual latest price.
+    pub close: f64,
+}
+
+impl StandardPrices {
+    /// The first price that a bar with this chart close cannot have. A price
+    /// may be missing only where the chart close is: a Heikin Ashi close is
+    /// the average of the four actual prices, so it is missing with any of
+    /// them.
+    fn malformed(self, chart_close: f64) -> Option<&'static str> {
+        [
+            ("open", self.open),
+            ("high", self.high),
+            ("low", self.low),
+            ("close", self.close),
+        ]
+        .into_iter()
+        .find(|(_, price)| !(price.is_finite() || price.is_nan() && chart_close.is_nan()))
+        .map(|(name, _)| name)
+    }
+}
+
+/// Whether this run's orders fill at [`MarketData::standard_ohlc`] when the
+/// host supplies it.
+fn uses_standard_prices(program: &CsilProgram, options: &RunOptions) -> bool {
+    program.metadata.strategy.as_ref().is_some_and(|declared| {
+        options
+            .strategy
+            .fill_orders_on_standard_ohlc
+            .unwrap_or(declared.fill_orders_on_standard_ohlc)
+    })
 }
 
 /// First bar's synthesized open time: 2020-01-01T00:00:00Z in epoch ms.
@@ -1158,6 +1272,27 @@ impl MarketData {
         self.close.len()
     }
 
+    /// The prices the broker uses on `bar`: the actual prices when the run
+    /// keeps them ([`uses_standard_prices`]), otherwise the chart's.
+    fn broker_bar(&self, bar: usize) -> StandardPrices {
+        match &self.standard_ohlc {
+            Some(standard) => standard.at(bar),
+            None => StandardPrices {
+                open: self.open[bar],
+                high: self.high[bar],
+                low: self.low[bar],
+                close: self.close[bar],
+            },
+        }
+    }
+
+    /// The price an open position has at the end of a run of `bars` bars.
+    fn final_broker_close(&self, bars: usize) -> Option<f64> {
+        bars.checked_sub(1)
+            .filter(|&bar| bar < self.bars())
+            .map(|bar| self.broker_bar(bar).close)
+    }
+
     /// Validate the host-supplied lanes and metadata before execution.
     ///
     /// The interpreter and incremental sessions call this automatically.
@@ -1185,6 +1320,30 @@ impl MarketData {
                 self.close.len(),
                 self.volume.len()
             )));
+        }
+        if let Some(standard) = &self.standard_ohlc {
+            let lanes = [
+                &standard.open,
+                &standard.high,
+                &standard.low,
+                &standard.close,
+            ];
+            if lanes.iter().any(|lane| lane.len() != n) {
+                return Err(malformed(format!(
+                    "standardOhlc arrays must have one entry per chart bar (open {}, high {}, low {}, close {}, bars {n})",
+                    standard.open.len(),
+                    standard.high.len(),
+                    standard.low.len(),
+                    standard.close.len()
+                )));
+            }
+            for (bar, &close) in self.close.iter().enumerate() {
+                if let Some(name) = standard.at(bar).malformed(close) {
+                    return Err(malformed(format!(
+                        "standardOhlc.{name} must be a finite price at bar {bar}: it can be missing only where the chart close is missing"
+                    )));
+                }
+            }
         }
         if !(self.mintick.is_finite() && self.mintick > 0.0) {
             return Err(malformed(format!(
@@ -1712,6 +1871,12 @@ pub struct Tick {
     pub volume: f64,
     /// The bar's open time (epoch ms). Used when the tick appends a new bar.
     pub time: i64,
+    /// The bar's actual prices, for a run whose orders fill at
+    /// [`MarketData::standard_ohlc`]. Such a run needs them on every tick. It
+    /// refuses them when the history came without them. Any other run ignores
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_ohlc: Option<StandardPrices>,
     /// Optional host-supplied trading-day identity for an appended bar.
     /// Existing-bar reruns retain their committed lane value. When absent on
     /// an append, the VM derives the day from this tick's `time` and the symbol
@@ -2055,7 +2220,8 @@ pub struct StrategyRunOverrides {
     /// Whether historical fills follow the lower-timeframe bars that the host
     /// supplies in [`MarketData::request_bars`].
     pub use_bar_magnifier: Option<bool>,
-    /// Whether fills on synthetic chart types use standard OHLC prices.
+    /// Whether orders fill at [`MarketData::standard_ohlc`] when the host
+    /// supplies it.
     pub fill_orders_on_standard_ohlc: Option<bool>,
     /// Host override for the `calc_bars_count` value taken from the declaration.
     pub calc_bars_count: Option<u32>,
@@ -3771,10 +3937,12 @@ struct Vm {
     /// The `Order` opcode places orders into it; the bar loop drives its fill
     /// engine and per-bar equity recording. `None` for indicator scripts.
     broker: Option<Broker>,
-    /// The tick price an immediate order fills at while a historical bar is
-    /// recalculated after a fill. That recalculation sees the whole bar's
-    /// prices in `data`, so `close` there is not the current tick.
-    fill_recalculation_price: Option<f64>,
+    /// The price an immediate order fills at now: the broker's price at the
+    /// current step of the bar. It can differ from the `close` in `data`: a
+    /// recalculation after a fill sees the whole bar there, and the broker can
+    /// use the bar's actual prices. `None` in a compiled chart module, whose
+    /// script runs only at the end of the bar.
+    order_price: Option<f64>,
     /// Memoized same-feed `request.security` back-mapped series, keyed
     /// by the call site's `(source, htf_seconds, gaps_on, lookahead_on)`. Each
     /// entry is one value per chart bar (`None` = na / not-yet-available),
@@ -6072,6 +6240,16 @@ fn vm_preallocation_bytes_with_ta(
     )
 }
 
+/// The `f64` lanes of `data` that an appended bar can extend: OHLCV, bid and
+/// ask, and the bars' actual prices when it carries them.
+fn price_lanes(data: &MarketData) -> usize {
+    if data.standard_ohlc.is_some() {
+        11
+    } else {
+        7
+    }
+}
+
 /// The preflight for a given slot-ring plan. `slot_rings` must be
 /// [`planned_slot_rings`] for the same program, TA values and program ring;
 /// `Vm::new_owned` computes that plan once and passes it both here and to the
@@ -6255,11 +6433,12 @@ fn vm_preallocation_bytes_for_rings(
     if let Some(sim) = &options.realtime {
         bytes = bytes.checked_add(std::mem::size_of_val(sim.ticks.as_slice()))?;
         // Appended realtime bars extend nine scalar lanes (OHLCV, time,
-        // trading-day, bid, ask) in the VM-owned feed.
+        // trading-day, bid, ask) in the VM-owned feed, and four more when it
+        // carries the bars' actual prices.
         add_product(
             &mut bytes,
             realtime_ticks,
-            7usize
+            price_lanes(data)
                 .checked_mul(size_of::<f64>())?
                 .checked_add(2usize.checked_mul(size_of::<i64>())?)?,
         )?;
@@ -6300,6 +6479,16 @@ fn vm_preallocation_bytes_for_rings(
         data.ask.len(),
     ] {
         add_product(&mut bytes, len, size_of::<f64>())?;
+    }
+    if let Some(standard) = &data.standard_ohlc {
+        for lane in [
+            &standard.open,
+            &standard.high,
+            &standard.low,
+            &standard.close,
+        ] {
+            add_product(&mut bytes, lane.len(), size_of::<f64>())?;
+        }
     }
     for len in [
         data.time.len(),
@@ -6724,6 +6913,10 @@ impl Vm {
         );
         let heap = Heap::with_limit(options.max_collection_elements);
         let mut run_data = data.clone();
+        // From here on, the presence of actual prices is the whole switch.
+        if !uses_standard_prices(program, options) {
+            run_data.standard_ohlc = None;
+        }
         let magnifier_bars = run_data.take_magnifier_bars();
         let mut vm = Vm {
             window: calculation_window::Window::default(),
@@ -6818,7 +7011,7 @@ impl Vm {
             alerts: Vec::new(),
             alert_fired_sites: HashSet::new(),
             closing_alerts: Vec::new(),
-            fill_recalculation_price: None,
+            order_price: None,
             broker: strategy_info.as_ref().map(|strategy| {
                 Broker::new_with_symbol(
                     strategy,
@@ -6900,7 +7093,7 @@ impl Vm {
             self.sync_broker_currency_rate(bar, false);
             if bar < strategy_start_bar {
                 if let Some(broker) = self.broker.as_mut() {
-                    broker.record_equity(bar, self.data.close[bar]);
+                    broker.record_equity(bar, self.data.broker_bar(bar).close);
                 }
                 bars_executed += 1;
                 continue;
@@ -6928,7 +7121,7 @@ impl Vm {
             }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
-                broker.begin_session(key, bar, self.data.open[bar]);
+                broker.begin_session(key, bar, self.data.broker_bar(bar).open);
             }
             if self.broker.is_some() {
                 if let Err(error) = self.run_strategy_history_bar(bar) {
@@ -7162,13 +7355,10 @@ impl Vm {
             merge_order_fill_alerts(&mut alerts, broker);
         }
         let mut strategy = strategy_info.as_ref().map(|strategy| {
-            let final_close = visible_bars
-                .checked_sub(1)
-                .and_then(|bar| self.data.close.get(bar).copied());
             strategy_outcome(
                 strategy.initial_capital,
                 broker.expect("strategy scripts construct a broker"),
-                final_close,
+                self.data.final_broker_close(visible_bars),
                 self.bar_magnifier.as_ref().map(|it| it.report.clone()),
             )
         });
@@ -7604,7 +7794,7 @@ impl Vm {
     fn realtime_append_reservation_bytes(&self, tick_trading_day: bool) -> Option<usize> {
         use std::mem::size_of;
 
-        let mut bytes = 7usize
+        let mut bytes = price_lanes(&self.data)
             .checked_mul(size_of::<f64>())?
             .checked_add(2usize.checked_mul(size_of::<i64>())?)?;
         let chart = self.requesting_chart.as_ref();
@@ -15992,11 +16182,9 @@ impl Vm {
         self.reserve_order_memory(kind, ops, broker_string_bytes, pc)?;
         self.reserve_string_bytes(broker_string_bytes, pc)?;
         let execution_bar = self.bar;
-        let execution_price = self.fill_recalculation_price.unwrap_or_else(|| {
+        let execution_price = self.order_price.unwrap_or_else(|| {
             self.data
-                .close
-                .get(execution_bar)
-                .copied()
+                .final_broker_close(execution_bar.saturating_add(1))
                 .unwrap_or(f64::NAN)
         });
 
@@ -18116,15 +18304,11 @@ impl Vm {
     /// fills during `run_bar()` and `calc_on_order_fills` is enabled. Broker
     /// state intentionally survives rollback; script/plot/drawing state is
     /// restored to the bar snapshot before each fill-triggered recalculation.
-    #[allow(clippy::too_many_arguments)]
     fn recalculate_after_immediate_fills(
         &mut self,
         bar: usize,
         snap: Option<&StateSnapshot>,
-        _open: f64,
-        _high: f64,
-        _low: f64,
-        close: f64,
+        fill_price: f64,
     ) -> Result<(), RuntimeError> {
         loop {
             let recalculate = self.broker.as_mut().is_some_and(|broker| {
@@ -18141,7 +18325,7 @@ impl Vm {
             if let Some(broker) = self.broker.as_mut() {
                 // An immediate order did not exist earlier in this bar. Mark
                 // the resulting position at its actual fill tick only.
-                broker.record_snapshot(bar, close, close, close, close);
+                broker.record_snapshot(bar, fill_price, fill_price, fill_price, fill_price);
             }
             self.run_bar()?;
         }
@@ -18185,7 +18369,14 @@ impl Vm {
             self.data.close[bar],
             self.data.volume[bar],
         );
+        // The script sees the chart bar; the broker walks its own prices. They
+        // differ only when the run keeps the bars' actual prices.
         let path = self.history_path(bar)?;
+        let chart_steps = self
+            .data
+            .standard_ohlc
+            .is_some()
+            .then(|| bar_magnifier::ohlc_path(open, high, low, close));
         // Close-only historical scripts never execute
         // before the closing vertex, so there is no script state to roll back.
         // Keep the full path for order-fill or every-history-tick recalculation.
@@ -18206,7 +18397,13 @@ impl Vm {
         });
 
         for point in path {
-            let PathPoint { price, last, .. } = point;
+            let PathPoint {
+                price: fill_price,
+                last,
+                ..
+            } = point;
+            let price = chart_steps.map_or(fill_price, |steps| steps[point.step]);
+            self.order_price = Some(fill_price);
             if std::mem::take(&mut ran) {
                 if let Some(snapshot) = bar_snapshot.as_ref() {
                     self.restore(bar, snapshot)?;
@@ -18234,13 +18431,13 @@ impl Vm {
             self.bar_is_confirmed = last;
 
             let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
-                broker.process_tick_segment(bar, point.previous, price)
+                broker.process_tick_segment(bar, point.previous, fill_price)
             });
             if let Some(broker) = self.broker.as_mut() {
                 // Each historical call represents one price of the path.
                 // Existing lots accumulate the path vertex by vertex, while a
                 // lot opened on this segment cannot inherit earlier extrema.
-                broker.observe_market(bar, price, price, price, price);
+                broker.observe_market(bar, fill_price, fill_price, fill_price, fill_price);
             }
             let (every_history_tick, on_fill) =
                 self.broker.as_ref().map_or((false, false), |broker| {
@@ -18270,34 +18467,18 @@ impl Vm {
                 self.data.low[bar] = low;
                 self.data.close[bar] = close;
                 self.data.volume[bar] = volume;
-                // An immediate order placed there still fills at the tick.
-                self.fill_recalculation_price = Some(price);
-                let recalculated = self.run_bar().and_then(|()| {
-                    if crossed {
-                        if let Some(broker) = self.broker.as_mut() {
-                            broker.fill_markets_after_crossing(bar, price);
-                        }
+                self.run_bar()?;
+                if crossed {
+                    if let Some(broker) = self.broker.as_mut() {
+                        broker.fill_markets_after_crossing(bar, fill_price);
                     }
-                    if regular_execution {
-                        // The calculation below is on the tick of these fills
-                        // and sees them.
-                        if let Some(broker) = self.broker.as_mut() {
-                            broker.take_immediate_fill_count();
-                        }
-                        return Ok(());
-                    }
-                    self.recalculate_after_immediate_fills(
-                        bar,
-                        bar_snapshot.as_ref(),
-                        open,
-                        running_high,
-                        running_low,
-                        price,
-                    )
-                });
-                self.fill_recalculation_price = None;
-                recalculated?;
+                }
                 if regular_execution {
+                    // The calculation below is on the tick of these fills and
+                    // sees them.
+                    if let Some(broker) = self.broker.as_mut() {
+                        broker.take_immediate_fill_count();
+                    }
                     if let Some(snapshot) = bar_snapshot.as_ref() {
                         self.restore(bar, snapshot)?;
                     }
@@ -18306,20 +18487,15 @@ impl Vm {
                     self.data.close[bar] = price;
                     self.data.volume[bar] = point.volume;
                     if let Some(broker) = self.broker.as_mut() {
-                        broker.record_snapshot(bar, price, price, price, price);
+                        broker.record_snapshot(bar, fill_price, fill_price, fill_price, fill_price);
                     }
+                } else {
+                    self.recalculate_after_immediate_fills(bar, bar_snapshot.as_ref(), fill_price)?;
                 }
             }
             if regular_execution {
                 self.run_bar()?;
-                self.recalculate_after_immediate_fills(
-                    bar,
-                    bar_snapshot.as_ref(),
-                    open,
-                    running_high,
-                    running_low,
-                    price,
-                )?;
+                self.recalculate_after_immediate_fills(bar, bar_snapshot.as_ref(), fill_price)?;
             }
 
             if last {
@@ -18329,23 +18505,24 @@ impl Vm {
                     });
                 if process_close {
                     let close_fills = self.broker.as_mut().map_or(0, |broker| {
-                        broker.process_fills(bar, close, close, close, close, true)
+                        broker.process_fills(
+                            bar, fill_price, fill_price, fill_price, fill_price, true,
+                        )
                     });
                     if close_fills > 0 && on_fill {
                         if let Some(snapshot) = bar_snapshot.as_ref() {
                             self.restore(bar, snapshot)?;
                         }
                         if let Some(broker) = self.broker.as_mut() {
-                            broker.record_snapshot(bar, close, close, close, close);
+                            broker.record_snapshot(
+                                bar, fill_price, fill_price, fill_price, fill_price,
+                            );
                         }
                         self.run_bar()?;
                         self.recalculate_after_immediate_fills(
                             bar,
                             bar_snapshot.as_ref(),
-                            open,
-                            high,
-                            low,
-                            close,
+                            fill_price,
                         )?;
                     }
                 }
@@ -18357,8 +18534,9 @@ impl Vm {
         self.data.close[bar] = close;
         self.data.volume[bar] = volume;
         self.replayed_history_bar = None;
+        self.order_price = None;
         if let Some(broker) = self.broker.as_mut() {
-            broker.record_equity(bar, close);
+            broker.record_equity(bar, self.data.broker_bar(bar).close);
         }
         Ok(())
     }
@@ -18377,6 +18555,7 @@ impl Vm {
         // mutates. It is restored even when a tick returns a structured error.
         let mut driver = std::mem::take(&mut self.realtime_driver);
         let mut chart_bar = None;
+        let standard_fills = uses_standard_prices(&self.program, &self.options);
         let result = (|| {
             for tick in &sim.ticks {
                 let ordinal = driver.next_tick_ordinal;
@@ -18393,6 +18572,10 @@ impl Vm {
                         span: None,
                     });
                 };
+                // Before the tick changes anything.
+                if standard_fills {
+                    self.check_standard_tick(tick, ordinal)?;
+                }
                 // Is this the first tick landing on `bar`? Once a bar is open,
                 // subsequent ticks on it are re-runs (roll back to its start).
                 // The first tick on a bar either re-runs the last committed
@@ -18560,6 +18743,18 @@ impl Vm {
                 self.data.low[bar] = tick.low;
                 self.data.close[bar] = tick.close;
                 self.data.volume[bar] = tick.volume;
+                if let (Some(standard), Some(prices)) =
+                    (self.data.standard_ohlc.as_mut(), tick.standard_ohlc)
+                {
+                    standard.set(bar, prices);
+                }
+                // What the broker sees of this tick.
+                let StandardPrices {
+                    open: fill_open,
+                    close: fill_price,
+                    ..
+                } = self.data.broker_bar(bar);
+                self.order_price = Some(fill_price);
 
                 // The feed just changed (an appended bar, or this bar's OHLCV
                 // overwritten by the tick), so the `request.security` back-mapped
@@ -18580,17 +18775,17 @@ impl Vm {
                 if first_tick_on_bar {
                     let key = strategy_risk_session_key(&self.data, bar);
                     if let Some(broker) = self.broker.as_mut() {
-                        broker.begin_session(key, bar, tick.open);
+                        broker.begin_session(key, bar, fill_open);
                     }
                 }
 
                 let fills = self.broker.as_mut().map_or(0, |broker| {
-                    broker.process_fills(bar, tick.close, tick.close, tick.close, tick.close, false)
+                    broker.process_fills(bar, fill_price, fill_price, fill_price, fill_price, false)
                 });
                 if let Some(broker) = self.broker.as_mut() {
                     // Realtime OHLC fields are cumulative snapshots. A newly filled
                     // lot starts at this available tick, not at an earlier high/low.
-                    broker.record_snapshot(bar, tick.close, tick.close, tick.close, tick.close);
+                    broker.record_snapshot(bar, fill_price, fill_price, fill_price, fill_price);
                 }
                 let is_strategy = self.broker.is_some();
                 let (every_tick, on_fill) = self.broker.as_ref().map_or((true, false), |broker| {
@@ -18602,14 +18797,7 @@ impl Vm {
                 if regular_execution || (fills > 0 && on_fill) {
                     self.run_bar()?;
                     if let Some(snap) = &driver.bar_snapshot {
-                        self.recalculate_after_immediate_fills(
-                            bar,
-                            Some(snap),
-                            tick.open,
-                            tick.high,
-                            tick.low,
-                            tick.close,
-                        )?;
+                        self.recalculate_after_immediate_fills(bar, Some(snap), fill_price)?;
                     }
                 }
 
@@ -18621,7 +18809,7 @@ impl Vm {
                     if process_close {
                         let close_fills = self.broker.as_mut().map_or(0, |broker| {
                             broker.process_fills(
-                                bar, tick.close, tick.close, tick.close, tick.close, true,
+                                bar, fill_price, fill_price, fill_price, fill_price, true,
                             )
                         });
                         if close_fills > 0 && on_fill {
@@ -18630,7 +18818,7 @@ impl Vm {
                             }
                             if let Some(broker) = self.broker.as_mut() {
                                 broker.record_snapshot(
-                                    bar, tick.close, tick.close, tick.close, tick.close,
+                                    bar, fill_price, fill_price, fill_price, fill_price,
                                 );
                             }
                             self.run_bar()?;
@@ -18638,19 +18826,17 @@ impl Vm {
                                 self.recalculate_after_immediate_fills(
                                     bar,
                                     Some(snap),
-                                    tick.open,
-                                    tick.high,
-                                    tick.low,
-                                    tick.close,
+                                    fill_price,
                                 )?;
                             }
                         }
                     }
                     if let Some(broker) = self.broker.as_mut() {
-                        broker.record_equity(bar, tick.close);
+                        broker.record_equity(bar, fill_price);
                     }
                 }
 
+                self.order_price = None;
                 // The script may hold more by now than when it read its requests.
                 self.fit_kept_elements();
                 if let Some(trace) = trace.as_mut() {
@@ -18698,6 +18884,33 @@ impl Vm {
                 error.bar_index = chart_bar;
             }
             error
+        })
+    }
+
+    /// Refuse a tick whose actual prices do not go with the history's, or that
+    /// has one a bar cannot have, in a run whose orders fill at them.
+    fn check_standard_tick(&self, tick: &Tick, ordinal: u32) -> Result<(), RuntimeError> {
+        let message = match (&self.data.standard_ohlc, tick.standard_ohlc) {
+            (None, None) => return Ok(()),
+            (Some(_), Some(prices)) => match prices.malformed(tick.close) {
+                None => return Ok(()),
+                Some(name) => format!(
+                    "realtime tick {ordinal}: standardOhlc.{name} must be a finite price: it can be missing only where the chart close is missing"
+                ),
+            },
+            (Some(_), None) => format!(
+                "realtime tick {ordinal} has no standardOhlc: orders fill at the standard prices of the history, so every tick needs them"
+            ),
+            (None, Some(_)) => format!(
+                "realtime tick {ordinal} has standardOhlc but the history has none: supply it for every bar"
+            ),
+        };
+        Err(RuntimeError {
+            kind: RuntimeErrorKind::MalformedMarketData,
+            message,
+            bar_index: Some(tick.bar_index as u32),
+            instruction_offset: None,
+            span: None,
         })
     }
 
@@ -18797,6 +19010,9 @@ impl Vm {
         self.data.low.push(0.0);
         self.data.close.push(0.0);
         self.data.volume.push(0.0);
+        if let Some(standard) = self.data.standard_ohlc.as_mut() {
+            standard.grow();
+        }
         // Materialize a previously synthetic history on first append so the
         // host-supplied tick time becomes the new bar's observable open time.
         if let Some(times) = materialized_time {
@@ -19254,9 +19470,8 @@ fn closing_tick_shows_supplied_bar(data: &MarketData, bar: usize) -> bool {
     ) else {
         return false;
     };
-    let path = bar_magnifier::ohlc_path(open, high, low, close);
     let (mut running_high, mut running_low) = (open, open);
-    for price in path {
+    for price in bar_magnifier::ohlc_path(open, high, low, close) {
         running_high = running_high.max(price);
         running_low = running_low.min(price);
     }
@@ -19275,7 +19490,7 @@ impl AotVmState {
     /// host never executes.
     pub(crate) fn new(
         program: &CsilProgram,
-        data: MarketData,
+        mut data: MarketData,
         options: &RunOptions,
         bars: usize,
     ) -> AotVmState {
@@ -19308,6 +19523,14 @@ impl AotVmState {
         let unshown_bar = strategy_info
             .as_ref()
             .and_then(|_| first_unshown_bar(&data));
+        // As `Vm::new_owned` drops them. Refused data stay as supplied, so a
+        // host that is reset refuses them again.
+        if run_refusal.is_none()
+            && data_refusal.is_none()
+            && !uses_standard_prices(program, options)
+        {
+            data.standard_ohlc = None;
+        }
         let heap = Heap::with_limit(options.max_collection_elements);
         AotVmState {
             broker,
@@ -19604,7 +19827,7 @@ impl Vm {
             alert_fired_sites: std::mem::take(&mut st.alert_fired_sites),
             closing_alerts: Vec::new(),
             broker: st.broker.take(),
-            fill_recalculation_price: None,
+            order_price: None,
             security_memo: std::mem::take(&mut st.security_memo),
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
             live_security: live_security::LiveSecurity::default(),
@@ -19699,12 +19922,12 @@ impl Vm {
     fn aot_strategy_open_bar(&mut self, bar: usize) {
         self.sync_broker_currency_rate(bar, false);
         let session = strategy_risk_session_key(&self.data, bar);
-        let (open, high, low, close) = (
-            self.data.open[bar],
-            self.data.high[bar],
-            self.data.low[bar],
-            self.data.close[bar],
-        );
+        let StandardPrices {
+            open,
+            high,
+            low,
+            close,
+        } = self.data.broker_bar(bar);
         if let Some(broker) = self.broker.as_mut() {
             broker.begin_session(session, bar, open);
             // The interpreter's broker has no `BrokerLimits`, so the limit
@@ -19719,7 +19942,7 @@ impl Vm {
     /// `calc_on_order_fills`, ignores), the `process_orders_on_close` pass,
     /// and the bar's equity sample.
     fn aot_strategy_close_bar(&mut self, bar: usize) {
-        let close = self.data.close[bar];
+        let close = self.data.broker_bar(bar).close;
         if let Some(broker) = self.broker.as_mut() {
             broker.take_immediate_fill_count();
             let _ = broker.finish_bar(bar, close);
@@ -19774,9 +19997,7 @@ impl Vm {
             self.aot_strategy_close_bar(bars - 1);
             *open = None;
         }
-        let final_close = bars_executed
-            .checked_sub(1)
-            .and_then(|bar| self.data.close.get(bar).copied());
+        let final_close = self.data.final_broker_close(bars_executed);
         let mut broker = self.broker.take()?;
         merge_order_fill_alerts(&mut self.alerts, &mut broker);
         Some(strategy_outcome(
