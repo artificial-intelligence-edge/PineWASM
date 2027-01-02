@@ -1848,7 +1848,8 @@ loop changes ([Requests in loops](runtime.md#requests-in-loops)). See
 A `while` condition is tested before every iteration, so a stateful call in it
 must not run for every check, whichever call it is. Some conditions need statements of their own, for
 example those that call a user method, a built-in method on an object's field,
-`timeframe.change`, or a user function with a parameter or more than one line. In
+`timeframe.change`, `ta.vwap` without an anchor (the variable too), or a user
+function with a parameter or more than one line. In
 such a condition, a stateful call or compound history runs once per bar, before
 the loop, and every check uses that value
 ([`a_stateful_call_the_loop_cannot_change_runs_once_per_bar`](../crates/pinewasm_compiler/tests/while_condition.rs)).
@@ -3438,8 +3439,9 @@ Tests: [`runtime_ta_lengths.rs`](../crates/pinewasm_compiler/tests/runtime_ta_le
 #### Variable-style stateful built-ins — `ta.obv`, `ta.vwap`, and friends
 
 Nine `ta.*` built-in **variables** are implemented as engine
-functions with **empty signatures**: they pop no operands (they read
-market data directly, like `ta.atr`) and are referenced as **bare names**
+functions with **empty signatures**: they read market data directly, like
+`ta.atr`, and pop no operands, except `ta.vwap`, which pops its source and its
+daily start. They are referenced as **bare names**
 — `plot(ta.obv)`, no parentheses. Each mention is its own call site with
 its own state (so the `W0004` conditional-execution warning applies as
 usual; a [field default](#user-defined-types) is worked out on every bar and
@@ -3456,7 +3458,7 @@ Formulas:
 | `ta.wad` | Williams accumulation/distribution: `cum(gain)` with `gain = close − min(low, close[1])` on up bars, `close − max(high, close[1])` on down bars, else 0 — and 0 when the change is `na`, so bar 0 is 0.0, not `na`. |
 | `ta.wvad` | `(close − open)/(high − low) · volume`, **per bar** (not cumulative); a flat bar is `na`. |
 | `ta.iii` | `(2·close − high − low)/((high − low) · volume)`, per bar; a flat bar or zero volume is `na`. |
-| `ta.vwap` | Volume-weighted average price of `hlc3`, cumulative **from bar 0** (the variable form is described in the compatibility notes). Data holes are `na` and leave the sums untouched (*assumed*). The function overloads `ta.vwap(source[, anchor[, stdev_mult]])` are separate and support explicit anchor resets and tuple bands. |
+| `ta.vwap` | Volume-weighted average price of `hlc3` since the start of the day. It starts again on the first bar of each day (*assumed*, from the daily anchor of the function), and on a chart of a day or longer it is `hlc3`. It has a value from the first bar on, also when the data starts in the middle of a day (*assumed*). A bar with a missing price or volume is `na` and leaves the sums untouched (*assumed*). While the day has no volume the result is `na`. See [the VWAP variable](#the-vwap-variable) for the days and for the function `ta.vwap(source[, anchor[, stdev_mult]])`. |
 
 The `ta.tr` **variable** form (equivalent to `ta.tr(false)`) is supported: a
 bare `ta.tr` reference desugars to a `ta.tr(false)` call site (the `handle_na =
@@ -3501,8 +3503,43 @@ Supplying `stdev_mult` selects a three-result tuple, including when the anchor
 is skipped by name. For example, `[v, u, l] = ta.vwap(close, stdev_mult=2)`
 uses the daily reset. The upper and lower bands are `v ± stdev_mult * dev`,
 where `dev` is the volume-weighted population standard deviation since the
-latest reset. The bare `ta.vwap` *variable* keeps its cumulative `hlc3` form
-(compatibility note 18).
+latest reset.
+
+#### The VWAP variable
+
+The variable `ta.vwap` starts again on the bars where `timeframe.change("1D")`
+is true, and also on the first bar on which it runs. So it has values on the
+first day of the data, where `ta.vwap(hlc3)` is still `na`. From the second day on
+the two are equal.
+
+It needs the exchange's days, as the function does without an anchor. Where
+PineWASM cannot tell the day of an intraday bar, such as in a session that opens
+the evening before and has no `tradingDay` lane, the run stops. The message
+begins with `time("1D")`, which the daily start reads, and says that PineWASM
+"does not group these bars into 1D buckets". A `tradingDay` lane settles the day.
+A [standalone module](browser.md) has no such lane, so it cannot run the variable
+on that feed. A chart module asks the interpreter host for the day, as it does for
+`timeframe.change`. On a chart whose timeframe the host leaves out, and on a tick chart,
+each bar counts as a day.
+
+In code that does not run on every bar, each mention averages only the bars on
+which it runs, and `W0004` warns in a conditional branch. A `while` condition
+counts each bar once, before the loop. When the condition may skip the variable,
+as in `while i < 2 and close > ta.vwap`, it is `E0222` if anything else that the
+same `and`, `or` or `?:` expression reads can change in the loop (see *Stateful
+calls in a loop body* under [Statements and scoping](#statements-and-scoping)).
+
+A program compiled before the variable had a daily start keeps its sum over all
+bars, and one compiled before `ta.vwap(source)` had a daily anchor does too.
+Compile the script again to get the daily form.
+
+Pinned by
+[`ta_vwap_variable_restarts_each_day_and_starts_on_the_first_bar`](../crates/pinewasm_vm/src/tests.rs),
+[`ta_vwap_variable_follows_the_trading_day_of_the_session`](../crates/pinewasm_vm/src/tests.rs),
+[`a_while_condition_counts_each_bar_of_ta_vwap_once`](../crates/pinewasm_compiler/tests/while_condition.rs),
+[`a_saved_program_keeps_its_form_of_the_ta_vwap_variable`](../crates/pinewasm_compiler/tests/prepared_program.rs)
+and
+[`the_ta_vwap_variable_stops_where_the_day_is_not_settled`](../crates/pinewasm_aot/tests/standalone_wasm_chart_time.rs).
 
 ### Pure built-in functions — `na`, `nz`, and the `math.*` namespace
 
@@ -4468,17 +4505,7 @@ status.
     [`ternary_does_not_advance_unselected_ta_state`](../crates/pinewasm_vm/src/tests.rs),
     [`ternary_size_guard_skips_out_of_bounds_get`](../crates/pinewasm_vm/src/tests.rs),
     and [`series_ternary_branch_history_sites_warn_w0004`](../crates/pinewasm_semantics/src/tests.rs).
-18. **The bare `ta.vwap` variable accumulates from bar 0.** That variable form
-    keeps a running VWAP of `hlc3` from bar 0 and does not reset. The function
-    `ta.vwap(source)` uses a daily anchor. Supplying `stdev_mult` selects
-    the band tuple with either the daily or a caller-supplied anchor. Earlier
-    compiled `VwapSource` sites remain cumulative until recompiled. Pinned by
-    [`ta_vwap_cumulative_from_bar_zero_and_constant_identity`](../crates/pinewasm_vm/src/tests.rs),
-    [`ta_vwap_anchor_overload_resets_on_anchor_pulses`](../crates/pinewasm_vm/src/tests.rs),
-    and
-    [`ta_vwap_band_overload_returns_weighted_population_sigma_bands`](../crates/pinewasm_vm/src/tests.rs).
-
-19. **A loop body can repeat only the stateful calls that keep one value per
+18. **A loop body can repeat only the stateful calls that keep one value per
     bar.** The [list](#stateful-calls-in-a-loop-body) has the history of an
     expression, `ta.sma`, `ta.wma`, `ta.change`, `ta.highest` and `ta.lowest`.
     Any other stateful call would advance several times per bar, so PineWASM
@@ -4495,14 +4522,14 @@ status.
     and
     [`an_invariant_call_runs_once_per_bar_in_the_end_of_a_for`](../crates/pinewasm_compiler/tests/pivot_widths.rs).
 
-20. **Loop-local scoping mirrors branch scoping (assumed).** The counter is
+19. **Loop-local scoping mirrors branch scoping (assumed).** The counter is
     immutable inside the body (`E0217`), and the loop body is a nested scope
     like an `if` branch (declarations do not leak, `:=` joins `series`). The
     precise loop-local history semantics are **assumed**. The loop bound is
     re-evaluated on each iteration and is pinned by
     [`for_end_boundary_is_reevaluated_each_iteration`](../crates/pinewasm_vm/src/tests.rs);
     the local runtime reports a generic `UserError` for a nonpositive step.
-21. **Function bodies and defaults resolve names at their definition.** Every
+20. **Function bodies and defaults resolve names at their definition.** Every
     call is inlined at its call site, but a body's free names, and an omitted
     parameter's default, resolve in the function's own scopes and then the
     globals. A caller's parameter or local cannot stand in for the global the
@@ -4518,7 +4545,7 @@ status.
     [`a_global_declared_below_the_definition_is_unknown_in_a_default`](../crates/pinewasm_compiler/tests/function_lexical_scope.rs)
     and
     [`a_library_function_sees_only_the_library_globals_above_it`](../crates/pinewasm_compiler/tests/function_lexical_scope.rs).
-22. **Calls to user functions do not depend on definition order.** PineWASM collects
+21. **Calls to user functions do not depend on definition order.** PineWASM collects
     every function and method definition before analyzing statements, so a
     call may name one defined below it, from the top level or from another
     body, pinned by
@@ -4530,7 +4557,7 @@ status.
     name if it fits the arguments (`a.sum()` on an `array<float>`). If no user
     method fits, the call uses the built-in method. A plain user function
     cannot take a built-in function's name (`E0211`). Recursion is still
-    `E0224`, and a body's globals still follow its own definition (entry 21).
+    `E0224`, and a body's globals still follow its own definition (entry 20).
 
 ### Numeric types and declarations
 

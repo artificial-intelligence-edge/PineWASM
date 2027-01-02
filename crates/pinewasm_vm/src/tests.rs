@@ -5914,23 +5914,278 @@ fn ta_wvad_and_iii_per_bar_formulas() {
     );
 }
 
+/// Bars every `hours` hours from Monday 2024-01-01 00:00 UTC whose `hlc3` is
+/// `prices` while their close is 3 higher.
+fn vwap_feed(hours: i64, prices: &[f64], volume: &[f64]) -> MarketData {
+    let above: Vec<f64> = prices.iter().map(|p| p + 3.0).collect();
+    let below: Vec<f64> = prices.iter().map(|p| p - 6.0).collect();
+    let mut data = ohlcv(prices, &above, &below, &above, volume);
+    data.timeframe = (hours * 60).to_string();
+    data.time = (0..prices.len() as i64)
+        .map(|bar| 1_704_067_200_000 + bar * hours * 3_600_000)
+        .collect();
+    data
+}
+
+/// Three days of four 6-hour bars, with a bar without volume on the second day
+/// and on the third, and a bar whose volume is missing on the third.
+fn three_vwap_days() -> MarketData {
+    vwap_feed(
+        6,
+        &[
+            10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
+        ],
+        &[
+            1.0,
+            3.0,
+            2.0,
+            2.0,
+            2.0,
+            2.0,
+            4.0,
+            0.0,
+            0.0,
+            f64::NAN,
+            1.0,
+            3.0,
+        ],
+    )
+}
+
 #[test]
-fn ta_vwap_cumulative_from_bar_zero_and_constant_identity() {
-    // hlc3 mirrors close here; cumulative from bar 0, with no session anchor.
-    let data = ohlcv(
+fn ta_vwap_variable_restarts_each_day_and_starts_on_the_first_bar() {
+    let data = three_vwap_days();
+    let plots = run_data(
+        "indicator(\"VW\")\nplot(ta.vwap)\nplot(ta.vwap[1])\nplot(ta.vwap(hlc3))\n\
+         plot(ta.vwap(hlc3, timeframe.change(\"1D\")))\n\
+         f() => ta.vwap\nplot(f())\nplot(f())\nplot(close > ta.vwap ? 1 : 0)\n\
+         var first = ta.vwap\nplot(first)\n",
+        &data,
+    );
+    // Sums of price times volume over sums of volume, for each day.
+    let expected = vec![
+        Some(10.0),
+        Some(43.0 / 4.0),
+        Some(67.0 / 6.0),
+        Some(93.0 / 8.0),
+        Some(20.0),
+        Some(82.0 / 4.0),
+        Some(170.0 / 8.0),
+        Some(170.0 / 8.0),
+        None,
+        None,
+        Some(32.0),
+        Some(131.0 / 4.0),
+    ];
+    assert_eq!(plots[0], expected);
+    assert_eq!(plots[1][0], None);
+    assert_eq!(plots[1][1..], expected[..11]);
+    // The function has no value before its first anchor, on the second day.
+    for function in &plots[2..4] {
+        assert_eq!(function[..4], [None; 4]);
+        assert_eq!(function[4..], expected[4..]);
+    }
+    assert_eq!(plots[4], expected);
+    assert_eq!(plots[5], expected);
+    let above: Vec<_> = expected
+        .iter()
+        .zip(&data.close)
+        .map(|(vwap, close)| Some(f64::from(u8::from(vwap.is_some_and(|v| *close > v)))))
+        .collect();
+    assert_eq!(plots[6], above);
+    assert_eq!(plots[7], [Some(10.0); 12]);
+}
+
+#[test]
+fn ta_vwap_variable_is_hlc3_on_charts_of_a_day_and_longer() {
+    let source = "indicator(\"VW\")\nplot(ta.vwap)\n";
+    // Without times or a timeframe the bars are days.
+    let days = ohlcv(
         &[0.0; 2],
         &[10.0, 20.0],
         &[10.0, 20.0],
         &[10.0, 20.0],
         &[1.0, 3.0],
     );
-    let plots = run_data("indicator(\"VW\")\nplot(ta.vwap)\n", &data);
-    assert_eq!(plots[0], vec![Some(10.0), Some(17.5)]);
+    assert_eq!(run_data(source, &days)[0], [Some(10.0), Some(20.0)]);
+    let mut data = vwap_feed(
+        24,
+        &[7.0, 7.0, 10.0, 20.0, 30.0],
+        &[2.0, 9.0, 4.0, 0.0, 3.0],
+    );
+    for (timeframe, days) in [("", 1), ("1D", 1), ("1W", 7), ("1M", 31)] {
+        data.timeframe = timeframe.into();
+        data.time = (0..5)
+            .map(|bar| 1_704_067_200_000 + bar * days * 86_400_000)
+            .collect();
+        assert_eq!(
+            run_data(source, &data)[0],
+            [Some(7.0), Some(7.0), Some(10.0), None, Some(30.0)],
+            "{timeframe}"
+        );
+    }
+}
 
-    // A constant price is its own vwap under any volumes.
-    let data = ohlcv(&[0.0; 3], &[7.0; 3], &[7.0; 3], &[7.0; 3], &[2.0, 9.0, 4.0]);
+#[test]
+fn ta_vwap_variable_skips_a_bar_with_a_missing_price() {
+    let mut data = vwap_feed(6, &[10.0, 11.0, 12.0], &[1.0; 3]);
+    data.high[1] = f64::NAN;
     let plots = run_data("indicator(\"VW\")\nplot(ta.vwap)\n", &data);
-    assert_eq!(plots[0], vec![Some(7.0), Some(7.0), Some(7.0)]);
+    assert_eq!(plots[0], [Some(10.0), None, Some(11.0)]);
+}
+
+/// Each mention keeps its own state, which advances only when the mention runs.
+/// Its first run starts a segment, also in the middle of a day.
+#[test]
+fn ta_vwap_variable_in_skipped_code_averages_the_bars_it_runs_on() {
+    let prices = [
+        10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
+    ];
+    let data = vwap_feed(6, &prices, &[1.0; 12]);
+    let mut expected = [None; 12];
+    expected[2] = Some(12.0);
+    expected[5] = Some(21.0);
+    expected[8] = Some(30.0);
+    expected[11] = Some(31.5);
+    for body in [
+        "x = bar_index % 3 == 2 ? ta.vwap : na\n",
+        "float x = na\nif bar_index % 3 == 2\n    x := ta.vwap\n",
+        "x = switch bar_index % 3\n    2 => ta.vwap\n    => na\n",
+        "f() => bar_index % 3 == 2 ? ta.vwap : na\nx = f()\n",
+    ] {
+        let source = format!("indicator(\"VW\")\n{body}plot(x)\n");
+        assert_eq!(run_data(&source, &data)[0], expected, "{body}");
+    }
+}
+
+#[test]
+fn ta_vwap_variable_restarts_on_a_live_bar_that_opens_a_day() {
+    // The second plot keeps what the last tick of an open bar showed.
+    let program = compile(
+        "indicator(\"VW\")\nv = ta.vwap\nvarip float open = na\n\
+         if not barstate.isconfirmed\n    open := v\nplot(v)\nplot(open)\n",
+    );
+    let live = |bar_index: usize, price: f64, hour: i64, is_bar_close: bool| Tick {
+        time: 1_704_067_200_000 + hour * 3_600_000,
+        ..tick(bar_index, price, is_bar_close)
+    };
+    // The last two hours of the first day, then two live bars of the second.
+    let mut data = ohlcv(
+        &[10.0, 20.0],
+        &[10.0, 20.0],
+        &[10.0, 20.0],
+        &[10.0, 20.0],
+        &[1.0; 2],
+    );
+    data.timeframe = "60".into();
+    data.time = vec![
+        1_704_067_200_000 + 22 * 3_600_000,
+        1_704_067_200_000 + 23 * 3_600_000,
+    ];
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![
+                live(2, 40.0, 24, false),
+                live(2, 50.0, 24, true),
+                live(3, 60.0, 25, false),
+                live(3, 70.0, 25, true),
+            ],
+        }),
+        ..RunOptions::default()
+    };
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        floats(&outcome.plots[0].values),
+        [Some(10.0), Some(15.0), Some(50.0), Some(60.0)]
+    );
+    assert_eq!(
+        floats(&outcome.plots[1].values),
+        [None, None, Some(40.0), Some(55.0)]
+    );
+}
+
+/// The day of `ta.vwap` is the trading day. Where it is not settled the run
+/// stops, with the message of the `time("1D")` that the daily start reads.
+#[test]
+fn ta_vwap_variable_follows_the_trading_day_of_the_session() {
+    let source = "indicator(\"VW\")\nplot(ta.vwap)\n";
+    // 15:00 to 18:00 in New York on Tuesday 2024-01-02, without the hour from
+    // 16:00 in which the market is closed.
+    let hour = 3_600_000;
+    let start = 1_704_225_600_000;
+    let mut data = ohlcv(
+        &[0.0; 3],
+        &[10.0, 20.0, 30.0],
+        &[10.0, 20.0, 30.0],
+        &[10.0, 20.0, 30.0],
+        &[1.0; 3],
+    );
+    data.timeframe = "60".into();
+    data.time = vec![start, start + 2 * hour, start + 3 * hour];
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "1700-1600:23456".into();
+    let outcome = run(&compile(source), &data, &RunOptions::default());
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    let error = &outcome.errors[0];
+    assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
+    assert!(
+        error
+            .message
+            .contains("`time(\"1D\")`: PineWASM does not group these bars into 1D buckets"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("a tradingDay lane"));
+
+    // The evening bars belong to the next trading day.
+    let tuesday = 1_704_153_600_000;
+    data.trading_day = vec![tuesday, tuesday + 24 * hour, tuesday + 24 * hour];
+    assert_eq!(
+        run_data(source, &data)[0],
+        [Some(10.0), Some(20.0), Some(25.0)]
+    );
+
+    // On daily bars each bar is a day of its own, whatever the session.
+    data.trading_day.clear();
+    data.timeframe = "1D".into();
+    data.time = (0..3).map(|bar| start + bar * 24 * hour).collect();
+    assert_eq!(
+        run_data(source, &data)[0],
+        [Some(10.0), Some(20.0), Some(30.0)]
+    );
+
+    // A session within one day needs no lane: 14:30 and 15:30 on Tuesday, then
+    // 09:30 and 10:30 on Wednesday.
+    let mut data = ohlcv(
+        &[0.0; 4],
+        &[10.0, 20.0, 30.0, 50.0],
+        &[10.0, 20.0, 30.0, 50.0],
+        &[10.0, 20.0, 30.0, 50.0],
+        &[1.0; 4],
+    );
+    data.timeframe = "60".into();
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "0930-1600:23456".into();
+    data.time = [-1, 1, 37, 39]
+        .map(|half_hours| start + half_hours * hour / 2)
+        .to_vec();
+    assert_eq!(
+        run_data(source, &data)[0],
+        [Some(10.0), Some(15.0), Some(30.0), Some(40.0)]
+    );
+}
+
+/// The price and the day are the built-in ones, whatever the script names.
+#[test]
+fn ta_vwap_variable_ignores_script_names() {
+    let data = three_vwap_days();
+    let plots = run_data(
+        "indicator(\"VW\")\nhlc3 = 1.0\ntime = 5\nplot(ta.vwap)\nplot(hlc3 + time)\n",
+        &data,
+    );
+    assert_eq!(plots[0][3..6], [Some(93.0 / 8.0), Some(20.0), Some(20.5)]);
+    assert_eq!(plots[1][0], Some(6.0));
 }
 
 #[test]
@@ -5974,8 +6229,9 @@ fn ta_vwap_source_overload_weights_the_supplied_source() {
     );
     assert_eq!(plots[0], plots[2]);
     assert_eq!(plots[0], plots[3]);
+    // The variable differs only on the first day, where it has a value.
     assert_eq!(plots[1][0], Some(90.0));
-    assert_eq!(plots[1][1], Some(50.0));
+    assert_eq!(plots[1][1..], plots[0][1..]);
     assert_eq!(plots[4][2], Some(17.5));
     assert_eq!(plots[4][5], Some(60.0));
     assert_eq!(plots[5][5], Some(50.0));

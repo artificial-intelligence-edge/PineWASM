@@ -1,6 +1,41 @@
 use pinewasm_compiler::{
-    compile, run_program_profiled, CompileOptions, MarketData, PreparedProgram, RunOptions,
+    compile, run_program_profiled, CompileOptions, MarketData, PreparedProgram, RunOptions, Value,
 };
+
+/// A saved program gives the same `ta.vwap` as a new one. One compiled when the
+/// variable was a running sum keeps that sum.
+#[test]
+fn a_saved_program_keeps_its_form_of_the_ta_vwap_variable() {
+    let compiled = |source: &str| {
+        compile(source, CompileOptions::default())
+            .program
+            .expect("compile")
+    };
+    let data: MarketData = serde_json::from_value(serde_json::json!({
+        "open": [10,20], "high": [10,20], "low": [10,20], "close": [10,20], "volume": [1,3]
+    }))
+    .unwrap();
+    let new = compiled("indicator(\"VW\")\nplot(ta.vwap)\n");
+    // Another variable without operands stands in for the earlier call.
+    let mut earlier = compiled("indicator(\"VW\")\nplot(ta.obv)\n");
+    let mut wire = serde_json::to_value(&earlier).unwrap();
+    assert_eq!(wire["ta_states"][0]["func"], "Obv");
+    wire["ta_states"][0]["func"] = "Vwap".into();
+    earlier = serde_json::from_value(wire).unwrap();
+    for (program, expected) in [(new, [10.0, 20.0]), (earlier, [10.0, 17.5])] {
+        let restored = serde_json::from_str(&serde_json::to_string(&program).unwrap()).unwrap();
+        for program in [program, restored] {
+            let prepared = PreparedProgram::new(program.clone()).expect("admit");
+            for run in [
+                prepared.run_profiled(&data, &RunOptions::default(), None),
+                run_program_profiled(&program, &data, &RunOptions::default(), None),
+            ] {
+                assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+                assert_eq!(run.plots[0].values, expected.map(Value::Float));
+            }
+        }
+    }
+}
 
 #[test]
 fn resident_program_retains_only_code_and_preserves_errors() {

@@ -584,8 +584,9 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
             if let Some(ta) = func.variable_ta() {
-                // Bare `ta.tr` means `ta.tr(false)`. Other variable forms
-                // have no operands, including VWAP accumulated from bar 0.
+                // Bare `ta.tr` means `ta.tr(false)`. Bare `ta.vwap` is
+                // the VWAP of `hlc3` since the start of the day. The other
+                // variable forms have no operands.
                 let call = if ta == TaFunc::Vwap {
                     self.build_bare_vwap_call(func, ident.span)
                 } else {

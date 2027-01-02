@@ -2115,13 +2115,13 @@ impl<'r> Analyzer<'r> {
                     REQUEST_EXPANSION_REFUSAL
                 } else if tuple_result {
                     (
-                        "request.security tuple function body cannot be evaluated in the secondary context",
-                        "supported tuple prefixes contain pure numeric calculations and bounded constant loops",
+                        "`request.security` tuple expression needs calculations the secondary context cannot evaluate",
+                        "a tuple expression, with the functions it calls, may contain pure numeric calculations and bounded constant loops",
                     )
                 } else {
                     (
-                        "request.security scalar function body cannot be evaluated in the secondary context",
-                        "scalar helper prefixes must contain supported requested-context calculations without effects or carried state",
+                        "`request.security` expression needs calculations the secondary context cannot evaluate",
+                        "the expression, with the functions it calls, must contain supported calculations without effects or carried state",
                     )
                 };
                 self.error(codes::E0244, message, expression_arg.span(), note);

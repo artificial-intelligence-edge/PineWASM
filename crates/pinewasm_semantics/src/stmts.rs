@@ -1585,7 +1585,12 @@ impl<'r> Analyzer<'r> {
             );
             return None;
         }
+        // The daily start of `ta.vwap` is worked out in statements of its own.
+        // They run ahead of the script with the variable that reads them.
+        let pending = std::mem::take(&mut self.pending_stmts);
         let value = self.analyze_expr_expecting(expr, Some(field_ty));
+        let own = std::mem::replace(&mut self.pending_stmts, pending);
+        self.lib_global_stmts.extend(own);
         if value.ty.is_error() {
             return None;
         }

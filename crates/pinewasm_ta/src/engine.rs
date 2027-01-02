@@ -1019,7 +1019,7 @@ macro_rules! vwap_source_fn {
                 let l = $op!(finite $low);
                 let c = $op!(finite $close);
                 if $op!(present h) && $op!(present l) && $op!(present c) {
-                    // Bare ta.vwap is cumulative from bar 0 over hlc3.
+                    // `TaFunc::Vwap` accumulates hlc3 from bar 0.
                     $op!(div $op!(add $op!(add h, l), c), $op!(three))
                 } else {
                     $op!(nan)

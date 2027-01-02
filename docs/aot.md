@@ -484,7 +484,7 @@ cargo xtask aot-census
 ```
 
 On the current 52 compiler-supported fixtures, 50 compile natively and
-2 use the interpreter-hosted tier. Of the native modules, 32 also pass the
+2 use the interpreter-hosted tier. Of the native modules, 31 also pass the
 zero-import standalone audit. The unused tint in `inputs.pine` allows a
 native build, though the free-form string input still needs a host.
 One hosted fixture is the `strategy()` source that places no orders and
@@ -739,7 +739,8 @@ alike. The module then answers these reads itself:
   carries no clock for `timenow`. A module that has a VM, linked or hosted,
   follows the `timeNow` run option.
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
-  lowers onto it (below).
+  lowers onto it (below). The daily start of `ta.vwap` without an anchor is one
+  of these, over `"1D"`.
 
 The runtime accepts ASCII text without escapes and trims spaces. A bare
 number names minutes. The other time-based units are `S`, `D`, `W` and `M`.
@@ -819,7 +820,7 @@ group on.
 
 A module with a same-symbol `request.security` lane, a chart-relative one
 included, or a served `time(timeframe)` or `timeframe.change` on a fixed
-width, requires the request's `timeframe`, `timezone` and
+width (also the daily start of `ta.vwap` without an anchor), requires the request's `timeframe`, `timezone` and
 `session_hours` strings and lists them in `"required_fields"`. They are the market data's
 `syminfo.timezone` and `syminfo.session_hours` (`docs/runtime.md`, "Exchange
 time zones and sessions"); a host sends `"session_hours":""` when the feed

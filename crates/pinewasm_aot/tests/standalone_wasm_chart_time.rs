@@ -2003,6 +2003,38 @@ fn module_error(wasm: &[u8], bars: &[Bar], chart: &str, timezone: &str, session:
     evaluate(wasm, request(bars, &fields).as_bytes()).expect_err("the module ran")
 }
 
+/// A module that reads the variable `ta.vwap` needs the exchange's days, and a
+/// request has no `tradingDay` with which a host could settle an overnight
+/// session.
+#[test]
+fn the_ta_vwap_variable_stops_where_the_day_is_not_settled() {
+    let source = concat!(
+        "strategy(\"VW\")\nplot(ta.vwap)\n",
+        "if ta.crossover(close, ta.vwap)\n    strategy.entry(\"L\", strategy.long)\n",
+        "if ta.crossunder(close, ta.vwap)\n    strategy.close(\"L\")\n",
+    );
+    let wasm = build(source).expect("standalone");
+    let hourly = walk(60, JAN_2024 + 13 * HOUR, HOUR);
+    assert!(assert_matches_interpreter(source, &wasm, &hourly, "60") > 0);
+
+    let overnight = "1700-1600:23456";
+    let interpreter = interpreter_error(source, &hourly, "60", "America/New_York", overnight);
+    assert!(
+        interpreter.starts_with("`time(\"1D\")`: PineWASM does not group these bars"),
+        "{interpreter}"
+    );
+    assert_eq!(
+        module_error(&wasm, &hourly, "60", "America/New_York", overnight),
+        "Indicator failure: where this market's session starts each requested bucket is not settled in PineWASM yet"
+    );
+    // The interpreter knows more time zones than a module carries.
+    assert!(
+        module_error(&wasm, &hourly, "60", "America/Winnipeg", "24x7").starts_with(
+            "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset"
+        )
+    );
+}
+
 #[test]
 fn an_unsettled_session_is_refused_by_the_module_and_the_interpreter() {
     let hourly = walk(100, JAN_2024 + 13 * HOUR, HOUR);

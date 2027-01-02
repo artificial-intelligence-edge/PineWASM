@@ -12,6 +12,17 @@ enum TaLengthArg {
     Dynamic(HirExpr, Option<i64>),
 }
 
+/// Where a `timeframe.change` lowering comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeframeChange {
+    /// A call in the script.
+    Written,
+    /// The anchor that a `ta.vwap(...)` call leaves out.
+    ImplicitAnchor,
+    /// The daily start of the variable `ta.vwap`. Its first run is a start.
+    RunningDay,
+}
+
 /// How a run-constant integer TA parameter follows the selected inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaParamInput {
@@ -989,7 +1000,7 @@ impl<'r> Analyzer<'r> {
         // Every timeframe, literal or not, is lowered onto `time(timeframe)`
         // (`analyze_timeframe_change`), which validates a literal one.
         if ta == TaFunc::TimeframeChange && args.len() == 1 {
-            return self.analyze_timeframe_change(args[0], span, true);
+            return self.analyze_timeframe_change(args[0], span, TimeframeChange::Written);
         }
         // The length's declared qualifier decides whether a length that has no
         // value before the first bar takes a run-time route, so the published
@@ -1130,6 +1141,8 @@ impl<'r> Analyzer<'r> {
     /// A call needs a previous execution to report a change. A timeframe
     /// shorter than the chart's gives `na` on every bar, so the previous
     /// opening time alone cannot distinguish those bars from the first call.
+    /// For [`TimeframeChange::RunningDay`] the first execution counts as a
+    /// change, so there is no `%tfcN_seen`: `%tfcN_prev` is `na` then.
     ///
     /// A literal timeframe, or one that folds to a `const` string, goes to
     /// `time` as a literal so a standalone WebAssembly module can serve a
@@ -1139,8 +1152,17 @@ impl<'r> Analyzer<'r> {
     /// executed, so a timeframe whose value changes between bars reports a
     /// change exactly when the bar's bucket under the new timeframe opens at
     /// a different time. This compiler's rule for that case is the one stated above.
-    fn analyze_timeframe_change(&mut self, arg: &ast::Expr, span: Span, explicit: bool) -> HirExpr {
-        if self.reject_stateful_in_loop("stateful `timeframe.change`", span) {
+    fn analyze_timeframe_change(
+        &mut self,
+        arg: &ast::Expr,
+        span: Span,
+        form: TimeframeChange,
+    ) -> HirExpr {
+        // The call that a compiler-supplied anchor belongs to was checked and
+        // noted under its own name, at this same span.
+        if form == TimeframeChange::Written
+            && self.reject_stateful_in_loop("stateful `timeframe.change`", span)
+        {
             let _ = self.analyze_expr(arg);
             return self.error_expr(span);
         }
@@ -1254,7 +1276,7 @@ impl<'r> Analyzer<'r> {
             }
         };
         // A compiler-supplied anchor has no separate source call to warn on.
-        if explicit {
+        if form == TimeframeChange::Written {
             self.warn_if_not_executed_every_bar(
                 "`timeframe.change` call",
                 "this call's series state",
@@ -1266,7 +1288,16 @@ impl<'r> Analyzer<'r> {
         let seen = format!("{base}_seen");
         let bucket = format!("{base}_bucket");
         let changed = base;
-        let lowered = [
+        let mut opens = binary(
+            ast::BinaryOp::Or,
+            call("na", vec![read(&prev)]),
+            binary(ast::BinaryOp::Ne, read(&bucket), read(&prev)),
+        );
+        let needs_seen = form != TimeframeChange::RunningDay;
+        if needs_seen {
+            opens = binary(ast::BinaryOp::And, read(&seen), opens);
+        }
+        let mut lowered = vec![
             ast::Stmt::Assign {
                 name: ident(prev.clone()),
                 value: ast::Expr::Na { span },
@@ -1279,41 +1310,35 @@ impl<'r> Analyzer<'r> {
                 }),
                 span,
             },
-            ast::Stmt::Assign {
-                name: ident(seen.clone()),
-                value: ast::Expr::Bool { value: false, span },
-                is_var: true,
-                is_varip: false,
-                annotation: None,
-                span,
-            },
             // The bucket's opening time: opening times taken under
             // different timeframes stay comparable when the timeframe
             // changes between bars.
             declare(&bucket, call("time", vec![timeframe])),
-            declare(
-                &changed,
-                binary(
-                    ast::BinaryOp::And,
-                    read(&seen),
-                    binary(
-                        ast::BinaryOp::Or,
-                        call("na", vec![read(&prev)]),
-                        binary(ast::BinaryOp::Ne, read(&bucket), read(&prev)),
-                    ),
-                ),
-            ),
+            declare(&changed, opens),
             ast::Stmt::Reassign {
                 name: ident(prev),
                 value: read(&bucket),
                 span,
             },
-            ast::Stmt::Reassign {
+        ];
+        if needs_seen {
+            lowered.insert(
+                1,
+                ast::Stmt::Assign {
+                    name: ident(seen.clone()),
+                    value: ast::Expr::Bool { value: false, span },
+                    is_var: true,
+                    is_varip: false,
+                    annotation: None,
+                    span,
+                },
+            );
+            lowered.push(ast::Stmt::Reassign {
                 name: ident(seen),
                 value: ast::Expr::Bool { value: true, span },
                 span,
-            },
-        ];
+            });
+        }
         for stmt in &lowered {
             if let Some(stmt) = self.analyze_stmt(stmt) {
                 self.pending_stmts.push(stmt);
@@ -1939,26 +1964,43 @@ impl<'r> Analyzer<'r> {
             .collect()
     }
 
-    /// Build the bare **variable** `ta.vwap` call site: a zero-operand
-    /// `TaFunc::Vwap` state (empty params) reading `hlc3` cumulatively from bar
-    /// 0. Applies the same in-loop rejection and not-every-bar warning as the
+    /// Build the bare **variable** `ta.vwap`: the anchored engine call over
+    /// `hlc3`, which starts again each day and has a value from its first run
+    /// on. Applies the same in-loop rejection and not-every-bar warning as the
     /// generic engine path.
     pub(crate) fn build_bare_vwap_call(&mut self, func: &BuiltinFunction, span: Span) -> HirExpr {
         if self.reject_stateful_in_loop("stateful `ta.vwap`", span) {
             return self.error_expr(span);
         }
         self.warn_if_not_executed_every_bar("`ta.vwap`", "this call's series state", span);
+        let source = HirExpr {
+            kind: HirExprKind::ReadBuiltin {
+                series: BuiltinSeries::Hlc3,
+                offset: 0,
+            },
+            ty: Type::Float,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let day = ast::Expr::Str {
+            value: "1D".into(),
+            span,
+        };
+        let anchor = self.analyze_timeframe_change(&day, span, TimeframeChange::RunningDay);
+        if anchor.ty.is_error() {
+            return self.error_expr(span);
+        }
         let state = self.ta_states.len() as u32;
         self.ta_states.push(TaStateDecl {
-            func: TaFunc::Vwap,
+            func: TaFunc::VwapAnchored,
             params: Vec::new(),
             runtime_params: 0,
         });
         HirExpr {
             kind: HirExprKind::CallTaState {
-                func: TaFunc::Vwap,
+                func: TaFunc::VwapAnchored,
                 state,
-                args: Vec::new(),
+                args: vec![source, anchor],
             },
             ty: func.ret.clone(),
             qualifier: Qualifier::Series,
@@ -2102,7 +2144,11 @@ impl<'r> Analyzer<'r> {
                                     value: "1D".into(),
                                     span,
                                 };
-                                runtime_args.push(self.analyze_timeframe_change(&day, span, false));
+                                runtime_args.push(self.analyze_timeframe_change(
+                                    &day,
+                                    span,
+                                    TimeframeChange::ImplicitAnchor,
+                                ));
                             }
                         }
                         None => ok = false,
