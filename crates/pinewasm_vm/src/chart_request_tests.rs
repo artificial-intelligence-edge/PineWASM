@@ -82,6 +82,44 @@ fn chart_primary_samples_do_not_relax_auxiliary_lane_decoding() {
 }
 
 #[test]
+fn random_seed_round_trips_in_the_chart_request() {
+    let sent = |options: &RunOptions| -> Value {
+        let request: Value =
+            serde_json::from_str(&chart_request_json(&feed(), options, 1)).unwrap();
+        request["runOptions"].clone()
+    };
+    // Without a seed the options have the JSON form they always had.
+    let default = RunOptions::default();
+    let mut options = sent(&default);
+    assert!(options.get("randomSeed").is_none(), "{options}");
+    let read = |options: &Value| serde_json::from_value::<RunOptions>(options.clone());
+    assert_eq!(read(&options).unwrap(), default);
+    options["randomSeed"] = Value::Null;
+    assert_eq!(read(&options).unwrap(), default);
+
+    for seed in [i64::MIN, -1, 0, 9_007_199_254_740_993, i64::MAX] {
+        let chosen = RunOptions {
+            random_seed: Some(seed),
+            ..RunOptions::default()
+        };
+        let options = sent(&chosen);
+        assert_eq!(options["randomSeed"], json!(seed));
+        assert_eq!(read(&options).unwrap(), chosen);
+    }
+    for invalid in [
+        json!(1.5),
+        json!(9_223_372_036_854_775_808_u64),
+        json!("7"),
+        json!(true),
+        json!([7]),
+        json!({}),
+    ] {
+        options["randomSeed"] = invalid.clone();
+        assert!(read(&options).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn time_now_round_trips_in_json() {
     let sent = |options: &RunOptions| -> Value {
         let request: Value =

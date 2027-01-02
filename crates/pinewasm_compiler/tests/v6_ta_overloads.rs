@@ -17,6 +17,141 @@ fn rejects(body: &str) {
     assert!(!result.success, "unexpectedly accepted {body}");
 }
 
+fn changes(body: &str, options: &RunOptions) -> Vec<serde_json::Value> {
+    let market = MarketData {
+        open: vec![1.; 6],
+        high: vec![7.; 6],
+        low: vec![0.; 6],
+        close: vec![2., 2., 3., 4., 1., 2.],
+        volume: vec![1.; 6],
+        time: (0..6).map(|i| i * 60_000).collect(),
+        timeframe: "1".into(),
+        ..MarketData::default()
+    };
+    let source = format!("//@version=6\nindicator(\"Changes\")\n{body}\n");
+    let result = compile_and_run(&source, &market, CompileOptions::default(), options);
+    assert!(
+        result.diagnostics.iter().all(|d| !d.is_error()),
+        "{source}: {:?}",
+        result.diagnostics
+    );
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{source}: {:?}",
+        result.runtime_errors
+    );
+    result
+        .plots
+        .iter()
+        .map(|p| serde_json::to_value(&p.values).unwrap())
+        .collect()
+}
+
+#[test]
+fn typed_change_observes_missing_endpoints_and_the_selected_length() {
+    let source = r"n = input.int(1)
+int x = bar_index == 2 ? na : bar_index
+int d = ta.change(length=n, source=x)
+bool b = ta.change(bar_index % 3 == 0, n)
+plot(d)
+plot(b ? 1 : 0)
+plot(b[1] ? 1 : 0)";
+    for (n, expected) in [
+        (
+            1,
+            serde_json::json!([
+                [null, 1., null, null, 1., 1.],
+                [0., 1., 0., 1., 1., 0.],
+                [0., 0., 1., 0., 1., 1.]
+            ]),
+        ),
+        (
+            2,
+            serde_json::json!([
+                [null, null, null, 2., null, 2.],
+                [0., 0., 1., 1., 0., 1.],
+                [0., 0., 0., 1., 1., 0.]
+            ]),
+        ),
+    ] {
+        let options = RunOptions {
+            inputs: HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_eq!(serde_json::json!(changes(source, &options)), expected);
+    }
+}
+
+#[test]
+fn typed_change_retains_integer_overflow_and_fraction_rules() {
+    let source = r"int x = bar_index == 0 ? -2 : 9223372036854775807
+int d = ta.change(x)
+int half = ta.change(bar_index / 2)
+plot(d)
+plot(half)
+plot(ta.change(true) ? 1 : 0)";
+    let values = changes(source, &RunOptions::default());
+    assert_eq!(values[0], serde_json::json!([null, null, 0., 0., 0., 0.]));
+    assert_eq!(
+        values[1],
+        serde_json::json!([null, 0.5, 0.5, 0.5, 0.5, 0.5])
+    );
+    assert_eq!(values[2], serde_json::json!([0., 0., 0., 0., 0., 0.]));
+}
+
+#[test]
+fn typed_change_retains_qualifiers_and_rejects_unsupported_sources() {
+    accepts("int d = ta.change(1)\nbool b = ta.change(true)\nplot(b ? d : 0)");
+    accepts("int n = ta.valuewhen(true, bar_index, 0)\nint d = fixnan(n)\nplot(d)");
+    for body in [
+        "simple int x = ta.change(1)\nplot(x)",
+        "simple bool x = ta.change(true)\nplot(x ? 1 : 0)",
+        "bool x = ta.change(color.red)\nplot(x ? 1 : 0)",
+        "bool x = fixnan(true)\nplot(x ? 1 : 0)",
+        "simple color x = fixnan(color.red)\nplot(close, color=x)",
+        "int x = ta.change(close)\nplot(x)",
+        "plot(ta.change(bar_index, 0))",
+    ] {
+        rejects(body);
+    }
+}
+
+#[test]
+fn typed_change_runs_on_requested_bars_and_preserves_safe_external_integers() {
+    let source = r#"[d, b] = request.security(syminfo.tickerid, "2", [ta.change(9007199254740992 + bar_index), ta.change(bar_index % 2 == 0)])
+plot(d)
+plot(b ? 1 : 0)
+plot(request.security(syminfo.tickerid, "1", ta.change(bar_index)[1]))"#;
+    let values = changes(source, &RunOptions::default());
+    assert_eq!(values[0], serde_json::json!([null, null, null, 1., 1., 1.]));
+    assert_eq!(values[1], serde_json::json!([0., 0., 0., 1., 1., 1.]));
+    assert_eq!(values[2], serde_json::json!([null, null, 1., 1., 1., 1.]));
+    accepts("int d = request.security(\"MARKET:ACME\", \"60\", ta.change(1))\nplot(d)");
+    rejects("plot(request.security(\"MARKET:ACME\", \"60\", ta.change(9007199254740993)))");
+}
+
+#[test]
+fn color_fixnan_evaluates_once_and_preserves_exact_independent_colors() {
+    let source = r#"var calls = array.new_int()
+nextColor() =>
+    calls.push(bar_index)
+    bar_index == 1 ? color.rgb(18,52,86,35.5) : bar_index == 4 ? color.red : na
+color saved = fixnan(nextColor())
+color other = fixnan(source=bar_index == 3 ? color.blue : na)
+plot(calls.size())
+plot(color.t(saved))
+plot(other == color.blue ? 1 : 0)
+plot(request.security(syminfo.tickerid, "1", color.t(fixnan(bar_index == 2 ? color.red : na))))"#;
+    let values = changes(source, &RunOptions::default());
+    assert_eq!(values[0], serde_json::json!([1., 2., 3., 4., 5., 6.]));
+    assert_eq!(
+        values[1],
+        serde_json::json!([null, 35.5, 35.5, 35.5, 0., 0.])
+    );
+    assert_eq!(values[2], serde_json::json!([0., 0., 0., 1., 1., 1.]));
+    assert_eq!(values[3], serde_json::json!([null, null, 0., 0., 0., 0.]));
+}
+
 #[test]
 fn median_mode_and_range_accept_the_integer_result_overloads() {
     accepts("int median = ta.median(bar_index, 1)\nplot(median)");
@@ -520,8 +655,9 @@ fn runtime_wma_length_matches_the_literal_length_bit_for_bit() {
             ),
             "na source" => {
                 let values = floats(&plots[0]);
-                assert_eq!(&values[4..7], &[None, None, None]);
-                assert!(values[7].is_some());
+                assert_eq!(values[4], values[3]);
+                assert_eq!(values[5], Some((5.0 + 2.0 * 12.5 + 3.0 * 5.5) / 6.0));
+                assert_eq!(values[6], Some((12.5 + 2.0 * 5.5 + 3.0 * 7.0) / 6.0));
             }
             "overflow" => {
                 // Every window with two or three 1e308 cells overflows, and
@@ -585,12 +721,12 @@ fn runtime_wma_in_a_conditional_warns_once() {
     assert!(result.success, "{:?}", result.diagnostics);
     assert!(is_runtime_wma(&result));
     assert_eq!(diagnostic_codes(&result), ["W0004"]);
-    // Inside a loop the run-time form is rejected like every stateful call.
+    // A loop may repeat the window on a bar.
     let result = csil_compile(
         "float a = na\nfor i = 0 to 2\n    a := ta.wma(close, bar_index % 3 + 2)\nplot(a)",
     );
-    assert!(!result.success);
-    assert_eq!(diagnostic_codes(&result), ["E0222"]);
+    assert!(result.success, "{:?}", result.diagnostics);
+    assert_eq!(diagnostic_codes(&result), ["W0004"]);
 }
 
 /// A request of the chart's own timeframe reads the chart's bars, so a length

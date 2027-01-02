@@ -63,6 +63,7 @@ const inputOverrides: Map<number, InputValue> = new Map([
 ]);
 const runOptions: RunOptions = {
   maxInstructionsPerRun: 1_000_000n,
+  randomSeed: -7n,
   timeNow: Date.now(),
   inputs: inputOverrides,
   externalSources: new Map([[0, {
@@ -148,6 +149,8 @@ void total;
 
 // @ts-expect-error RunOptions.inputs requires a native Map contract.
 const objectInputs: RunOptions = { inputs: { '0': { Int: 2 } } };
+// @ts-expect-error A run seed is a number, a bigint or null, not a string.
+const textSeed: RunOptions = { randomSeed: '7' };
 // @ts-expect-error A clock is a number, a bigint or null, not a string.
 const textClock: RunOptions = { timeNow: '7' };
 // @ts-expect-error Input overrides are tagged; a raw scalar is invalid.
@@ -165,6 +168,7 @@ compileStandaloneWasmProgram(program, { moduleType: 'strategy' });
 // @ts-expect-error The two accepted CSIL flag spellings are mutually exclusive.
 compile(source, { emitIl: true, emitCsil: true });
 void objectInputs;
+void textSeed;
 void textClock;
 void scalarInputs;
 void multipleTags;

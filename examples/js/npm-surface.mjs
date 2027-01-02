@@ -167,6 +167,25 @@ const inputProgram = inputCompile.program;
 expectThrow('present undefined run option', 'invalid run options', () => {
   runProgram(inputProgram, oneBar, { realtimeTrace: undefined });
 });
+// A present `undefined` acts as `null` where the declared type accepts `null`,
+// and is refused everywhere else.
+for (const option of ['maxBars', 'realtime', 'randomSeed']) {
+  const absent = runProgram(inputProgram, oneBar, {});
+  const present = runProgram(inputProgram, oneBar, { [option]: undefined });
+  assert(
+    present.runtimeErrors.length === 0 && render(present.plots) === render(absent.plots),
+    `undefined ${option} did not act as null`,
+    present,
+  );
+}
+for (const option of [
+  'maxInstructionsPerBar', 'maxInstructionsPerRun', 'maxStringBytesPerRun', 'maxVmBytesPerRun',
+  'maxStackDepth', 'maxCollectionElements', 'profile', 'inputs', 'externalSources', 'strategy',
+]) {
+  expectThrow(`undefined ${option}`, 'invalid run options', () => {
+    runProgram(inputProgram, oneBar, { [option]: undefined });
+  });
+}
 assert(
   typeof inputProgram.inputs[0]?.defval?.Int === 'bigint',
   'compiled integer metadata did not preserve its exact wire type',
@@ -221,6 +240,64 @@ for (const integer of [9_007_199_254_740_993n, '9007199254740993']) {
     integerRun,
   );
 }
+
+// The run seed, through each class and function that takes run options. The
+// numbers are draws 0 and 1 of each seed, calculated outside of the package.
+const randomSource = '//@version=6\nindicator("Random")\nplot(math.random())\n';
+const randomCompile = compile(randomSource);
+assert(randomCompile.success && randomCompile.program, 'random fixture did not compile', randomCompile);
+const twoBars = { open: [1, 1], high: [1, 1], low: [1, 1], close: [1, 1], volume: [1, 1] };
+const randomPrepared = new PreparedProgram(randomCompile.program);
+const randomDataset = new PreparedDataset(
+  Float64Array.from([...Array(10).fill(1), 1000, 2000]),
+  { open: [], high: [], low: [], close: [], volume: [], time: [] },
+);
+const randomSession = (options) => {
+  const live = new IncrementalSession(randomCompile.program, twoBars, options);
+  const outcome = live.result();
+  live.free();
+  return outcome;
+};
+const randomRoutes = {
+  runProgram: (options) => runProgram(randomCompile.program, twoBars, options),
+  compileAndRun: (options) => compileAndRun(randomSource, twoBars, undefined, options),
+  PreparedProgram: (options) => randomPrepared.runDataset(randomDataset, options, false),
+  IncrementalSession: randomSession,
+};
+const seed42 = [0.7415648787718233, 0.1599103928769201];
+const builtInSeed = [0.9843323055455528, 0.8873841623658728];
+for (const [options, draws] of [
+  [{ randomSeed: 42 }, seed42],
+  [{ randomSeed: 42n }, seed42],
+  [{ randomSeed: -7n }, [0.4223342175278125, 0.4786370309856862]],
+  [{ randomSeed: 0 }, [0.8833108082136426, 0.43152799704850997]],
+  [{ randomSeed: -(2n ** 63n) }, [0.2817192454992108, 0.7673286331466349]],
+  [{ randomSeed: 2n ** 63n - 1n }, [0.16564699010451844, 0.9454956800914366]],
+  [{ randomSeed: 9_007_199_254_740_993n }, [0.02094845469691875, 0.7108737905568498]],
+  [{ randomSeed: null }, builtInSeed],
+  [{ randomSeed: undefined }, builtInSeed],
+  [{}, builtInSeed],
+  [null, builtInSeed],
+]) {
+  for (const [route, call] of Object.entries(randomRoutes)) {
+    const outcome = call(options);
+    assert(
+      outcome.runtimeErrors.length === 0 &&
+      render(outcome.plots[0].values) === render(draws),
+      `${route} did not draw from the run seed`,
+      { options, values: outcome.plots[0]?.values },
+    );
+  }
+}
+for (const randomSeed of [
+  1.5, NaN, Infinity, 2 ** 53, 2n ** 63n, -(2n ** 63n) - 1n, '42', true, [42], {},
+]) {
+  for (const [route, call] of Object.entries(randomRoutes)) {
+    expectThrow(`${route} run seed ${String(randomSeed)}`, 'invalid run options', () => call({ randomSeed }));
+  }
+}
+randomDataset.free();
+randomPrepared.free();
 
 // The clock that `timenow` reads, through each class and function that takes run
 // options, and on live ticks.
