@@ -737,6 +737,9 @@ and field access. Each drawing kind (`line`/`label`/`box`/`chart.point`, plus
 `table`/`polyline`/`linefill`) is a synthetic
 object type seeded into `object_types`, so `<ns>.new(...)` lowers to `NEW_OBJECT`,
 setters to `SET_FIELD`, getters to `GET_FIELD`, and `.copy` to `COPY_OBJECT`.
+A setter of several fields pushes the handle and the value for every field
+before its first `SET_FIELD`, and then writes the last field first. Its values
+therefore read the drawing as it was before the call.
 The drawing namespaces add **no new opcodes** — they are new `DrawKind`
 variants flowing through the existing `REGISTER_DRAWING`/`DELETE_DRAWING`
 tags, so `table.new`/`polyline.new`/`linefill.new` and their setters/getters

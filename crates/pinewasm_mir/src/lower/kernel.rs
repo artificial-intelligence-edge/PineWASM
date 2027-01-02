@@ -252,7 +252,8 @@ pub(crate) enum ExprShape {
         field_idx: u32,
     },
     /// Several field writes on one receiver: child 0 is the receiver,
-    /// argument `i` the value written to `field_idxs[i]`.
+    /// argument `i` the value written to `field_idxs[i]`. All arguments are
+    /// evaluated before the first write.
     SetFields {
         recv_slot: SeriesSlot,
         field_idxs: Vec<u32>,
@@ -788,9 +789,12 @@ fn capture_receiver<E, S, H: LowerHost<E, S>>(
     );
 }
 
-/// The field writes of a `SetFields` node: re-read the captured receiver for
+/// The field writes of a `SetFields` node. Every value is evaluated, left to
+/// right, before the first write, so a value that reads the object sees its
+/// fields as they were before the call. The captured receiver is re-read for
 /// each write (so a side-effecting `<ns>.new(...)` receiver is not
-/// re-evaluated).
+/// re-evaluated). The last handle and value are on top of the operand stack,
+/// so the last field is written first.
 fn lower_field_writes<E, S, H: LowerHost<E, S>>(
     host: &H,
     st: &mut LowerState,
@@ -799,20 +803,26 @@ fn lower_field_writes<E, S, H: LowerHost<E, S>>(
     field_idxs: &[u32],
     span: Span,
 ) {
+    let mut writes = Vec::new();
     let mut i = 0;
     while i < field_idxs.len() {
         let obj_read = read_slot(st, recv_slot, span);
         let value_v = lower_expr(host, st, host.expr_arg(expr, i));
+        writes.push((obj_read, value_v));
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        let (obj, value) = writes[i];
         emit(
             st,
             MirInstr::SetField {
-                obj: obj_read,
+                obj,
                 field_idx: field_idxs[i],
-                value: value_v,
+                value,
                 span,
             },
         );
-        i += 1;
     }
 }
 
@@ -1221,9 +1231,9 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
             recv_slot,
             field_idxs,
         } => {
-            // Evaluate the receiver ONCE and capture it in a hidden slot;
-            // re-read the handle for each field write. Void: push a
-            // placeholder `na`.
+            // Evaluate the receiver ONCE and capture it in a hidden slot,
+            // then all the values; re-read the handle for each field write.
+            // Void: push a placeholder `na`.
             capture_receiver(host, st, expr, recv_slot, span);
             lower_field_writes(host, st, expr, recv_slot, &field_idxs, span);
             emit_const(st, super::na_value(), span)

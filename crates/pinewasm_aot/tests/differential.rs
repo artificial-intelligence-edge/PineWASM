@@ -2292,6 +2292,123 @@ fn method_calls_and_chart_points_evaluate_named_arguments_in_parameter_order() {
 }
 
 #[test]
+fn setters_of_several_fields_calculate_their_values_before_they_write_in_vm_and_wasm() {
+    // Every value reads the drawing as it was before the call. The numbers
+    // are worked out by hand: the line rises by 2 for each bar, from (1, 10)
+    // to (3, 14). The module must also give the interpreter's drawings, and so
+    // the `xloc` that a call chooses, which
+    // `pinewasm_compiler/tests/v6_drawing_setter_values.rs` checks with the
+    // other call forms.
+    let line = ("line.new(1, 10.0, 3, 14.0)", &["x1", "y1", "x2", "y2"][..]);
+    let label = ("label.new(1, 10.0)", &["x", "y"][..]);
+    let rectangle = (
+        "box.new(1, 10.0, 3, 2.0)",
+        &["left", "top", "right", "bottom"][..],
+    );
+    let cases: [(_, &str, &[f64]); 14] = [
+        (
+            line,
+            "o.set_xy1(o.get_x1() + 4, o.get_x1() * 100 + o.get_y1())",
+            &[5.0, 110.0, 3.0, 14.0],
+        ),
+        (
+            line,
+            "line.set_xy2(o, o.get_x2() + 4, line.get_price(o, o.get_x2() + 4))",
+            &[1.0, 10.0, 7.0, 22.0],
+        ),
+        (
+            line,
+            "o.set_xloc(o.get_x1() + 4, o.get_x1() + o.get_x2(), o.get_x1() < o.get_x2() ? xloc.bar_time : xloc.bar_index)",
+            &[5.0, 10.0, 4.0, 14.0],
+        ),
+        (
+            label,
+            "o.set_xy(o.get_x() + 4, o.get_x() * 100 + o.get_y())",
+            &[5.0, 110.0],
+        ),
+        (
+            label,
+            "o.set_xloc(o.get_x() + 4, o.get_x() == 1 ? xloc.bar_time : xloc.bar_index)",
+            &[5.0, 10.0],
+        ),
+        (
+            rectangle,
+            "o.set_lefttop(o.get_left() + 4, o.get_left() * 100 + o.get_top())",
+            &[5.0, 110.0, 3.0, 2.0],
+        ),
+        (
+            rectangle,
+            "o.set_rightbottom(o.get_right() + 4, o.get_right() * 100 + o.get_bottom())",
+            &[1.0, 10.0, 7.0, 302.0],
+        ),
+        (
+            rectangle,
+            "o.set_xloc(o.get_left() + 4, o.get_left() + o.get_right(), o.get_left() < o.get_right() ? xloc.bar_time : xloc.bar_index)",
+            &[5.0, 10.0, 4.0, 2.0],
+        ),
+        // The first value waits while a later one takes a branch, calls a
+        // function, or takes the next element of an array.
+        (
+            line,
+            "o.set_xy2(o.get_x2() + 1, o.get_x2() == 3 and close > 0 ? o.get_x2() * 2.0 : o.get_y2())",
+            &[1.0, 10.0, 4.0, 6.0],
+        ),
+        (
+            line,
+            "o.set_xy2(close > 0 ? o.get_x2() + 1 : na, close > 0 ? o.get_x2() + 0.5 : na)",
+            &[1.0, 10.0, 4.0, 3.5],
+        ),
+        (
+            line,
+            "o.set_xy2(o.get_x2() + 1, moved(o))",
+            &[1.0, 10.0, 4.0, 114.0],
+        ),
+        (
+            line,
+            "o.set_xy2(next.shift(), next.shift() * 10 + o.get_x2())",
+            &[1.0, 10.0, 5.0, 63.0],
+        ),
+        // A missing value, before and after one that reads the same field.
+        (
+            line,
+            "o.set_xy2(na, o.get_x2())",
+            &[1.0, 10.0, f64::NAN, 3.0],
+        ),
+        (
+            line,
+            "o.set_xy2(o.get_x2() + 1, close > 0 ? na : o.get_y2())",
+            &[1.0, 10.0, 4.0, f64::NAN],
+        ),
+    ];
+    for ((constructor, fields), call, expected) in cases {
+        let mut source = format!(
+            "//@version=6\nindicator(\"Setter values\", overlay = true)\n\
+             moved(line which) =>\n    which.set_x2(100)\n    which.get_y2() + which.get_x2()\n\
+             var next = array.from(5, 6)\nvar o = {constructor}\n\
+             if bar_index == 1\n    {call}\n"
+        );
+        for field in fields {
+            source.push_str(&format!("plot(o.get_{field}())\n"));
+        }
+        let outcome = differential_with_outcome(&source, &synthetic_data(3), call);
+        let after: Vec<Option<f64>> = outcome
+            .plots
+            .iter()
+            .map(|plot| match plot.values.last() {
+                Some(Value::Float(value)) => Some(*value),
+                Some(Value::Na) => None,
+                other => panic!("{call}: {other:?}"),
+            })
+            .collect();
+        let expected: Vec<Option<f64>> = expected
+            .iter()
+            .map(|value| (!value.is_nan()).then_some(*value))
+            .collect();
+        assert_eq!(after, expected, "{call}");
+    }
+}
+
+#[test]
 fn for_in_over_a_map_the_body_resizes_stops_in_vm_and_wasm() {
     // Adding or removing a map's entries inside a `for [key, value] in` loop
     // must stop the run with the same structured error in both engines.
