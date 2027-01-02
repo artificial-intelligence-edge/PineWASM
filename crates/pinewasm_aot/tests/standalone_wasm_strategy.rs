@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "e264fbf69d31e4369147873dd6aaf05f47af84bf5d6449453dacf0f3312bba98",
+        "44691d17b2844b13f72f2533528c62934928591075705ec63db7241730c4f80c",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "ee840fa386948210488691af5557e48403b47766e41efcbe81f6ec51d4073fc6",
+        "e803ea951a0ffc10b7956337f9c6891a7fc7acbdb3cf1e2c28444e4d92c2cd42",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "3df7449a3ca2a0f2e6d92942aaadd7f30f1e68805401b5554a48ceb3e7d64f9f",
+        "3b394aeab7e6604c49345a5ffa423094ebd125235f7a460640b1c907f30495ce",
     ),
 ];
 
@@ -658,14 +658,14 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-base", sha256_hex(&standalone.wasm)));
     expected_identities.push((
         "standalone-base",
-        "1472b9eef67b2f29767c0e81516ec457ead52b0d0c7104a0279457831c7fca10".to_owned(),
+        "0b0a1ab77667b32a26a3dd2c198cc11394f7605d1d4808b4a24600fff1957996".to_owned(),
     ));
     let ta = compile_csil("indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n");
     let ta_standalone = pinewasm_aot::compile_standalone_program(&ta).expect("ta standalone");
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "dca8e0b985966aab76dd44b4d4d045b72a9a17d3f0cca8397077bf1676e60a5f".to_owned(),
+        "c3553556be8b16ff4adecd7631c15134c2e576afbd1a1e7ee31e63ad58224f65".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -763,6 +763,90 @@ if c[1] != a
         let signals = posture_signals(&out, bars, bars.len());
         assert_eq!(posture_lane(&signals, bars), expected);
     }
+}
+
+/// Bar 2 opens at 105, above the best price of 102, and falls at once. Its
+/// open moves the trailing stop to 103, so the position closes on that bar. A
+/// stop still at 100 would leave it open.
+#[test]
+fn a_favorable_gap_moves_a_trailing_stop_in_a_standalone_module() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 102.0, 100.0, 102.0),
+        (105.0, 105.0, 102.5, 102.5),
+        (102.5, 102.5, 102.5, 102.5),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"L\", strategy.long)\n    \
+        strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=200)\nplot(close)\n";
+    let out = StandaloneWasm::new(&compile_strategy_sliced(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluates");
+    let signals = posture_signals(&out, &bars, bars.len());
+    assert_eq!(posture_lane(&signals, &bars), [0, 1, 0, 0]);
+    assert_eq!(
+        interpreter_posture(source, &market_data(&bars)),
+        [0, 1, 0, 0]
+    );
+}
+
+/// A request carries no lower bars, so a module fills on the default price path,
+/// as the interpreter does without them. The path of bar 1 reaches the limit
+/// before the stop.
+#[test]
+fn a_standalone_strategy_with_the_bar_magnifier_fills_on_the_default_path() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 110.0, 89.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let mut results = Vec::new();
+    for setting in ["true", "false"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", use_bar_magnifier = {setting})\nif bar_index == 0\n    \
+             strategy.entry(\"L\", strategy.long)\n    \
+             strategy.exit(\"X\", \"L\", limit=108, stop=92)\nplot(strategy.netprofit)\n"
+        );
+        let interpreted = run(
+            &compile_csil(&source),
+            &market_data(&bars),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            interpreted.plots[0].values,
+            [0.0, 8.0, 8.0].map(Value::Float)
+        );
+        let request = request(&bars, "\"include_results\":true,");
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate(&request)
+            .expect("evaluates");
+        let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+        assert_eq!(out["plots"][0], serde_json::json!([0.0, 8.0, 8.0]));
+        results.push(out);
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 /// A strategy's standalone artifact links the broker runtime, which carries
@@ -1864,6 +1948,22 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
             "xs = array.from(close, open)\nx = array.median(xs)\n"
         )),
         "array.median"
+    );
+    // The typed selector has the same unsupported surface as its float sibling.
+    assert_eq!(
+        feature_of(&gated("xs = array.from(2, 3, 2)\nx = array.mode(xs)\n")),
+        "array.mode"
+    );
+    assert_eq!(
+        feature_of(&gated("xs = array.from(-2, 3)\nx = array.abs(xs).get(0)\n")),
+        "array.abs"
+    );
+    // The count of a request is named beside the request that it limits.
+    assert_eq!(
+        feature_of(&gated(
+            "x = request.security(syminfo.tickerid, \"1W\", close, calc_bars_count = 5)\n"
+        )),
+        "a request with calc_bars_count, request.security"
     );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(
@@ -4896,6 +4996,42 @@ fn a_position_opened_and_stopped_inside_one_bar_is_a_closed_trade() {
 }
 
 #[test]
+fn an_entry_that_every_bar_cancels_and_places_again_fills() {
+    // Every flat bar moves the limit to two points under its close. Bars 1 to
+    // 3 do not reach it. Bar 4 falls to the limit of bar 3, 101, and the
+    // script closes the trade at the next open.
+    for cancel in ["strategy.cancel_all()", "strategy.cancel(\"L\")"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Moved limit\", initial_capital=10000)\n\
+             if strategy.position_size == 0\n    {cancel}\n    \
+             strategy.entry(\"L\", strategy.long, limit = close - 2.0)\n\
+             else\n    strategy.close_all()\nplot(close)\n"
+        );
+        let bars = [
+            bar(0, 100.0, 100.0, 100.0, 100.0),
+            bar(1, 100.0, 101.0, 99.0, 101.0),
+            bar(2, 101.0, 102.0, 100.0, 102.0),
+            bar(3, 102.0, 103.0, 101.0, 103.0),
+            bar(4, 103.0, 103.0, 100.5, 102.0),
+            bar(5, 104.0, 104.0, 104.0, 104.0),
+        ];
+        let document = assert_trade_results("moved limit", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{cancel}");
+        assert_eq!(
+            (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+            (4, 101.0),
+            "{cancel}"
+        );
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (5, 104.0),
+            "{cancel}"
+        );
+    }
+}
+
+#[test]
 fn a_stop_out_and_same_direction_reentry_inside_one_bar_are_two_trades() {
     // The stop fills during the bar and the script, seeing a flat position
     // at the close, re-enters on that bar's close pass. The bar-close posture
@@ -6183,4 +6319,99 @@ fn mixing_result_formats_on_one_instance_leaks_nothing() {
             assert_eq!(host.memory_bytes(), settled, "round {round}");
         }
     }
+}
+
+/// A strategy that is compiled whole erases its drawings, but not the range check
+/// of a drawing's coordinates. It compiles whatever the coordinates are, and stops on
+/// the interpreter's bar and instruction, or gives the interpreter's results.
+#[test]
+fn an_erased_drawing_still_checks_its_index_coordinates() {
+    let bars = &synthetic_bars()[..64];
+    let data = market_data(bars);
+    let mut input: serde_json::Value = serde_json::from_str(&wire(bars)).unwrap();
+    input["include_results"] = true.into();
+    for (drawing, stops) in [
+        ("label.new(bar_index, high)", None),
+        ("line.new(bar_index - 10000, low, bar_index + 500, high)", None),
+        ("box.new(time, high, time + 1000000, low, xloc=xloc.bar_time)", None),
+        ("label.new(bar_index + input.int(1), high)", None),
+        ("var int start = bar_index\nlabel.new(start, high)", None),
+        ("var int start = na\nif bar_index % 7 == 3\n    start := bar_index\nbox.new(start, high, bar_index, low)", None),
+        ("label.new(bar_index % 2 == 0 ? na : bar_index, high)", None),
+        ("t = bar_index % 2 == 0\nlabel.new(t ? time : bar_index, high, xloc=t ? xloc.bar_time : xloc.bar_index)", None),
+        // The interpreter drops the fraction that an int division keeps.
+        ("label.new(bar_index + 1001 / 2, high)", None),
+        ("label.new(bar_index + 1003 / 2, high)", Some(0)),
+        ("line.new(bar_index - 10001, low, bar_index, high)", Some(0)),
+        ("line.new(bar_index, low, bar_index + 501, high)", Some(0)),
+        ("label.new(501, high)", Some(0)),
+        ("label.new(505, high)\nplot(close)", Some(0)),
+        ("if bar_index == 9\n    label.new(510, high)", Some(9)),
+        ("box.new(time, high, time + 1, low)", Some(0)),
+        ("label.new(bar_index < 20 ? bar_index : bar_index + 501, high)", Some(20)),
+        ("label.new(bar_index < 20 ? bar_index : 9223372036854775807, high)", Some(20)),
+        ("label.new(bar_index < 20 ? bar_index : -9223372036854775807, high)", Some(20)),
+        ("t = bar_index < 20\nlabel.new(time, high, xloc=t ? xloc.bar_time : xloc.bar_index)", Some(20)),
+        ("t = bar_index < 20\nlabel.new(time, high, xloc=t ? xloc.bar_time : na)", Some(20)),
+    ] {
+        let program = compile_csil(&format!(
+            "strategy(\"Coordinates\")\n{drawing}\nif close > open\n    strategy.entry(\"L\", strategy.long)\nelse\n    strategy.close(\"L\")\n"
+        ));
+        let expected = run(&program, &data, &RunOptions::default());
+        let error = expected.errors.first();
+        assert_eq!(error.and_then(|error| error.bar_index), stops, "{drawing}: {error:?}");
+        let wasm = compile_standalone_wasm_program(&program, &strategy_options())
+            .unwrap_or_else(|error| panic!("{drawing}: {error:?}"));
+        let mut instance = StandaloneWasm::new(&wasm);
+        let result = instance.evaluate(&input.to_string());
+        if let Some(error) = error {
+            assert_eq!(error.kind, pinewasm_vm::RuntimeErrorKind::Unsupported);
+            assert_eq!(result.expect_err(drawing), "Indicator failure: native heap error");
+            let header = |offset: u32| {
+                let memory = instance.memory.data(&instance.store);
+                let cell = &memory[offset as usize..offset as usize + 4];
+                u32::from_le_bytes(cell.try_into().unwrap())
+            };
+            assert_eq!(Some(header(pinewasm_aot::header::OFF_ERR_BAR)), error.bar_index);
+            // A module that carries a fraction has more instructions.
+            if !drawing.contains(" / ") {
+                assert_eq!(
+                    Some(header(pinewasm_aot::header::OFF_ERR_PC)),
+                    error.instruction_offset,
+                    "{drawing}"
+                );
+            }
+        } else {
+            let out = result.unwrap_or_else(|error| panic!("{drawing}: {error}"));
+            assert_full_strategy_results(&serde_json::from_slice(&out).unwrap(), &expected);
+        }
+        // A signal slice intentionally discards display-only failures.
+        compile_standalone_wasm_program_with_config(&program, &strategy_options(), &sliced())
+            .unwrap_or_else(|error| panic!("sliced {drawing}: {error:?}"));
+    }
+}
+
+#[test]
+fn an_erased_drawing_stops_when_a_fixed_coordinate_falls_out_of_range() {
+    let bars: Vec<Bar> = (0..10_003)
+        .map(|i| Bar {
+            time: BAR0_TIME + i * MS_PER_DAY,
+            open: 10.0,
+            high: 12.0,
+            low: 9.0,
+            close: 11.0,
+            volume: 1.0,
+        })
+        .collect();
+    let program = compile_csil(
+        "strategy(\"Old\")\nvar int start = bar_index\nlabel.new(start, high)\nif close > open\n    strategy.entry(\"L\", strategy.long)\n",
+    );
+    let expected = run(&program, &market_data(&bars), &RunOptions::default());
+    assert_eq!(expected.errors[0].bar_index, Some(10_001));
+    let wasm = compile_standalone_wasm_program(&program, &strategy_options()).unwrap();
+    let mut instance = StandaloneWasm::new(&wasm);
+    instance
+        .evaluate(&wire(&bars[..10_001]))
+        .expect("every coordinate fits");
+    assert!(instance.evaluate(&wire(&bars)).is_err());
 }

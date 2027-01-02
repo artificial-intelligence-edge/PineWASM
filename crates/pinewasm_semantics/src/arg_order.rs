@@ -248,7 +248,7 @@ impl<'r> Analyzer<'r> {
             // `nz`, and a script can have a function of its own with such a name,
             // but not with one in a namespace.
             (ast::Expr::Call { callee, args, .. }, HirExprKind::CallPure { func, .. }) => {
-                let kind = self.registry.lookup_function(&callee.name).map(|f| f.kind);
+                let kind = self.builtin_function(&callee.name, false).map(|f| f.kind);
                 *func != PureFunc::MathRandom
                     && callee.name.contains('.')
                     && kind == Some(BuiltinFunctionKind::Pure(*func))
@@ -389,8 +389,9 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 ..
-            } if self.call_orders_its_arguments(callee, type_args) => {
+            } if self.call_orders_its_arguments(callee, type_args, *generic) => {
                 self.frame_over(args.iter().map(|arg| &arg.value), child_depth)
             }
             // The receiver is bound to a hidden variable before the arguments.
@@ -418,15 +419,21 @@ impl<'r> Analyzer<'r> {
     /// Calls whose arguments are evaluated in another context or read as
     /// metadata. Nothing inside them is captured.
     fn call_keeps_arguments_inline(&self, expr: &ast::Expr) -> bool {
-        let ast::Expr::Call { callee, .. } = expr else {
+        let ast::Expr::Call {
+            callee, generic, ..
+        } = expr
+        else {
             return false;
         };
         let name = callee.name.as_str();
+        if self.library_call(name, *generic).is_some() {
+            return false;
+        }
         if name.starts_with("request.") || name.starts_with("input.") {
             return true;
         }
         matches!(
-            self.registry.lookup_function(name).map(|f| f.kind),
+            self.builtin_function(name, *generic).map(|f| f.kind),
             Some(
                 BuiltinFunctionKind::Input(_)
                     | BuiltinFunctionKind::InputGeneric
@@ -444,12 +451,20 @@ impl<'r> Analyzer<'r> {
     /// (`ta.*` too: `ta.sma(array.pop(a), f())` pops before `f` runs).
     /// A user function or method stores each argument into its parameter
     /// temp as it is analyzed, so its arguments are already in order.
-    fn call_orders_its_arguments(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_orders_its_arguments(
+        &self,
+        callee: &ast::Ident,
+        type_args: &[ast::Ident],
+        generic: bool,
+    ) -> bool {
         if !type_args.is_empty() {
             return true;
         }
         let name = callee.name.as_str();
-        if let Some(func) = self.registry.lookup_function(name) {
+        if self.library_call(name, generic).is_some() && !self.names_method_receiver(name) {
+            return false;
+        }
+        if let Some(func) = self.builtin_function(name, generic) {
             return matches!(
                 func.kind,
                 BuiltinFunctionKind::Plot
@@ -515,7 +530,7 @@ impl<'r> Analyzer<'r> {
     ///
     /// Every part that is looked at is added to `parts`. What an `if`, a `switch`, a
     /// loop or a method call holds is not: it hoists whatever that is.
-    fn finds_hoisting(&self, expr: &ast::Expr, parts: &mut HoistingParts) -> bool {
+    pub(crate) fn finds_hoisting(&self, expr: &ast::Expr, parts: &mut HoistingParts) -> bool {
         #[cfg(test)]
         tests::SEARCHED.set(tests::SEARCHED.get() + 1);
         // No operand is left out once one of them hoists, because each is looked
@@ -545,10 +560,11 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 ..
             } => {
                 let args: Vec<&ast::Expr> = args.iter().map(|arg| &arg.value).collect();
-                any(&args) | self.call_may_hoist(callee, type_args)
+                any(&args) | self.call_may_hoist(callee, type_args, *generic)
             }
             ast::Expr::FieldAccess { receiver, .. } => any(&[receiver]),
             ast::Expr::History { target, offset, .. } => any(&[target, offset]),
@@ -563,16 +579,24 @@ impl<'r> Analyzer<'r> {
         hoists
     }
 
-    fn call_may_hoist(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_may_hoist(&self, callee: &ast::Ident, type_args: &[ast::Ident], generic: bool) -> bool {
         if !type_args.is_empty() {
             return false;
         }
         let name = callee.name.as_str();
-        if let Some(func) = self.registry.lookup_function(name) {
-            // A `plot()`/`hline()` used as a value emits its plot statement.
+        if self.library_call(name, generic).is_some() && !self.names_method_receiver(name) {
+            return true;
+        }
+        if let Some(func) = self.builtin_function(name, generic) {
+            // Plot values emit a statement. A lower-timeframe request
+            // evaluates its guard before reading the host. `request.quandl`
+            // evaluates its index, then stops the run.
             return matches!(
                 func.kind,
-                BuiltinFunctionKind::Plot | BuiltinFunctionKind::Display(DisplayKind::Hline)
+                BuiltinFunctionKind::Plot
+                    | BuiltinFunctionKind::Display(DisplayKind::Hline)
+                    | BuiltinFunctionKind::Request(RequestFunc::Quandl)
+                    | BuiltinFunctionKind::SecurityLowerTf
             );
         }
         if self.split_drawing_callee(name).is_some()
@@ -607,7 +631,11 @@ impl<'r> Analyzer<'r> {
     ///
     /// Each part is visited once, and none of those that `settled` says are
     /// done. Returns what is known about `value` now.
-    fn capture_order_sensitive(&mut self, value: &mut HirExpr, settled: Settled) -> Settled {
+    pub(crate) fn capture_order_sensitive(
+        &mut self,
+        value: &mut HirExpr,
+        settled: Settled,
+    ) -> Settled {
         if settled.is_whole() {
             #[cfg(test)]
             tests::assert_settled(value);
@@ -680,6 +708,7 @@ impl<'r> Analyzer<'r> {
         let qualifier = value.qualifier;
         let slot = self.allocate_synthetic_slot(ty.clone(), span);
         self.symbols[slot.0 as usize].qualifier = qualifier;
+        self.parameter_source(SymbolId(slot.0), &value);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: SymbolId(slot.0),
             value,

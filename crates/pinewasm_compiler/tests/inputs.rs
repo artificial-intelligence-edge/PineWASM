@@ -564,7 +564,7 @@ fn input_activity_reads_a_function_on_the_right_of_and_or() {
 /// The codes and the published `active` metadata of the last input of `body`.
 fn last_active(body: &str) -> (Vec<String>, Option<InputActive>) {
     let result = compile(
-        &format!("indicator(\"t\")\n{body}"),
+        &format!("//@version=6\nindicator(\"t\")\n{body}"),
         CompileOptions::default(),
     );
     let codes = result

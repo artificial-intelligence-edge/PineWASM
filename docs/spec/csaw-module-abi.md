@@ -718,7 +718,7 @@ The complete v6 status namespace is:
 |    1 | `BUDGET_EXCEEDED`     | native `run`     | insufficient per-bar instruction budget                                   |
 |    2 | `ALLOC_FAILED`        | native `prepare` | fixed-layout `memory.grow` failed                                         |
 |    3 | `TOO_MANY_BARS`       | native `prepare` | unsigned `bars` exceeded this module's exact memory32 layout bound         |
-|    4 | `HISTORY_LIMIT`       | native `run`     | dynamic history offset exceeded `max_bars_back`                           |
+|    4 | `HISTORY_LIMIT`       | native `run`     | dynamic history offset exceeded the history that the module keeps; needs interpreter replay |
 |    5 | `HOST_ERROR`          | `host.vm`        | host produced a structured runtime error out of band                      |
 |    6 | `ABI_MISMATCH`        | `host.vm`, native `run` | value did not fit its static cell (host scratch cell or present `i64::MIN` in a native integer cell), or an executed chart TA call could not use its selected window length |
 |    7 | `HEAP_REROUTE`        | native `run`, `host.vm` | native heap hit a condition whose exact error requires interpreter replay, or a heap budget was spent on the module's counters or on the host's |
@@ -814,12 +814,18 @@ WebAssembly glue reports a fixed message.
   and where a requested bucket starts across a repeated or skipped hour is not
   settled in PineWASM yet".
 
-Statuses 6, 7, and 10 are request reroute signals, not final user errors. The
+Statuses 4, 6, 7, and 10 are request reroute signals, not final user errors. The
 embedding consumer MUST discard the native result and rerun the original
 request from fresh state on the interpreter. The exported
 `AotHost.vm` adapter returns the status; it does not perform that replay. For status 5,
-it takes the host's structured error. For statuses 1 and 4, it constructs the
+it takes the host's structured error. For status 1, it constructs the
 corresponding source-mapped runtime error.
+
+Status 4 needs the interpreter because the buffers of a module have a fixed
+size. The interpreter starts a historical run again with a larger history buffer, or
+reports that no buffer holds the offset. A standalone WebAssembly artifact has
+no interpreter: its stop is final, with the message "Indicator failure: history
+buffer limit exceeded (max_bars_back)".
 
 A spent heap budget is always status 7 and never status 5. The interpreter
 has one heap, collects unreachable objects at bar boundaries, and budgets the
