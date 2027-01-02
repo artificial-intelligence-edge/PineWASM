@@ -240,3 +240,27 @@ fn na_result_cannot_control_input_active() {
     let result = compile("indicator(\"Invalid active\")\nminimum = input.int(1)\nn = input.int(1, active=na(minimum))\nplot(n)\n", CompileOptions::default());
     assert!(!result.success);
 }
+
+/// A comparison with a missing number is false, so its negation is true, as in
+/// a run.
+#[test]
+fn an_active_comparison_with_a_missing_number_is_false() {
+    for (condition, expected) in [
+        ("10.0 / z > 1", false),
+        ("not (10.0 / z > 1)", true),
+        ("(10.0 / z > 1) == false", true),
+        ("10.0 / z == 10.0 / z", false),
+        ("10.0 / z != 1", false),
+        ("not (10.0 / z <= 1) and not (10.0 / z >= 1)", true),
+        // With a number that is there.
+        ("not (z + 1 > 1)", true),
+        ("z + 1 != 1", false),
+    ] {
+        let program = compile_ok(&format!(
+            "//@version=6\nindicator(\"Missing\")\nz = input.int(0)\nvalue = input.int(5, active = {condition})\nplot(value)\n"
+        ));
+        let active = &program.inputs[1].active;
+        assert!(active.expression.is_some(), "{condition}");
+        assert_eq!(active.default, expected, "{condition}");
+    }
+}

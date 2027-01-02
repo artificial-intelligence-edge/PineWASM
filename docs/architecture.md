@@ -141,8 +141,9 @@ general-purpose target:
   and stores against a runtime library, losing the structure that the
   validator and debugger tabs rely on. Each power-of-two ring is sized to
   the program's observable history depth: `max_bars_back`, literal offsets,
-  and validated window lengths. Literal offsets past the 5000-bar buffer limit
-  fail at compile time (`E0233`); excessive dynamic offsets fail at runtime.
+  and validated window lengths. Literal offsets past the buffer limit of
+  their series fail at compile time (`E0233`); a dynamic offset past the ring starts a
+  historical run again with a larger one, up to that limit.
   This keeps user-slot memory bounded independently of the number of bars and
   is shared by the interpreter and AOT tiers; the interpreter also never gives
   a ring more cells than the run has bars (`docs/runtime.md`).
@@ -167,20 +168,25 @@ general-purpose target:
   string bytes, and regex work/cache state.
   Deterministic metering is straightforward over CSIL, and
   awkward to retrofit onto native or wasm codegen.
-- **na as a first-class value.** Arithmetic, comparison, and Kleene
-  logic over `na` are opcode semantics, not library calls.
+- **na as a first-class value.** Arithmetic and comparison with `na` are
+  opcode semantics, not library calls.
 
 The CSIL is versioned (`CSIL`, `CSIL_VERSION 2`) and validated before
 execution, so it can serve as a durable artifact: hosts can cache the
 compiled program and re-run it without recompiling.
 
-Lowering removes a literal push followed by a store only when the destination
-has no runtime readers and is not persistent. For example, an input-group
-label can remain in the editor metadata without allocating a string each bar.
-Historical reads, window consumers, initialization guards and independent
-branches into the store prevent removal. Input reads, nonliteral expressions
-and effects remain intact; slot IDs, constant-pool entries and input metadata
-are kept. Branch destinations and source spans follow the shortened code.
+Before lowering, the compiler removes the statements that nothing observable
+depends on. Work that can stop the run stays. See
+[Unused code](ir.md#unused-code) for the exact rule.
+
+Lowering to CSIL then removes a literal push followed by a store only when the
+destination has no runtime readers and is not persistent. For example, an
+input-group label can remain in the editor metadata without allocating a string
+each bar. Historical reads, window consumers, initialization guards and
+independent branches into the store prevent removal. This second step leaves
+input reads, nonliteral expressions and effects intact; slot IDs, constant-pool
+entries and input metadata are kept. Branch destinations and source spans
+follow the shortened code.
 Resource accounting applies to the emitted instructions and actual string
 allocations, so newly compiled dead code no longer consumes those budgets.
 Previously serialized programs retain their original execution semantics.
@@ -340,16 +346,17 @@ pinewasm_num                           (no internal deps)
 pinewasm_broker                        (no internal deps)
 pinewasm_search                        (no internal deps)
 pinewasm_span                          (no internal deps)
+pinewasm_tz                            (no internal deps)
 pinewasm_ta        → num
 pinewasm_syntax    → span
 pinewasm_parse     → span, syntax
 pinewasm_hir       → broker, span, ta
-pinewasm_semantics → span, syntax, hir
+pinewasm_semantics → span, syntax, hir, num, tz
 pinewasm_mir       → span, hir
 pinewasm_csil      → span, hir, mir
-pinewasm_vm        → broker, span, hir, mir, csil, num, ta
-pinewasm_aot       → hir, csil, num, ta
-pinewasm_compiler  → broker, span, syntax, parse, hir, semantics, mir, csil, vm
+pinewasm_vm        → broker, span, hir, mir, csil, num, ta, tz
+pinewasm_aot       → hir, csil, num, ta, tz
+pinewasm_compiler  → broker, span, syntax, parse, hir, semantics, mir, csil, vm, tz
 pinewasm_migrate   → span, syntax, parse
 pinewasm_lsp       → span, syntax, parse, hir, semantics, compiler, migrate
 pinewasm_bindings → compiler, vm, aot, num, lsp, search (migrate: optional)
