@@ -3116,11 +3116,93 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 "projected chart site stack underflow at pc {pc}"
             )));
         }
+        self.emit_drawing_check(pc)?;
         self.vstack.truncate(self.vstack.len() - argc);
         for &ty in &self.ctx.analysis.result_tys[pc] {
             self.na_const(ty);
             self.pushed(ty);
         }
+        Ok(())
+    }
+
+    /// Stop where the VM refuses to register the drawing that the erased
+    /// constructor at `pc` makes: an index coordinate lies more than 10,000
+    /// bars before this bar or 500 bars after it. The operands are in their
+    /// stack locals. `RegisterDrawing`, the next instruction, makes this check
+    /// after its own dispatch unit, so the stop takes that unit first.
+    fn emit_drawing_check(&mut self, pc: usize) -> Result<(), AotError> {
+        let checks = self
+            .ctx
+            .projection
+            .map(|projection| &projection.drawing_checks);
+        let Some(check) = checks.and_then(|checks| checks.get(&pc)) else {
+            return Ok(());
+        };
+        if check.coordinates.is_empty() {
+            return Ok(());
+        }
+        let l = self.ctx.locals;
+        let operand = |depth: u32| self.vstack.len().checked_sub(depth as usize);
+        let missing = || AotError::InvalidProgram(format!("drawing operand missing at pc {pc}"));
+        self.f.instruction(&I::I32Const(0));
+        for &depth in &check.coordinates {
+            let at = operand(depth).ok_or_else(missing)?;
+            let ty = self.vstack[at].0;
+            let value = self.stack_local(at, ty);
+            let valid = self.integer_valid_local(at);
+            match ty {
+                VTy::I64 => {
+                    // One unsigned comparison covers both ends. The
+                    // subtraction wraps only from far outside the range, and
+                    // then lands far outside it.
+                    self.f
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::LocalGet(l.bar))
+                        .instruction(&I::I64ExtendI32U)
+                        .instruction(&I::I64Sub)
+                        .instruction(&I::I64Const(10_000))
+                        .instruction(&I::I64Add)
+                        .instruction(&I::I64Const(10_500))
+                        .instruction(&I::I64GtU)
+                        .instruction(&I::LocalGet(valid))
+                        .instruction(&I::I32And);
+                }
+                VTy::F64 => {
+                    // The VM drops a fraction that an int division left.
+                    // `na` is NaN here and fails both comparisons.
+                    self.f
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::F64Trunc)
+                        .instruction(&I::LocalGet(l.bar))
+                        .instruction(&I::F64ConvertI32U)
+                        .instruction(&I::F64Sub)
+                        .instruction(&I::LocalTee(l.tf0))
+                        .instruction(&I::F64Const((-10_000.0).into()))
+                        .instruction(&I::F64Lt)
+                        .instruction(&I::LocalGet(l.tf0))
+                        .instruction(&I::F64Const(500.0.into()))
+                        .instruction(&I::F64Gt)
+                        .instruction(&I::I32Or);
+                }
+                _ => return Err(missing()),
+            }
+            self.f.instruction(&I::I32Or);
+        }
+        if let Some((depth, time)) = &check.anchor {
+            let at = operand(*depth).ok_or_else(missing)?;
+            let anchor = self.stack_local(at, self.vstack[at].0);
+            for &handle in time {
+                self.f
+                    .instruction(&I::LocalGet(anchor))
+                    .instruction(&I::I32Const(handle as i32))
+                    .instruction(&I::I32Ne)
+                    .instruction(&I::I32And);
+            }
+        }
+        self.f.instruction(&I::If(BlockType::Empty));
+        self.emit_budget_charge(1, pc as u32 + 1);
+        self.err_exit(status::HEAP_REROUTE, pc as u32 + 1);
+        self.f.instruction(&I::End);
         Ok(())
     }
 

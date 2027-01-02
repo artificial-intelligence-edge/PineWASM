@@ -3780,6 +3780,9 @@ struct Vm {
     /// How far the feed has been checked against its day session, for a chart
     /// bar past its end ([`Vm::session_bar_open`]).
     session_scan: resample::SessionScan,
+    /// Reads of a polyline's points that need no copy, by instruction
+    /// ([`Vm::only_reads_a_number`]).
+    number_reads: HashMap<usize, bool>,
     /// Memoized compiled regex patterns for `str.match`.
     regex_memo: regex_pattern::RegexMemo,
     /// Cumulative runtime string bytes reserved during this run. This is an
@@ -6717,6 +6720,7 @@ impl Vm {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
+            number_reads: HashMap::new(),
             regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: state_bytes,
@@ -16822,11 +16826,11 @@ impl Vm {
             }
 
             CsilInstr::GetField { field_idx } => {
-                self.exec_get_field(*field_idx, pc)?;
+                self.exec_get_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::SetField { field_idx } => {
-                self.exec_set_field(*field_idx, pc)?;
+                self.exec_set_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::RegisterDrawing { kind } => {
@@ -19173,6 +19177,7 @@ impl Vm {
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
             session_scan: st.session_scan,
+            number_reads: HashMap::new(),
             regex_memo: std::mem::take(&mut st.regex_memo),
             string_bytes_allocated: st.string_bytes_allocated,
             bytes_reserved: st.bytes_reserved,

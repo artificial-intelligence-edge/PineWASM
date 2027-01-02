@@ -1115,16 +1115,36 @@ impl<'r> Analyzer<'r> {
         };
         let obj = self.analyze_drawing_receiver(kind, member, &args[0].value);
         let mut writes = Vec::with_capacity(fields.len());
+        let mut anchor_args = Vec::new();
         let mut any_error = obj.ty.is_error();
         for ((field_idx, field_ty), arg) in fields.iter().zip(&args[1..]) {
             let hir = self.analyze_expr_expecting(&arg.value, Some(field_ty));
             match self.coerce_to_field(hir, field_ty, arg.value.span(), Span::dummy()) {
+                Some(v) if member == "set_xloc" => {
+                    let arg = self.capture_drawing_operand(v, &mut anchor_args);
+                    writes.push((*field_idx, arg));
+                }
                 Some(v) => writes.push((*field_idx, v)),
                 None => any_error = true,
             }
         }
         if any_error {
             return self.error_expr(span);
+        }
+        if !anchor_args.is_empty() {
+            // Stage both coordinates under the unrestricted time anchor. The
+            // final xloc write checks the new pair together, just like a
+            // direct field write. The last write of the list runs first, so
+            // the list holds them backwards, and its first value evaluates
+            // every argument once, in signature order.
+            let field = kind.field_index("xloc").expect("set_xloc anchor");
+            let time =
+                self.drawing_field_default(&DrawDefault::Str("xloc.bar_time"), &Type::String);
+            writes.reverse();
+            let (anchor, value) = writes.remove(0);
+            let value = Self::drawing_eval_sequence(anchor_args, value);
+            writes.insert(0, (anchor, value));
+            writes.push((field, time));
         }
         let recv_slot =
             self.allocate_synthetic_slot(Type::Object(kind.type_name().to_string()), span);
