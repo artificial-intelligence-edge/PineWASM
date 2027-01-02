@@ -1282,6 +1282,63 @@ fn default_in_options_is_accepted() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn string_cast_preserves_constant_metadata_and_qualifiers() {
+    let program = compile_ok(
+        r#"//@version=6
+indicator("Cast metadata")
+const string prefix = string(x = "A")
+s = input.string(string(prefix + "B"), string("Name"))
+plot(str.length(s), string(prefix))
+"#,
+    );
+    assert_eq!(program.inputs[0].defval, InputValue::String("AB".into()));
+    assert_eq!(program.inputs[0].title.as_deref(), Some("Name"));
+    for expr in [
+        "input.string(\"A\")",
+        "syminfo.tickerid",
+        "close > open ? \"A\" : \"B\"",
+    ] {
+        let source = format!(
+            r#"//@version=6
+indicator("Cast")
+s = {expr}
+t = input.string(string(s))
+plot(str.length(t))
+"#
+        );
+        expect_error_code(&source, "E0230");
+    }
+}
+
+#[test]
+fn string_cast_evaluates_a_mutating_operand_once() {
+    let source = r#"//@version=6
+indicator("One read")
+a = array.from("first", "second")
+v = string(array.shift(a))
+plot(v == "first" and array.size(a) == 1 ? 1 : 0)
+"#;
+    assert_eq!(
+        run_with(source, &RunOptions::default()),
+        [1.; 4].map(Value::Float)
+    );
+}
+
+#[test]
+fn string_cast_preserves_missing_history_while_formatting_writes_nan() {
+    let source = r#"//@version=6
+indicator("Missing string cast")
+s = bar_index == 1 ? "B" : "A"
+previous = string(s[1])
+plot(na(previous) and str.tostring(previous) == "NaN" ? 1 : previous == "B" ? 2 : 3)
+"#;
+    assert_eq!(
+        run_with(source, &RunOptions::default()),
+        [1., 3., 2., 3.].map(Value::Float)
+    );
+}
+
+#[test]
 fn input_string_is_not_a_const_plot_title() {
     // plot's title parameter is `max_qualifier = const`. An input string is
     // `input`-qualified, which is *weaker* than const in the lattice

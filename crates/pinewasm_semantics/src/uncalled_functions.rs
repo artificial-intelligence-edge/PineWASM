@@ -16,11 +16,10 @@
 //!
 //! What depends on the type of a value is left to a call: fields, methods,
 //! arguments and declared types. Where a name could be legal the walk is
-//! silent, so it refuses no body that a call could accept. A call refuses some
-//! names that are legal in Pine, such as a method on `close` and a method that
-//! calls the built-in one of its own name. A call also reads `m(x)` as
-//! the function or the output `m` where a method `m` can be meant. The walk is
-//! silent there too.
+//! silent, so it refuses no body that a call could accept. It is silent too
+//! where a call refuses a name that is legal in Pine. That is a method that calls
+//! the built-in one of its own name, a method of `line.all`, and `m(x)`, which a
+//! call reads as the function or the output `m` where a method `m` can be meant.
 //!
 //! The walk only reads the analysis and adds errors to it, so it changes nothing
 //! in a script that compiles. No list of the script or of a library is searched
@@ -850,7 +849,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             }
         } else if registry.lookup_series(receiver).is_none()
             && registry.lookup_constant(receiver).is_none()
-            && !is_ta_variable(registry, receiver)
+            && registry
+                .lookup_function(receiver)
+                .is_none_or(|function| function.variable_ta().is_none())
         {
             return false;
         }
@@ -883,18 +884,6 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             self.edge(defs, call);
         }
     }
-}
-
-/// Whether `name` is a variable such as `ta.tr` or `ta.obv`, which the registry
-/// holds as a function.
-fn is_ta_variable(registry: &BuiltinRegistry, name: &str) -> bool {
-    registry
-        .lookup_function(name)
-        .is_some_and(|function| match function.kind {
-            BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap) => true,
-            BuiltinFunctionKind::Ta(_) => function.ta_engine.as_ref().is_some_and(Vec::is_empty),
-            _ => false,
-        })
 }
 
 /// Whether `name` is one of the functions of the footprint namespaces, which

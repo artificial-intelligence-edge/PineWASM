@@ -9,6 +9,12 @@
 //!
 //! Output: one JSON object per line: {"file","ok","errors":[..],"warnings":[..]}
 
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+
 use pinewasm_compiler::{
     builtin_catalog, compile, compile_and_run, CompileOptions, MarketData, RunOptions,
 };
@@ -48,21 +54,21 @@ fn diag_list(items: &[String]) -> String {
     format!("[{}]", parts.join(","))
 }
 
-fn synthetic_data(n: usize) -> MarketData {
-    let mut open = Vec::with_capacity(n);
-    let mut high = Vec::with_capacity(n);
-    let mut low = Vec::with_capacity(n);
-    let mut close = Vec::with_capacity(n);
-    let mut volume = Vec::with_capacity(n);
-    let mut time = Vec::with_capacity(n);
+fn synthetic_data(n: u32) -> MarketData {
+    let mut open = Vec::with_capacity(n as usize);
+    let mut high = Vec::with_capacity(n as usize);
+    let mut low = Vec::with_capacity(n as usize);
+    let mut close = Vec::with_capacity(n as usize);
+    let mut volume = Vec::with_capacity(n as usize);
+    let mut time = Vec::with_capacity(n as usize);
     for i in 0..n {
-        let base = 100.0 + (i as f64) * 0.5;
+        let base = 100.0 + f64::from(i) * 0.5;
         open.push(base);
         high.push(base + 1.0);
         low.push(base - 1.0);
         close.push(base + 0.25);
-        volume.push(1000.0 + i as f64);
-        time.push(1_000_000_000_000 + (i as i64) * 86_400_000);
+        volume.push(1000.0 + f64::from(i));
+        time.push(1_000_000_000_000 + i64::from(i) * 86_400_000);
     }
     MarketData {
         open,

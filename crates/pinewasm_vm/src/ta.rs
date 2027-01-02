@@ -19,7 +19,7 @@ use pinewasm_mir::Value;
 use pinewasm_ta::{cells_for, scratch_for, Decl, Engine, Lanes, Layout, Out, State};
 
 use crate::ta_site::{self, SiteDecoded, SiteOperand, SiteResultKind, SiteSlot};
-use crate::MarketData;
+use crate::{missing_value, MarketData};
 
 /// Every engine state for one run: one [`State`] per declaration plus the
 /// shared cell region the ring buffers index into.
@@ -102,6 +102,89 @@ impl TaStates {
         ta_site::reset_table::<&[TaStateDecl], _, EngineInit>(self);
     }
 
+    /// Set parameter `param` of site `index` for the calls from here on.
+    fn set_param(&mut self, index: u32, param: u32, bits: i64) {
+        let Some(decl) = self.decls.get_mut(index as usize) else {
+            return;
+        };
+        let Some(func) = decl.func() else { return };
+        let mut params = [0; pinewasm_ta::MAX_PARAMS];
+        let mut count = 0;
+        while let Some(value) = decl.param(count) {
+            params[count] = value;
+            count += 1;
+        }
+        if let Some(slot) = params[..count].get_mut(param as usize) {
+            *slot = bits;
+        }
+        if let Some(updated) = Decl::new(func, &params[..count]) {
+            *decl = updated;
+        }
+    }
+
+    /// Install the parameters that this call of site `index` reads, given in
+    /// the order `CALL_TA` takes them.
+    ///
+    /// Each value is checked by the rule a fixed value has to pass, except
+    /// that a missing multiplier, factor or `ta.alma` offset is allowed: the
+    /// result calculated from it is `na`. Anything else out of range is an
+    /// error, as for a length read at run time.
+    pub(crate) fn install_runtime_params(
+        &mut self,
+        index: u32,
+        decl: &TaStateDecl,
+        values: &[Value],
+    ) -> Result<(), RuntimeParamError> {
+        for (param, value) in decl.runtime_param_indexes().zip(values) {
+            let number = match value {
+                Value::Float(value) => *value,
+                Value::Int(value) => *value as f64,
+                Value::Na => f64::NAN,
+                other => return Err(RuntimeParamError::Type(other.type_name())),
+            };
+            let bits = decl
+                .func
+                .engine_param_rule(param)
+                .and_then(|rule| crate::ta_params::runtime_param_bits(rule, number))
+                .ok_or(RuntimeParamError::Range { param, number })?;
+            self.set_param(index, param, bits);
+        }
+        Ok(())
+    }
+
+    /// Whether the factor that this `ta.supertrend` call read is `na`.
+    fn missing_factor(&self, index: u32) -> bool {
+        self.decls
+            .get(index as usize)
+            .and_then(|decl| decl.param(0))
+            .is_some_and(|bits| f64::from_bits(bits as u64).is_nan())
+    }
+
+    /// A `ta.supertrend` call whose factor is `na`: there are no bands on this
+    /// bar, so both results are `na` and the bands carried to the next call
+    /// stay as they are, as on a bar without prices. The average true range
+    /// does not depend on the factor and takes this bar in.
+    fn advance_without_factor(
+        &mut self,
+        index: u32,
+        data: &MarketData,
+        bar: usize,
+    ) -> Option<[Value; 3]> {
+        let before = *self.states.get(index as usize)?;
+        // Any factor gives the same average.
+        self.set_param(index, 0, 1.0_f64.to_bits() as i64);
+        self.advance_raw(index, [f64::NAN; 3], data, bar)?;
+        let state = self.states.get_mut(index as usize)?;
+        if let (State::Supertrend { atr: stepped, .. }, State::Supertrend { .. }) = (*state, before)
+        {
+            *state = before;
+            if let State::Supertrend { atr, .. } = state {
+                *atr = stepped;
+            }
+        }
+        Some([Value::Na, Value::Na, Value::Na])
+    }
+
     /// Advance site `index` with operands already in the engine's `f64`
     /// encoding (na = NaN, conditions 0.0/1.0). This is the AOT host's entry
     /// point, where the operands never went through [`Value`] at all.
@@ -120,6 +203,38 @@ impl TaStates {
             &mut self.scratch,
         )
         .advance(index, args, &lanes, bar as u32)
+    }
+}
+
+/// Why a call cannot use a parameter it read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RuntimeParamError {
+    /// The value is not a number: its type.
+    Type(&'static str),
+    /// The rule of parameter `param` refuses the number (`NaN` for `na`).
+    Range { param: u32, number: f64 },
+}
+
+impl RuntimeParamError {
+    /// The message of a refused number.
+    pub(crate) fn range_message(decl: &TaStateDecl, param: u32, number: f64) -> String {
+        use pinewasm_hir::TaParamRule as Rule;
+        let wanted = match decl.func.engine_param_rule(param) {
+            Some(Rule::FloatBits { positive: true }) => "greater than zero".to_owned(),
+            Some(Rule::Percent) => "between 0 and 100".to_owned(),
+            Some(Rule::IntRange { min, max }) => format!("between {min} and {max}"),
+            _ => "a number".to_owned(),
+        };
+        let found = if number.is_nan() {
+            "na".to_owned()
+        } else {
+            number.to_string()
+        };
+        format!(
+            "{} {} must be {wanted}, found {found}",
+            decl.func.name(),
+            decl.runtime_param_name(param).unwrap_or("parameter")
+        )
     }
 }
 
@@ -570,7 +685,7 @@ pub(super) fn decode(func: TaFunc, value: f64) -> Value {
         TaResult::Color => unreachable!("color results have a packed RGBT decoder"),
     };
     match ta_site::decode(kind, value) {
-        SiteDecoded::Na => Value::Na,
+        SiteDecoded::Na => missing_value(kind == SiteResultKind::Bool),
         SiteDecoded::Int(v) => Value::Int(v),
         SiteDecoded::Float(v) => Value::Float(v),
         SiteDecoded::Bool(b) => Value::Bool(b),
@@ -650,6 +765,9 @@ pub(crate) fn advance_tuple(
         return Ok(None);
     }
     let packed = pack(decl.func, args)?;
+    if decl.func == TaFunc::Supertrend && states.missing_factor(index) {
+        return Ok(states.advance_without_factor(index, data, bar));
+    }
     Ok(states.advance_raw(index, packed, data, bar).map(|out| {
         [
             Value::from_f64(out.value),
@@ -1081,6 +1199,7 @@ mod tests {
         TaStateDecl {
             func,
             params: params.to_vec(),
+            runtime_params: 0,
         }
     }
 
@@ -1316,10 +1435,19 @@ mod tests {
     }
 
     #[test]
-    fn nan_result_decodes_as_na_for_every_kind() {
+    fn nan_result_decodes_as_false_for_a_bool_and_as_na_otherwise() {
+        for func in [TaFunc::ValueWhenBool, TaFunc::Crossover] {
+            assert_eq!(decode(func, f64::NAN), Value::Bool(false), "{func:?}");
+        }
+        for func in [
+            TaFunc::ValueWhen,
+            TaFunc::ValueWhenInt,
+            TaFunc::ValueWhenColor,
+        ] {
+            assert_eq!(decode(func, f64::NAN), Value::Na, "{func:?}");
+        }
         // Int result (ta.barssince), Bool result (ta.crossover), Float (ta.rma).
         assert_eq!(decode(TaFunc::BarsSince, f64::NAN), Value::Na);
-        assert_eq!(decode(TaFunc::Crossover, f64::NAN), Value::Na);
         assert_eq!(decode(TaFunc::Rma, f64::NAN), Value::Na);
         assert_eq!(decode(TaFunc::Rma, f64::INFINITY), Value::Na);
         assert_eq!(decode(TaFunc::BarsSince, 4.0), Value::Int(4));
@@ -1349,12 +1477,13 @@ mod tests {
 
     #[test]
     fn na_round_trips_through_the_engine_encoding() {
-        // A numeric na operand is NaN on the way in, and that NaN decodes as na
-        // for every result kind (Float, Int, Bool).
+        // A numeric na operand is NaN on the way in. That NaN decodes as na for
+        // a Float or Int result, and as false for a Bool one.
         let raw = pack(TaFunc::Rma, &[Value::Na]).unwrap()[0];
-        for func in [TaFunc::Rma, TaFunc::HighestBars, TaFunc::Rising] {
+        for func in [TaFunc::Rma, TaFunc::HighestBars] {
             assert_eq!(decode(func, raw), Value::Na, "{func:?}");
         }
+        assert_eq!(decode(TaFunc::Rising, raw), Value::Bool(false));
     }
 
     fn regions(t: &TaStates) -> (Vec<Decl>, Vec<State>, Vec<u64>) {
@@ -1452,7 +1581,11 @@ mod color_allocation_tests {
     }
 
     fn decl(func: TaFunc, params: Vec<i64>) -> TaStateDecl {
-        TaStateDecl { func, params }
+        TaStateDecl {
+            func,
+            params,
+            runtime_params: 0,
+        }
     }
 
     // Test-only copy of the Color wrapper's expressions, with numeric sizes as test inputs.

@@ -161,6 +161,11 @@
 //! `docs/rust-api.md`.
 #![recursion_limit = "256"]
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
@@ -202,7 +207,7 @@ use pinewasm_csil::{
 };
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
-    BuiltinSeries, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
+    BuiltinSeries, ChartType, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
 };
 #[doc(inline)]
 pub use pinewasm_hir::{
@@ -224,13 +229,13 @@ use pinewasm_span::{codes, has_errors, Diagnostics};
 pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 #[doc(inline)]
 pub use pinewasm_vm::{
-    AlertEvent, DrawingObject, Drawings, ExternalSourceLane, FillSeries, HostFootprint,
-    HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries, PlotTickSample, PolyPointDto,
-    RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions, RuntimeError, RuntimeErrorKind,
-    StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto, Tick, UpcomingEvents,
-    VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR, DEFAULT_MAX_INSTRUCTIONS_PER_RUN,
-    DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN, DEFAULT_MAX_VM_BYTES_PER_RUN,
-    MAX_INCREMENTAL_BARS,
+    AlertEvent, BarMagnifierReport, DrawingObject, Drawings, ExternalSourceLane, FillSeries,
+    HostFootprint, HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries,
+    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions,
+    RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto,
+    Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
+    DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -243,6 +248,9 @@ pub struct CompileOptions {
     pub chart_background: Option<[u8; 3]>,
     /// Host chart foreground RGB; omitted uses the headless black default.
     pub chart_foreground: Option<[u8; 3]>,
+    /// Chart type of the bars the host supplies; omitted means a standard
+    /// chart. It sets all seven `chart.is_*` values and converts no bars.
+    pub chart_type: Option<ChartType>,
     /// Include a textual abstract-syntax-tree dump in [`CompileResult::ast_debug`].
     pub emit_ast: bool,
     /// Include a textual high-level-IR dump in [`CompileResult::hir_debug`].
@@ -272,6 +280,7 @@ impl CompileOptions {
         CompileOptions {
             chart_background: None,
             chart_foreground: None,
+            chart_type: None,
             emit_ast: true,
             emit_hir: true,
             emit_mir: true,
@@ -574,15 +583,18 @@ fn compile_stages(
         }
     };
 
-    let themed_registry =
-        (options.chart_background.is_some() || options.chart_foreground.is_some()).then(|| {
-            pinewasm_semantics::BuiltinRegistry::standard_ref()
-                .with_chart_colors(options.chart_background, options.chart_foreground)
-        });
+    let chart_registry = (options.chart_background.is_some()
+        || options.chart_foreground.is_some()
+        || options.chart_type.is_some())
+    .then(|| {
+        pinewasm_semantics::BuiltinRegistry::standard_ref()
+            .with_chart_colors(options.chart_background, options.chart_foreground)
+            .with_chart_type(options.chart_type.unwrap_or_default())
+    });
     // Resolve + typecheck (with the resolved libraries linked in).
     let analysis = pinewasm_semantics::analyze_with_libraries(
         &parsed.program,
-        themed_registry
+        chart_registry
             .as_ref()
             .unwrap_or_else(|| pinewasm_semantics::BuiltinRegistry::standard_ref()),
         libs,
@@ -769,7 +781,8 @@ fn resolve_imports(
     // position, so it is stable and host-predictable regardless of arena order.
     let mut map: HashMap<&str, &str> = HashMap::new();
     let mut src_ids: HashMap<&str, SourceId> = HashMap::new();
-    for (i, (path, src)) in libraries.iter().enumerate() {
+    // The payload check already caps this slice at MAX_LIBRARY_COUNT.
+    for ((path, src), source_id) in libraries.iter().zip(1..=u32::MAX) {
         if map.insert(path.as_str(), src.as_str()).is_some() {
             errors.push(
                 Diagnostic::error(
@@ -781,9 +794,7 @@ fn resolve_imports(
         }
         // Reserve the id from the *first* occurrence so it is deterministic even
         // when a later duplicate is rejected.
-        src_ids
-            .entry(path.as_str())
-            .or_insert_with(|| SourceId((i + 1) as u32));
+        src_ids.entry(path.as_str()).or_insert(SourceId(source_id));
     }
     if !errors.is_empty() {
         return Err(errors.finish());
@@ -1008,89 +1019,66 @@ fn resolve_library(
     Some(idx)
 }
 
-/// Keep only the library globals its functions and methods can observe. Top-level
-/// demonstration code, such as sample computations and `plot(...)` calls that
-/// produce output when the library is loaded, is not needed by an importer. Only
-/// globals that exported code depends on matter, so that display code is dropped.
-/// The rule: keep a global
-/// statement iff a name it assigns is (transitively) read by some library
-/// function body or by another kept global. Everything else — including every
-/// bare expression statement, which binds nothing — is dropped. (Limitation: a
-/// global expression statement that mutates kept state through a call, e.g. a
-/// top-level `array.push(g, 1)`, is also dropped; function bodies are the
-/// supported place for library logic.)
+/// Retain the globals used by library functions, without running unrelated
+/// demonstration code in an importer. A read needs the declaration and all
+/// writes. A write alone needs only its declaration. This follows assignments,
+/// including in value expressions, but not mutations through object methods.
 fn prune_library_globals(
     bodies: &[&pinewasm_syntax::FuncDef],
     globals: Vec<pinewasm_syntax::Stmt>,
 ) -> Vec<pinewasm_syntax::Stmt> {
-    use std::collections::HashSet;
+    use pinewasm_syntax::NameUse;
+    use std::collections::HashMap;
 
-    // A dotted read (`cfg.field`, `helper(x)`) depends on its head segment;
-    // module globals are always plain names.
-    fn head(name: &str) -> &str {
-        name.split('.').next().unwrap_or(name)
+    // Index each declaration and writer once. A long chain of initializers
+    // should not require a full rescan of the library for every link.
+    let mut declarations = HashMap::<&str, Vec<usize>>::new();
+    let mut writers = HashMap::<&str, Vec<usize>>::new();
+    let mut dependencies = vec![Vec::new(); globals.len()];
+    fn root(name: &pinewasm_syntax::Ident) -> &str {
+        name.name.split('.').next().unwrap_or(&name.name)
+    }
+    // A field write such as `p.value := x` needs the object in `p`, so it also
+    // needs the statements that assign `p`.
+    fn needed(name: &pinewasm_syntax::Ident, usage: NameUse) -> NameUse {
+        if name.name.contains('.') {
+            NameUse::Read
+        } else {
+            usage
+        }
+    }
+    for (i, stmt) in globals.iter().enumerate() {
+        stmt.for_each_outer_name(&mut |name, usage| {
+            let key = root(name);
+            match usage {
+                NameUse::Declare => declarations.entry(key).or_default().push(i),
+                NameUse::Reassign => {
+                    writers.entry(key).or_default().push(i);
+                    dependencies[i].push((key, needed(name, usage)));
+                }
+                NameUse::Read => dependencies[i].push((key, usage)),
+            }
+        });
     }
 
-    // Names a function body reads OR reassigns (private functions included:
-    // they only run via exported ones, so their dependencies must survive). A
-    // `:=` inside a function targets an outer/module variable, so a global used
-    // *only* as a reassignment target — `export set(v) => state := v` — is a
-    // real dependency whose declaration must be kept, even though it is never
-    // read there.
-    let mut needed: HashSet<String> = HashSet::new();
+    let mut pending = Vec::new();
     for def in bodies {
-        let mut visit = |ident: &pinewasm_syntax::Ident| {
-            needed.insert(head(&ident.name).to_string());
-        };
-        for stmt in &def.body {
-            stmt.for_each_read_ident(&mut visit);
-            stmt.for_each_reassigned_name(&mut visit);
-        }
-        for param in &def.params {
-            if let Some(default) = &param.default {
-                default.for_each_ident(&mut visit);
-            }
-        }
+        def.for_each_outer_name(&mut |name, usage| pending.push((root(name), needed(name, usage))));
     }
-
-    let reads: Vec<HashSet<String>> = globals
-        .iter()
-        .map(|s| {
-            let mut set = HashSet::new();
-            s.for_each_read_ident(&mut |i| {
-                set.insert(head(&i.name).to_string());
-            });
-            set
-        })
-        .collect();
-    let writes: Vec<HashSet<String>> = globals
-        .iter()
-        .map(|s| {
-            let mut set = HashSet::new();
-            s.for_each_assigned_name(&mut |i| {
-                set.insert(head(&i.name).to_string());
-            });
-            set
-        })
-        .collect();
-
-    // Fixpoint: keeping a statement makes its reads needed, which can keep
-    // an earlier statement on the next pass.
     let mut keep = vec![false; globals.len()];
-    loop {
-        let mut changed = false;
-        for i in 0..globals.len() {
-            if keep[i] || writes[i].is_disjoint(&needed) {
-                continue;
+    while let Some((name, usage)) = pending.pop() {
+        let reads = usage == NameUse::Read;
+        let assignments = if reads { writers.remove(name) } else { None };
+        for i in declarations
+            .remove(name)
+            .into_iter()
+            .chain(assignments)
+            .flatten()
+        {
+            if !keep[i] {
+                keep[i] = true;
+                pending.append(&mut dependencies[i]);
             }
-            keep[i] = true;
-            changed = true;
-            for name in &reads[i] {
-                needed.insert(name.clone());
-            }
-        }
-        if !changed {
-            break;
         }
     }
     globals

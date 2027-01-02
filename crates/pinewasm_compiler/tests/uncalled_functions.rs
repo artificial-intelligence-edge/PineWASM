@@ -634,7 +634,7 @@ fn a_call_that_can_mean_a_method_of_the_script_is_left_to_a_call() {
     assert_eq!(errors(&found), at_places(&[output], &places, body));
 }
 
-/// `close.m()` is refused in a body that a call reaches. A method `m` exists,
+/// Whether `close.m()` finds a method depends on the types. A method `m` exists,
 /// so its name is no unknown one.
 #[test]
 fn a_method_of_a_built_in_value_is_left_to_a_call() {

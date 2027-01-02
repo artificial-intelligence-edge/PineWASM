@@ -544,9 +544,8 @@ pub struct UnsupportedVisualOption {
     pub reason: String,
 }
 
-/// One style scalar the compiler could not fold to a literal, but which is
-/// side-effect-free over `input.*` declarations and therefore fixed for the
-/// whole run.
+/// A fixed style scalar carried as an expression. This includes literal
+/// stroke widths too large for [`DisplayStyle::line_width`].
 ///
 /// Pine's qualifier lattice is what makes this safe: an expression built only
 /// from constants, input reads, and pure functions is at most `input`-qualified,
@@ -847,7 +846,8 @@ pub struct DisplayStyle {
     pub plot_style: PlotStyleKind,
     /// Stroke pattern for line-like outputs.
     pub line_style: PlotLineStyle,
-    /// Stroke-width value retained for host rendering.
+    /// Stroke width when no `linewidth` binding overrides it. Larger literal
+    /// widths use an exact integer in [`DisplayStyle::bound_scalars`].
     pub line_width: u32,
     /// Requested chart destinations, such as the pane or price scale.
     pub display: PlotDisplay,
@@ -915,9 +915,8 @@ pub struct DisplayStyle {
     /// Requested options a portable host cannot reproduce exactly.
     pub unsupported: Vec<UnsupportedVisualOption>,
     /// Style scalars the host must resolve from the run's inputs before
-    /// creating the series. Empty for the overwhelmingly common case of an
-    /// all-literal style, and skipped on the wire so those programs serialize
-    /// exactly as they did before this field existed.
+    /// creating the series. A binding takes precedence over the corresponding
+    /// static field. Empty lists are omitted on the wire.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bound_scalars: Vec<BoundStyleScalar>,
     /// Compiler-owned references, absent from resolved runtime snapshots.
@@ -1759,10 +1758,10 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (lower-timeframe bar magnifier data,
-/// synthetic-chart standard OHLC, and realtime tick scheduling) remain
-/// explicit metadata rather than being silently discarded; the runtime
-/// capability report documents whether the supplied feed can realize them.
+/// that require chart-host facilities (synthetic-chart standard OHLC and
+/// realtime tick scheduling) remain explicit metadata rather than being
+/// silently discarded; the runtime capability report documents whether the
+/// supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -1873,7 +1872,8 @@ pub struct StrategyInfo {
     /// Annual risk-free rate used by strategy performance ratios.
     #[serde(default = "default_strategy_risk_free_rate")]
     pub risk_free_rate: f64,
-    /// Request lower-timeframe intrabars for historical fill simulation.
+    /// Fill historical orders along the lower-timeframe bars that the host
+    /// supplies. The strategy result reports the bars that had none.
     #[serde(default)]
     pub use_bar_magnifier: bool,
     /// On synthetic charts, request host-supplied standard OHLC for fills.
@@ -1890,9 +1890,9 @@ pub struct StrategyInfo {
     /// sets it.
     #[serde(default)]
     pub calc_on_every_history_tick: bool,
-    /// The message from a `//@strategy_alert_message=...` compiler annotation,
-    /// if present (metadata only; the default alert message for the strategy).
-    /// Empty when the annotation is absent.
+    /// The default strategy alert message from the last standalone
+    /// `//@strategy_alert_message ...` annotation, or empty when absent.
+    /// The legacy equals-sign separator also works. This is metadata only.
     pub alert_message: String,
     pub span: Span,
 }
@@ -2546,7 +2546,8 @@ impl UnOp {
 }
 
 /// A run-constant numeric history index. Arithmetic retains fractional Pine
-/// integer division; truncation happens only at an explicit cast or index use.
+/// integer division until an explicit cast (whole part) or the index use
+/// (rounded down).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HtfHistoryOffset {
     Int(i64),
@@ -2772,6 +2773,7 @@ pub enum HtfExpr {
     /// Boolean result marker. The secondary evaluator carries booleans as
     /// exact `0.0`/`1.0` cells; this root marker preserves the Pine result type
     /// at the CSIL stack and VM boundary without changing arithmetic nodes.
+    /// A missing result becomes false there.
     BoolResult(Box<HtfExpr>),
     /// A numeric constant (ints already widened to float — the secondary
     /// context is float-only).
@@ -2798,7 +2800,7 @@ pub enum HtfExpr {
         source: Box<HtfExpr>,
     },
     /// History whose offset is run-constant numeric input arithmetic.
-    /// Binds and truncates the index before evaluating requested bars.
+    /// Binds and rounds down the index before evaluating requested bars.
     HistoryInput {
         history_slot: u32,
         offset: HtfHistoryOffset,
@@ -2816,8 +2818,8 @@ pub enum HtfExpr {
     /// Unary negation of a sub-expression.
     Neg(Box<HtfExpr>),
     /// A binary arithmetic/comparison over two sub-expressions. Comparisons
-    /// yield `1.0`/`0.0` (the secondary context is float-typed); an `na`
-    /// operand propagates to `na`.
+    /// yield `1.0`/`0.0` (the secondary context is float-typed). With an `na`
+    /// operand, arithmetic gives `na` and a comparison gives `0.0`.
     Binary {
         op: BinOp,
         /// True when the HIR node was integer-typed (`int OP int -> int`).
@@ -3480,6 +3482,15 @@ pub enum HirExprKind {
     BuildFootprint {
         selector: String,
     },
+    /// `request.footprint(ticks_per_row, va_percent, imbalance_percent)` with
+    /// the numeric arguments of the public manual, all three present and in
+    /// that order: an int, a float and a float. The VM works out the key of
+    /// the host table from their values ([`footprint::request_key`]), so an
+    /// input or a chart-dependent value chooses the entry. The object is the
+    /// one that [`HirExprKind::BuildFootprint`] builds.
+    BuildFootprintRequest {
+        args: Vec<HirExpr>,
+    },
     /// `request.security_lower_tf(symbol, timeframe, expression, ...)` — build the
     /// current bar's `array<float>` of intrabar values. `selector`
     /// is a stable, run-deterministic key from the (constant) symbol/timeframe
@@ -3585,10 +3596,9 @@ pub enum HirExprKind {
     /// A stateful `ta.*` call (`ta.change(...)`, `ta.sma(...)`). Each call
     /// site owns its own hidden slot (a synthetic `%hN` [`Symbol`], like
     /// [`HirExprKind::MaterializeHistory`]): when the site executes, the
-    /// coerced-to-float `source` is stored into the slot's current-bar cell
-    /// and the function's value is computed from the slot's history.
-    /// `length` is a compile-time int literal (1..=100000, `E0219`
-    /// otherwise).
+    /// source is stored in its current-bar cell. Change retains the source
+    /// type (int, float or bool). SMA stores floats. The compiled length is
+    /// the fixed value or the default replaced by a bound input at run time.
     TaCall {
         func: TaFunc,
         slot: SeriesSlot,
@@ -3598,8 +3608,9 @@ pub enum HirExprKind {
     /// `ta.sma`, `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode`,
     /// `ta.range`, `ta.wma`, or `ta.ema` with a runtime int length. The
     /// source and length are evaluated on every execution of the call site.
-    /// `ta.median`, `ta.mode` and `ta.range` retain source history; the
-    /// averages and extrema keep a per-site ring of observed values; EMA uses the slot as a state
+    /// Windows keep a per-site ring of present observations. The lags `ta.change`,
+    /// `ta.mom` and `ta.roc` read two endpoints; change keeps an int or bool
+    /// source as it is. EMA uses the slot as a state
     /// identity. Fixed literals and direct inputs keep their existing
     /// specialized paths.
     TaCallDynamic {
@@ -3872,7 +3883,7 @@ pub enum HirStmt {
     /// Desugared `log.info/warning/error(formatString, arg0, ...)`. The
     /// message is built with `str.format` placeholder rules from `format` and
     /// `args`; the VM records `(level, bar, message)` into the run outcome's
-    /// `logs` stream. `format` is a `string`; each `arg` is a scalar value.
+    /// `logs` stream. `format` is a `string`; each `arg` is a scalar or array.
     Log {
         level: LogLevel,
         format: HirExpr,
@@ -3982,6 +3993,14 @@ impl HirStmt {
     }
 }
 
+/// The most bars of history that a series keeps, and the largest
+/// `max_bars_back` that a script may ask for.
+pub const MAX_BARS_BACK_LIMIT: u32 = 5_000;
+
+/// The most bars of history that the built-in series of
+/// [`BuiltinSeries::has_extended_history`] keep.
+pub const EXTENDED_BARS_BACK_LIMIT: u32 = 10_000;
+
 /// Default historical-buffer ceiling used for Pine-style `max_bars_back`.
 pub fn default_max_bars_back() -> u32 {
     500
@@ -3997,7 +4016,7 @@ pub struct HirProgram {
     pub body: Vec<HirStmt>,
     /// Effective historical-buffer ceiling: the `max_bars_back` argument of
     /// the declaration, or the default without one, raised to the largest
-    /// top-level `max_bars_back(...)` call and the deepest literal history
+    /// `max_bars_back(...)` call and the deepest literal history
     /// offset. Semantics rejects a literal offset past the hard limit; dynamic
     /// offsets are checked by the VM against this carried value.
     #[serde(default = "default_max_bars_back")]
@@ -4646,6 +4665,12 @@ fn dump_expr_kind(
         }
         HirExprKind::BuildFootprint { selector } => {
             let _ = writeln!(out, "BuildFootprint [{selector}] : {ty}");
+        }
+        HirExprKind::BuildFootprintRequest { args } => {
+            let _ = writeln!(out, "BuildFootprintRequest argc={} : {ty}", args.len());
+            for arg in args {
+                dump_expr(out, program, arg, depth + 1, annotate);
+            }
         }
         HirExprKind::ReadSecurityLowerTf { selector } => {
             let _ = writeln!(out, "ReadSecurityLowerTf [{selector}] : {ty}");

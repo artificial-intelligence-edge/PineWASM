@@ -106,11 +106,11 @@ name resolution, type checking, and qualifier checking, and produces a
   `x[2]` becomes `HirExprKind::ReadVar { symbol, offset: 2 }`. A plain
   `close` or `x` is the same node with `offset: 0` — after HIR there is
   no distinction between "a variable" and "a history read at offset 0".
-  Literal offsets take this compact path. An integer expression offset uses
-  `ReadBuiltinDynamic`/`ReadVarDynamic`. Fractional runtime values from an
-  int-typed expression truncate toward zero, so `-0.5` selects offset zero;
-  a negative truncated value, `na`, or unavailable dynamic offset evaluates
-  to `na` rather than indexing memory.
+  Literal offsets take this compact path. Any other numeric offset uses
+  `ReadBuiltinDynamic`/`ReadVarDynamic`. A fractional runtime value rounds
+  down, so `-0.5` is the offset `-1`; a negative value after rounding, `na`,
+  or an unavailable dynamic offset evaluates to `na` rather than indexing
+  memory.
   History on a **compound** series expression (`(close - open)[1]`,
   `close[1][2]`) becomes
   `HirExprKind::MaterializeHistory { slot, expr, offset }`: a hidden
@@ -130,8 +130,8 @@ name resolution, type checking, and qualifier checking, and produces a
   int arguments; `math.abs`/`math.sign` preserve the numeric type;
   `math.min`/`math.max` stay int only when every argument is int) and
   materializes optional-argument defaults as ordinary constants —
-  `nz(x)` gains its typed zero (`0`, `0.0`, `false`) and `math.random()`
-  gains its `0.0`/`1.0` bounds. Namespaced **constants** (`math.pi`,
+  `nz(x)` gains its typed zero (`0`, `0.0`, or transparent black for a color)
+  and `math.random()` gains its `0.0`/`1.0` bounds. Namespaced **constants** (`math.pi`,
   `math.e`, `math.phi`, `math.rphi`) resolve during analysis and appear
   in HIR as plain `ConstFloat` nodes; the **`na` literal** appears as
   `ConstNa` carrying the type its context supplied (see
@@ -140,35 +140,41 @@ name resolution, type checking, and qualifier checking, and produces a
   functions below are **slot-based**: `ta.change(...)` and `ta.sma(...)`
   become `HirExprKind::TaCall { func, slot, source, length }` — each
   syntactic call site allocates its own hidden `%hN` slot (the same
-  synthetic-symbol machinery as materialized history), its `source` is
-  coerced to float, and its `length` carries the validated default integer
+  synthetic-symbol machinery as materialized history). Change preserves the
+  source type and SMA stores floats. The length carries the validated default
   (1..=100000; `ta.change` defaults to 1). A default outside that range is
   `E0219`, except where the call checks it: `length` is then 1 and the binding
   has `validate_on_call` (see `ta_input_bindings` below). An input-backed
   length additionally records a `ta_input_bindings` entry, and a length
   calculated from int inputs also records a `ta_input_formulas` entry. In MIR,
-  `ta.change` lowers to `StoreUserSeriesCurrent` + two `ReadUserSeries`
-  (offsets 0 and `length`) + a float `Binary -` — no new instruction —
-  while `ta.sma` lowers to `StoreUserSeriesCurrent` + the dedicated
+  fixed `ta.change` lowers to `StoreUserSeriesCurrent` + two `ReadUserSeries`
+  (offsets 0 and `length`) + an integer or float subtraction for numeric
+  sources or `!=` for Boolean sources. The existing CSIL operations are
+  `IntSub`, `F64Sub` and `CmpNe`. The mean `ta.sma` lowers to `StoreUserSeriesCurrent` + the dedicated
   `WindowMean { dst, slot, length }` instruction (`window_mean` in dumps),
   which becomes the `WINDOW_MEAN` opcode in CSIL (see the `ta_change_sma`
   snapshots in the semantics, MIR, and CSIL crates). Every other stateful
   builtin (`fixnan`, `math.sum`, and the `ta.*` engine batch — see
-  `docs/language-support.md`) is **engine-based**: the call site becomes
+  `docs/language-support.md`) is **engine-based**. The color overload of
+  `fixnan` captures the most recent present color with `ValueWhenColor` at
+  occurrence zero, saving the source once for the test and value. The call site becomes
   `HirExprKind::CallTaState { func, state, args }`, where `state` is a
   `TaStateId` into the program's `ta_states` table
   (`TaStateDecl { func, params }`), allocated by semantics **in syntactic
   order**, one per call site. Compile-time const parameters (window
   lengths, `ta.alma`'s offset/sigma as `f64` bit patterns, boolean flags
   as 0/1, `ta.valuewhen`'s occurrence, `ta.linreg`'s offset) are baked
-  into the declaration's `params`; only the runtime source operands
-  (numeric sources coerced to float, bool conditions for
-  `ta.barssince`/`ta.valuewhen`) remain as argument expressions. No hidden
-  slot is allocated — the VM owns the per-site state. The slot-based pair
-  keeps this lowering because it also exercises the hidden-slot machinery that
-  compound history needs; everything new goes through the engine, whose ring
-  buffers avoid burning one series slot (a full per-bar history vector)
-  per call site.
+  into the declaration's `params`; the runtime source operands (numeric
+  sources coerced to float, bool conditions for `ta.barssince`/`ta.valuewhen`)
+  and the [parameters read on each call](#ta-parameters-read-on-each-call)
+  remain as argument expressions. No hidden slot is allocated for these fixed
+  engine calls.
+  A runtime offset on `ta.change`, `ta.mom` or `ta.roc` instead lowers from
+  `TaCallDynamic` to `StoreUserSeriesCurrent` and `WindowStatisticDynamic`.
+  Change reads the slot's chart history. For an int or Boolean source that
+  instruction carries a `ta.valuewhen` tag and yields the earlier cell alone,
+  and `IntSub` or `CmpNe` follows as for a fixed length. Momentum and ROC keep an observation
+  ring and read only the slot's current value.
 - **The ternary conditional is a lazy expression node.**
   `cond ? a : b` becomes `HirExprKind::Ternary { cond, then_e, else_e }`:
   the condition is checked bool, the branch types are unified (identical
@@ -187,8 +193,8 @@ name resolution, type checking, and qualifier checking, and produces a
   `switch` first evaluates its subject **once** into its own hidden slot,
   then lowers to an if/else-if chain of `==` comparisons against that slot
   (subjectless switches use the arm conditions directly); an unmatched
-  switch stores `na` of the result type. Because the desugaring produces
-  only ordinary `HirStmt::If`/`Assign`/`ReadVar` nodes, these forms are
+  switch stores `na` of the result type, or `false` for a bool. Because the
+  desugaring produces only ordinary `HirStmt::If`/`Assign`/`ReadVar` nodes, these forms are
   **lazy** (only the taken branch runs, so `W0004` *does* fire for `ta.*` in
   a branch) and keep the stack-height-0 block-boundary invariant — the
   existing `HirStmt::If` MIR lowering and CSIL validator merge rules apply
@@ -279,6 +285,11 @@ explicit. Lowering is infallible: it requires an error-free
   operand stack on every edge). See the `for_loop`/`while_loop` snapshots in the MIR and CSIL
   crates and `nested_loops_validator_worklist_converges` in
   `pinewasm_csil`.
+- **A loop used as a value stores into hidden slots.** The analyzer resets one
+  slot per value to `na` (`false` for a bool) before the loop and stores the
+  value of the body's last statement at the end of each iteration that reaches
+  it. The expression reads the slots after the loop. A loop that initializes a
+  `var` also ends its body with a `break`. MIR and CSIL see an ordinary loop.
 - **`var` declarations become initialize-once diamonds.** A persistent
   declaration ends the current block with
   `Terminator::BranchIfSlotWritten { slot, written_block,
@@ -304,9 +315,10 @@ explicit. Lowering is infallible: it requires an error-free
   which takes its arguments in evaluation order and defines one result;
   the `na` literal is an ordinary `Const` with value `na`. Engine-backed
   stateful calls become `CallTa { dsts, state, args }` (`call_ta` in
-  dumps), consuming only the runtime source operands and defining
-  `dsts.len()` results — one for a scalar call, or the tuple's arity for a
-  tuple-returning one (three for `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for
+  dumps), consuming the runtime source operands and the parameters read on
+  each call, and defining `dsts.len()` results — one for a scalar call, or the
+  tuple's arity for a tuple-returning one (three for
+  `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for
   `ta.supertrend`); `MirMetadata` carries the `ta_states` declaration table through to
   CSIL. A **tuple destructuring** declaration (`[a, b, c] = ta.macd(...)`)
   lowers to one multi-result `CallTa` followed by one
@@ -356,7 +368,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `7` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, and [per-execution price requests](#per-execution-price-requests) `7`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `8` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, and [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -388,6 +400,19 @@ order arguments PineWASM supports (see the `ORDER` table below). Validators
 reject artifacts that predate these layouts rather than reinterpreting their
 shorter order stacks.
 
+A `CALL_PURE` for a numeric timestamp without a timezone carries the
+`TimestampExchange` tag. It consumes six integer fields and reads the
+exchange timezone for this run. The earlier `Timestamp` tag keeps its UTC
+meaning, and `TimestampTz` still consumes an explicit timezone and six
+fields. A reader without the new tag rejects it during decoding.
+
+The compiler emits an empty `PUSH_STR` for `string s = na`, the literal
+cast `string(na)` and the unmatched path of a string-valued `if` without an
+`else`. The branch rule applies to each string component of a tuple. An
+explicit `na` branch, an unavailable history sample and an unmatched
+string-valued `switch` still produce `na`. Existing programs keep the
+values encoded in their instructions.
+
 The string feature (`+` concatenation and the `str.*` namespace) uses the
 single `STR_CONCAT` opcode for string `+` (na-propagating). Scalar
 `str.*` functions reuse the `CALL_PURE` opcode (`PureFunc` tags:
@@ -400,6 +425,12 @@ returns `array<string>`, so it uses `CALL_COLLECTION` with the `StrSplit` tag.
 String work is metered by inspected or
 projected UTF-8 bytes and reserves the cumulative run-wide string budget; it
 is not a flat-cost pure surface.
+
+`CALL_PURE TimestampString 1` takes one string and returns an integer
+timestamp in milliseconds. Constant dates are folded in the compiler.
+The runtime checks the string lane and meters the input bytes. Earlier
+readers reject this new tag. The existing six- and seven-operand numeric
+calls retain their layouts.
 
 The **color** type uses the single `PUSH_COLOR r g b t` opcode. `#RRGGBB` /
 `#RRGGBBAA` literals and the 17 `color.*` named constants both lower to
@@ -419,12 +450,13 @@ whole percentages retain integer JSON encoding. The packed native RGBT ABI
 admits only proven whole percentages, rerouting other valid
 colors to the interpreter.
 
-The **dynamic history offset** feature (`x[n]` with `n` a series/simple `int`
+The **dynamic history offset** feature (`x[n]` with `n` a numeric
 expression) uses two opcodes, `READ_BUILTIN_DYNAMIC source` and
-`READ_USER_SLOT_DYNAMIC slot`, both popping an `int` offset from the stack (the
+`READ_USER_SLOT_DYNAMIC slot`, both popping a numeric offset from the stack (the
 literal-offset `READ_BUILTIN`/`READ_USER_SLOT` fast paths are separate). The VM maps
 the popped offset to a bar index (`na`, negative, or before bar 0 → `na`, never a
-panic) after checking the program's effective `max_bars_back` ceiling; a
+panic) after checking the program's effective `max_bars_back` ceiling (or
+10,000 for `open`, `high`, `low`, `close` and `time` when it is 5000); a
 non-negative runtime offset beyond that ceiling raises
 `HistoryBufferLimitExceeded`. See
 docs/pine-v6-coverage.md (§1.9) and docs/runtime.md.
@@ -466,6 +498,12 @@ result may be **references** — a `Value::Ref(HandleId)` into the per-run heap
 (see [runtime.md](runtime.md) *Collections*). Because the receiver handle is the
 first argument, it is deepest on the stack.
 
+For `array.from`, `ArrayFromTyped` carries the element type and any object type
+index in the operation itself. All 255 argument positions remain available.
+A non-missing literal fixes the storage even if every other input is missing,
+so those calls keep the original `ArrayFrom` representation. Earlier programs
+retain their original first-non-missing inference rule.
+
 A data table keyed by `CollectionFunc` (in `pinewasm_hir`) gives each
 function its arity bounds (`argc_bounds`), abstract operand categories
 (`operand_reqs` — `Ref`/`Elem`/`Int`/`Str`, top-of-stack first), abstract
@@ -480,12 +518,18 @@ duplicate the array cost their element count
 aggregate, transform, and sort functions `sum`/`avg`/`min`/`max`/`median`/`range`/`mode`/
 `variance`/`stdev`/`abs`/`standardize`/`sort`/`sort_indices`, each charged the
 receiver's element count). The numeric aggregates skip `na` elements
-and return `float` regardless of element type (an `array<int>` sum is a float);
-`array.sum` of an empty array is `0`, while `avg`/`min`/`max`/`median`/`range`/
-`mode` of an empty (or all-`na`) array are `na`. The `mode` tie-break chooses the smallest of the equally-frequent values.
+and return `float` regardless of element type. For `sum`, `min` and `max` of an
+`array<int>` the compiler casts the result back to int. An aggregate of an empty
+(or all-`na`) array is `na`. The `mode` tie-break chooses the smallest of the equally-frequent values.
 `variance`/`stdev` use the population
-form (denominator `n`); `sort`/`sort_indices` order `na` elements last
-and take an `order.ascending` (0) / `order.descending` (1) argument.
+form (denominator `n`); `sort`/`sort_indices` take an `order.ascending` (0) /
+`order.descending` (1) argument and order `na` elements last when ascending and
+first when descending.
+Over an array of user-defined objects, `sort`/`sort_indices` have a third operand
+and `binary_search`/`binary_search_leftmost`/`binary_search_rightmost` have a third
+operand after the searched value: the index of the field that they compare. An array
+of plain values never has it, so its calls keep two operands. An `na` object raises
+`NaFieldAccess`.
 The boolean reductions `array.every`/`array.some` also reduce over every element
 (linear cost) but return `bool`, not a callback result; they take no
 function argument. An element counts as "true" when it is a `true` bool or a
@@ -528,12 +572,15 @@ tags** — the key type tag (deepest) and the value type tag (top) — encoded b
 value type as `1000 + type_id`) and decoded by the VM with `ElemType::from_tag`. The registry exposes one surface name per
 key/value pairing (`map.new_string_float`, `map.new_int_int`, ...), each of
 which lowers to the same `map.new` tag with its two tags. `map.put` returns the
-**previous value** for the key (or `na`), so — unlike `array.push` — it is
+**previous value** for the key (or `na`; `false` for a bool value type), so — unlike `array.push` — it is
 value-producing (a bare `map.put(...)` statement raises the `W0002` discard
 warning); `map.clear`/`map.put_all` are void mutators (push a placeholder `na`).
 `map.keys`/`map.values` allocate and push a fresh `array<K>`/`array<V>` handle in
 **insertion order** (maps are insertion-ordered); `map.get`/`map.remove`
-return the value type or `na`. **Metering:** `map.size` is O(1) (cost 1); the
+return the value type or `na`, or `false` for a bool value type. `na` is a valid key and matches itself, except in
+a map with `bool` keys, where it is a `TypeMismatch`. A compiled script never
+pushes one there, because a bool without data is `false`. In a map with `string`
+keys an empty string is the same key as `na`. **Metering:** `map.size` is O(1) (cost 1); the
 scanning/duplicating operations `put`/`get`/`contains`/`remove`/`clear`/`keys`/
 `values`/`copy`/`put_all` are O(n), charged the receiver's entry count (a Vec-
 backed lookup scans entries, so their cost is honest), and `put_all` additionally
@@ -553,23 +600,33 @@ predicates, plus the constructor `matrix.new`). The typed constructor
 element-type tag (top of stack) is a `ConstInt` encoded by `ElemType::to_tag`,
 the same scheme `map.new` uses. Cells are stored **row-major** in
 `HeapObj::Matrix { elem_ty, rows, cols, items }`. The elementwise/linear-algebra
-ops that take a second operand (`sum`/`diff`/`mult`) accept **either** a matrix
-handle **or** a scalar — the CSIL-level operand category is `Elem` (any value), and
+ops that take a second operand (`sum`/`diff`/`mult`) accept a matrix handle
+or a scalar in their matrix-returning forms — the CSIL-level operand category is `Elem` (any value), and
 the checker owns the static disambiguation (same-shape matrix, or a scalar of the
 element type). Structural `transpose`/`submatrix` results preserve `matrix<T>`;
-`row`/`col` preserve `array<T>`; and explicit-index `remove_row`/`remove_col`
-mutate the receiver while returning the removed `array<T>`. Those arrays are
+`row`/`col` preserve `array<T>`; and `remove_row`/`remove_col`
+mutate the receiver while returning the removed `array<T>`. Omitted removal
+indices lower to the current dimension minus one. Omitted submatrix bounds
+lower to zero or the current dimension. The compiler binds the receiver
+and supplied indices once before reading the dimensions. These arrays are
 shallow for reference-valued cells: their `Value::Ref` handles are copied or
 moved without cloning the target object. The four `CollectionFunc` tags keep their one-result stack discipline.
 `row`/`col` keep the cell type instead of widening to float, and the two
 removals return the detached array rather than a placeholder `na`. A removal
-whose result is discarded stays stack-compatible. The numeric
-`sum`/`diff`/`mult`/`inv`/`pow`/`kron` operations allocate a **fresh float
-matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
+whose result is discarded stays stack-compatible. The checker selects
+`MatrixMultVectorInt` or `MatrixMultVectorFloat` for matrix–vector
+multiplication. Both consume two references and return a fresh array of row
+dot products. Two integer inputs select checked integer arithmetic. A floating
+input selects a floating-point result.
+A missing term or arithmetic overflow makes the affected row `na`.
+The numeric `sum`/`diff`/`inv`/`pow`/`kron` operations and the matrix and
+scalar forms of `mult` allocate a **fresh float matrix**; `det`/`trace`/the aggregates reduce to a scalar `float`; the `is_*`
 predicates push a `bool`. **Metering:** every
 `matrix.*` op is in the linear-cost class, charged the receiver's cell count
 (`matrix.new` charges `rows * columns`; `matrix.concat`/`matrix.kron` additionally
-charge the second matrix). **Structured errors, never panics:** out-of-bounds
+charge the second matrix). Vector multiplication costs
+`max(1, rows) * max(1, columns)`, including the output for zero-width rows.
+**Structured errors, never panics:** out-of-bounds
 cell coordinates and row/column indices → `CollectionIndexOutOfBounds`; a shape
 disagreement (`mult` inner dimensions, elementwise `sum`/`diff` shapes, `concat`
 column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
@@ -577,13 +634,26 @@ column counts, non-square `det`/`inv`, bad `reshape` element count) → the new
 on an `na` matrix → `NaMethodReceiver`; growth past the budget, or past the
 100 000 elements of one matrix, → `CollectionLimitExceeded`. Linear-algebra kernels use LU / Gauss-Jordan with
 partial pivoting; `matrix.eigenvalues`/`eigenvectors` use the cyclic Jacobi
-algorithm for **symmetric** matrices and `matrix.pinv` the normal equations for
-**full-rank** matrices (non-symmetric eigen / rank-deficient pinv →
-`MatrixDimensionMismatch`/`MatrixSingular`, never a panic). Optional removal
-indices, in-place `matrix.sort`, numeric type-preserving overloads, and the
-broader numerical algorithms remain deferred, along with the `matrix.fill`
-invalid-range runtime errors and the `matrix.mult` matrix-vector overload (see
-the coverage matrix).
+algorithm for matrices whose mirrored cells differ by at most `1e-9` times the
+largest cell, or by at most `1e-9` while that is no more than a thousandth of
+the largest cell. For other square matrices the VM uses
+shifted real QR. In addition to the initial cell scan, an order-`n` matrix
+costs `n³` for reduction, `n²` for each QR step (at most 96 between
+deflations) and `n³` for back substitution and residual checks when the
+script asks for eigenvectors. Complex pairs, unresolved blocks and invalid
+vectors produce a matrix dimension error, unless all mirrored cells differ by
+at most `1e-9`. Such a matrix then uses the Jacobi algorithm. For a nonsingular square matrix, `matrix.pinv`
+returns the result of `matrix.inv`. For other matrices the VM uses a
+one-sided Jacobi SVD, first with columns (rows of a wide matrix) of unit
+length. If that or the rank test shows a lower rank, an SVD of the matrix as given
+produces the result. The VM charges the cell count for the scan. One unit of
+work is the cell count times the smaller dimension. The VM charges one unit
+each for the inverse, the check of the inverse, the rank test, each sweep and
+each final product. The limit is 64 sweeps for each SVD. Missing or non-finite
+cells, nonconvergence and non-finite output produce `MatrixSingular`.
+`matrix.sort` reorders the rows in place. Numeric overloads that keep an integer
+type remain deferred, except `matrix.mult` with a vector, along with the
+`matrix.fill` invalid-range runtime errors (see the coverage matrix).
 
 **User-defined types** use **four** small opcodes — `NEW_OBJECT
 { type_id, field_count }`, `COPY_OBJECT { type_id }`, `GET_FIELD { field_idx }`,
@@ -657,15 +727,30 @@ dedups once per bar PER CALL SITE, keyed by the `ALERT` instruction's pc
 (a distinct `alert()` call is a distinct `ALERT` opcode); `freq_all` fires every call).
 `ALERT_CONDITION` pops `message` (top), `title`, then a bool `condition`, and
 appends an event only when `condition` is true (freq `once_per_bar_close`). All
-three push nothing; the `alerts` vector and the per-bar alert flag are
-snapshotted/restored for realtime rollback, while recorded `logs` survive it.
-**Metering:** `LOG` costs `argc` units; `ALERT`/`ALERT_CONDITION` cost 1 unit
-each.
+three push nothing. Logs survive rollback. On an open realtime bar, fired
+alerts and their once-per-site markers survive later updates. Close-only calls
+wait for confirmation, and a further calculation on the closing tick replaces
+them. Replacing a committed bar restores its alert mark.
+**Metering:** `LOG` costs `argc` units. When an argument is an array, it also
+costs the length in bytes of the format and of the finished message, and each
+use of an array in the format costs its element count times (1 + the length of
+its number pattern). `ALERT`/`ALERT_CONDITION` cost 1 unit each.
 
-The **pivot-point levels** opcode (PPL, `ta.pivot_point_levels(type, anchor)`)
-is the single `READ_PIVOT_LEVELS { system, anchor_seconds }` op.
-It sidesteps the array-returning-stateful
-engine plumbing entirely by riding the RESAMPLE machinery, exactly like
+The **pivot-point levels** function,
+`ta.pivot_point_levels(type, anchor, developing)`, lowers to
+`CALL_PIVOT_POINT_LEVELS 3`, which pops a type string and two bools. The three
+operands are read each time the call runs. A bar whose anchor is true ends one
+period and starts the next. The VM keeps the prices of the periods for each call
+site, puts them back before each live tick, and pushes a fresh `array<float>`
+with the 11 levels in the order given below. Every level is `na` until there is a
+period to read. An unknown type, or Woodie with `developing` true, stops the run
+with `Unsupported`.
+
+The older form, `READ_PIVOT_LEVELS { system, anchor_seconds }`, has a fixed
+system and a fixed anchor length. The compiler no longer emits it. It stays for
+serialized programs, and the rest of this description is about it. It sidesteps
+the array-returning-stateful engine plumbing entirely by riding the RESAMPLE
+machinery, exactly like
 `READ_SECURITY`: the VM resamples the chart feed to `anchor_seconds` (the same
 `pinewasm_vm::resample` used by `request.security`, memoized once per run per
 anchor), reads the anchor period STRICTLY BEFORE the current forming one
@@ -676,10 +761,8 @@ allocates a fresh `HeapObj::Array { elem_ty: Float, items }`, pushing the
 `array<float>`). The result is the 11-slot order
 `[P, R1, S1, R2, S2, R3, S3, R4, S4, R5, S5]`; a level a system omits is `na`
 (Fibonacci's R4/S4/R5/S5). Before any prior anchor period exists (the first
-period), the array is EMPTY. `system` (a [`PivotSystem`] tag folded from the
-const `type` string) and `anchor_seconds` (folded from the const `anchor`
-timeframe, default `"1D"`) are baked at analysis (a non-const or unknown system
-is an `E0247` diagnostic, never reaching the CSIL). The abstract-stack validator
+period), the array is EMPTY. `system` (a [`PivotSystem`] tag) and
+`anchor_seconds` are fixed in these programs. The abstract-stack validator
 treats it like the other array-builders (pushes `Ref`). Allocating the array
 charges its elements against the run's `max_collection_elements` budget (a
 structured `CollectionLimitExceeded` past the cap, never a panic).
@@ -692,8 +775,11 @@ The **timeframe-time** function forms
 operands (timeframe string, session string, timezone string, chart-bars-back int,
 timeframe-bars-back int). The VM validates those strings at runtime, applies the
 same RESAMPLE machinery as `request.security`, filters by the requested session
-in the requested fixed-offset timezone, and pushes the selected bucket's open or
-close epoch ms. Invalid runtime strings or out-of-range offsets yield `na`.
+in the requested timezone (an IANA name or a fixed offset), and pushes the
+selected bucket's open or close epoch ms. An invalid session, an out-of-range
+offset or a timeframe shorter than the chart's yields `na`. An invalid timeframe
+stops the run with `Unsupported`, and so does an unknown timezone when the call
+has session hours to read in it.
 `time_close()` clips to the session close when the selected bucket extends past
 the session window.
 
@@ -850,6 +936,10 @@ An `CsilProgram` contains:
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
   The VM stops a request that reads it without a known clock.
+  A program may hold `CALL_PIVOT_POINT_LEVELS`, the instruction of
+  `ta.pivot_point_levels`. It runs on the requested bars.
+  Older validators refuse it in a request program, even at ABI 5.
+  The older `READ_PIVOT_LEVELS` stays refused.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the
@@ -877,12 +967,13 @@ lookahead_on }` for a COMPOUND `expression` (e.g. `ta.sma(close, 2)` or
 `CsilFunction`, the analyzer lowers the checked sub-expression into a compact,
 serializable `HtfExpr` tree (OHLCV reads, `barstate.islast` and
 `barstate.isrealtime`, literals, unary neg, binary arithmetic/comparison,
-slot-based `ta.sma`/`ta.change`, and engine-backed `ta.ema`, `ta.hma`,
-`ta.vwma`, and `ta.atr` with per-site state-slot indices in the secondary
-context's OWN state space).
+slot-based `ta.sma`/`ta.change`, and engine-backed `ta.ema`, `ta.rsi`, `ta.wma`,
+`ta.hma`, `ta.vwma`, and `ta.atr` with per-site state-slot indices in the
+secondary context's OWN state space).
 Boolean expression roots use `HtfExpr::BoolResult` to preserve the Pine type at
 the VM and typed-CSIL boundary; the secondary numeric cells encode false/true
-as exact `0.0`/`1.0` values.
+as exact `0.0`/`1.0` values. A comparison with a missing operand is `0.0`, and a
+missing result reads as `false`.
 `HtfExpr::InputSource` and `HtfExpr::TaInput` preserve direct source and length
 input references; the VM binds their run-selected values before costing and
 evaluating the same-feed tree. `HtfExpr::TaFormula` carries a length
@@ -969,6 +1060,29 @@ on such a symbol holds nothing to run on the chart's bars, and reads `na` as
 before.
 `renderingContract().programRuntimeAbi.requestSelectors` publishes the version.
 
+#### TA parameters read on each call
+
+`TaStateDecl` has a third field, `runtime_params`: one bit for each entry of
+`params` that `CALL_TA` pops from the stack instead (bit `i` is `params[i]`).
+The values are floats, in parameter order, above the operands of the function.
+The entry in `params` is then a legal placeholder. The serialized form leaves
+the field out when it is zero, so a program without such a parameter keeps its
+form. Only the parameters that `TaStateDecl::runtime_param_name` names may be
+read this way: a length never is, because it sizes the state of the call. The
+validator also refuses a bit whose parameter is bound to an input.
+
+Before the state advances, each value is checked by the rule of its parameter.
+A value out of range stops the run with `InvalidTaLength`. A `ta.linreg` offset
+takes the whole part. `na` passes only for `ta.bb`/`ta.bbw`/`ta.kc`/`ta.kcw`
+`mult`, the `ta.supertrend` factor and the `ta.alma` offset. A
+`ta.supertrend` call without a factor pushes two `na` values, advances its
+average true range and keeps its bands.
+
+A program with such a call requires runtime ABI 8, and the validator rejects
+ABI 8 without one. The version is exposed as
+`renderingContract().programRuntimeAbi.taRuntimeParameters`. In the text dump
+the entry reads `TA_STATE i func [params] runtime:p`.
+
 #### Per-execution price requests
 
 `READ_DYNAMIC_SECURITY { spec }` (`ReadDynamicSecurity` in a serialized
@@ -984,7 +1098,7 @@ use and reuses that resolution on later visits. The current bar determines
 the price. The [runtime contract](runtime.md#prices-selected-on-each-execution)
 covers discovery, host tables and realtime restrictions.
 
-A program containing this instruction requires runtime ABI 7. The validator
+A program containing this instruction requires runtime ABI 7 or higher. The validator
 also rejects ABI 7 without this instruction. The version is exposed as
 `renderingContract().programRuntimeAbi.dynamicSecurity`. The native AOT,
 linked chart and standalone WebAssembly compilers reject this opcode. Use
@@ -1027,28 +1141,33 @@ Semantics are as implemented by `pinewasm_vm`.
 | `POP` | — | 1→0 | Discard the top of stack (balances `Discard`ed expressions). |
 | `READ_BUILTIN source offset` | builtin series, offset | 0→1 | Push the builtin series value at bar `bar − offset`. `na` if that underflows bar 0. Non-finite input data is normalized to `na` at the read. The int-typed sources (`BAR_INDEX` and the time/calendar series, per `BuiltinSeries::is_int()`) push **int**; the `series bool` `barstate.*` predicates (per `BuiltinSeries::is_bool()`) push **bool**; the OHLCV and derived-average series push floats. Time/calendar, `barstate.*`, and `strategy.*` getters are all `BuiltinSeries` variants and reuse this opcode. The driver supplies the bar-state flags. The VM reads strategy getters from a per-bar broker snapshot (frozen at the start of each bar after prior-bar fills) rather than market data, so history (`strategy.position_size[1]`) reads the prior bar's snapshot; trade-count getters push **int**, while monetary and size getters push **float** (a flat/no-trades metric surfaces as `na`). Strategy getters are compile-gated to `strategy()` scripts (`E0241`). |
 | `READ_USER_SLOT slot offset` | slot, offset | 0→1 | Push the user series value at bar `bar − offset`; `na` if before bar 0 or the cell was never written. |
-| `READ_BUILTIN_DYNAMIC source` | builtin series | 1→1 | Pop an `int` bar offset and push builtin `source` read at `bar − offset` — the runtime-offset form of `READ_BUILTIN` (`close[n]` with `n` a series/simple `int` expression). A finite fractional runtime offset truncates toward zero (`-0.5` becomes zero). A negative truncated offset (future bar), an offset before bar 0, an `na`/non-numeric value, or an unrepresentable offset pushes `na` (never a panic). A non-negative offset greater than `ProgramMetadata.max_bars_back` raises `HistoryBufferLimitExceeded`. Result type mirrors `READ_BUILTIN` (int for `is_int()` sources, bool for `is_bool()`, float otherwise). |
-| `READ_USER_SLOT_DYNAMIC slot` | slot | 1→1 | Pop an `int` bar offset and push the user `slot` value at `bar − offset` — the runtime-offset form of `READ_USER_SLOT`. A finite fractional runtime offset truncates toward zero. Out-of-range (negative after truncation / before bar 0 / unwritten), unrepresentable, or `na`/non-numeric offsets push `na`, except a non-negative offset greater than `ProgramMetadata.max_bars_back` raises `HistoryBufferLimitExceeded`. Compound history with a dynamic offset (`(close − open)[n]`) lowers to `STORE_USER_SLOT_CURRENT` into the site's hidden slot followed by `READ_USER_SLOT_DYNAMIC`. |
+| `READ_BUILTIN_DYNAMIC source` | builtin series | 1→1 | Pop a numeric bar offset and push builtin `source` read at `bar − offset` — the runtime-offset form of `READ_BUILTIN` (`close[n]` with `n` a numeric expression). A finite fractional runtime offset rounds down (`-0.5` becomes `-1`). A negative offset after rounding (future bar), an offset before bar 0, an `na`/non-numeric value, or an unrepresentable offset pushes `na` (never a panic). A non-negative offset greater than `ProgramMetadata.max_bars_back` raises `HistoryBufferLimitExceeded`; when that is 5000, the limit is 10,000 for `open`, `high`, `low`, `close` and `time`. Result type mirrors `READ_BUILTIN` (int for `is_int()` sources, bool for `is_bool()`, float otherwise). |
+| `READ_USER_SLOT_DYNAMIC slot` | slot | 1→1 | Pop a numeric bar offset and push the user `slot` value at `bar − offset` — the runtime-offset form of `READ_USER_SLOT`. A finite fractional runtime offset rounds down. Out-of-range (negative after rounding / before bar 0 / unwritten), unrepresentable, or `na`/non-numeric offsets push `na`, except a non-negative offset greater than `ProgramMetadata.max_bars_back` raises `HistoryBufferLimitExceeded`. Compound history with a dynamic offset (`(close − open)[n]`) lowers to `STORE_USER_SLOT_CURRENT` into the site's hidden slot followed by `READ_USER_SLOT_DYNAMIC`. |
 | `STORE_USER_SLOT_CURRENT slot` | slot | 1→0 | Pop a value into the current bar's cell of `slot`, and set the slot's written flag (persisted across bars; carry-forward never sets it). |
 | `READ_INPUT input` | input id | 0→1 | Push the value of `inputs[input]`, resolved from the host override map (`RunOptions.inputs`, keyed by id) or the declared default. The pushed abstract type is fixed by the declaration's kind (`Int`/`F64`/`Bool`/`Str`/`Color`, `F64` for `input.source`, `Int` for `input.time` and `input.enum`, `F64` for `input.price`); the validator reads it from the `inputs` table. An out-of-range `input` is rejected by the validator and is `InvalidProgram` at runtime. For `input.source` the value is the selected builtin series' current-bar sample. **Metering:** costs a push (no window scan). |
 | `READ_SECURITY selector source htf_seconds gaps_on lookahead_on` | optional host selector, builtin series, HTF length (s), two mode flags | 0→1 | Push the `request.security` value for the current bar. With no selector, read builtin series `source` over the chart feed resampled to `htf_seconds`, mapped back onto this chart bar honoring `gaps_on`/`lookahead_on`; `gaps_on` yields `na` between HTF closes and `lookahead_on` reads the still-forming bucket (repaints). With a selector, read `MarketData::request_data[selector]` for the current bar (`security/<symbol>/<timeframe>/<source>`), using `na` for missing/non-finite/out-of-range host samples; a symbol that is worked out to be the chart's reads the chart feed. Always a float. Only a float-producing `source` reaches here (the analyzer rejects the rest). The VM memoizes same-feed back-mapped series per `(source, htf_seconds, gaps_on, lookahead_on)` site, so same-feed resampling runs once per run. **Metering:** costs 1 unit. |
 | `READ_DYNAMIC_SECURITY spec` | price source, symbol kind, chart timeframe and two mode flags | 2→1 | Read the selected price at the current bar. Operand text, retained contexts and host bar mapping count against the run budgets. |
-| `READ_SECURITY_EXPR selector expr htf_seconds gaps_on lookahead_on` | optional host selector, `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; pushes float-or-`na`, or a bool for a `BoolResult` root. A selector is present when the run works the symbol out: another symbol than the chart's reads the host's series. **Metering:** costs 1 unit after the per-run memo is built. |
-| `READ_REQUEST_PROGRAM program.output htf_seconds gaps_on lookahead_on` | request program and its output, HTF length (s), two mode flags | 0→1 | Push the output's value for the current chart bar. The first read runs `request_programs[program]` over the resampled bars, with its own variables and state, and keeps every output for the run. After a live tick, the next read runs only the resampled bars that changed. The results map back to chart bars as for `READ_SECURITY`. The pushed type is the output's. An int output that an uneven `int / int` can reach carries the `fraction` mark, which the validator recomputes, and pushes the fraction. An int whose absolute value is 2^53 or more stops the run (`Unsupported`), because the program's float does not hold every int from there on. **Metering:** costs 1 unit after that first read, which costs what the program spent plus the mapping. |
+| `READ_SECURITY_EXPR selector expr htf_seconds gaps_on lookahead_on` | optional host selector, `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; pushes float-or-`na`, or a bool for a `BoolResult` root (`false` where there is no value). A selector is present when the run works the symbol out: another symbol than the chart's reads the host's series. **Metering:** costs 1 unit after the per-run memo is built. |
+| `READ_REQUEST_PROGRAM program.output htf_seconds gaps_on lookahead_on` | request program and its output, HTF length (s), two mode flags | 0→1 | Push the output's value for the current chart bar. The first read runs `request_programs[program]` over the resampled bars, with its own variables and state, and keeps every output for the run. After a live tick, the next read runs only the resampled bars that changed. The results map back to chart bars as for `READ_SECURITY`, but a bool output is `false` where there is no value. The pushed type is the output's. An int output that an uneven `int / int` can reach carries the `fraction` mark, which the validator recomputes, and pushes the fraction. An int whose absolute value is 2^53 or more stops the run (`Unsupported`), because the program's float does not hold every int from there on. **Metering:** costs 1 unit after that first read, which costs what the program spent plus the mapping. |
 | `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The deprecated `request.quandl` tag is an accepted stub that always yields `na`. **Metering:** costs 1 unit. |
-| `BUILD_FOOTPRINT selector` | selector string | 0→1 | Build and push the current bar's order-flow `footprint` object (the `footprint` namespace; backs `request.footprint()`). The VM materializes the object from the optional per-run host table `MarketData::footprint_data`, keyed by `selector` (a compile-time key `footprint/…` folded from the call's constant string arguments): it allocates a `volume_row` heap object per host row, the trailing `rows` array (`array<volume_row>`), then the `footprint` object (seven scalar order-flow fields + `rows`), and pushes its handle (`Ref`). A miss (the default), or a `null`/absent bar entry, yields an object whose scalar fields are all `na`, whose imbalance flags are `false`, and whose `rows` array is empty. No second data feed is involved; this value-tested host interface is deliberately narrower than the full feed API. The scalar accessors (`footprint.*`/`volume_row.*`) are plain `GET_FIELD` reads over the object, so an `na` receiver raises `NaFieldAccess` (never a panic). Allocating past `RunOptions.max_collection_elements` raises `CollectionLimitExceeded`. **Metering:** costs 1 unit. |
+| `BUILD_FOOTPRINT_ROWS selector` | selector string | 0→1 | Allocate a `volume_row` object per host row, the rows array and a `footprint` object from `MarketData::footprint_data`. Fields 0–3 hold aggregates, 4–6 hold the selected POC, VAH and VAL row handles, and field 7 holds the array. A missing sample yields missing aggregates and levels and an empty array. See the [host selection rules](runtime.md). Field access on an `na` receiver raises `NaFieldAccess`. Allocation is subject to the collection limit. Costs 1 unit plus 1 per host row. |
+| `BUILD_FOOTPRINT selector` | selector string | 0→1 | Earlier programs use numeric prices in fields 4–6. This opcode retains those fields and costs 1 unit. |
 | `READ_SECURITY_LOWER_TF selector` | canonical host selector | 0→1 | Allocate and push the current bar's `array<float>` from `MarketData::security_lower_tf_data`. A missing selector or bar yields an empty array; the VM does not fabricate intrabar data. Allocation charges the collection budget. **Metering:** costs 1 unit. |
+| `CALL_PIVOT_POINT_LEVELS argc` | operand count, always 3 | 3→1 | Pop the developing flag (bool), the anchor (bool) and the type (string), advance the site's period, and push a fresh float array of 11 levels in `P,R1,S1,…` order (unsupported levels are `na`). The levels come from the last completed period, or from the current one when developing is true. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_PIVOT_LEVELS system anchor_seconds` | pivot system, anchor length (s) | 0→1 | Resample the chart feed, compute the requested pivot system from the prior completed anchor bucket, and push a fresh float array in `P,R1,S1,…` order (unsupported levels are `na`). Before a completed bucket exists, push an empty array. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_TIME_TF close tf_seconds` | open/close selector, timeframe length (s) | 0→1 | Push the epoch-millisecond open or close of the chart bar's enclosing timeframe bucket. This baked-timeframe opcode remains serializable; Pine's runtime timeframe/session overloads use `CALL_PURE`. **Metering:** costs 1 unit. |
 | `FOOTPRINT_ROW_BY_PRICE` | — | 2→1 | Pop a price (top) and a `footprint` object handle, and push the object's matching `volume_row` handle — the first row whose `[down_price, up_price]` range contains the price — or `na` when no row matches (or the footprint has no rows, or the price/bounds are non-finite). Backs `footprint.get_row_by_price(fp, price)`. An `na` footprint receiver raises `NaFieldAccess` (mirrors field access); never panics. **Metering:** costs 1 unit. |
+| `BUILD_FOOTPRINT_REQUEST` | — | 3→1 | Pop the imbalance percentage (top, float), the value-area percentage (float) and the ticks per row (int), and push the `footprint` object of the host entry that they name. Backs the documented `request.footprint(ticks_per_row, va_percent, imbalance_percent)`. The key is `footprint:ticks_per_row=<int>,va_percent=<number>,imbalance_percent=<number>`, with each number written as its shortest exact decimal without an exponent. If `MarketData::footprint_data` has no such key, the VM reads the key `footprint`. The object, its POC, VAH and VAL row handles, its defaults and its allocation limits are those of `BUILD_FOOTPRINT_ROWS`. An operand that is `na` or out of range (ticks below 1, a value area outside 0 to 100, a negative or non-finite imbalance) raises `Unsupported` and names the argument. **Metering:** costs 1 unit plus 1 per host row. |
 | `WINDOW_MEAN slot length` | slot, window length | 0→1 | Push the arithmetic mean of the site's newest `length` present sources, summed oldest to newest. The source is the current-bar cell of `slot`. A missing source, or a bar on which the site does not run, records no observation, so the window reaches back past it; the result is `na` while fewer than `length` are recorded. A second evaluation on one bar replaces that bar's observation. Cells are floats in compiled programs (the compiler coerces ta sources); an int cell is widened defensively, other types are `TypeMismatch`. The validator requires `1 ≤ length ≤ 100000`. **Metering:** the VM scans the window, so one `WINDOW_MEAN` costs `length` units of the per-bar instruction budget. Backs `ta.sma`. |
-| `CALL_PURE func argc` | pure-function tag, argument count | argc→1 | Pop `argc` arguments (the **last** argument is on top of the stack) and push the value of builtin `func`. Most tags are stateless (`math.abs` … `math.round_to_mintick`, `na`, `nz`); `time`/`time_close` are context reads that use the current bar, chart feed, runtime timeframe/session/timezone strings, and chart/timeframe offsets. All functions are na-propagating (any `na` argument → `na` result) **except** `na` (pushes a plain bool: true iff the argument is `na`) and `nz` (pushes the source unless it is `na`, else the replacement). Result types follow the source-language rules: `math.abs`/`math.sign` preserve int/float; `math.floor`/`math.ceil` and one-argument `math.round` push an int (int input is identity; a float outside the i64 range is `na`); two-argument `math.round` pushes a float; `math.min`/`math.max` push an int when every operand is an int, a float otherwise; everything else pushes a float. Domain errors (√−1, log 0, asin 2, overflow) normalize to `na` through the non-finite → `na` rule. `math.random` draws from the VM's deterministic per-run PRNG (see docs/runtime.md); `math.round_to_mintick` rounds to a multiple of the market data's `mintick`. The **`str.*` namespace** rides the same opcode: `str.tostring`/`str.format`/`str.substring`/`str.replace`/`str.replace_all`/`str.upper`/`str.lower`/`str.trim`/`str.repeat`/`str.match` push a `Str`; `str.length`/`str.pos` push an `Int`; `str.contains`/`str.startswith`/`str.endswith` push a `Bool`; `str.tonumber` pushes an `F64`-or-`na`. All `str.*` functions are na-propagating. Operand shapes follow the surface signatures after the compiler materializes defaults (`str.replace` always has 4 operands — the occurrence defaults to 0; `str.substring`/`str.repeat` stay 2 or 3 because the absent trailing argument selects a distinct VM form). String position/length semantics count Unicode **code points**; `str.upper`/`str.lower` change ASCII letters only. `str.match` returns the first regex match and reports invalid/evaluation-failing patterns as structured errors; patterns are capped at 16 KiB, the memo at 64 entries/256 KiB of textual data, delegated NFA/DFA construction at 256 KiB each, and backtracking at 100,000 steps. The validator enforces per-function `argc` bounds (`PureFunc::argc_bounds`; the compiler materializes optional-argument defaults, so `NZ` always has 2 operands, `MATH.RANDOM` 2 or 3, and `time`/`time_close` 5) and per-function operand types; `NZ`'s operand pair must have matching types where statically known (like equality). **Metering:** numeric O(1) pure calls cost the dispatch unit; calls with string operands additionally charge the UTF-8 bytes inspected and known string-producing calls precharge a conservative output projection before allocation. Those projected scalar outputs and regex textual storage also reserve against the cumulative `RunOptions.max_string_bytes_per_run` budget (32 MiB by default); exceeding it raises `StringLimitExceeded`. Interpreter and AOT `host.vm` use this same path. |
+| `CALL_PURE func argc` | pure-function tag, argument count | argc→1 | Pop `argc` arguments (the **last** argument is on top of the stack) and push the value of builtin `func`. Most tags are stateless (`math.abs` … `math.round_to_mintick`, `na`, `nz`); `time`/`time_close` are context reads that use the current bar, chart feed, runtime timeframe/session/timezone strings, and chart/timeframe offsets. Most functions are na-propagating (any `na` argument → `na` result). `na` pushes a plain bool (true for `na`, empty text and a deleted or evicted drawing), and `nz` pushes the source unless it is `na`, else the replacement. A few others also give a value for `na`: the `bool()` cast, `str.contains`, `str.startswith` and `str.endswith` give `false`, `timeframe.from_seconds` gives `"0D"`, and some `str.*` functions are listed below. Result types follow the source-language rules: `math.abs`/`math.sign` preserve int/float; `math.floor`/`math.ceil` and one-argument `math.round` push an int (int input is identity; a float outside the i64 range is `na`); two-argument `math.round` pushes a float; `math.min`/`math.max` push an int when every operand is an int, a float otherwise; everything else pushes a float. Domain errors (√−1, log 0, asin 2, overflow) normalize to `na` through the non-finite → `na` rule. `math.random` draws from the VM's deterministic per-run PRNG (see docs/runtime.md); `math.round_to_mintick` rounds to a multiple of the market data's `mintick`. The **`str.*` namespace** rides the same opcode: `str.tostring`/`str.format`/`str.substring`/`str.replace`/`str.replace_all`/`str.upper`/`str.lower`/`str.trim`/`str.repeat`/`str.match` push a `Str`; `str.length`/`str.pos` push an `Int`; `str.contains`/`str.startswith`/`str.endswith` push a `Bool`; `str.tonumber` pushes an `F64`-or-`na`. Most `str.*` functions are na-propagating. `str.tostring` and `str.format` write `NaN` for a missing value, `str.trim` gives empty text, `str.format_time` reads a missing time as 0, and `str.substring` reads a missing begin position as 0. Operand shapes follow the surface signatures after the compiler materializes defaults (`str.replace` always has 4 operands — the occurrence defaults to 0; `str.substring`/`str.repeat` stay 2 or 3 because the absent trailing argument selects a distinct VM form). String position/length semantics count Unicode **code points**; `str.upper`/`str.lower` change ASCII letters only. `str.match` returns the first regex match and reports invalid/evaluation-failing patterns as structured errors; patterns are capped at 16 KiB, the memo at 64 entries/256 KiB of textual data, delegated NFA/DFA construction at 256 KiB each, and backtracking at 100,000 steps. The validator enforces per-function `argc` bounds (`PureFunc::argc_bounds`; the compiler materializes optional-argument defaults, so `NZ` always has 2 operands, `MATH.RANDOM` 2 or 3, and `time`/`time_close` 5) and per-function operand types; `NZ`'s operand pair must have matching types where statically known (like equality). **Metering:** numeric O(1) pure calls cost the dispatch unit; calls with string operands additionally charge the UTF-8 bytes inspected and known string-producing calls precharge a conservative output projection before allocation. Those projected scalar outputs and regex textual storage also reserve against the cumulative `RunOptions.max_string_bytes_per_run` budget (32 MiB by default); exceeding it raises `StringLimitExceeded`. Interpreter and AOT `host.vm` use this same path. |
 | `WINDOW_MEAN_DYNAMIC slot` | source slot | 1→1 | Pop the current length (1 through 100000; a fraction is truncated) and push the arithmetic mean of the site's newest `length` present sources, summed oldest to newest. A missing source records no observation and leaves the mean unchanged; the result is `na` while fewer than `length` are recorded. A second evaluation on one bar replaces that bar's observation. The interpreter and native WebAssembly charge the selected length in instruction units, during warm-up too, and stop with `InvalidTaLength` where the call runs. Backs `ta.sma` with a run-time length and both halves of such a `ta.vwma`. |
-| `WINDOW_TA.WMA_DYNAMIC slot` | source slot | 1→1 | Pop the current int length (1 through 100000) and push the linearly weighted mean of the site's newest `length` executions, oldest weight 1. Every execution records one observation, a missing source included, so the result is `na` until `length` are recorded and while a missing one is in the window. Same-bar replacement, metering and length errors follow `WINDOW_MEAN_DYNAMIC`, and it is native in WebAssembly too. The same instruction with the `ta.median`, `ta.mode` or `ta.range` tag reads bar history and is refused by native WebAssembly. |
+| `WINDOW_TA.CHANGE_DYNAMIC slot` / `WINDOW_TA.MOM_DYNAMIC slot` / `WINDOW_TA.ROC_DYNAMIC slot` | source slot | 1→1 | Pop an int offset (1 through 100000). Subtract the earlier endpoint from the current value. ROC multiplies that difference by 100 and divides by the earlier value. Change counts chart bars, the others count observations. Both reads cost one instruction together. An int or bool source of `ta.change` uses the next instruction instead. |
+| `WINDOW_TA.VALUEWHEN_DYNAMIC slot` | source slot | 1→1 | Pop an int offset (1 through 100000) and push the slot's cell that many chart bars back as it is, or `na` before the first bar. The function tag gives the type: float, int or bool. It costs one instruction. `INT_SUB` or `CMP_NE` then combines it with the current cell, so a changing length keeps the source type of `ta.change`. |
+| `WINDOW_TA.WMA_DYNAMIC slot` | source slot | 1→1 | Pop the current int length (1 through 100000) and push the linearly weighted mean of the site's newest `length` present observations, oldest weight 1. A missing source leaves the window unchanged. The result is `na` until the window fills. Same-bar replacement, metering and length errors follow `WINDOW_MEAN_DYNAMIC`, and it is native in WebAssembly too. The same instruction with the `ta.median`, `ta.mode` or `ta.range` tag gathers the newest present observations into a scratch buffer and is refused by native WebAssembly. |
 | `WINDOW_HIGHEST_DYNAMIC slot` / `WINDOW_LOWEST_DYNAMIC slot` | source slot | 1→1 | Pop the current length (1 through 100000) and push the extreme of up to that many recent non-missing observations from this call. A missing source leaves the observations unchanged. The result is `na` before bar `length - 1` or with no observations. The interpreter and native WebAssembly charge the selected length in instruction units. |
 | `WINDOW_PIVOTHIGH_DYNAMIC slot` / `WINDOW_PIVOTLOW_DYNAMIC slot` | source slot | 2→1 | Pop `rightbars`, then `leftbars` (each an int from 0 through 100000), record the current source and bar when present, and consider the newest `leftbars + rightbars + 1` observations. Starting on bar `leftbars + rightbars`, report the extreme only when its most recent occurrence was `rightbars` chart bars ago. Otherwise push `na`. A second evaluation on one bar replaces that bar's value, and a width outside the range or `na` stops with `InvalidTaLength` where the call runs. Charges `max(1, leftbars) + max(1, rightbars) + 1` instruction units. Only the interpreter runs it. Native and linked chart modules refuse it in the script's own code, and `compile_program_to_wasm` emits the hosted wrapper instead. They accept it in an entry of `request_programs`, because the module's host runs that program. Standalone modules refuse both, unless their signal slice erases the pivot or the request. |
-| `CALL_TA state` | ta_states index | arity→N | Pop the call site's runtime source operands — the **arity** and each operand's type come from `ta_states[state].func`'s data table (`TaFunc::engine_operands`; the last operand is on top of the stack) — advance the site's VM-owned state, and push the function's **N results**, where `N = TaFunc::engine_result_arity()`. Scalar functions push one value (`N = 1`). The **tuple-returning** functions push their arity, **left to right in tuple order**: `ta.macd`, `ta.bb`, `ta.kc`, `ta.dmi` push three (`[a, b, c]` — `a` is pushed first, deepest on the stack, and `c` ends up on top), and `ta.supertrend` pushes two (`[supertrend, direction]`). A destructuring declaration then pops them into its target slots, popping in reverse (the top-of-stack last element into the last target first), so target `i` receives tuple element `i`. Both the arity and `N` come from the `ta_states` table, so `CsilInstr::stack_effect_rule` reports only the state id; `CsilInstr::resolve_stack_effect` looks both counts up in the table (rejecting an out-of-range state), and the validator and AOT analysis use it. Numeric operands are floats (the compiler coerces ints); `ta.barssince`/`ta.valuewhen` take bool condition operands; the cross family, `ta.correlation` (two sources), and `ta.stoch` (three) pop several; `ta.atr`/`ta.tr`/`ta.wpr`/`ta.sar`/`ta.dmi`/`ta.supertrend` and the variable-style builtins (`ta.obv`, `ta.accdist`, `ta.nvi`, `ta.pvi`, `ta.pvt`, `ta.wad`, `ta.wvad`, `ta.iii`, `ta.vwap`) pop nothing (they read market data directly). The result type of each pushed value is per function (`TaFunc::engine_result`): float for most, **int** for `ta.highestbars`/`ta.lowestbars`/`ta.barssince`, **bool** for `ta.crossover`/`ta.crossunder`/`ta.cross`/`ta.rising`/`ta.falling`; the tuple functions push **floats** (three each for `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for `ta.supertrend`). The state advances **only** when the instruction executes: on bars where control flow skips the site, the site's window/recursion simply does not see that bar (see docs/runtime.md; `W0004` warns at compile time). A `ta.wma` call whose length has no compile-time value does not use `CALL_TA`: it pops a run-time int length (`WINDOW_TA.WMA_DYNAMIC slot`, above) and keeps a per-site ring of the source values that likewise advances only when the instruction executes, so it gives the fixed form's values for the same length. Per-function warm-up/na semantics are specified in docs/language-support.md. The validator requires `state` in range, each state id used by at most one instruction site, and well-formed `ta_states` declarations. **Metering:** costs `TaFunc::engine_cost(params)` units — the window length for window-rescanning functions (`math.sum`, `ta.wma`, `ta.vwma`, `ta.alma`, `ta.stdev`, `ta.dev`, `ta.variance`, `ta.highest(...bars)`, `ta.lowest(...bars)`, `ta.linreg`, `ta.cci`, `ta.cog`, `ta.correlation`, `ta.range`, `ta.mfi`, `ta.wpr`, `ta.stoch`, `ta.bbw`, `ta.bb` (its population stdev rescan), and the sort-based `ta.mode`/`ta.rci`, whose per-cell sort log-factor is absorbed into the unit, and `ta.median`/`ta.percentile_*`, which select the ranks they read from a scratch copy of the window; `ta.cmo`/`ta.percentrank`/`ta.rising`/`ta.falling` cost `length + 1` for their length-plus-one windows; `ta.pivothigh`/`ta.pivotlow` cost `leftbars + rightbars + 1`; `ta.swma` costs 4; `ta.hma` costs `length + length/2 + floor(sqrt(length))` for its three wma rescans), and 1 for the O(1)-state/step functions (`fixnan`, `ta.ema`, `ta.rma`, `ta.rsi`, `ta.atr`, `ta.tr`, `ta.mom`, `ta.roc`, `ta.cum`, the cross family, `ta.barssince`, `ta.valuewhen`, `ta.sar`, `ta.tsi`, `ta.kcw`, the ema-based `ta.macd`/`ta.kc`, the Wilder-recursion `ta.dmi`, the atr-recursion `ta.supertrend`, and the variable-style builtins). |
-| `CALL_COLLECTION func argc` | collection-function tag, argument count | argc→1 | Pop `argc` operands (the **last** on top; the receiver handle is the first argument, so it is deepest) and push **exactly one** result of the reference-typed collection builtin `func` (`str.split`, `array.*`, `map.*`, and `matrix.*`). Operands and result may be `Value::Ref(HandleId)` into the per-run heap. Void mutators push a placeholder `na` that a following `POP` balances; `map.put` returns the previous element or `na`, while matrix row/column access and removal push an `array<T>` handle. The validator consults the per-function argument, operand, and result tables. Bounds, `na` receivers, heap caps, dimensions, and singularity failures are structured runtime errors. **Metering:** O(1) operations cost 1; scanning/copying operations charge elements touched; superlinear matrix operations charge their work estimate. |
+| `CALL_TA state` | ta_states index | arity→N | Pop the call site's runtime source operands — the **arity** and each operand's type come from `ta_states[state].func`'s data table (`TaFunc::engine_operands`; the last operand is on top of the stack), below one float for each [parameter read on the call](#ta-parameters-read-on-each-call) — advance the site's VM-owned state, and push the function's **N results**, where `N = TaFunc::engine_result_arity()`. Scalar functions push one value (`N = 1`). The **tuple-returning** functions push their arity, **left to right in tuple order**: `ta.macd`, `ta.bb`, `ta.kc`, `ta.dmi` push three (`[a, b, c]` — `a` is pushed first, deepest on the stack, and `c` ends up on top), and `ta.supertrend` pushes two (`[supertrend, direction]`). A destructuring declaration then pops them into its target slots, popping in reverse (the top-of-stack last element into the last target first), so target `i` receives tuple element `i`. Both the arity and `N` come from the `ta_states` table, so `CsilInstr::stack_effect_rule` reports only the state id; `CsilInstr::resolve_stack_effect` looks both counts up in the table (rejecting an out-of-range state), and the validator and AOT analysis use it. Numeric operands are floats (the compiler coerces ints); `ta.barssince`/`ta.valuewhen` take bool condition operands; the cross family, `ta.correlation` (two sources), and `ta.stoch` (three) pop several; `ta.atr`/`ta.tr`/`ta.wpr`/`ta.sar`/`ta.dmi`/`ta.supertrend` and the variable-style builtins (`ta.obv`, `ta.accdist`, `ta.nvi`, `ta.pvi`, `ta.pvt`, `ta.wad`, `ta.wvad`, `ta.iii`, `ta.vwap`) pop nothing (they read market data directly). The result type of each pushed value is per function (`TaFunc::engine_result`): float for most, **int** for `ta.highestbars`/`ta.lowestbars`/`ta.barssince`, **bool** for `ta.crossover`/`ta.crossunder`/`ta.cross`/`ta.rising`/`ta.falling`; the tuple functions push **floats** (three each for `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for `ta.supertrend`). The state advances **only** when the instruction executes: on bars where control flow skips the site, the site's window/recursion simply does not see that bar (see docs/runtime.md; `W0004` warns at compile time). A `ta.wma` call whose length is not fixed before the run, and that the program does not carry as a formula, does not use `CALL_TA`: it pops a run-time int length (`WINDOW_TA.WMA_DYNAMIC slot`, above) and keeps a per-site ring of the source values that likewise advances only when the instruction executes, so it gives the fixed form's values for the same length. Per-function warm-up/na semantics are specified in docs/language-support.md. The validator requires `state` in range, each state id used by at most one instruction site, and well-formed `ta_states` declarations. **Metering:** costs `TaFunc::engine_cost(params)` units, with the values of [parameters read on the call](#ta-parameters-read-on-each-call) — the window length for window-rescanning functions (`math.sum`, `ta.wma`, `ta.vwma`, `ta.alma`, `ta.stdev`, `ta.dev`, `ta.variance`, `ta.highest(...bars)`, `ta.lowest(...bars)`, `ta.linreg`, `ta.cci`, `ta.cog`, `ta.correlation`, `ta.range`, `ta.mfi`, `ta.wpr`, `ta.stoch`, `ta.bbw`, `ta.bb` (its population stdev rescan), and the sort-based `ta.mode`/`ta.rci`, whose per-cell sort log-factor is absorbed into the unit, and `ta.median`/`ta.percentile_*`, which select the ranks they read from a scratch copy of the window; `ta.cmo`/`ta.percentrank`/`ta.rising`/`ta.falling` cost `length + 1` for their length-plus-one windows; `ta.pivothigh`/`ta.pivotlow` cost `leftbars + rightbars + 1`; `ta.swma` costs 4; `ta.hma` costs `length + length/2 + floor(sqrt(length))` for its three wma rescans), and 1 for the O(1)-state/step functions (`fixnan`, `ta.ema`, `ta.rma`, `ta.rsi`, `ta.atr`, `ta.tr`, `ta.mom`, `ta.roc`, `ta.cum`, the cross family, `ta.barssince`, `ta.valuewhen`, `ta.sar`, `ta.tsi`, `ta.kcw`, the ema-based `ta.macd`/`ta.kc`, the Wilder-recursion `ta.dmi`, the atr-recursion `ta.supertrend`, and the variable-style builtins). |
+| `CALL_COLLECTION func argc` | collection-function tag, argument count | argc→1 | Pop `argc` operands (the **last** on top; the receiver handle is the first argument, so it is deepest) and push **exactly one** result of the reference-typed collection builtin `func` (`str.split`, `array.*`, `map.*`, and `matrix.*`). Operands and result may be `Value::Ref(HandleId)` into the per-run heap. Void mutators push a placeholder `na` that a following `POP` balances; `map.put` returns the previous element or `na` (`false` for a bool), while matrix row/column access and removal push an `array<T>` handle. The validator consults the per-function argument, operand, and result tables. Bounds, `na` receivers, heap caps, dimensions, and singularity failures are structured runtime errors. **Metering:** O(1) operations cost 1; scanning/copying operations charge elements touched; superlinear matrix operations charge their work estimate. |
 | `INT_ADD` / `INT_SUB` / `INT_MUL` | — | 2→1 | Checked exact integer arithmetic when both values are whole; a fractional value originating from `PINE_INT_DIV` continues through the operation as a float. Any `na` operand yields `na`; exact integer overflow yields `na`. |
 | `INT_DIV` | — | 2→1 | Integer division truncating toward zero; division by zero and overflow (`i64::MIN / -1`) yield `na`. Source division emits `PINE_INT_DIV`; this opcode remains so previously serialized programs still validate and run. |
 | `PINE_INT_DIV` | — | 2→1 | Int/int division: statically int, with an exact whole quotient or a fractional runtime value. Zero divisor and checked overflow yield `na`. Lowering inserts `int(...)` (`CALL_PURE int 1`) after a fractional int that only operands on the whole-part list read (`reads_whole_part` in `crates/pinewasm_csil/src/fraction.rs`; an unlisted operand is left alone), before the budget reference is taken and before the optimization passes, so those consumers read its whole part and the cast is charged like any instruction. The VM executes it. Native typed integer lanes cannot hold its fractional result, so the native backend lowers it only in the shapes its regression tests cover and otherwise attempts a guarded rewrite of a supported kept quotient into float code (`crates/pinewasm_aot/src/fraction.rs`). The carry canonicalizes zero to positive zero, so it is not an unrestricted bit-equivalence claim for VM float paths producing negative zero. When two whole operands give a result `f64` cannot hold exactly (possible from 2^53 up), a standalone module stops the run with status 15 and a chart-tier module returns the reroute status 6. A chart program that passes such a value to the VM host (text formatting, logging) stays interpreter-hosted. |
@@ -1060,8 +1179,8 @@ Semantics are as implemented by `pinewasm_vm`.
 | `F64_ADD` / `F64_SUB` / `F64_MUL` / `F64_DIV` | — | 2→1 | Float arithmetic, na-propagating: any `na` operand yields `na`. Division by zero and overflow produce non-finite raw results, which become `na`. |
 | `F64_REM` | — | 2→1 | Float remainder; the result takes the sign of the dividend; `x % 0` is NaN, which becomes `na`. |
 | `F64_NEG` | — | 1→1 | Float negation; `na` yields `na`. |
-| `CMP_GT` / `CMP_GE` / `CMP_LT` / `CMP_LE` | — | 2→1 | Numeric comparison pushing a bool; any `na` operand yields `na`. Int-int compares exactly as i64, float-float as f64; a mixed pair promotes the int side (defense in depth — the type checker coerces statically, so compiled programs never mix). Non-numeric operands are a `TypeMismatch` runtime error. |
-| `CMP_EQ` / `CMP_NE` | — | 2→1 | Equality over matching runtime types (bool, int, float, or string; int equality is exact i64); any `na` operand yields `na`; mismatched types are a `TypeMismatch` runtime error (statically rejected where knowable — mixed int/float equality is promoted to float at compile time). |
+| `CMP_GT` / `CMP_GE` / `CMP_LT` / `CMP_LE` | — | 2→1 | Numeric comparison pushing a bool; any `na` operand yields `false`. Int-int compares exactly as i64, float-float as f64; a mixed pair promotes the int side (defense in depth — the type checker coerces statically, so compiled programs never mix). Non-numeric operands are a `TypeMismatch` runtime error. |
+| `CMP_EQ` / `CMP_NE` | — | 2→1 | Equality over matching runtime types (bool, int, float, string, color, or two line or label IDs; int equality is exact i64); any `na` operand, and a deleted drawing, yields `false`; mismatched types are a `TypeMismatch` runtime error (statically rejected where knowable — mixed int/float equality is promoted to float at compile time). |
 | `BOOL_AND` / `BOOL_OR` | — | 2→1 | Kleene three-valued logic over `na`: `false and _ = false`, `true or _ = true`, otherwise `na` when an operand is `na`. The opcode itself pops two already-evaluated operands; source-level `and`/`or` short-circuit because lowering brackets the rhs with `DUP` + `JUMP_IF_EXACT_*` (see below), so the combine only runs when the lhs did not decide alone. |
 | `BOOL_NOT` | — | 1→1 | Boolean negation; `na` yields `na`. |
 | `JUMP target` | instruction index | 0→0 | Unconditional jump. |
@@ -1083,7 +1202,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `SET_CELL attrs` | cell-attribute list | (3+N)→0 (+1 `na`) | Pop N attribute values (last on top), then `row`, `column`, then the table handle; write each attribute of the cell at `(column, row)` of the out-of-line grid. `na` receiver → `NaFieldAccess`; out-of-range coordinate → `CollectionIndexOutOfBounds`. **Metering:** costs N units (min 1). |
 | `CLEAR_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; remove every cell in the inclusive range. `na`/out-of-range as above. **Metering:** costs 1 unit. |
 | `MERGE_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; mark every cell in the span merged. `na`/out-of-range as above. **Metering:** costs 1 unit. |
-| `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. |
+| `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. When an argument is an array, it also costs the length in bytes of the format and of the finished message, and each use of an array in the format costs its element count times (1 + the length of its number pattern). |
 | `ALERT` | — | 2→0 | Pop `freq` then `message`; append an `AlertEvent` honoring the `alert.freq_*` firing rules (once-per-bar dedup is per call site, keyed by pc). **Metering:** costs 1 unit. |
 | `ALERT_CONDITION` | — | 3→0 | Pop `message`, `title`, then a bool `condition`; append an `AlertEvent` (freq `once_per_bar_close`) only when `condition` is true. **Metering:** costs 1 unit. |
 | `ORDER kind` | order-primitive kind | k→0 | Pop the primitive's fixed operand layout (`k = kind.operand_count()`, slot order — the last slot is on top), and place the order with the run's broker emulator. Pushes nothing. **Metering:** costs 1 unit. |
@@ -1223,7 +1342,7 @@ the VM:
    operands must match unless one is `Any`; `CALL_PURE` builds its
    operand requirements per function — `F64` for float-only functions,
    numeric for the int-preserving ones, `Int` for `math.round`'s
-   precision and `math.random`'s seed, int/float/bool for `NZ`'s pair
+   precision and `math.random`'s seed, int/float/color for `NZ`'s pair
    (which must additionally match, like equality), anything for `NA`;
    `SELECT` needs a `Bool` condition under two branch operands of any
    value type);
@@ -1233,8 +1352,9 @@ the VM:
    `barstate.*` predicates, and `F64` otherwise; `INT_TO_F64` and
    `WINDOW_MEAN` push `F64`; `CALL_PURE` pushes its per-function result
    type as described in the opcode table; `CALL_TA` pops its
-   per-function operand list — `F64` sources, `Bool` conditions — and
-   pushes its per-function result type (`F64`/`Int`/`Bool`) **once per
+   per-function operand list — `F64` sources, `Bool` conditions, then one `F64`
+   for each [parameter read on the call](#ta-parameters-read-on-each-call) — and
+   pushes its per-function result type (`F64`/`Int`/`Bool`/`Color`) **once per
    tuple element** (`engine_result_arity()` times — one for scalars, three
    `F64`s for `ta.macd`/`ta.bb`/`ta.kc`/`ta.dmi`, two for `ta.supertrend`), both looked
    up in `ta_states[state].func`'s data table because the instruction
@@ -1268,10 +1388,9 @@ argc bounds, operand types, `NZ` operand matching, and result typing in
 `validator_rejects_call_pure_operand_type_confusion`,
 `validator_rejects_mismatched_nz_operands`, and
 `call_pure_result_types_feed_the_abstract_interpreter`, and `SELECT`'s
-condition typing, underflow, and result-type merge in
-`validator_rejects_select_on_non_bool_condition`,
-`validator_rejects_select_underflow`, and
-`select_result_type_feeds_the_abstract_interpreter`, and `CALL_TA`'s
+condition typing and underflow in
+`validator_rejects_select_on_non_bool_condition` and
+`validator_rejects_select_underflow`, and `CALL_TA`'s
 state bounds, duplicate-use rule, declaration checks, operand typing,
 and result typing in `validator_rejects_call_ta_state_out_of_range`,
 `validator_rejects_duplicate_call_ta_state_use`,
@@ -1311,6 +1430,8 @@ HirProgram indicator="Example"
       ReadBuiltin close[1] : series float
   Plot slot 0
     ReadVar `x`[0] (sym 0) : series float
+    Color Color
+      ConstColor #2196F3 : const color
 ```
 
 **MIR** (snapshot
@@ -1319,7 +1440,7 @@ expression tree flattened into registers in evaluation order, effects as
 instructions, one block because there is no control flow:
 
 ```text
-MirBody title="Example" slots=1 plots=1 values=4
+MirBody title="Example" slots=1 plots=1 values=5
   slot 0 `x`
   plot 0 title="<none>"
 bb0:
@@ -1328,7 +1449,9 @@ bb0:
   v2 = binary `-` v0, v1
   store_user_current slot0, v2
   v3 = read_user slot0[0]
+  v4 = const #2196F3
   plot p0, v3
+    color Color v4
   return
 ```
 
@@ -1346,10 +1469,9 @@ FUNC main (max_stack 2)
   0000 READ_BUILTIN CLOSE 0             ; 38..43
   0001 READ_BUILTIN CLOSE 1             ; 46..54
   0002 F64_SUB                          ; 38..54
-  0003 STORE_USER_SLOT_CURRENT 0        ; 34..54
-  0004 READ_USER_SLOT 0 0               ; 60..61
-  0005 PLOT_F64 0                       ; 55..62
-  0006 RETURN                           ; 55..62
+  0003 PUSH_COLOR #2196F3               ; 55..62
+  0004 PLOT_STYLED_F64 0 1              ; 55..62
+  0005 RETURN                           ; 55..62
 END
 ```
 
