@@ -1402,6 +1402,23 @@ impl<'r> Analyzer<'r> {
         );
     }
 
+    /// Warn about a constant bool setting of a declaration without a known value.
+    /// The declaration keeps the value that it has without the setting.
+    pub(crate) fn report_unknown_flag(
+        &mut self,
+        callee: &str,
+        parameter: &str,
+        default: bool,
+        span: Span,
+    ) {
+        self.warning(
+            codes::W0018,
+            format!("`{callee}` {parameter} cannot be worked out before the run"),
+            span,
+            format!("PineWASM does not know this value, so it uses the default, `{default}`; write `true` or `false` directly"),
+        );
+    }
+
     /// Whether the value of `expr` depends on a call of a text function, by itself or
     /// by a name. The arm that a constant condition does not choose has no part in it.
     pub(crate) fn reads_text_call(&self, expr: &HirExpr) -> bool {

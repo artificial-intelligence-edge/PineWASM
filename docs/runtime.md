@@ -1625,7 +1625,11 @@ accepted only with a `timeframe` argument. In `indicator(...)` and
 included, is `E0219`. A value that the compiler does not work out for a
 declaration is `E0205`, even if it would be one of the four. Examples are the
 result of a `switch` or `if`, a variable that is assigned again and a name from
-a tuple. `dynamic_requests = false` keeps
+a tuple. With such a value, `overlay`, `explicit_plot_zorder`, `behind_chart`
+and `dynamic_requests` of `indicator(...)`, and both flags of `library(...)`,
+keep their default and the compiler warns with `W0018`. A `shorttitle` of
+`indicator(...)` is left out with `W0015`. `strategy(...)` refuses it: such a
+string is `E0205`, and such a bool or number is `E0219`. `dynamic_requests = false` keeps
 `request.*()` calls out of local scopes and requires fixed symbols and
 timeframes, as it does for `strategy(...)` and `library(...)`. An input or
 chart property can cause `and` or `or` to skip the right operand. A request

@@ -399,7 +399,8 @@ Notes on the grammar:
   `dynamic_requests` by position or by name. Every reachable library must
   have a declaration. Its title must fold to a nonempty identifier made
   of ASCII letters, digits or underscores with a non-digit first character.
-  Its two flags must fold to booleans. A library that sets
+  Its two flags must be constant booleans. One that the compiler does not
+  know keeps its default, with warning `W0018`. A library that sets
   `dynamic_requests = false` cannot call `request.*` directly in an
   exported function or method, including an unused export (`E0242`).
   See [libraries](libraries.md) and its [request policy](libraries.md#request-policy).
@@ -2957,7 +2958,8 @@ indicator(title: const string, ...) → declaration
 Top-level script metadata declaration. The title must be a constant string
 expression (`E0205`, or `E0206` for a string that is not constant, such as an
 input), and so must `shorttitle` when given (see [rule 13](#pinewasm-specific-semantic-rules)
-for a constant that the compiler does not know);
+for a constant that the compiler does not know). A bool setting whose constant
+value the compiler does not know keeps its default, with warning `W0018`;
 the supported optional parameters are accepted and type-checked,
 with runtime/display effects tracked individually in the coverage matrix. At
 most one script-kind declaration is allowed (`E0213`/`E0240`), and it must be
@@ -4432,6 +4434,7 @@ assignment.
 | W0015 | warning | A constant title of an output other than `plot`, or the `shorttitle` of `indicator`, whose text the compiler does not know, such as `string(5)`, `"a" + na`, the result of an `if` or `switch`, or a variable that `:=` changes. The output has the name that it has without a title |
 | W0016 | warning | A loop changes a variable that the fixed symbol or timeframe of a `request.security(...)` call in it comes from, after the request. Every pass requests the value from before the loop, so the new value is not requested. Copy the value to a variable before the loop to keep it, or write a request for each value (see [requests in loops](runtime.md#requests-in-loops)). Reported once for each request and variable |
 | W0017 | warning | A statement gives the result of a `request.*` call to nothing. The call still runs. Use the result, remove the call, or assign it to `_` (see unused requests in [statements](#statements-and-scoping)). It takes the place of `W0002`, and is reported once for each statement |
+| W0018 | warning | A constant bool setting of `indicator` or `library` whose value the compiler does not know: `overlay`, `dynamic_requests`, and for `indicator` also `explicit_plot_zorder` and `behind_chart`. Examples are the result of an `if` or `switch`, a variable that `:=` changes, and a name from a tuple. The setting keeps its default. Write `true` or `false` directly, or use a named constant, a comparison or a ternary |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

@@ -261,3 +261,6 @@ pub const W0015: &str = "W0015";
 pub const W0016: &str = "W0016";
 /// A statement gives the result of a `request.*` call to nothing. The call still runs.
 pub const W0017: &str = "W0017";
+/// The compiler does not know the value of a constant bool setting of
+/// `indicator` or `library`, so the setting keeps its default.
+pub const W0018: &str = "W0018";

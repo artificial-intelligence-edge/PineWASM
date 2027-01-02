@@ -147,20 +147,13 @@ impl<'r> Analyzer<'r> {
             let Some(arg) = bound[index] else {
                 return default;
             };
-            let before = self.diagnostics.mark();
-            match self.const_declaration_argument("library", name, ConstArgType::Bool, arg) {
-                Some(InputValue::Bool(value)) => value,
-                _ => {
-                    if !self.diagnostics.errors_since(before) {
-                        self.error(
-                            codes::E0206,
-                            format!("cannot evaluate library argument `{name}` at compile time"),
-                            arg.span(),
-                            "expected a constant boolean",
-                        );
-                    }
+            match self.checked_declaration_argument("library", name, ConstArgType::Bool, arg) {
+                Ok(Some(InputValue::Bool(value))) => value,
+                Ok(_) => {
+                    self.report_unknown_flag("library", name, default, arg.span());
                     default
                 }
+                Err(()) => default,
             }
         };
         let overlay = flag(1, "overlay", false);
@@ -304,13 +297,14 @@ impl<'r> Analyzer<'r> {
         // (`false`, the default). Fold the boolean literal for the host;
         // a wrong-typed value is still reported by the general type-check
         // below as `E0205`, so this only reads the value and never diagnoses.
-        let overlay = idx("overlay")
-            .and_then(|i| bound.get(i).copied().flatten())
-            .and_then(|arg| match self.eval_const_input_expr(arg) {
+        // `None` means that the value of a given argument is not known.
+        let overlay = match idx("overlay").and_then(|i| bound.get(i).copied().flatten()) {
+            Some(arg) => match self.eval_const_input_expr(arg) {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
-            })
-            .unwrap_or(false);
+            },
+            None => Some(false),
+        };
         // `scale.*` values are const-string tokens, not numeric enum values.
         // Keep raw strings invalid so misspelled tokens cannot be accepted as
         // display metadata that a host later interprets differently.
@@ -356,7 +350,7 @@ impl<'r> Analyzer<'r> {
                     }
                 }
             });
-        if scale.as_deref() == Some("scale.none") && !overlay {
+        if scale.as_deref() == Some("scale.none") && overlay == Some(false) {
             self.e0219(
                 "indicator",
                 "scale",
@@ -423,6 +417,13 @@ impl<'r> Analyzer<'r> {
             {
                 // A text that is too long is reported where the value is read below.
                 self.report_unknown_title("indicator", "shorttitle", arg.span());
+            } else if *pty == Type::Bool
+                // Nothing reads this one.
+                && pname != "timeframe_gaps"
+                && self.fold_const(&hir) == Err(Unfolded::Other)
+            {
+                let default = matches!(pname.as_str(), "behind_chart" | "dynamic_requests");
+                self.report_unknown_flag("indicator", pname, default, arg.span());
             }
         }
         if let Some(limit) = max_bars_back {
@@ -477,7 +478,7 @@ impl<'r> Analyzer<'r> {
             max_boxes_count,
             max_polylines_count,
             calc_on_every_tick,
-            overlay,
+            overlay: overlay.unwrap_or(false),
             span: decl.span,
         });
     }
@@ -554,9 +555,9 @@ impl<'r> Analyzer<'r> {
         let shorttitle = arg("shorttitle")
             .and_then(|e| self.declaration_const_string("strategy", "shorttitle", e))
             .unwrap_or_else(|| title.clone());
-        let overlay = arg("overlay")
-            .and_then(|e| self.strategy_const_bool("overlay", e))
-            .unwrap_or(false);
+        // `None` means that the argument was refused, so its value is not known.
+        let overlay =
+            arg("overlay").map_or(Some(false), |e| self.strategy_const_bool("overlay", e));
         let format = arg("format")
             .and_then(|e| {
                 self.declaration_const_token("strategy", "format", e, &DECLARATION_FORMATS)
@@ -583,7 +584,7 @@ impl<'r> Analyzer<'r> {
                 )
             }
         });
-        if scale.as_deref() == Some("scale.none") && !overlay {
+        if scale.as_deref() == Some("scale.none") && overlay == Some(false) {
             self.e0219(
                 "strategy",
                 "scale",
@@ -753,7 +754,7 @@ impl<'r> Analyzer<'r> {
         self.strategy = Some(StrategyInfo {
             title,
             shorttitle,
-            overlay,
+            overlay: overlay.unwrap_or(false),
             format,
             precision,
             scale,
