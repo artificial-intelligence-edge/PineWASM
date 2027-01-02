@@ -3372,3 +3372,254 @@ fn a_method_called_as_a_function_never_selects_a_builtin() {
         );
     }
 }
+
+#[test]
+fn imported_library_headers_have_the_same_rules_as_standalone_declarations() {
+    let main = "indicator(\"M\")\nimport me/L/1 as unused\nplot(close)\n";
+    for (library, code) in [
+        ("library(\"L\")\nx = 1", "E0243"),
+        ("library(\"L\", bogus = true)\nexport f() => 2", "E0228"),
+        ("library(3)\nexport f() => 2", "E0205"),
+        ("library(\"L\", title = \"K\")\nexport f() => 2", "E0228"),
+        (
+            "library(\"L\", dynamic_requests = 1)\nexport f() => 2",
+            "E0205",
+        ),
+        (
+            "library(\"L\", overlay = close > 1)\nexport f() => 2",
+            "E0206",
+        ),
+        (
+            "library(\"L\", true, false, true)\nexport f() => 2",
+            "E0204",
+        ),
+        ("library(\"L\")\nlibrary(\"K\")\nexport f() => 2", "E0213"),
+        ("indicator(\"I\")\nlibrary(\"L\")\nexport f() => 2", "E0240"),
+    ] {
+        let source = format!("//@version=6\n{library}\n");
+        let direct = compile(&source, CompileOptions::default());
+        assert!(
+            direct
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some(code)),
+            "{library}: {:?}",
+            direct.diagnostics
+        );
+        let modules = [("me/L/1".to_owned(), source)];
+        let imported = compile_with_libraries(main, &modules, CompileOptions::default());
+        assert!(!imported.success && imported.program.is_none(), "{library}");
+        let problem = imported
+            .diagnostics
+            .iter()
+            .find(|d| d.code.as_deref() == Some(code))
+            .unwrap_or_else(|| panic!("{library}: {:?}", imported.diagnostics));
+        assert!(
+            problem
+                .labels
+                .iter()
+                .any(|l| l.span.source == pinewasm_span::SourceId(1)),
+            "{library}: {problem:?}"
+        );
+    }
+}
+
+#[test]
+fn imported_library_headers_accept_local_constants_and_independent_flags() {
+    let main = "indicator(\"M\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    for header in [
+        "library(\"L\")",
+        "library(dynamic_requests = false, title = \"L\", overlay = true)",
+        "const string title = \"Lib\"\nconst bool on = true\nlibrary(title + \"rary\", on, not on)",
+    ] {
+        let library = format!("//@version=6\n{header}\nexport f() => 2\n");
+        let modules = [("me/L/1".to_owned(), library)];
+        let result = compile_with_libraries(main, &modules, CompileOptions::default());
+        assert!(result.success, "{header}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn an_import_needs_a_library_declaration_even_without_an_exported_call() {
+    for source in [
+        "indicator(\"S\")\nplot(close)\n",
+        "x = 1\n",
+        "export f() => 1\n",
+    ] {
+        let result = compile_with_libraries(
+            "indicator(\"M\")\nimport me/L/1 as lib\nplot(close)\n",
+            &[("me/L/1".to_owned(), source.to_owned())],
+            CompileOptions::default(),
+        );
+        assert!(!result.success && result.program.is_none());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0243")
+                    && d.labels
+                        .iter()
+                        .any(|l| l.span.source == pinewasm_span::SourceId(1))),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn transitive_library_headers_use_their_own_source_and_are_validated_once() {
+    let main = "indicator(\"M\")\nimport me/A/1 as a\nimport me/B/1 as b\nplot(a.f() + b.f())\n";
+    let libs = [
+        (
+            "me/A/1".to_owned(),
+            "library(\"A\")\nimport me/L/1 as l\nexport f() => 1\n".to_owned(),
+        ),
+        (
+            "me/B/1".to_owned(),
+            "library(\"B\")\nimport me/L/1 as l\nexport f() => 1\n".to_owned(),
+        ),
+        (
+            "me/L/1".to_owned(),
+            "library(\"L\", extra = true)\nexport f() => 1\n".to_owned(),
+        ),
+    ];
+    let result = compile_with_libraries(main, &libs, CompileOptions::default());
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code.as_deref() == Some("E0228"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{:?}", result.diagnostics);
+    assert!(errors[0]
+        .labels
+        .iter()
+        .any(|l| l.span.source == pinewasm_span::SourceId(3)));
+}
+
+#[test]
+fn library_titles_follow_identifier_rules_after_folding() {
+    let main = "//@version=6\nindicator(\"Importer\")\nimport me/L/1 as lib\nplot(lib.f())\n";
+    for title in [
+        "\"\"",
+        "\"9L\"",
+        "\"two words\"",
+        "\"a.b\"",
+        "\"café\"",
+        "\"a\" + \"-b\"",
+    ] {
+        let source = format!("//@version=6\nlibrary({title})\nexport f() => 1\n");
+        let modules = [("me/L/1".to_owned(), source.clone())];
+        for (id, result) in [
+            (0, compile(&source, CompileOptions::default())),
+            (
+                1,
+                compile_with_libraries(main, &modules, CompileOptions::default()),
+            ),
+        ] {
+            assert!(!result.success && result.program.is_none(), "{title}");
+            let error = result
+                .diagnostics
+                .iter()
+                .find(|d| d.code.as_deref() == Some("E0243"))
+                .unwrap();
+            let span = error.labels[0].span;
+            assert_eq!(span.source, pinewasm_span::SourceId(id));
+            assert_eq!(&source[span.start as usize..span.end as usize], title);
+        }
+    }
+}
+
+#[test]
+fn a_block_variable_named_like_a_header_constant_stays_demo_code() {
+    let caller = "//@version=6\nindicator(\"Main\")\nimport me/L/1 as l\nplot(l.f())\n";
+    let lib = r#"//@version=6
+const bool on = true
+demo() => 1
+if close > open
+    bool on = false
+    on := demo() > 0
+sample = if close > open
+    bool on = false
+    on := demo() > 0
+    1
+else
+    2
+library("L", on)
+export f() => 2
+"#;
+    let modules = [("me/L/1".to_owned(), lib.to_owned())];
+    let direct = compile(lib, CompileOptions::default());
+    assert!(direct.success, "{:?}", direct.diagnostics);
+    let result = compile_with_libraries(caller, &modules, CompileOptions::default());
+    assert!(result.success, "{:?}", result.diagnostics);
+}
+
+#[test]
+fn library_header_aliases_use_the_library_scope_and_skip_unrelated_demo_code() {
+    let caller = "//@version=6\nindicator(\"Main\")\nimport me/L/1 as l\nplot(l.f())\n";
+    let lib = r#"//@version=6
+const string name = "_Test"
+const string key = name + "2"
+const bool requestFlag = false
+library(key, dynamic_requests = not requestFlag)
+export f() => 2
+plot(unresolvedDemoOnly)
+"#;
+    let modules = [
+        ("me/L/1".to_owned(), lib.to_owned()),
+        ("me/Unused/1".to_owned(), "library(5)".to_owned()),
+    ];
+    let result = compile_with_libraries(caller, &modules, CompileOptions::default());
+    assert!(result.success, "{:?}", result.diagnostics);
+
+    for bad in [
+        "title = input.string(\"Name\")\nlibrary(title)",
+        "library(title)\nconst string title = \"Name\"",
+        "library(\"L\", dynamic_requests = input.bool(true))",
+        "const bool enabled = true\nif close > 0\n    enabled := false\nlibrary(\"L\", enabled)",
+        "const bool enabled = true\nenabled := false\nlibrary(\"L\", enabled)",
+        // The write is inside the value of another declaration.
+        "enabled = true\nx = if close > 0\n    enabled := false\n    1\nelse\n    2\nlibrary(\"L\", enabled)",
+        "enabled = true\nx = switch\n    close > 0 =>\n        enabled := false\n        1\n    => 2\nlibrary(\"L\", enabled)",
+        "[enabled, x] = f()\nlibrary(\"L\", enabled)",
+    ] {
+        let source = format!("//@version=6\n{bad}\nexport f() => 1\n");
+        let modules = [("me/L/1".to_owned(), source.clone())];
+        let direct = compile(&source, CompileOptions::default());
+        let imported = compile_with_libraries(caller, &modules, CompileOptions::default());
+        assert!(
+            !direct.success && !imported.success,
+            "{bad}: direct {:?}, imported {:?}",
+            direct.diagnostics,
+            imported.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_warning_about_a_library_header_does_not_stop_the_importer() {
+    for header in [
+        "const bool volume = true\nlibrary(\"L\", volume)",
+        "const string time = \"L\"\nlibrary(time)",
+    ] {
+        let library = format!("//@version=6\n{header}\nexport f() => 1\n");
+        let alone = compile(&library, CompileOptions::default());
+        assert!(alone.success, "{header}: {:?}", alone.diagnostics);
+        let run = compile_and_run_with_libraries(
+            "//@version=6\nindicator(\"M\")\nimport me/L/1 as l\nplot(l.f())\n",
+            &[("me/L/1".to_owned(), library)],
+            &flat_data(),
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+        assert_eq!(run.plots[0].values, [1.0; 4].map(Value::Float), "{header}");
+        // The importer shows the warning once, in the source of the library.
+        let found: Vec<_> = run
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_deref(), d.labels[0].span.source))
+            .collect();
+        assert_eq!(found, [(Some("W0006"), pinewasm_span::SourceId(1))]);
+    }
+}

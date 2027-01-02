@@ -377,14 +377,17 @@ Notes on the grammar:
   `CALL_PURE` tags; risk rules are `ORDER` primitives. See runtime.md
   and ir.md.
 - **Libraries, `export`, and `import`.** A script may declare
-  `library("Title", overlay?)` instead of `indicator(...)`/`strategy(...)`; the
+  `library("Title", overlay?, dynamic_requests?)` instead of `indicator(...)`/`strategy(...)`; the
   three script kinds are mutually exclusive (`E0240`), and a duplicate is
   `E0213`. Only in a `library(...)` script may a top-level definition carry the
   `export` modifier — `export dbl(float x) => x * 2` — which marks it callable by an
   importer; `export` in an indicator/strategy is `E0243`, and so is a library
   that exports nothing. `library()` takes `title`, `overlay` and
-  `dynamic_requests` by position or by name. An
-  `import Publisher/LibName/Version [as alias]` statement makes another
+  `dynamic_requests` by position or by name. Every reachable library must
+  have a declaration. Its title must fold to a nonempty identifier made
+  of ASCII letters, digits or underscores with a non-digit first character.
+  Its two flags must fold to booleans. See [libraries](libraries.md).
+  An `import Publisher/LibName/Version [as alias]` statement makes another
   library's exports available under `alias` (defaulting to the library name when
   `as` is omitted): `alias.dbl(21)` calls the exported `dbl`. Imports resolve
   **only** against a caller-provided source map (`compile_with_libraries`,

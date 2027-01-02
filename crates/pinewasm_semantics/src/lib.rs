@@ -70,6 +70,7 @@ use ta_input_rows::TaInputRows;
 mod arrow_runtime_colorers;
 mod arrow_static_colors;
 mod automatic_colors;
+mod library_constants;
 mod ohlc_body_style;
 mod pivots;
 mod qualifier_inference;
@@ -77,7 +78,18 @@ mod rendering_inline_provenance;
 mod temporal_fixedness;
 mod while_condition;
 
+/// Folded in the library's own scope. Its display settings never replace
+/// those of a chart that imports the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryDeclaration {
+    pub title: String,
+    pub overlay: bool,
+    pub dynamic_requests: bool,
+}
+
 pub struct AnalysisResult {
+    /// Declaration of this script, populated for a valid library header.
+    pub library: Option<LibraryDeclaration>,
     pub hir: HirProgram,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -88,6 +100,49 @@ pub fn analyze(program: &ast::Program) -> AnalysisResult {
 
 pub fn analyze_with_registry(program: &ast::Program, registry: &BuiltinRegistry) -> AnalysisResult {
     analyze_with_libraries(program, registry, ImportedLibraries::default())
+}
+
+/// Validate declarations in the imported source's own namespace. Only the
+/// main script normally goes through the statement analyzer. Running a full
+/// analysis here would include unrelated demo statements in the import.
+pub fn analyze_library_declaration(
+    program: &ast::Program,
+) -> (Option<LibraryDeclaration>, Vec<Diagnostic>) {
+    let mut analyzer = Analyzer::new(
+        BuiltinRegistry::standard_ref(),
+        ImportedLibraries::default(),
+    );
+    analyzer.detect_library_kind(program);
+    let Some(library) = analyzer.library else {
+        return (
+            None,
+            vec![
+                Diagnostic::error(codes::E0243, "imported source must declare a library")
+                    .with_label(program.span, "a library declaration is required here"),
+            ],
+        );
+    };
+    analyzer.check_export_usage(program);
+
+    analyzer.library_constants(program, library);
+    for item in &program.items {
+        let conflicting = match item {
+            ast::Item::Library(decl) => {
+                analyzer.analyze_library_decl(decl);
+                continue;
+            }
+            ast::Item::Indicator(decl) => decl.span,
+            ast::Item::Strategy(decl) => decl.span,
+            _ => continue,
+        };
+        analyzer.error(
+            codes::E0240,
+            "a library cannot also declare an indicator or strategy",
+            conflicting,
+            "keep only the library declaration",
+        );
+    }
+    (analyzer.library_declaration, analyzer.diagnostics.finish())
 }
 
 /// Analyze a main script together with its linked libraries. `libs` is the
@@ -151,6 +206,7 @@ fn analyze_into(
     analyzer.finalize_automatic_colors(&body);
     analyzer.finalize_inline_colors(&body);
     AnalysisResult {
+        library: analyzer.library_declaration,
         hir: HirProgram {
             indicator: analyzer.indicator,
             strategy: analyzer.strategy,
@@ -769,6 +825,7 @@ struct Analyzer<'r> {
     /// Mutually exclusive with `indicator`/`strategy` (`E0240`). A library
     /// script is the only kind in which a definition may carry `export`.
     library: Option<Span>,
+    library_declaration: Option<LibraryDeclaration>,
     /// The const `dynamic_requests` argument of an `indicator(...)` or
     /// `library(...)` declaration, when one is given. A strategy keeps its
     /// own in [`StrategyInfo`]; [`Self::dynamic_requests_enabled`] reads both.
@@ -865,6 +922,8 @@ struct LibFrame {
 /// importer).
 #[derive(Debug, Clone, Default)]
 pub struct LibUnit {
+    /// Declaration of the imported source, absent during resolution or on error.
+    pub declaration: Option<LibraryDeclaration>,
     /// Every top-level function, keyed by its bare name (private **and**
     /// exported), with a name's overloads in declaration order. A
     /// sibling/private call inside a library body resolves here.
@@ -1577,6 +1636,7 @@ impl<'r> Analyzer<'r> {
             lib_functions: Vec::new(),
             lib_methods: Vec::new(),
             library: None,
+            library_declaration: None,
             declared_dynamic_requests: None,
             libs,
             lib_ctx: Vec::new(),

@@ -26,6 +26,15 @@ for the main script and `i + 1` for `libraries[i]`, so a host can route each
 diagnostic to the correct source buffer. An import with no matching map entry
 fails with `E0243`.
 
+The compiler checks each reachable declaration once, including libraries
+imported through other libraries. An imported file must declare a library
+and export at least one function, method, type or enum. Its title is a
+constant identifier made of ASCII letters, digits or underscores and
+must not start with a digit. The library's own constant aliases can set
+the title, `overlay` and `dynamic_requests`. Importing it leaves the chart's
+display settings alone. Unreachable entries in the source map and unrelated
+demonstration statements do not participate in this check.
+
 Library source may carry `// @function`, `// @param`, and
 `// @returns` annotations above an `export`. An embedding application may use
 those comments for documentation or editor assistance.
