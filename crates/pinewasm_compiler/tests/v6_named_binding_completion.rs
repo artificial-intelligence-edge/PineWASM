@@ -221,6 +221,94 @@ fn log_functions_accept_either_overload_name() {
     assert_rejected("log.info(text = \"x\")\nplot(close)", "E0204");
 }
 
+/// Functions that repeat their last parameter take the repeated values by
+/// position.
+#[test]
+fn repeated_values_take_no_names() {
+    for (body, code) in [
+        ("log.info(formatString = \"{0}\", arg0 = 1)", "E0204"),
+        ("s = str.format(\"{0}\", arg0 = 1)", "E0228"),
+        ("a = array.from(arg0 = 1, arg1 = 2)", "E0235"),
+        ("x = math.max(1, 2, number2 = 3)", "E0228"),
+        ("x = math.avg(1, 2, number2 = 3)", "E0228"),
+    ] {
+        assert_rejected(&format!("{body}\nplot(close)"), code);
+    }
+}
+
+fn first_note(body: &str) -> Option<String> {
+    let result = compile(
+        &source(&format!("{body}\nplot(close)")),
+        CompileOptions::default(),
+    );
+    assert!(!result.success, "unexpectedly accepted: {body}");
+    result.diagnostics[0].notes.first().cloned()
+}
+
+/// A value that must be known at compile time is not read from a call with
+/// argument names. The error says so. A value that the `ta` call can read when it
+/// runs gives the same results in both forms.
+#[test]
+fn fixed_arguments_need_calls_without_names() {
+    for (named, positional, callee) in [
+        (
+            "max_bars_back(close, math.min(number0 = 5, number1 = 3))",
+            "max_bars_back(close, math.min(5, 3))",
+            "math.min",
+        ),
+        (
+            "max_bars_back(close, 1 + math.abs(number = -2))",
+            "max_bars_back(close, 1 + math.abs(-2))",
+            "math.abs",
+        ),
+    ] {
+        assert_runs(&format!("{positional}\nplot(close)"));
+        assert_rejected(named, "E0219");
+        assert_eq!(
+            first_note(named),
+            Some(format!(
+                "`{callee}` is calculated at compile time only when its arguments have no names"
+            )),
+            "{named}"
+        );
+    }
+    // Names are not the reason for these errors.
+    for call in [
+        "plot(ta.rsi(close, bar_index + 1))",
+        "plot(ta.rsi(close, math.max(number0 = bar_index, number1 = 1)))",
+    ] {
+        assert_eq!(first_note(call), None, "{call}");
+    }
+    let plots = |call: &str| {
+        let body = format!("n = input.int(3)\nplot({call})");
+        format!("{:?}", assert_runs(&body).plots)
+    };
+    for (named, positional) in [
+        (
+            "ta.rsi(close, math.max(number0 = 2, number1 = 3))",
+            "ta.rsi(close, math.max(2, 3))",
+        ),
+        (
+            "ta.stdev(close, 1 + nz(source = 2))",
+            "ta.stdev(close, 1 + nz(2))",
+        ),
+        (
+            "ta.sma(close, math.max(number0 = n, number1 = 2))",
+            "ta.sma(close, math.max(n, 2))",
+        ),
+        (
+            "ta.change(close, math.max(number0 = 1, number1 = 2))",
+            "ta.change(close, math.max(1, 2))",
+        ),
+        (
+            "ta.sar(-(float(x = -0.02)), 0.02, 0.2)",
+            "ta.sar(-(float(-0.02)), 0.02, 0.2)",
+        ),
+    ] {
+        assert_eq!(plots(named), plots(positional), "{named}");
+    }
+}
+
 #[test]
 fn footprint_accessors_bind_id_and_price_by_name() {
     // Without footprint data in the run the rows are `na`, and reading a field of an

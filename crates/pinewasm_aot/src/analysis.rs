@@ -463,7 +463,11 @@ fn native_heap_int_collection_site(heap: Option<&HeapPlan>, pc: usize) -> bool {
         | NativeCollOp::Last
         | NativeCollOp::Push
         | NativeCollOp::Set
-        | NativeCollOp::Clear => true,
+        | NativeCollOp::Clear
+        // The integer extrema return a present element, so they cannot
+        // create the sentinel.
+        | NativeCollOp::Min
+        | NativeCollOp::Max => true,
         _ => false,
     }
 }
@@ -1217,6 +1221,8 @@ pub enum IntMinGuard {
     /// already answers a present `i64::MIN` with the same status instead of
     /// encoding it as `na`, so the emitter adds nothing.
     HostCell,
+    /// The native integer sum reports a genuine minimum separately from missing.
+    ArraySum,
 }
 
 /// The guard for a producer [`can_produce_valid_i64_min`] flagged, or `None`
@@ -1232,6 +1238,10 @@ fn producer_guard(
         return (results == [VTy::I64]).then_some(IntMinGuard::HostCell);
     }
     match instr {
+        CsilInstr::CallCollection {
+            func: pinewasm_hir::CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            argc: 1,
+        } if results == [VTy::I64] => Some(IntMinGuard::ArraySum),
         CsilInstr::ReadBuiltin {
             source: BuiltinSeries::Time | BuiltinSeries::LastBarTime,
             ..
@@ -1816,6 +1826,12 @@ fn analyze_mode(
         (typed_phase_c, None)
     };
 
+    if history_may_reach_write(program, &blocks, &term, &typed, &elem_facts.gc_cells) {
+        return Err(AotError::UnsupportedOpcode(
+            "historical collection mutation".into(),
+        ));
+    }
+
     let mut field_ranges =
         integer_fields::proven_field_ranges(program, &blocks, &typed, heap.as_ref(), inputs);
     field_ranges.extend(float_integer_ranges::proven_ranges(
@@ -2043,6 +2059,149 @@ impl Elem {
     }
 }
 
+/// Whether an instruction other than a collection call pushes an array that
+/// lives on the host. The element analysis cannot tell it from a drawing.
+fn produces_host_array(instr: &CsilInstr) -> bool {
+    matches!(
+        instr,
+        CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadPivotLevels { .. }
+            | CsilInstr::CallPivotPointLevels { .. }
+            | CsilInstr::ReadDrawingsAll { .. }
+    )
+}
+
+/// Passes over the program before the search for a restricted write gives up.
+/// Each pass can only mark more slots or stack cells, and real programs settle
+/// in a few.
+const HISTORY_PASSES: usize = 32;
+
+/// Native slots store just a heap index. A write must never bypass the VM's
+/// read-only check, so follow each collection read from an earlier bar through
+/// the stack, across branches and through the slots that receive it. Reads and
+/// copies of it are native. Leave the program to the interpreter when such a
+/// value can be the receiver of a write, or when it goes where this analysis
+/// does not follow it, such as into a field or another collection.
+/// The history of a drawing or a user-defined object is not restricted.
+fn history_may_reach_write(
+    program: &CsilProgram,
+    blocks: &[Block],
+    term: &[Term],
+    typed: &TypedOut,
+    cells: &GcCells,
+) -> bool {
+    use pinewasm_csil::CollectionFunc as F;
+    let code = &program.main().code;
+    let host_arrays = code.iter().any(produces_host_array);
+    let history_read = |instr: &CsilInstr| {
+        let slot = match instr {
+            CsilInstr::ReadUserSlot { slot, offset: 1.. }
+            | CsilInstr::ReadUserSlotDynamic { slot } => *slot as usize,
+            _ => return false,
+        };
+        typed.slot_ty.get(slot) == Some(&VTy::Ref)
+            && match cells.slot_elems.get(slot) {
+                Some(Elem::Obj(_) | Elem::Footprint) => false,
+                // A drawing, unless the host also hands out arrays.
+                Some(Elem::Opaque) => host_arrays,
+                _ => true,
+            }
+    };
+    if !code.iter().any(history_read)
+        || !code.iter().any(|instr| {
+            matches!(instr, CsilInstr::CallCollection { func, .. }
+            if func.writes_receiver() || matches!(func, F::InternalDistanceScan))
+        })
+    {
+        return false;
+    }
+    let mut slots = vec![false; typed.slot_ty.len()];
+    let mut entry: Vec<Option<Vec<bool>>> = vec![None; blocks.len()];
+    let Some(first) = entry.first_mut() else {
+        return false;
+    };
+    *first = Some(Vec::new());
+    for _ in 0..HISTORY_PASSES {
+        let mut changed = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let Some(mut stack) = entry[index].clone() else {
+                continue;
+            };
+            for instr in &code[block.start..block.end] {
+                let Ok(effect) = instr.resolve_stack_effect(&program.ta_states) else {
+                    return true;
+                };
+                let pops = effect.pops as usize;
+                let Some(base) = stack.len().checked_sub(pops) else {
+                    return true;
+                };
+                let mut read_only = match instr {
+                    CsilInstr::ReadUserSlot { slot, .. }
+                    | CsilInstr::ReadUserSlotDynamic { slot } => {
+                        history_read(instr) || slots.get(*slot as usize) == Some(&true)
+                    }
+                    _ => false,
+                };
+                if stack[base..].contains(&true) {
+                    match instr {
+                        CsilInstr::Pop => {}
+                        CsilInstr::Dup | CsilInstr::Select => read_only = true,
+                        CsilInstr::StoreUserSlotCurrent { slot } => {
+                            let Some(cell) = slots.get_mut(*slot as usize) else {
+                                return true;
+                            };
+                            changed |= !*cell;
+                            *cell = true;
+                        }
+                        // A read-only argument anywhere but the receiver could
+                        // be stored inside another object or used as a scan
+                        // output.
+                        CsilInstr::CallCollection { func, .. }
+                            if !func.writes_receiver()
+                                && !matches!(func, F::InternalDistanceScan)
+                                && !stack[base + 1..].contains(&true) =>
+                        {
+                            read_only = matches!(func, F::ArraySlice | F::ArrayView);
+                        }
+                        // A pure function such as `na` or `str.tostring` only
+                        // reads its arguments. `nz` can give one back.
+                        CsilInstr::CallPure { func, .. } => {
+                            read_only = matches!(func, PureFunc::Nz);
+                        }
+                        _ => return true,
+                    }
+                }
+                stack.truncate(base);
+                stack.extend(std::iter::repeat_n(read_only, effect.pushes as usize));
+            }
+            let (next, other) = match term[index] {
+                Term::Fall(next) | Term::Jump(next) => (Some(next), None),
+                Term::Branch { taken, fall } => (Some(taken), Some(fall)),
+                Term::Return => (None, None),
+            };
+            for next in next.into_iter().chain(other) {
+                match &mut entry[next] {
+                    cell @ None => {
+                        *cell = Some(stack.clone());
+                        changed = true;
+                    }
+                    Some(known) if known.len() == stack.len() => {
+                        for (cell, &value) in known.iter_mut().zip(&stack) {
+                            changed |= value && !*cell;
+                            *cell |= value;
+                        }
+                    }
+                    Some(_) => return true,
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+    true
+}
+
 /// The scalar lane a `map.new` type tag names (`pinewasm_mir::ElemType`
 /// tags 0 to 4), `None` for an object tag or an unknown one.
 fn map_tag_lane(tag: i64) -> Option<VTy> {
@@ -2265,7 +2424,8 @@ pub enum NativeCollOp {
     Last,
     /// `(recv)`.
     Clear,
-    /// `(recv)` → float aggregate (na-skipping, element order).
+    /// `(recv)` → numeric aggregate (na-skipping, element order). The
+    /// integer forms of the sum and the extrema give an `int`.
     Sum,
     Avg,
     Min,
@@ -2294,7 +2454,7 @@ impl NativeCollOp {
         )
     }
 
-    /// The float aggregates, which read their elements as numbers and so
+    /// The numeric aggregates, which read their elements as numbers and so
     /// need an `int` or `float` lane.
     fn numeric_aggregate(self) -> bool {
         matches!(
@@ -2328,10 +2488,11 @@ pub(crate) fn native_coll_op(
 ) -> Option<NativeCollOp> {
     use pinewasm_csil::CollectionFunc as F;
     use pinewasm_hir::ArrayFromType as A;
+    use pinewasm_hir::IntAggregate as IA;
     // One flat match (no `CollectionFunc` equality) keeps this Aeneas-extractable.
     Some(match (func, argc) {
-        (F::ArrayMin, 2) if default_tail => NativeCollOp::Min,
-        (F::ArrayMax, 2) if default_tail => NativeCollOp::Max,
+        (F::ArrayMin | F::IntAggregate(IA::ArrayMin), 2) if default_tail => NativeCollOp::Min,
+        (F::ArrayMax | F::IntAggregate(IA::ArrayMax), 2) if default_tail => NativeCollOp::Max,
         (F::ArrayNewFloat | F::ArrayNewInt | F::ArrayNewBool | F::ArrayNewColor, 2) => {
             NativeCollOp::NewArray
         }
@@ -2347,7 +2508,7 @@ pub(crate) fn native_coll_op(
         (F::ArrayFirst, 1) => NativeCollOp::First,
         (F::ArrayLast, 1) => NativeCollOp::Last,
         (F::ArrayClear, 1) => NativeCollOp::Clear,
-        (F::ArraySum, 1) => NativeCollOp::Sum,
+        (F::ArraySum | F::IntAggregate(IA::ArraySum), 1) => NativeCollOp::Sum,
         (F::ArrayAvg, 1) => NativeCollOp::Avg,
         (F::ArrayMin, 1) => NativeCollOp::Min,
         (F::ArrayMax, 1) => NativeCollOp::Max,
@@ -2674,9 +2835,15 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 Some(op) => {
                                     match site_elem.get(&pc).copied().unwrap_or(Elem::Unset) {
                                         Elem::Known(e) if native_lane(e) => {
-                                            if op.numeric_aggregate()
-                                                && !matches!(e, VTy::F64 | VTy::I64)
-                                            {
+                                            let allowed = if matches!(
+                                                func,
+                                                pinewasm_hir::CollectionFunc::IntAggregate(_)
+                                            ) {
+                                                e == VTy::I64
+                                            } else {
+                                                matches!(e, VTy::F64 | VTy::I64)
+                                            };
+                                            if op.numeric_aggregate() && !allowed {
                                                 *flow_ok = violate(
                                                     violations,
                                                     GateViolation {
@@ -2684,7 +2851,16 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                                         operand: takes_receiver.then_some(0),
                                                         pops,
                                                     },
-                                                    "aggregate over a non-numeric lane",
+                                                    if matches!(
+                                                        func,
+                                                        pinewasm_hir::CollectionFunc::IntAggregate(
+                                                            _
+                                                        )
+                                                    ) {
+                                                        "integer aggregate over a non-integer lane"
+                                                    } else {
+                                                        "aggregate over a non-numeric lane"
+                                                    },
                                                 );
                                             }
                                         }
@@ -2794,6 +2970,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                         func,
                                         pinewasm_csil::CollectionFunc::ArrayCopy
                                             | pinewasm_csil::CollectionFunc::ArraySlice
+                                            | pinewasm_csil::CollectionFunc::ArrayView
                                     ) {
                                         receiver
                                     } else {
@@ -2808,6 +2985,20 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         stack.push(result);
                     }
                     CsilInstr::BuildFootprintRows { .. } => stack.push(Elem::Footprint),
+                    // The host builds this array and keeps it, with elements of
+                    // the output's type. A program with one keeps its whole heap
+                    // on the host.
+                    CsilInstr::ReadLowerTfProgram {
+                        program: index,
+                        output,
+                    } => {
+                        if checking {
+                            *violations = None;
+                            *flow_ok = gate_fail(pc, "a lower-timeframe array of the host");
+                        }
+                        let lane = requested_vty(program, *index, *output);
+                        stack.push(lane.map_or(Elem::Mixed, Elem::Known));
+                    }
                     // The registration site pins the constructed object's
                     // type as host-backing: the drawing registry, GC, and
                     // serializers read it on the interpreter heap. The
@@ -3121,6 +3312,16 @@ pub(crate) enum HostedAlloc {
     Unbounded,
 }
 
+/// The lane of output `output` of request program `index`.
+fn requested_vty(program: &CsilProgram, index: u32, output: u32) -> Option<VTy> {
+    let request = program.request_programs.get(index as usize)?;
+    Some(match request.outputs.get(output as usize)? {
+        pinewasm_hir::Lane::I64 => VTy::I64,
+        pinewasm_hir::Lane::Bool => VTy::Bool3,
+        _ => VTy::F64,
+    })
+}
+
 /// The instructions of request program `index`.
 pub(crate) fn request_code(program: &CsilProgram, index: u32) -> impl Iterator<Item = &CsilInstr> {
     let request = program.request_programs.get(index as usize);
@@ -3186,7 +3387,9 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
         // A request program has a heap of its own, with what the host counts as left
         // of the script's element limit. The host counts only its own heap.
@@ -3194,7 +3397,9 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
             let allocates = |instr: &CsilInstr| {
                 matches!(
                     instr,
+                    // The levels of a pivot are a new array as well.
                     CsilInstr::CallCollection { .. }
+                        | CsilInstr::CallPivotPointLevels { .. }
                         | CsilInstr::NewObject { .. }
                         | CsilInstr::CopyObject { .. }
                 )
@@ -5195,6 +5400,12 @@ impl<'p> TypeInference<'p> {
                     .ta_states
                     .get(*state as usize)
                     .ok_or_else(|| AotError::InvalidProgram(format!("ta state {state}")))?;
+                // The linked runtime allocates every window before the run.
+                if decl.sizes_window_on_call() {
+                    return Err(AotError::UnsupportedOpcode(
+                        crate::WINDOW_SIZED_ON_CALL.into(),
+                    ));
+                }
                 // The parameters read on each call lie on top.
                 let parameters = decl.runtime_params.count_ones();
                 for _ in 0..parameters {
@@ -5309,6 +5520,8 @@ impl<'p> TypeInference<'p> {
                         | PureFunc::StrUpper
                         | PureFunc::StrLower
                         | PureFunc::StrTrim
+                        | PureFunc::TickerPrefix
+                        | PureFunc::TickerSymbol
                         | PureFunc::SyminfoPrefix
                         | PureFunc::SyminfoTicker => {
                             demand_pop!(VTy::Str);
@@ -5718,8 +5931,14 @@ impl<'p> TypeInference<'p> {
                             if *argc == 2 {
                                 ops.push(VTy::I64);
                             }
-                            results.push(VTy::F64);
-                            stack.push(Cell::Ty(VTy::F64));
+                            let lane =
+                                if matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_)) {
+                                    VTy::I64
+                                } else {
+                                    VTy::F64
+                                };
+                            results.push(lane);
+                            stack.push(Cell::Ty(lane));
                         }
                         N::Stdev | N::Variance => {
                             // `biased` is a materialized bool: only `false`
@@ -6010,14 +6229,24 @@ impl<'p> TypeInference<'p> {
                 demand_pop!(VTy::Str);
                 ops.push(VTy::Str);
             }
+            I::LimitRequest { .. } => {
+                self.host_site[pc] = true;
+                demand_pop!(VTy::I64);
+                ops.push(VTy::I64);
+            }
             // The host restores the tree's result type after merging the
-            // requested bars. A gap needs the missing Bool3 cell as well.
+            // requested bars. A gap is false.
             I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Bool3), pc, stack, &mut results);
             }
             I::ReadDynamicSecurity { .. } => {
                 return Err(AotError::UnsupportedOpcode(crate::CHANGING_REQUEST.into()));
+            }
+            I::ReadDynamicRequest { func, currency } => {
+                return Err(AotError::UnsupportedOpcode(crate::changing_name(
+                    *func, *currency,
+                )));
             }
             I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequest { .. } => {
                 self.host_site[pc] = true;
@@ -6031,13 +6260,8 @@ impl<'p> TypeInference<'p> {
             I::ReadRequestProgram {
                 program, output, ..
             } => {
-                let request = self.program.request_programs.get(*program as usize);
-                let lane = request.and_then(|request| request.outputs.get(*output as usize));
-                let ty = match lane.ok_or_else(|| unsupported(instr))? {
-                    pinewasm_hir::Lane::I64 => VTy::I64,
-                    pinewasm_hir::Lane::Bool => VTy::Bool3,
-                    _ => VTy::F64,
-                };
+                let ty = requested_vty(self.program, *program, *output);
+                let ty = ty.ok_or_else(|| unsupported(instr))?;
                 self.host_site[pc] = true;
                 self.push_result(Some(ty), pc, stack, &mut results);
             }
@@ -6048,6 +6272,7 @@ impl<'p> TypeInference<'p> {
             I::BuildFootprint { .. }
             | I::BuildFootprintRows { .. }
             | I::ReadSecurityLowerTf { .. }
+            | I::ReadLowerTfProgram { .. }
             | I::ReadPivotLevels { .. } => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Ref), pc, stack, &mut results);
@@ -6928,6 +7153,10 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
 fn a_request_program_with_collections_keeps_the_heap_on_the_host() {
     for (requested, alloc) in [
         ("array.from(close, open).max()", HostedAlloc::Unbounded),
+        (
+            "na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2",
+            HostedAlloc::Unbounded,
+        ),
         ("math.max(close, open)", HostedAlloc::None),
     ] {
         let source = format!("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(5, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", {requested}) + own.sum())\n");

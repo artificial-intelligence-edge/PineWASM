@@ -3,7 +3,7 @@
 
 use crate::analysis::{
     exported_symbol_from_source, is_builtin_series_name, is_reserved_user_function_name,
-    DocumentAnalysis, LibrarySource, LocalSymbol, LocalSymbolKind,
+    DocumentAnalysis, LibraryFunction, LibrarySource, LocalSymbol, LocalSymbolKind,
 };
 use crate::text::LineIndex;
 use pinewasm_span::{SourceId, Span};
@@ -173,6 +173,13 @@ pub fn range(index: &LineIndex, span: Span) -> Range {
 }
 
 pub fn hover(analysis: &DocumentAnalysis, offset: u32) -> Option<Hover> {
+    if let Some((functions, span)) = analysis.library_call_at(offset) {
+        let forms: Vec<_> = functions.iter().map(library_function_markdown).collect();
+        return Some(Hover {
+            markdown: forms.join("\n\n"),
+            span,
+        });
+    }
     if analysis
         .dotted_name_at(offset)
         .is_some_and(|(name, _)| name.contains('.'))
@@ -346,6 +353,18 @@ pub(crate) fn local_markdown(
     }
     markdown
 }
+
+fn library_function_markdown(function: &LibraryFunction) -> String {
+    let symbol = &function.symbol;
+    format!(
+        "**{}** *({})*\n\n```pine\n{}\n```\n\nExported by Pine library `{}`.",
+        symbol.name,
+        symbol.kind.label(),
+        symbol.signature.as_ref().unwrap_or(&symbol.name),
+        function.import_path
+    )
+}
+
 pub(crate) fn builtin_markdown(item: &crate::analysis::LanguageItem) -> String {
     crate::analysis::overloads(item)
         .iter()
@@ -596,6 +615,46 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|label| label["location"]["documentId"] == "library-😀")));
+    }
+    #[test]
+    fn an_error_in_a_library_is_also_at_the_import_line() {
+        let request = |capability: &str, call: &str| -> Request {
+            serde_json::from_value(json!({
+                "schemaVersion": 1,
+                "capability": capability,
+                "document": { "id": "main", "version": "m1", "source": "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n" },
+                "libraries": [{ "id": "lib", "version": "v1", "importPath": "me/L/1", "source": format!("//@version=6\nlibrary(\"L\")\nexport g() => {call}\n") }],
+                "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 18 } },
+            }))
+            .unwrap()
+        };
+        let analyzed = query(request("analyze", "nosuch(1)")).unwrap();
+        assert_eq!(analyzed.data["success"], false);
+        let found = analyzed.data["diagnostics"].as_array().unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            found[0],
+            json!({
+                "severity": "error",
+                "code": "E0243",
+                "message": "error in library `me/L/1`: unknown function `nosuch`",
+                "labels": [
+                    { "message": "imported here", "location": { "documentId": "main", "documentVersion": "m1",
+                        "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 18 } } } },
+                    { "message": "unknown function `nosuch`", "location": { "documentId": "lib", "documentVersion": "v1",
+                        "range": { "start": { "line": 2, "character": 14 }, "end": { "line": 2, "character": 20 } } } },
+                ],
+                "notes": [],
+            })
+        );
+
+        // The library's own error suggests a name. That is no fix for the import.
+        let analyzed = query(request("analyze", "clos")).unwrap();
+        assert!(analyzed.data["diagnostics"]
+            .to_string()
+            .contains("did you mean `close`?"));
+        let actions = query(request("codeActions", "clos")).unwrap();
+        assert_eq!(actions.data, json!([]));
     }
     #[test]
     fn two_library_source_ids_definitions_and_references_keep_request_identity() {
@@ -871,6 +930,26 @@ indicator("😀")
             let result = query(fixture(fixture_name)).unwrap();
             let markdown = result.data["markdown"].as_str().unwrap();
             assert!(markdown.contains(expected), "{fixture_name}: {markdown}");
+        }
+    }
+
+    #[test]
+    fn hover_shows_a_series_symbol_and_timeframe_for_request_security() {
+        let request = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "document": {
+                "id": "main",
+                "version": "1",
+                "source": "//@version=6\nindicator(\"Request\")\nplot(request.security(syminfo.tickerid, \"1W\", close))\n",
+            },
+            "capability": "hover",
+            "position": { "line": 2, "character": 15 },
+        }))
+        .unwrap();
+        let result = query(request).unwrap();
+        let markdown = result.data["markdown"].as_str().unwrap();
+        for expected in ["symbol: series string", "timeframe: series string"] {
+            assert!(markdown.contains(expected), "{markdown}");
         }
     }
 

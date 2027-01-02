@@ -1,8 +1,8 @@
 //@version=6
 indicator("Arrays Aggregates")
 
-// Numeric aggregates over a fresh array each bar. Each reduces the array to a
-// float, skipping na elements (empty/all-na -> na for avg/min/max/median).
+// Numeric aggregates over a fresh array each bar. Each reduces this float
+// array to a float, skipping na elements (empty/all-na -> na).
 data = array.from(4.0, 2.0, 9.0, 2.0, 5.0)
 plot(array.sum(data), "sum")
 plot(array.avg(data), "avg")
@@ -12,7 +12,7 @@ plot(array.median(data), "median")
 plot(array.mode(data), "mode")
 plot(array.variance(data) + array.stdev(data), "variance+stdev")
 
-// Aggregates over an int array return float results.
+// The sum of an int array is an int, which the plot widens to float.
 counts = array.from(1, 2, 3, 4)
 plot(array.sum(counts), "int sum -> float")
 
