@@ -1040,7 +1040,7 @@ pub(crate) fn timeframe_series_value(
 
 /// The predicates that depend on the referenced bar's position only: the
 /// `session.*` series (this VM models one continuous regular session) and
-/// `timeframe.isticks` (no tick timeframes).
+/// `timeframe.isticks` (always false here, the VM recognizes tick charts itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarFlag {
     /// `session.isfirstbar` and `session.isfirstbar_regular`.

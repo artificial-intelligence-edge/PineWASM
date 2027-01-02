@@ -19,6 +19,7 @@ mod expansion_size;
 mod exprs;
 mod for_bound;
 mod inputs;
+mod loop_value;
 mod outputs;
 mod persistent_writes;
 mod registry;
@@ -298,14 +299,14 @@ struct Analyzer<'r> {
     /// default, [`MAX_BARS_BACK_DEFAULT`].
     declared_max_bars_back: Option<u32>,
     /// The deepest history that one series is known to need: the largest
-    /// top-level `max_bars_back(source, n)` call or (settled at the end of
+    /// `max_bars_back(var, n)` call or (settled at the end of
     /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
     /// offset, 0 without either. It raises the ceiling and never lowers it.
     requested_max_bars_back: u32,
     /// Every literal history offset seen during analysis, paired with its
     /// source span, kept until the whole program is analyzed. Each one is a
     /// buffer requirement known at compile time, and a
-    /// `max_bars_back(source, n)` call or the `indicator(max_bars_back=n)`
+    /// `max_bars_back(var, n)` call or the `indicator(max_bars_back=n)`
     /// declaration may appear anywhere in the source, so the ceiling they
     /// settle together is only final once every item has been visited.
     max_bars_back_offsets: Vec<HistoryOffset>,
@@ -326,6 +327,9 @@ struct Analyzer<'r> {
     /// Number of chained method-call receivers bound so far; used to mint the
     /// non-colliding `%recvN` synthetic names (method chaining).
     method_recv_counter: u32,
+    /// Stores for computed method arguments run on the first read of
+    /// their generated names in bound parameter order.
+    method_arg_stmts: HashMap<String, Vec<HirStmt>>,
     /// Engine-backed stateful call sites declared so far, in syntactic
     /// order; each successful site allocates the next `TaStateId`.
     ta_states: Vec<TaStateDecl>,
@@ -422,7 +426,8 @@ struct Analyzer<'r> {
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
     /// The variables that the code of a library's own variables declares, for each library
-    /// that is used. It runs ahead of the script ([`Self::is_library_variable`]).
+    /// that is used, and the variables that hold field defaults. That code runs ahead of
+    /// the script ([`Self::is_library_variable`]).
     library_variables: Vec<std::ops::Range<u32>>,
     /// What the statements being analyzed change ahead of the expression being
     /// analyzed ([`Self::note_changes`]).
@@ -530,9 +535,9 @@ struct Analyzer<'r> {
     /// hoisted statements unguarded, so the output renders on every bar.
     initializer_outputs: usize,
     /// Depth of enclosing loop bodies. `break`/`continue` are valid only when
-    /// this is > 0 (`E0223` otherwise), and stateful `ta.*` calls / compound
-    /// history materialization inside a loop body are a compile error
-    /// (`E0222`): per-call-site state assumes once-per-bar execution.
+    /// this is > 0 (`E0223` otherwise). A stateful call inside a loop body is a
+    /// compile error (`E0222`) unless it keeps one value per bar, which a later
+    /// iteration replaces (`note_stateful`).
     loop_depth: u32,
     /// How `E0222` names each stateful construct accepted outside a loop body,
     /// by its span. A `while` condition and the end of a `for` are no loop body
@@ -698,6 +703,9 @@ struct Analyzer<'r> {
     allow_tuple_expr: bool,
     /// Defer bare tuple-component `na` types until conditional siblings unify.
     defer_tuple_na: bool,
+    /// Set only for a loop that initializes a `var` or `varip`, which ends
+    /// after its first iteration.
+    first_iteration_only: bool,
     /// User-defined enums, keyed by name. Collected from top-level `EnumDef`
     /// items before any statement is analyzed, so a member reference or a `na`
     /// type annotation may name an enum defined later in the source. A
@@ -757,10 +765,24 @@ struct Analyzer<'r> {
     /// arena index. A library global is analyzed a single time so its slot is
     /// shared across every call site (library-scoped state).
     lib_globals: HashMap<usize, HashMap<String, SymbolId>>,
-    /// The HIR init statements of every used library's top-level globals, in the
-    /// order the globals were first touched. Prepended to the main body so a
-    /// library global's slot is initialized before any call site reads it.
+    /// The statements that run ahead of the script: those that store a `ta.*`
+    /// variable for a field default ([`Self::store_field_default`]), then the
+    /// HIR init statements of every used library's top-level globals, in the
+    /// order the globals were first touched. Prepended to the main body so that
+    /// each slot is written before any call site reads it.
     lib_global_stmts: Vec<HirStmt>,
+    /// True while the types of a strategy or a library are collected: a field
+    /// default may read a `strategy.*` variable there. A strategy's declaration is
+    /// not analyzed yet, and a library does not know which script uses it, so each
+    /// construction checks the declaration ([`Self::analyze_object_new`]).
+    strategy_field_defaults: bool,
+}
+
+/// Why a function's own history stores can miss bars at its call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FunctionHistoryGuard {
+    Branch,
+    LazyBoolean,
 }
 
 /// One active function boundary on [`Analyzer::function_scope_bases`]: an
@@ -775,6 +797,11 @@ struct FunctionBoundary {
     definition: Span,
     /// The call that is inlined.
     call: Span,
+    /// Capture the guard before entering the function. A branch around a
+    /// read inside its body does not skip the function's parameter stores.
+    history_guard: Option<FunctionHistoryGuard>,
+    /// Multiple local history reads share one warning at the skipped call.
+    warned_history: bool,
 }
 
 /// The calls that inline a place of the source, outermost first, and then the place itself.
@@ -785,6 +812,10 @@ type Site = Vec<Span>;
 /// copied, because every call takes them out of their table, also one that is over
 /// the limit on expanded code.
 type Overloads = Vec<Rc<ast::FuncDef>>;
+
+/// The methods of one name and receiver type in one namespace. The unit is
+/// `Some` for an imported library's.
+type MethodSet = (Overloads, Option<usize>);
 
 /// The functions of one namespace, by name.
 type FunctionTable = HashMap<String, Overloads>;
@@ -1135,7 +1166,7 @@ struct HistoryOffset {
 /// The default history ceiling: how far back a history offset computed at run
 /// time may reach in a script that asks for nothing more. A script raises it,
 /// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
-/// top-level `max_bars_back(source, N)` call, or simply a deeper literal
+/// `max_bars_back(var, N)` call, or simply a deeper literal
 /// offset, which states its own requirement.
 ///
 /// Buffers are sized from the history references a script makes, and
@@ -1149,15 +1180,15 @@ const MAX_BARS_BACK_DEFAULT: u32 = 500;
 const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
-const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
+const MAX_VARIABLES_PER_SCOPE: usize = 1_200;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
-/// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be
-/// a series value" message would contradict the field's own type; this one
-/// names the actual rule and the way around it.
-const OBJECT_FIELD_HISTORY_MESSAGE: &str = "`[]` cannot be applied directly to an object field";
-const OBJECT_FIELD_HISTORY_LABEL: &str =
-    "a field keeps no per-bar history; assign it to a variable and take that variable's history";
+/// `(arr.get(0).field)[1]`), or for one as the `var` of `max_bars_back`. A
+/// field read is `series`, so the generic "must be a series value" message
+/// would contradict the field's own type; this one names the actual rule and
+/// the way around it.
+const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of its own";
+const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
 /// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
@@ -1280,6 +1311,47 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The type a signature declares, spelled as [`Self::value_type_key`]
+    /// spells a value of it. A script writes an imported type through its
+    /// alias, while a value carries the library-qualified name. The names in a
+    /// library's own signatures are already qualified and stay the same.
+    pub(crate) fn declared_type_key(&self, ty: &ast::FieldType) -> String {
+        let mut ty = ty.clone();
+        self.qualify_library_type(&mut ty);
+        fmt_field_type_key(&ty)
+    }
+
+    /// How well arguments of the given (possibly unknown) `types` match `def`'s
+    /// declared parameter types: 2 for each exact match, 1 for each `int`
+    /// argument to a `float` parameter, nothing when either side's type is
+    /// unknown, and `None` for a known mismatch.
+    pub(crate) fn overload_type_score(
+        &self,
+        def: &ast::FuncDef,
+        args: &[ast::CallArg],
+        types: &[Option<Type>],
+    ) -> Option<u32> {
+        let mut score = 0;
+        for (index, arg) in args.iter().enumerate() {
+            let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
+                continue;
+            };
+            let Some(actual) = &types[index] else {
+                continue;
+            };
+            let declared = self.declared_type_key(declared);
+            let actual = Self::value_type_key(actual);
+            if declared == actual {
+                score += 2;
+            } else if declared == "float" && actual == "int" {
+                score += 1;
+            } else {
+                return None;
+            }
+        }
+        Some(score)
+    }
+
     fn qualify_library_signatures(&mut self) {
         for unit_index in 0..self.libs.units.len() {
             let mut unit = self.libs.units[unit_index].clone();
@@ -1359,6 +1431,7 @@ impl<'r> Analyzer<'r> {
             forin_counter: 0,
             timeframe_change_counter: 0,
             method_recv_counter: 0,
+            method_arg_stmts: HashMap::new(),
             ta_states: Vec::new(),
             ta_input_bindings: TaInputRows::default(),
             ta_input_formulas: TaInputRows::default(),
@@ -1463,6 +1536,7 @@ impl<'r> Analyzer<'r> {
             conditional_stateful_context: None,
             allow_tuple_expr: false,
             defer_tuple_na: false,
+            first_iteration_only: false,
             enums: HashMap::new(),
             types: HashMap::new(),
             object_types: Vec::new(),
@@ -1475,6 +1549,7 @@ impl<'r> Analyzer<'r> {
             lib_ctx: Vec::new(),
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
+            strategy_field_defaults: false,
         }
     }
 
@@ -1973,7 +2048,9 @@ impl<'r> Analyzer<'r> {
         self.collect_library_functions();
         // After seeding (so built-in object receivers such as `line` resolve)
         // and before the main script's own types are collected.
+        self.strategy_field_defaults = true;
         self.collect_library_types();
+        self.strategy_field_defaults = false;
         self.qualify_library_signatures();
         self.collect_library_functions();
         self.collect_library_methods();
@@ -2071,7 +2148,12 @@ impl<'r> Analyzer<'r> {
         // Collect type declarations after enums (a field may be enum-typed) and
         // before functions/statements, so a construction or a field typed as
         // another UDT may name a type declared anywhere in the source.
+        self.strategy_field_defaults = program
+            .items
+            .iter()
+            .any(|item| matches!(item, ast::Item::Strategy(_) | ast::Item::Library(_)));
         self.collect_types(program);
+        self.strategy_field_defaults = false;
         self.collect_functions(program);
         // Register imported library functions under their `alias.name`
         // keys, so a call `alias.fn(...)` resolves through the ordinary
@@ -2105,7 +2187,7 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        // Attach the `//@strategy_alert_message=...` annotation (parsed in the
+        // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
         // only for a strategy script; on an indicator/library it is ignored.
         if let (Some(strategy), Some(msg)) =
@@ -2394,6 +2476,13 @@ pub fn validate_function_parameter_declarations(def: &ast::FuncDef) -> Vec<Diagn
 /// True for the numeric types (`int` and `float`).
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float)
+}
+
+/// Substitutions for `str.format` and the formatted overload of `log.*`.
+/// One array is one argument. Matrices and enums belong to `str.tostring`.
+fn format_substitution(ty: &Type) -> bool {
+    let scalar = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String);
+    scalar(ty) || matches!(ty, Type::Array(elem) if scalar(elem))
 }
 
 fn const_string_hir(expr: &HirExpr) -> Option<String> {
@@ -2827,18 +2916,26 @@ fn style_positive_u32(
     bind: &StyleBinder<'_>,
 ) -> u32 {
     bind_dynamic_style(style, field, supplied, expr, bind);
-    match expr.and_then(const_i64_hir) {
-        Some(value) if value > 0 && u32::try_from(value).is_ok() => value as u32,
-        Some(_) => {
-            push_unsupported(
-                style,
-                field,
-                "value is outside the positive 32-bit display range",
-            );
-            1
-        }
-        None => 1,
+    let Some(width) = expr.and_then(const_i64_hir) else {
+        return 1;
+    };
+    if width <= 0 {
+        push_unsupported(style, field, "line width must be positive");
+        return 1;
     }
+    if let Ok(width) = u32::try_from(width) {
+        return width;
+    }
+    // Preserve a wide literal in the same exact integer binding used by
+    // named constants. The binding overrides the static field on the host.
+    push_bound_scalar(
+        style,
+        field,
+        InputActiveExpr::Value {
+            value: InputValue::Int(width),
+        },
+    );
+    1
 }
 
 fn plotchar_literal_glyph(value: &str) -> String {
@@ -3287,36 +3384,6 @@ mod param_index_for_arg_tests {
             }
         }
     }
-}
-
-/// How well arguments of the given (possibly unknown) `types` match `def`'s
-/// declared parameter types: 2 for each exact match, 1 for each `int`
-/// argument to a `float` parameter, nothing when either side's type is
-/// unknown, and `None` for a known mismatch.
-fn overload_type_score(
-    def: &ast::FuncDef,
-    args: &[ast::CallArg],
-    types: &[Option<Type>],
-) -> Option<u32> {
-    let mut score = 0;
-    for (index, arg) in args.iter().enumerate() {
-        let Some(declared) = param_for_arg(def, index, arg).and_then(|p| p.ty.as_ref()) else {
-            continue;
-        };
-        let Some(actual) = &types[index] else {
-            continue;
-        };
-        let declared = fmt_field_type_key(declared);
-        let actual = Analyzer::value_type_key(actual);
-        if declared == actual {
-            score += 2;
-        } else if declared == "float" && actual == "int" {
-            score += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(score)
 }
 
 /// The type of `expr` when it is built from literals alone and is well typed:

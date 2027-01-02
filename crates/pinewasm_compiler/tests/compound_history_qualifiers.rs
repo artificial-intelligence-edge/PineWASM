@@ -834,18 +834,18 @@ fn forbidden_source_targets_stay_rejected_at_static_dynamic_and_zero_offsets() {
 }
 
 #[test]
-fn newly_materialized_weak_values_keep_loop_and_buffer_limits() {
+fn newly_materialized_weak_values_warn_in_a_loop_and_keep_buffer_limits() {
     for offset in ["1", "lag"] {
         let text = source(&format!(
             "lag = input.int(1)\nfor i = 0 to 1\n    value = (1 + 2)[{offset}]\nplot(1)"
         ));
         let result = compile(&text, CompileOptions::default());
-        assert!(!result.success);
+        assert!(result.success, "{:?}", result.diagnostics);
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code.as_deref() == Some("E0222")),
+                .any(|d| d.code.as_deref() == Some("W0004")),
             "{:?}",
             result.diagnostics
         );

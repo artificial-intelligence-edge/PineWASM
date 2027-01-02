@@ -259,6 +259,81 @@ fn a_live_request_is_a_live_chart_of_its_timeframe() {
     }
 }
 
+/// The period of `ta.pivot_point_levels` in a request goes back with the requested bar
+/// that runs again on each tick.
+#[test]
+fn live_pivot_levels_are_those_of_a_live_chart() {
+    let data = chart(90);
+    let function = "f() =>\n    done = ta.pivot_point_levels(\"DM\", bar_index % 3 == 0)\n    grows = ta.pivot_point_levels(\"Fibonacci\", bar_index % 3 == 0, true)\n    [done.get(0), done.get(1), grows.get(1)]\n";
+    let source = |values: &str| {
+        program(&format!(
+            "//@version=6\nindicator(\"t\")\n{function}[a, b, c] = {values}\nplot(a)\nplot(b)\nplot(c)\n"
+        ))
+    };
+    let direct = source("f()");
+    for width in [2, 3, 4] {
+        let requesting = source(&format!(
+            "request.security(syminfo.tickerid, \"{}\", f(), lookahead = barmerge.lookahead_on)",
+            5 * width
+        ));
+        for history in 36..36 + 2 * width {
+            for (first, only_closing) in [(1, false), (0, false), (0, true)] {
+                let first = history - first;
+                let mut ticks = ticks(&data, first..history + 14);
+                ticks.retain(|tick| tick.is_bar_close || !only_closing);
+                let live = session(&requesting, &truncated(&data, history), &ticks);
+                let (requested, requested_ticks) = requested_chart(&data, history, &ticks, width);
+                let expected = session(&direct, &requested, &requested_ticks);
+                assert!(expected.iter().flatten().all(Option::is_some));
+                assert_eq!(
+                    live, expected,
+                    "from bar {first}, {history} bars of history, {width} to a bar"
+                );
+            }
+        }
+    }
+}
+
+/// Three days of history, then two ticks of the day whose anchor closes their period. The
+/// second tick must not close a period that the first one began.
+#[test]
+fn a_tick_does_not_close_the_period_that_the_tick_before_it_began() {
+    const HALF_DAY: i64 = 43_200_000;
+    let mut history = MarketData {
+        open: vec![10.0, 11.0, 12.0, 13.5, 15.0, 15.5],
+        high: vec![14.0, 12.0, 16.0, 15.0, 18.0, 15.5],
+        low: vec![10.0, 8.0, 12.0, 11.0, 15.0, 13.0],
+        close: vec![11.0, 12.0, 13.5, 15.0, 15.5, 14.0],
+        volume: vec![1.0; 6],
+        time: (0..6).map(|bar| START + bar * HALF_DAY).collect(),
+        timeframe: "720".into(),
+        ..MarketData::default()
+    };
+    history.syminfo.session_hours = "24x7".into();
+    let program = program(
+        "//@version=6\nindicator(\"t\")\nf(grows) =>\n    p = ta.pivot_point_levels(\"DM\", bar_index % 3 == 0, grows)\n    [p.get(0), p.get(1), p.get(2)]\n[a, b, c] = request.security(syminfo.tickerid, \"1D\", f(false), lookahead = barmerge.lookahead_on)\n[d, e, g] = request.security(syminfo.tickerid, \"1D\", f(true), lookahead = barmerge.lookahead_on)\nplot(a)\nplot(b)\nplot(c)\nplot(d)\nplot(e)\nplot(g)\n",
+    );
+    let tick = |high: f64, low: f64, close: f64| Tick {
+        bar_index: 6,
+        open: 14.0,
+        high,
+        low,
+        close,
+        volume: 1.0,
+        time: START + 6 * HALF_DAY,
+        trading_day: None,
+        is_bar_close: false,
+    };
+    let live = session(
+        &program,
+        &history,
+        &[tick(14.5, 13.5, 14.0), tick(16.0, 13.0, 15.0)],
+    );
+    // The finished period has the prices 10, 18, 8 and 14.
+    assert_eq!(live[0], [14.5, 21.0, 11.0, 14.0, 14.5, 13.5].map(Some));
+    assert_eq!(live[1], [14.5, 21.0, 11.0, 15.0, 17.0, 14.0].map(Some));
+}
+
 /// A script can skip ticks and bars between two reads. What it then reads is
 /// what a script that reads every tick has there.
 #[test]

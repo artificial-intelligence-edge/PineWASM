@@ -258,7 +258,7 @@ fn a_prepared_program_sizes_its_buffers_for_each_run() {
 }
 
 /// State that must survive a growth step: the observations of `ta.sma`, which
-/// skip `na`, and of `ta.wma`, which do not; a `var` total and its history; and
+/// skip `na`, as does `ta.wma`; a `var` total and its history; and
 /// a `varip` count. The session re-runs its last history bar first, so it holds
 /// a kept bar start when the next bar doubles the buffers.
 #[test]
@@ -305,7 +305,7 @@ fn growth_after_a_rerun_keeps_every_value() {
 #[test]
 fn skipped_bars_still_count_toward_the_buffers() {
     let program = compile(
-        "//@version=6\nstrategy(\"Skipped\", calc_bars_count = 3)\nplot(ta.lowest(close, bar_index - 6))\nplot(ta.mode(close, bar_index + 1))\n",
+        "//@version=6\nstrategy(\"Skipped\", calc_bars_count = 3)\nplot(ta.lowest(close, bar_index - 6))\nplot(ta.mode(close, bar_index + 1))\nplot(ta.mode(close, bar_index - 6))\n",
     );
     let data = rising(10);
     let vm = Vm::new(&program, &data, &RunOptions::default()).expect("admitted");
@@ -313,10 +313,15 @@ fn skipped_bars_still_count_toward_the_buffers() {
     let outcome = run(&program, &data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert_eq!(floats(&outcome.plots[0].values)[7..], [Some(8.0); 3]);
-    // The window over every bar holds bars 7 to 9 once each. A ring sized by
-    // the three bars that run would read them again and again, and 9 would
-    // outnumber 8 on bar 9.
-    assert_eq!(floats(&outcome.plots[1].values)[7..], [Some(8.0); 3]);
+    // The buffer holds all ten positions. Only the last three can supply
+    // observations. An absolute length of 8, 9, or 10 cannot be warm yet.
+    assert_eq!(
+        vm.sma.ring_cells().into_iter().filter(|&n| n == 16).count(),
+        3
+    );
+    assert_eq!(floats(&outcome.plots[1].values)[7..], [None; 3]);
+    // A window of 1, 2, or 3 sees each executed bar once. Ties pick 8.
+    assert_eq!(floats(&outcome.plots[2].values)[7..], [Some(8.0); 3]);
 }
 
 /// A run with many ticks for each bar plans for the bars they append, not for

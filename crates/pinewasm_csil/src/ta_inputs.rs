@@ -479,6 +479,7 @@ mod declared_default_tests {
             program.ta_states = vec![TaStateDecl {
                 func: function,
                 params: vec![],
+                runtime_params: 0,
             }];
             for state in [0, 1, u32::MAX] {
                 for param in [0, 1, 2, 3, 4, u32::MAX] {
@@ -555,6 +556,7 @@ mod declared_default_tests {
             program.ta_states = vec![TaStateDecl {
                 func: function,
                 params: vec![],
+                runtime_params: 0,
             }];
             let targets = [
                 TaInputTarget::Sma { slot: u32::MAX },
@@ -629,6 +631,7 @@ mod declared_default_tests {
             program.ta_states = vec![TaStateDecl {
                 func: function,
                 params: vec![],
+                runtime_params: 0,
             }];
             for state in [0, 1, u32::MAX] {
                 for param in [0, 1, 2, 3, 4, u32::MAX] {
