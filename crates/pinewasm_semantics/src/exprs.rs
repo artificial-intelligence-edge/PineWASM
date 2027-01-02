@@ -324,6 +324,16 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            // The branch that gives none may also be missing from the source.
+            Some(ty) if ty.is_merge_mode() => {
+                self.error(
+                    codes::E0220,
+                    format!("a {} value cannot be missing", ty.describe()),
+                    span,
+                    "use one of its two constants; a choice needs a value on every branch",
+                );
+                self.error_expr(span)
+            }
             Some(ty) => HirExpr {
                 kind: HirExprKind::ConstNa,
                 ty: ty.clone(),
@@ -1447,6 +1457,8 @@ impl<'r> Analyzer<'r> {
                                 | Type::TextFormat
                                 | Type::BackAdjustment
                                 | Type::Settlement
+                                | Type::BarmergeGaps
+                                | Type::BarmergeLookahead
                                 | Type::Color
                                 | Type::Enum(_)
                         ))
@@ -1650,8 +1662,9 @@ impl<'r> Analyzer<'r> {
 
     /// Let a hidden slot keep what is known before the run about the value it
     /// captures, as a variable declared with it would: its constant, the
-    /// inputs and constants it is calculated from, and whether the script's
-    /// own values fix it. Metadata such as `active =`, a request timeframe,
+    /// inputs and constants it is calculated from, whether the script's own
+    /// values fix it, and what it reads, which a loop around it can change.
+    /// Metadata such as `active =`, a request timeframe,
     /// and a request under an `if` it decides read these instead of the
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
@@ -2591,6 +2604,9 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         }
+        if result_ty.is_merge_mode() && !has_default {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
 
         if !has_default && self.refuse_missing_type(&result_ty, "`switch` has no default arm", span)
         {
@@ -2957,7 +2973,9 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         // A missing tuple default already has the component type, while
         // an explicit `na` arm only acquires it during unification.
-        if result_ty.is_ticker_option() && (is_na || matches!(value.kind, HirExprKind::ConstNa)) {
+        if (result_ty.is_ticker_option() || result_ty.is_merge_mode())
+            && (is_na || matches!(value.kind, HirExprKind::ConstNa))
+        {
             return self.analyze_na_literal(value.span, Some(result_ty));
         }
         if is_na {
@@ -3022,8 +3040,15 @@ impl<'r> Analyzer<'r> {
             return None;
         }
         for value in [&then_val, &else_val] {
-            if value.ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
-                self.analyze_na_literal(value.span, Some(&value.ty));
+            let at = if value.ty.is_merge_mode() {
+                span
+            } else {
+                value.span
+            };
+            if (value.ty.is_output_option() || value.ty.is_merge_mode())
+                && matches!(value.kind, HirExprKind::ConstNa)
+            {
+                self.analyze_na_literal(at, Some(&value.ty));
                 return None;
             }
         }
@@ -3113,14 +3138,21 @@ impl<'r> Analyzer<'r> {
             );
             return true;
         }
-        if !value.ty.is_text_format() {
+        let label = if value.ty.is_text_format() {
+            "compute the formatting flags for the current bar"
+        } else if value.ty.is_merge_mode() {
+            "use the value of the current bar"
+        } else {
             return false;
-        }
+        };
         self.error(
             codes::E0209,
-            "history references are not defined for built-in text_format values",
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
             span,
-            "compute the formatting flags for the current bar",
+            label,
         );
         true
     }

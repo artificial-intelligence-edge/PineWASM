@@ -1808,8 +1808,9 @@ The manual does not settle these points, so they are **assumed**:
   tuple declaration such as `[a, b] = f()`, and a tuple with an element that is
   a call without a value.
 - A loop cannot return a plot or hline ID, a `text.format_*` value, a
-  `display.*` value or a style of `plot()` or `hline()` (`E0220`). It may run no iteration, and these types have no
-  missing value.
+  `display.*` value, a style of `plot()` or `hline()`, a `backadjustment.*` or
+  `settlement_as_close.*` option, or a `barmerge.*` setting (`E0220`). It may run
+  no iteration, and these types have no missing value.
 - An `na` that a loop returns takes its type from the variable that the loop
   initializes. It cannot take it from another branch of an `if` or `switch`
   around the loop, as a plain `na` can (`E0220`). Write the type there, for
@@ -3821,6 +3822,45 @@ The host uses the `linewidth` entry in `boundScalars` when present and
 `lineWidth`. Larger literals use the same exact integer binding as a named
 constant. In JavaScript its value is a `bigint`. See the
 [rendering tests](../crates/pinewasm_compiler/tests/frozen_render_contract.rs).
+#### Merge settings of requests
+
+`barmerge.gaps_on` and `barmerge.gaps_off` have the `const barmerge_gaps` type,
+and `barmerge.lookahead_on` and `barmerge.lookahead_off` the `const
+barmerge_lookahead` type. As the Pine manual says of
+[unique types](https://www.tradingview.com/pine-script-docs/language/type-system/#types),
+only the parameter that they are made for takes them: `gaps` or `lookahead` of a
+`request.*()` function. There, a string (`gaps = "barmerge.gaps_on"`), a bool, a
+number or the other setting is `E0205`, and a value that changes from bar to bar
+is `E0206`. Which constant choices `request.security()` takes, and that the
+requests of host data only check the setting, is in
+[runtime.md](runtime.md#requestsecurity-and-secondary-contexts).
+
+A script can keep a setting in an untyped variable or parameter and choose one
+with `?:`, `if` or `switch`. A setting is not a string. `string s =
+barmerge.gaps_on` is `E0226`, and string functions, inputs, arrays, fields and
+the symbols, names and currencies of requests refuse it. So
+`request.dividends("NASDAQ:AAPL", barmerge.gaps_on)`, which leaves out the
+field, is an error and does not ask for data of that name. The two type names
+cannot be written in a script.
+
+`na` cannot stand for a setting, and a choice of one needs every branch
+([migration
+guide](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/)):
+`gaps = na`, an `na` branch, an `if` without `else` and a `switch` without a
+default arm are `E0220`. The last statement of a function is its value, so a
+function that ends in an `if` without `else` around a setting is refused too.
+See the
+[focused tests](../crates/pinewasm_compiler/tests/request_merge_modes.rs).
+
+Three points are *assumed*, because the manual does not settle them:
+
+- History on a setting (`g[1]`) is `E0209`, because the bars before the first
+  one would have to give `na`, and `na(g)` is `E0205`.
+- Two values of one setting compare with `==` and `!=`, also as the labels of a
+  `switch`. A comparison with a string or with the other setting is `E0207`, and
+  one with `na` is `E0220`.
+- `str.length()` still takes a setting, for older scripts that measure the
+  member names.
 
 ### The `input.*` interface — host overrides and controls
 
@@ -4328,7 +4368,7 @@ assignment.
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
-| E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`; computed weak-qualifier values can materialize history |
+| E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `barmerge_gaps`, `barmerge_lookahead`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`;  computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
 | E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
@@ -4339,7 +4379,7 @@ assignment.
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
 | E0219 | error | Invalid argument to a parameter of a stateful builtin that does not change during the run, or a `calc_bars_count` of a request that is `series`, negative or `na`. A length accepts every in-range `simple int`: an int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; and every other one, which [the call reads when it runs](#parameters-read-on-each-call). A `series` value where the length cannot change between bars, a float-typed length other than a pivot width, and a calculation of constants that the compiler can work out and that is `na` or out of range (`1 / 0`, `nz(-1)`) are rejected. Another constant form, such as a ternary, a function result or an `int` variable that holds `na`, is checked when the call runs (`InvalidTaLength`). The `num` of `max_bars_back` and a call inside a request for another symbol accept only the fixed forms. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma`, `ta.change` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime. Pivot widths written as constants keep their own range rules. Boolean flags take only `true` or `false`. The [numeric parameters that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings and the ALMA offset and sigma, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. Also a constant `currency` of `request.dividends`, `request.earnings` or `request.financial` that is neither a code of `currency.*` nor [three capital letters](runtime.md#currency-of-dividends-earnings-and-financials). |
-| E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
+| E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, bare statements, unary `-`, `if` conditions); also an `if`/`switch` expression whose every branch is `na` with no outer expected type; also `na`, or a missing branch, where a [merge setting](#merge-settings-of-requests) is needed; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful call other than [those that keep one value per bar](#stateful-calls-in-a-loop-body) inside a `for`/`while` body, or a stateful call among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |
@@ -4361,7 +4401,7 @@ assignment.
 | E0239 | error | Enum error. A duplicate enum name, a name or title shared by two members, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
-| E0242 | error | A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector or identifier, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. Also `na` written as an identifier or as the currency of a scalar `request.*` call, and a [currency](runtime.md#currency-of-dividends-earnings-and-financials) of one that can change with `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, an invalid `barmerge.*` flag, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. A `calc_bars_count` other than 0 is E0242 for another symbol, for one that the run works out, and for a changing selector: it [applies to the chart's own symbol](runtime.md#limiting-the-history-of-a-request). With `dynamic_requests=false`, a changing symbol of `request.security_lower_tf` is E0242 too. |
+| E0242 | error | A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector or identifier, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. Also `na` written as an identifier or as the currency of a scalar `request.*` call, and a [currency](runtime.md#currency-of-dividends-earnings-and-financials) of one that can change with `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, a [merge setting](#merge-settings-of-requests) that is not known when the script is compiled, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. A `calc_bars_count` other than 0 is E0242 for another symbol, for one that the run works out, and for a changing selector: it [applies to the chart's own symbol](runtime.md#limiting-the-history-of-a-request). With `dynamic_requests=false`, a changing symbol of `request.security_lower_tf` is E0242 too. |
 | E0243 | error | Library/import/export error: an unresolved `import` in the script or in a library (path absent from the provided source map), a duplicate `import` alias in either, in the editor tools the mark at the import of a library with an error, an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that is oversized, fails to parse or declares a version below 6 |
 | E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, such as one with a `calc_bars_count`, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments after the leading string of PineWASM's own `request.footprint` form |

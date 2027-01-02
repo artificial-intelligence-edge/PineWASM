@@ -4902,6 +4902,7 @@ impl<'r> Analyzer<'r> {
 fn has_carried_floor(ty: &Type) -> bool {
     ty.is_ticker_option()
         || ty.is_output_style()
+        || ty.is_merge_mode()
         || matches!(
             ty,
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Color | Type::Enum(_)

@@ -120,6 +120,10 @@ pub enum Type {
     PlotStyle,
     /// Built-in `hline.style_*` constants, encoded by member name.
     HlineStyle,
+    /// Built-in `barmerge.gaps_*` constants, encoded by member name.
+    BarmergeGaps,
+    /// Built-in `barmerge.lookahead_*` constants, encoded by member name.
+    BarmergeLookahead,
     /// An RGBA color (`#RRGGBB`/`#RRGGBBAA` literals, `color.*` constants and
     /// functions). Values are `Value::Color { r, g, b, t }`.
     Color,
@@ -185,6 +189,8 @@ impl Type {
             Type::PlotSimpleDisplay => "plot_simple_display".into(),
             Type::PlotStyle => "plot_style".into(),
             Type::HlineStyle => "hline_style".into(),
+            Type::BarmergeGaps => "barmerge_gaps".into(),
+            Type::BarmergeLookahead => "barmerge_lookahead".into(),
             Type::Color => "color".into(),
             Type::Void => "void".into(),
             Type::Plot => "plot".into(),
@@ -253,6 +259,12 @@ impl Type {
     /// display set. An `na` cannot stand for one, and a choice needs every branch.
     pub fn is_output_option(&self) -> bool {
         self.is_plot_display() || self.is_output_style()
+    }
+
+    /// The nominal types of the two merge settings of a request. Neither is a
+    /// string or a valid explicit Pine type keyword, and neither is ever `na`.
+    pub fn is_merge_mode(&self) -> bool {
+        matches!(self, Type::BarmergeGaps | Type::BarmergeLookahead)
     }
 
     /// True for the reference-typed collection shapes (`array`/`matrix`/`map`).

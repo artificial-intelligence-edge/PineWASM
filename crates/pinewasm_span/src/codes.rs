@@ -157,7 +157,7 @@ pub const E0240: &str = "E0240";
 /// Strategy primitive/getter used without a `strategy(...)` declaration.
 pub const E0241: &str = "E0241";
 /// `request.security(...)` restriction: non-constant symbol/timeframe,
-/// out-of-range timeframe, bad `barmerge.*` flag, lookahead-on with an
+/// out-of-range timeframe, a merge setting that is not known when the script is compiled, lookahead-on with an
 /// external symbol.
 pub const E0242: &str = "E0242";
 /// Library/import/export error: unresolved import, `export` outside a

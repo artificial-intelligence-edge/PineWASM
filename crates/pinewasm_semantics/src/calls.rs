@@ -3639,11 +3639,13 @@ impl<'r> Analyzer<'r> {
                         !matches!(hir.ty, Type::Void | Type::Bool)
                             && !hir.ty.is_text_format()
                             && !hir.ty.is_ticker_option()
+                            && !hir.ty.is_merge_mode()
                     }
                     ParamTypeRule::StringOnly => {
                         // Keep str.length on built-in option names for compatibility.
                         hir.ty == Type::String
-                            || (pure == PureFunc::StrLength && hir.ty.is_ticker_option())
+                            || (pure == PureFunc::StrLength
+                                && (hir.ty.is_ticker_option() || hir.ty.is_merge_mode()))
                     }
                     ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
                         format_substitution(&hir.ty)

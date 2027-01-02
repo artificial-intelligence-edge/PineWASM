@@ -1657,7 +1657,7 @@ impl<'r> Analyzer<'r> {
                 continue;
             }
             let hir = self.analyze_expr(&arg.value);
-            if hir.ty.is_text_format() || hir.ty.is_ticker_option() {
+            if hir.ty.is_text_format() || hir.ty.is_ticker_option() || hir.ty.is_merge_mode() {
                 self.error(
                     codes::E0234,
                     format!(

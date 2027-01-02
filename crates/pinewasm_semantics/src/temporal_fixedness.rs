@@ -410,6 +410,8 @@ impl Analyzer<'_> {
                     | Type::PlotSimpleDisplay
                     | Type::PlotStyle
                     | Type::HlineStyle
+                    | Type::BarmergeGaps
+                    | Type::BarmergeLookahead
             );
         let can_reset_each_execution = !is_temporal_root
             && !declaration.persistent
