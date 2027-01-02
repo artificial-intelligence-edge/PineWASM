@@ -285,8 +285,10 @@ export interface SymbolInfo {
   /**
    * The hours the symbol trades, as a session specification on
    * the exchange's clock (`"24x7"`, `"0930-1600"`, `"1700-1600:1234567"`).
-   * Higher-timeframe buckets on a non-UTC exchange need it. Empty declares
-   * none.
+   * Higher-timeframe buckets on a non-UTC exchange need it. A single daytime
+   * period can name the first weekday (`"1;1000-1500"`) and one dated change
+   * of weekdays (`"1;1000-1500:12345#20260105/2;1000-1500:23456"`). Empty
+   * declares none.
    */
   readonly session_hours?: string;
   /**

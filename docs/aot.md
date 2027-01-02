@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `7acc5192d6b51bccbb19b524b2f1850390e6f70d5476e2d88d3c8ee45e2414f4` |
-| `pinewasm_aot_runtime_broker.wasm` | `41577a639ffd54aa6ae20bf192b080e192696c343566a8f30e49520d51702fc6` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `12e287beb0cd5415d802f541205945bdbe6905606ee9c9a9849f319ab3e81736` |
+| `pinewasm_aot_runtime_broker.wasm` | `b44aca7a668509b7b0cc93b3c41e143f3203db7d89ea0ccf50fe462264a37adc` |
 | `pinewasm_aot_runtime_ta.wasm` | `dd707367641b2e971bd8bef9d82f4f0767cecba0c6a9fcf8552dca3c481f6e48` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -898,9 +898,12 @@ calculated close minus one millisecond on the exchange clock, using the same
 calendar as the interpreter. A `1D` bar counts as 24 hours long here. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
-A week starts on Monday; `n` weeks are
-blocks counted from the first Monday of the year that holds the week's
-Monday, so they restart each year; `n` months divide the absolute month index
+The exchange can name the first weekday of a daytime session and one
+dated change in `session_hours`. For these sessions a daily bar belongs to
+the week of the day it covers. Otherwise weeks start after the longest
+declared weekly break, with Monday as the default. Multiweek blocks restart
+annually on the corresponding shifted Monday calendar. A dated change
+splits a block at the first new week. Blocks of `n` months divide the absolute month index
 (`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
 calendar years, while `5M` does not restart each year. Gaps and lookahead work
 as for a fixed width. Around the clock, a daily bar stamped at 14:30 UTC

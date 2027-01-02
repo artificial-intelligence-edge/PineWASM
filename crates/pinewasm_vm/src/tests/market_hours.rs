@@ -148,6 +148,68 @@ fn extended_hours_reject_missing_times_and_inconsistent_calendars() {
     invalid(data);
 }
 
+/// The first weekday and a dated change of weekdays in the chart's hours do
+/// not touch the hours of the day.
+#[test]
+fn extended_hours_follow_a_named_first_weekday_and_its_change() {
+    let program = compile(EXTENDED);
+    let options = RunOptions::default();
+    // Two bars a day, 04:00 and 10:00, from Sunday 7 to Tuesday 16 January 2024.
+    let opens: Vec<i64> = (6..16)
+        .flat_map(|day| [day * 24 + 4, day * 24 + 10])
+        .collect();
+    let with = |chart: &str, regular: &str| {
+        let mut data = extended_hours(&opens);
+        data.syminfo.session_hours = chart.into();
+        data.syminfo.regular_session_hours = regular.into();
+        data
+    };
+    let flags = |data: &MarketData| {
+        let out = run(&program, data, &options);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        [0, 1].map(|plot| {
+            let on = floats(&out.plots[plot].values);
+            on.iter()
+                .map(|v| u8::from(*v == Some(1.0)))
+                .collect::<Vec<u8>>()
+        })
+    };
+    let days = |trades: [u8; 10]| -> [Vec<u8>; 2] {
+        [
+            trades.iter().flat_map(|&day| [0, day]).collect(),
+            trades.iter().flat_map(|&day| [day, 0]).collect(),
+        ]
+    };
+    let (chart, regular) = ("0400-2000:12345", "0930-1600:12345");
+    // Sunday to Thursday, twice.
+    let sunday = days([1, 1, 1, 1, 1, 0, 0, 1, 1, 1]);
+    for regular in [regular.to_string(), format!("1;{regular}")] {
+        for chart in [chart.to_string(), format!("1;{chart}")] {
+            assert_eq!(flags(&with(&chart, &regular)), sunday, "{chart} {regular}");
+        }
+    }
+    // Monday to Friday from the 15th on, or from the 8th on.
+    let changed = |date: &str, hours: &str| format!("1;{hours}:12345#{date}/2;{hours}:23456");
+    let chart = changed("20240109", "0400-2000");
+    let data = with(&chart, &changed("20240109", "0930-1600"));
+    assert_eq!(flags(&data), days([1, 1, 1, 1, 1, 0, 0, 1, 1, 1]));
+    let data = with(
+        &changed("20240108", "0400-2000"),
+        &changed("20240108", "0930-1600"),
+    );
+    assert_eq!(flags(&data), days([1, 1, 1, 1, 1, 1, 0, 0, 1, 1]));
+    // The regular hours have to name the same change.
+    for regular in [
+        regular.to_string(),
+        "0930-1600:23456".into(),
+        changed("20240108", "0930-1600"),
+        "1;0930-1600:12345#20240109/3;0930-1600:23456".into(),
+    ] {
+        let error = with(&chart, &regular).validate().unwrap_err();
+        assert!(error.message.contains("regular_session_hours"), "{regular}");
+    }
+}
+
 #[test]
 fn an_evening_session_that_closes_before_midnight_opens_the_next_day() {
     // Shanghai futures: 21:00 to 23:00, then the day session with its lunch.

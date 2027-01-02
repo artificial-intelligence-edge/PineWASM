@@ -762,7 +762,9 @@ pub struct SymInfo {
     /// and higher timeframes depends on where a session's day starts, so
     /// such a grouping is computed only for a session whose day start is
     /// unambiguous (see "Exchange time zones and sessions" in
-    /// `docs/runtime.md`). Empty (the default) declares none.
+    /// `docs/runtime.md`). A single daytime period may have a first-weekday
+    /// prefix, e.g. `1;1000-1500`, and one dated change of weekdays.
+    /// Empty (the default) declares none.
     #[serde(default)]
     pub session_hours: String,
     /// Optional regular trading windows within the visible session.
@@ -9653,7 +9655,8 @@ impl Vm {
         }
         let steps = timeframe_bars_back.saturating_neg();
         if steps != 0
-            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n) if n > 1)
+            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n)
+                if n > 1 || self.data.session_shape().week_calendar().changes())
         {
             self.charge_projection(budget, steps, pc)?;
         }

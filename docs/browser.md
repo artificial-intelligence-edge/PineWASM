@@ -171,7 +171,8 @@ when present, it must be strictly increasing and bar-aligned.
 `syminfo.timezone` must be a fixed offset (`"UTC-5"`) or an IANA name
 (`"America/New_York"`), and `syminfo.session_hours` a session
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
-else is refused. Higher-timeframe buckets on a non-UTC exchange need the
+else is refused. A prefix names the first day of the trading week
+(`"1;1000-1500"` for Sunday). Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
 The optional `syminfo.session` string names the active session. Omission
 selects `"regular"`. A supplied string, including a named subsession or
@@ -215,7 +216,8 @@ To distinguish regular and extended trading hours, also supply
 `syminfo.regular_session_hours`. For example, on a chart with
 `session_hours` set to `0400-2000:23456`, set `regular_session_hours` to
 `0930-1600:23456`. The regular schedule must fit within the chart hours,
-including any breaks, with the same weekdays. Intraday feeds must supply
+including any breaks, with the same weekdays and the same dated change of them.
+Intraday feeds must supply
 opening timestamps. A session name alone does not select a schedule.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,

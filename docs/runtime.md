@@ -603,8 +603,26 @@ session specification on the exchange's clock (`"24x7"`, `"0930-1600"`,
 `1` for Sunday to `7` for Saturday. A session that opens the evening before
 trades on the day on which it ends, so `"1700-1600:23456"` runs from Sunday
 17:00 to Friday 16:00. A session without them trades all seven days,
-so an exchange that closes at the weekend needs `"0930-1600:23456"`. Where a
-higher-timeframe bucket starts depends on the
+so an exchange that closes at the weekend needs `"0930-1600:23456"`.
+
+For a single daytime period the host can set the first weekday separately.
+For example, `"1;1000-1500"` starts weeks on Sunday and still trades every
+day. In `"1;1000-1500:12345"` the last trading day is Thursday. The first
+weekday must be in the trading mask. Without a prefix, the first day after
+the longest weekly break starts the week, and Monday when every day trades.
+So `1000-1500:12345` starts its weeks on Sunday. A host whose data feed
+starts them on Monday writes `2;1000-1500:12345`. A first day at the end
+(`1000-1500:12345;1`) is refused.
+
+One dated change of weekdays is supported when the hours stay the same.
+For example, `"1;1000-1500:12345#20260105/2;1000-1500:23456"` switches from
+Sunday to Monday weeks on January 5, 2026. A midweek date takes effect on
+the next occurrence of the new first weekday. The previous week can be
+short. Both schedules require an explicit first weekday. The prefix and
+dated change apply only to host metadata. A Pine session argument to
+`time()` or `time_close()` keeps its usual grammar.
+
+Where a higher-timeframe bucket starts depends on the
 session: intraday buckets start at the session's
 open, and a session that opens the evening before belongs to the next day. Until
 the bucket start is settled for each case, `time(timeframe)`,
@@ -741,8 +759,8 @@ between two observed sessions counts as a holiday. A completed week or
 month can therefore close on Thursday when the final Friday had no bars.
 
 Outside the data the calendar and the session's weekday mask supply
-estimates. Weeks follow the existing Monday anchor, and multiweek blocks
-restart at the first Monday of each year. A projected day on a continuous
+estimates. Multiweek blocks restart with the first week on the corresponding
+shifted calendar each year. A projected day on a continuous
 feed ends at the next local midnight. Fixed multi-day widths and the offsets
 of an overnight session keep nominal stepping. On a chart of a day or more, a split session such as
 `0900-1130,1230-1500:23456` follows its weekdays like a single one. On an intraday
@@ -801,9 +819,12 @@ evening covers Saturday, also where the trading day is Monday's (**verified**:
 `a_month_holds_its_last_day_for_every_stamp`). This date is for months only: the
 `time_close` of that Friday evening's bar is on Monday.
 
-Weeks start on Monday and hold the bars that close in them. So a daily Sunday bar
-stamped at the session's open, whose 24 hours end on Monday, starts the week of that
-Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`).
+Weeks hold the bars that close in them. So with weeks from Monday, a daily Sunday
+bar stamped at the session's open, whose 24 hours end on Monday, starts the week of
+that Monday (**verified**: `a_week_holds_the_bars_that_close_in_it`). With a
+first-day prefix, a daily bar without a supplied close is instead dated by the day
+that it covers. A host trading date takes precedence in both cases. A
+Sunday-to-Thursday session such as `1000-1500:12345` starts its week on Sunday.
 
 Around the clock on all days (`24x7`) a daily bar is dated by its close in months too. Stamped at
 00:00 UTC on an exchange east of Greenwich, or at local midnight on the day that the
@@ -1024,7 +1045,10 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   still has postmarket trading cannot be given.
 
   Intraday bars need opening timestamps. Both schedules must use the same
-  weekdays and list their periods in order. An earlier period that starts
+  weekdays and list their periods in order. The regular hours may leave out the
+  first weekday of `1;0400-2000:12345`. When the chart's weekdays change on a
+  date, the regular hours must name the same change
+  (`extended_hours_follow_a_named_first_weekday_and_its_change`). An earlier period that starts
   after the last one ends belongs to the evening before, as in
   `2100-2300,0900-1130,1330-1500`. When the last of several periods crosses
   midnight, as in `0900-1500,2100-0230`, the list does not tell on which date
@@ -2765,9 +2789,9 @@ selector.
   buckets open on the hour and `240` buckets at 00:00, 04:00, ... whatever
   bar the feed starts on. On a day session they walk from the session's open
   instead (see [Exchange time zones and sessions](#exchange-time-zones-and-sessions)). A width of a day or more, such as `7D`, walks from
-  local midnight of the first bar's day. `W` requests use Monday
-  calendar weeks; multiweek blocks restart at the first Monday of the year
-  containing that week's Monday. Host `tradingDay` date identities are used
+  local midnight of the first bar's day. `W` requests use the declared
+  trading week's start, with Monday as the default. Multiweek blocks use
+  the annual restart of the corresponding shifted Monday calendar. Host `tradingDay` date identities are used
   without a second timezone conversion; without them each bar has the day
   described in [Exchange time zones and sessions](#exchange-time-zones-and-sessions).
   Only the bars that the run executes are grouped, so `max_bars` leaves the

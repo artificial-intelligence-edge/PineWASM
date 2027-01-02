@@ -668,6 +668,51 @@ pub struct TradingDay {
     close_minute: u16,
     /// Bit 0 is Sunday, bit 6 Saturday.
     days: u8,
+    /// Explicit host metadata overrides the week inferred from the mask.
+    week: Option<WeekCalendar>,
+}
+
+/// Exchange week boundaries. Internally the start of a week is shifted to
+/// the nearest Monday so that multiweek requests retain their annual anchor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeekCalendar {
+    shift: i64,
+    change: Option<WeekChange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WeekChange {
+    /// First day of the first new week, in days since the epoch.
+    day: i32,
+    first: u8,
+    days: u8,
+}
+
+impl WeekCalendar {
+    /// A change can shorten even a single week.
+    pub fn changes(self) -> bool {
+        self.change.is_some()
+    }
+
+    /// First day and exclusive end of the block containing `day`.
+    /// The blocks on either side of a change meet at the first new week.
+    pub fn bounds(self, day: i64, weeks: i64) -> (i64, i64) {
+        let (shift, low, high) = match self.change {
+            Some(c) if day >= i64::from(c.day) => (
+                weekday_to_monday(i64::from(c.first)),
+                i64::from(c.day),
+                i64::MAX,
+            ),
+            Some(c) => (self.shift, i64::MIN, i64::from(c.day)),
+            None => (self.shift, i64::MIN, i64::MAX),
+        };
+        let id = week_bucket_of_day(day.saturating_add(shift), weeks);
+        let start = id.saturating_mul(7).saturating_add(4).saturating_sub(shift);
+        (
+            start.max(low),
+            week_end(id, weeks).saturating_sub(shift).min(high),
+        )
+    }
 }
 
 impl TradingDay {
@@ -714,12 +759,52 @@ impl TradingDay {
     /// Whether it trades on the weekday of `day`, in days since 1970-01-01. The
     /// specification does not name holidays.
     pub fn trades_on(self, day: i64) -> bool {
-        self.trades_on_weekday(weekday_of(day))
+        let mask = match self.week.and_then(|week| week.change) {
+            Some(change) if day >= i64::from(change.day) => change.days,
+            _ => self.days,
+        };
+        mask >> weekday_of(day) & 1 == 1
+    }
+
+    /// Count weekdays strictly after `from` through `to` under a fixed mask.
+    fn count(self, from: i64, to: i64) -> i64 {
+        let days = to.saturating_sub(from).max(0);
+        let extra = (0..days % 7)
+            .filter(|back| self.trades_on_weekday(weekday_of(to - back)))
+            .count();
+        (days / 7)
+            .saturating_mul(i64::from(self.days.count_ones()))
+            .saturating_add(i64::try_from(extra).unwrap_or(0))
     }
 
     /// The day `steps` trading days after `day` (before it, when negative),
     /// by [`Self::trades_on`].
     pub fn after(self, day: i64, steps: i64) -> i64 {
+        // Split once at the switch so a large offset still takes constant time.
+        if let Some(change) = self.week.and_then(|w| w.change) {
+            let first = i64::from(change.day);
+            let next = Self {
+                days: change.days,
+                week: None,
+                ..self
+            };
+            if day < first {
+                let left = self.count(day, first - 1);
+                if steps > left {
+                    return next.after_fixed(first - 1, steps - left);
+                }
+            } else {
+                let left = next.count(first - 1, day - 1);
+                if steps >= -left {
+                    return next.after_fixed(day, steps);
+                }
+                return self.after_fixed(first, steps + left);
+            }
+        }
+        self.after_fixed(day, steps)
+    }
+
+    fn after_fixed(self, day: i64, steps: i64) -> i64 {
         // Any seven days in a row hold every weekday once. The last step is
         // always walked, so that it ends on a day that trades from any `day`.
         let weekdays = i64::from(self.days.count_ones()).max(1);
@@ -727,8 +812,12 @@ impl TradingDay {
         let mut day = day.saturating_add(weeks.saturating_mul(7));
         let mut left = steps - weeks * weekdays;
         while left != 0 {
-            day = day.saturating_add(left.signum());
-            if self.trades_on(day) {
+            let next = day.saturating_add(left.signum());
+            if next == day {
+                break;
+            }
+            day = next;
+            if self.trades_on_weekday(weekday_of(day)) {
                 left -= left.signum();
             }
         }
@@ -855,6 +944,23 @@ impl SessionShape {
         }
     }
 
+    /// A host can name the first weekday. Otherwise use the first trading
+    /// day after the longest break, or Monday when there is no weekly break.
+    pub fn week_calendar(self) -> WeekCalendar {
+        let hours = self.trading_day();
+        hours.and_then(|h| h.week).unwrap_or_else(|| WeekCalendar {
+            shift: hours
+                .and_then(TradingDay::first_weekday)
+                .map_or(0, weekday_to_monday),
+            change: None,
+        })
+    }
+
+    /// Whether day bars have an explicit exchange week calendar.
+    pub fn has_explicit_week(self) -> bool {
+        self.trading_day().is_some_and(|hours| hours.week.is_some())
+    }
+
     /// The first date after the weekly or monthly chart bar that covers the
     /// trading day `day`.
     ///
@@ -872,6 +978,9 @@ impl SessionShape {
             CalendarPeriod::Months(months) => return month_start(day, months),
             CalendarPeriod::Weeks(weeks) => weeks.max(1),
         };
+        if let Some(calendar) = self.trading_day().and_then(|h| h.week) {
+            return calendar.bounds(day, weeks).1;
+        }
         let own = self.trading_day().and_then(TradingDay::first_weekday);
         let first = own.unwrap_or_else(|| match weekday_of(day) {
             weekend @ (SUNDAY | SATURDAY) => weekend,
@@ -879,7 +988,7 @@ impl SessionShape {
         });
         let start = day.saturating_sub((weekday_of(day) - first).rem_euclid(7));
         // The Monday nearest to that start tells which block of weeks it is.
-        let to_monday = (MONDAY + 3 - first).rem_euclid(7) - 3;
+        let to_monday = weekday_to_monday(first);
         let monday = start.saturating_add(to_monday);
         let block = week_bucket_of_day(monday, weeks);
         if block == week_bucket_of_day(monday, 1) {
@@ -1158,11 +1267,18 @@ impl DaySession {
     /// How many trading days follow `from`, up to and including the later day
     /// `to`.
     pub fn trading_days_between(&self, from: i64, to: i64) -> i64 {
-        let days = to.saturating_sub(from);
-        let rest = (0..days % 7)
-            .filter(|back| self.hours.trades_on(to - back))
-            .count() as i64;
-        (days / 7).saturating_mul(i64::from(self.hours.days.count_ones())) + rest
+        let Some(change) = self.hours.week.and_then(|week| week.change) else {
+            return self.hours.count(from, to);
+        };
+        let last = i64::from(change.day) - 1;
+        let next = TradingDay {
+            days: change.days,
+            week: None,
+            ..self.hours
+        };
+        self.hours
+            .count(from.min(last), to.min(last))
+            .saturating_add(next.count(from.max(last), to.max(last)))
     }
 
     /// Whether the clock reads the session's open twice on the local day
@@ -1224,10 +1340,94 @@ fn read_twice(zone: &TimeZone<'_>, instant_ms: i64) -> bool {
 /// The shape of a session specification, or `None` when it is
 /// not one: `24x7` (any case), or comma-separated `HHMM-HHMM` periods
 /// optionally followed by `:` and the trading days (`1` Sunday to `7`),
-/// surrounding whitespace ignored. The interpreter's `time(timeframe, session)`
-/// built-in uses this parser to read session strings.
+/// with surrounding whitespace ignored. In exchange metadata a single
+/// daytime period also admits an explicit first weekday (`1;1000-1500`)
+/// and one dated change to its weekdays, keeping the same hours.
 pub fn session_shape(hours: &str) -> Option<SessionShape> {
     let hours = hours.trim();
+    if hours.as_bytes().get(1) != Some(&b';') {
+        return plain_session(hours);
+    }
+    let (old, change) = hours
+        .split_once('#')
+        .map_or((hours, None), |(a, b)| (a, Some(b)));
+    let (mut session, first) = anchored_session(old)?;
+    let change = if let Some(change) = change {
+        let (date, new) = change.split_once('/')?;
+        let (new, first) = anchored_session(new)?;
+        if session.open_minute != new.open_minute || session.close_minute != new.close_minute {
+            return None;
+        }
+        Some(WeekChange {
+            day: switch_date(date, first)?,
+            first,
+            days: new.days,
+        })
+    } else {
+        None
+    };
+    session.week = Some(WeekCalendar {
+        shift: weekday_to_monday(i64::from(first)),
+        change,
+    });
+    Some(SessionShape::SinglePeriod(DaySession { hours: session }))
+}
+
+/// The sessions in `hours` without their first weekday, as a Pine session
+/// argument spells them: the one that holds first and, when the weekdays
+/// change, the other one with the first day of its first week (in days since
+/// the epoch). Text without a first weekday comes back as it is, unchecked.
+pub fn plain_sessions(hours: &str) -> Option<(&str, Option<(i64, &str)>)> {
+    let hours = hours.trim();
+    if hours.as_bytes().get(1) != Some(&b';') {
+        return Some((hours, None));
+    }
+    let change = session_shape(hours)?.week_calendar().change;
+    let (first, second) = hours
+        .split_once('#')
+        .map_or((hours, None), |(first, second)| (first, Some(second)));
+    let plain = |spec: &str| spec.find(';').map(|at| at + 1);
+    let change = match change.zip(second) {
+        Some((change, second)) => Some((i64::from(change.day), &second[plain(second)?..])),
+        None => None,
+    };
+    Some((&first[plain(first)?..], change))
+}
+
+fn anchored_session(spec: &str) -> Option<(TradingDay, u8)> {
+    let (anchor, body) = spec.split_once(';')?;
+    let [digit @ b'1'..=b'7'] = anchor.as_bytes() else {
+        return None;
+    };
+    let first = *digit - b'1';
+    let SessionShape::SinglePeriod(period) = plain_session(body)? else {
+        return None;
+    };
+    period
+        .hours
+        .trades_on_weekday(i64::from(first))
+        .then_some((period.hours, first))
+}
+
+/// A midweek change starts at the next occurrence of the new first weekday.
+fn switch_date(text: &str, first: u8) -> Option<i32> {
+    if text.len() != 8 || !text.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let value = text.parse::<i64>().ok()?;
+    let ymd = (value / 10_000, value / 100 % 100, value % 100);
+    if ymd.0 == 0 || !(1..=12).contains(&ymd.1) || !(1..=31).contains(&ymd.2) {
+        return None;
+    }
+    let day = days_from_civil(ymd.0, ymd.1, ymd.2);
+    if civil_from_days(day) != ymd {
+        return None;
+    }
+    let wait = (i64::from(first) - weekday_of(day)).rem_euclid(7);
+    i32::try_from(day + wait).ok()
+}
+
+fn plain_session(hours: &str) -> Option<SessionShape> {
     if hours.is_empty() {
         return Some(SessionShape::Absent);
     }
@@ -1261,6 +1461,7 @@ pub fn session_shape(hours: &str) -> Option<SessionShape> {
         open_minute: opens,
         close_minute: closes,
         days,
+        week: None,
     };
     Some(if continuous {
         SessionShape::Continuous((days != 0b111_1111).then_some(hours))
@@ -1402,6 +1603,11 @@ fn days_in_month(year: i64, month: i64) -> i64 {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     }
+}
+
+/// Shift a declared week start to its nearest Monday.
+fn weekday_to_monday(weekday: i64) -> i64 {
+    (4 - weekday).rem_euclid(7) - 3
 }
 
 /// The weekday of `days` since 1970-01-01, 0 for Sunday.
