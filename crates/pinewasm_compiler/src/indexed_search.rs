@@ -185,7 +185,7 @@ fn recognize(s: &S) -> Option<Scan> {
     let a = expr(&arrays, &aliases)?;
     let mut switch = &body[5];
     let mut result_slot = None;
-    for n in (2..=5).rev() {
+    for n in (2_u32..=5).rev() {
         let S::If {
             cond,
             then_branch,
@@ -196,7 +196,12 @@ fn recognize(s: &S) -> Option<Scan> {
             return None;
         };
         if expr(cond, &aliases)?
-            != binary(BinOp::Eq, Type::Bool, expr(&count, &aliases)?, Expr::Int(n))
+            != binary(
+                BinOp::Eq,
+                Type::Bool,
+                expr(&count, &aliases)?,
+                Expr::Int(i64::from(n)),
+            )
             || then_branch.len() != 1
             || else_branch.len() != 1
         {
@@ -204,7 +209,7 @@ fn recognize(s: &S) -> Option<Scan> {
         }
         let (slot, value) = assignment(&then_branch[0])?;
         if result_slot.is_some_and(|old| old != slot)
-            || expr(value, &aliases)? != distance(q.clone(), a.clone(), *counter, n as u32)
+            || expr(value, &aliases)? != distance(q.clone(), a.clone(), *counter, n)
         {
             return None;
         }
@@ -422,7 +427,12 @@ fn references<T: serde::Serialize>(value: &T, symbols: &BTreeSet<SymbolId>) -> b
                         .and_then(|v| v.get("symbol"))
                         .and_then(serde_json::Value::as_u64)
                     {
-                        if symbols.contains(&SymbolId(id as u32)) {
+                        // Decline the optimization on an unrepresentable symbol ID,
+                        // as we already do on serialization failure.
+                        let Ok(id) = u32::try_from(id) else {
+                            return true;
+                        };
+                        if symbols.contains(&SymbolId(id)) {
                             return true;
                         }
                     }
@@ -598,4 +608,21 @@ pub(crate) fn optimize(hir: &HirProgram) -> Cow<'_, HirProgram> {
     let mut hir = hir.clone();
     rewrite(&mut hir.body, &mut replacements);
     Cow::Owned(hir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_reads_outside_the_id_range_block_rewriting() {
+        let symbols = BTreeSet::from([SymbolId(3)]);
+        for read in ["ReadVar", "ReadVarDynamic"] {
+            let node = |id: u64| serde_json::json!({ (read): { "symbol": id } });
+            assert!(references(&node(3), &symbols));
+            assert!(!references(&node(4), &symbols));
+            assert!(!references(&node(u64::from(u32::MAX)), &symbols));
+            assert!(references(&node(u64::from(u32::MAX) + 1), &symbols));
+        }
+    }
 }

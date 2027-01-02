@@ -901,7 +901,9 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 7 for per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 9 for a TA length read
+/// when the call runs, 8 for another TA parameter read on each call, 7 for
+/// per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -915,6 +917,20 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if program
+        .ta_states
+        .iter()
+        .any(pinewasm_hir::TaStateDecl::reads_length_on_call)
+    {
+        return crate::TA_RUNTIME_LENGTH_ABI_VERSION;
+    }
+    if program
+        .ta_states
+        .iter()
+        .any(|decl| decl.runtime_params != 0)
+    {
+        return crate::TA_RUNTIME_PARAMETER_ABI_VERSION;
+    }
     if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. })) {
         return crate::DYNAMIC_SECURITY_ABI_VERSION;
     }
@@ -1737,7 +1753,9 @@ impl LowerCtx {
                 self.check_fresh(2, *dst, span)?;
                 self.check_guard_op(*op, *lhs, span)
             }
-            MirInstr::Select { dst, .. } => self.check_fresh(3, *dst, span),
+            MirInstr::Select { dst, .. } | MirInstr::BuildFootprintRequest { dst, .. } => {
+                self.check_fresh(3, *dst, span)
+            }
             MirInstr::ClearCells { dst, .. } | MirInstr::MergeCells { dst, .. } => {
                 self.check_fresh(5, *dst, span)
             }
@@ -2038,11 +2056,24 @@ impl LowerCtx {
             }
             MirInstr::BuildFootprint { dst, selector, .. } => {
                 self.emit(
-                    CsilInstr::BuildFootprint {
+                    CsilInstr::BuildFootprintRows {
                         selector: selector.clone(),
                     },
                     span,
                 );
+                self.push_value(*dst);
+            }
+            MirInstr::BuildFootprintRequest {
+                dst,
+                ticks_per_row,
+                va_percent,
+                imbalance_percent,
+                ..
+            } => {
+                self.pop_value(*imbalance_percent, span)?;
+                self.pop_value(*va_percent, span)?;
+                self.pop_value(*ticks_per_row, span)?;
+                self.emit(CsilInstr::BuildFootprintRequest, span);
                 self.push_value(*dst);
             }
             MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {

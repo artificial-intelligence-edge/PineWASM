@@ -367,34 +367,26 @@ fn an_illegal_literal_is_refused_for_every_function() {
     }
 }
 
-/// A calculation that the program cannot carry is checked at the input
-/// defaults, so the guard does not help an illegal one. The same forms
-/// compile where the function reads its length when the call runs.
+/// The input defaults give an illegal length through a calculation that the
+/// program cannot carry. Each function reads its length when the call runs, so
+/// a guard that skips the call helps every form. Only `ta.ema` does not take a
+/// `series` variable.
 #[test]
-fn an_illegal_default_without_a_carried_calculation_is_refused() {
+fn an_illegal_default_without_a_carried_calculation_is_checked_at_the_call() {
     const EVERY: &[&str] = &[
         "rsi", "wma", "sma", "ema", "rma", "hma", "vwma", "highest", "median", "change",
     ];
-    const FIXED: &[&str] = &["rsi", "wma", "rma", "hma", "change"];
     let long = format!("ta.F(close, n{})", " + n".repeat(20));
     let helper = "f(series int l) =>\n    ta.F(close, l)\n";
     for (prelude, call, refused) in [
-        (helper, "f(n * 2)", EVERY.to_vec()),
+        (helper, "f(n * 2)", vec![]),
         (helper, "f(n)", vec![]),
-        (
-            "",
-            long.as_str(),
-            EVERY.iter().copied().filter(|f| *f != "ema").collect(),
-        ),
-        ("", "ta.F(close, n / 2)", FIXED.to_vec()),
-        ("", "ta.F(close, math.round(n * 0.5))", FIXED.to_vec()),
-        ("", "ta.F(close, int(n * 1.0))", FIXED.to_vec()),
-        ("", "ta.F(close, math.abs(n))", FIXED.to_vec()),
-        (
-            "series int l = n\n",
-            "ta.F(close, l)",
-            [FIXED, &["ema"]].concat(),
-        ),
+        ("", long.as_str(), vec![]),
+        ("", "ta.F(close, n / 2)", vec![]),
+        ("", "ta.F(close, math.round(n * 0.5))", vec![]),
+        ("", "ta.F(close, int(n * 1.0))", vec![]),
+        ("", "ta.F(close, math.abs(n))", vec![]),
+        ("series int l = n\n", "ta.F(close, l)", vec!["ema"]),
     ] {
         for function in EVERY {
             let source = format!("{}{prelude}plot(n > 0 ? {call} : close)\n", header(0))

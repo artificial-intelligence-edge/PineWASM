@@ -5,7 +5,7 @@ use pinewasm_vm::MarketData;
 
 #[test]
 fn chart_theme_controls_colors_and_script_branches_without_leaking() {
-    let source = "indicator(\"Theme\")\nplot(color.r(chart.bg_color))\nplot(color.g(chart.fg_color))\nplot(color.r(chart.bg_color) > 128 ? 1 : 0)\n";
+    let source = "//@version=6\nindicator(\"Theme\")\nplot(color.r(chart.bg_color))\nplot(color.g(chart.fg_color))\nplot(color.r(chart.bg_color) > 128 ? 1 : 0)\n";
     let market = MarketData {
         open: vec![1.0],
         high: vec![1.0],

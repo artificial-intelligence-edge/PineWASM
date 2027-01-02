@@ -520,6 +520,12 @@ mod tests {
         a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
     }
 
+    /// [`same`] for a result of `x.max(0.0)`. If `x` is a negative zero, Rust
+    /// leaves the sign of the result open, and Miri picks one at random.
+    fn same_or_zero(a: f64, b: f64) -> bool {
+        same(a, b) || (a == 0.0 && b == 0.0)
+    }
+
     /// `Broker::position_sign_for`, verbatim (it is private to `broker.rs`).
     #[allow(clippy::float_cmp)]
     fn reference_position_sign(size: f64) -> f64 {
@@ -645,7 +651,7 @@ mod tests {
                 sign,
                 base,
             );
-            assert!(same(a, x) && same(b, y) && same(c, z));
+            assert!(same(a, x) && same(b, y) && same_or_zero(c, z));
         }
     }
 
