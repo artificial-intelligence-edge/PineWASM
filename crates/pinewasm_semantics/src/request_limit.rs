@@ -4,7 +4,7 @@
 use crate::temporal_fixedness::loop_written_symbols;
 use crate::*;
 
-use pinewasm_hir::MAX_UNIQUE_REQUESTS;
+use pinewasm_hir::{IntAggregate, MAX_UNIQUE_REQUESTS};
 
 /// The checker has already resolved defaults and equivalent timeframe
 /// spellings. Omit unknown dimensions so they cannot prove distinctness.
@@ -15,7 +15,9 @@ pub(super) enum Feed {
     /// Count at least one computed value per resolved context. Two
     /// different spellings can lower to the same tree.
     Computation,
-    Intrabars(BuiltinSeries),
+    /// The first price of a lower-timeframe request, or `None` for one that runs as a
+    /// program. Two programs can hold the same expression.
+    Intrabars(Option<BuiltinSeries>),
     External(RequestFunc, String),
 }
 
@@ -126,7 +128,8 @@ impl<'a> Required<'a> {
             | HirExprKind::ReadRequestProgram { .. }
             | HirExprKind::ReadDynamicSecurity { .. }
             | HirExprKind::ReadRequest { .. }
-            | HirExprKind::ReadSecurityLowerTf { .. } => {
+            | HirExprKind::ReadSecurityLowerTf { .. }
+            | HirExprKind::ReadLowerTfProgram { .. } => {
                 let site = sites.get(&value.span)?.as_ref()?;
                 if let Feed::PriceTuple(fields) = &site.feed {
                     // Lowering splits one tuple into separate reads. Only use
@@ -153,6 +156,7 @@ impl<'a> Required<'a> {
                     return Some(value.span);
                 }
             }
+            HirExprKind::LimitRequest { read, .. } => return self.value(read, sites),
             HirExprKind::TaCall { source, .. } | HirExprKind::TaCallDynamic { source, .. } => {
                 return self.value(source, sites);
             }
@@ -170,6 +174,7 @@ impl<'a> Required<'a> {
                     CollectionFunc::ArraySize
                     | CollectionFunc::ArrayGet
                     | CollectionFunc::ArraySum
+                    | CollectionFunc::IntAggregate(IntAggregate::ArraySum)
                     | CollectionFunc::ArrayAvg,
                 args,
             } => return self.value(args.first()?, sites),

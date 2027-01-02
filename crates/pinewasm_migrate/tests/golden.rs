@@ -100,6 +100,41 @@ fn a_version_directive_inside_a_rewritten_call_is_kept() {
     );
 }
 
+/// The version line can have blanks and capitals, as for the compiler.
+#[test]
+fn a_version_line_in_another_spelling_becomes_6() {
+    for line in ["// @version=5", "//@version = 5", "//@Version=5"] {
+        golden(
+            &format!("{line}\nindicator(\"t\")\nplot(5 / 2)\n"),
+            "//@version=6\nindicator(\"t\")\nplot(int(5 / 2))\n",
+            Compile::Yes,
+        );
+        // Also where a rewrite removes the line, and next to a release number
+        // of the script, which stays as it is.
+        let call = "plot(close, color = color.new(#FF5252, 50))\n";
+        let input = format!(
+            "indicator(\"t\")\nplot(close, color = color.red,\n{line}\n     transp = 50)\n"
+        );
+        golden(
+            &input,
+            &format!("//@version=6\nindicator(\"t\")\n{call}"),
+            Compile::Yes,
+        );
+        let one = migrate_range(&input, &MigrationOptions::default(), 0, input.len() as u32);
+        assert_eq!(one.output, format!("{line}\nindicator(\"t\")\n{call}"));
+    }
+    golden(
+        "// @version = 2\n//@version=5\nindicator(\"t\")\nplot(5 / 2)\n",
+        "// @version = 2\n//@version=6\nindicator(\"t\")\nplot(int(5 / 2))\n",
+        Compile::Yes,
+    );
+    golden(
+        "// @version = 2\nindicator(\"t\")\nplot(close, color = color.red,\n//@version=5\n     transp = 50)\n",
+        "//@version=6\n// @version = 2\nindicator(\"t\")\nplot(close, color = color.new(#FF5252, 50))\n",
+        Compile::Yes,
+    );
+}
+
 #[test]
 fn version_directive_becomes_6() {
     golden(

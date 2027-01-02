@@ -631,3 +631,39 @@ fn merge_modes_need_the_charts_own_symbol() {
         }
     }
 }
+
+/// Another symbol's bar is read once it has closed by the close of the chart bar. A
+/// daily chart bar closes with its session, whether or not the host says so. So a
+/// close 24 hours after the open comes too late for the chart bar of its day.
+#[test]
+fn a_daily_chart_reads_the_bars_that_closed_by_the_end_of_its_session() {
+    const HOUR: i64 = 3_600_000;
+    let monday = 1_709_562_600_000; // 2024-03-04, 09:30 in New York
+    let mut data = super::data_from_close(&[1.0; 5]);
+    data.timeframe = "1D".into();
+    data.time = (0..5).map(|day| monday + day * 24 * HOUR).collect();
+    data.syminfo.timezone = "America/New_York".into();
+    data.syminfo.session_hours = "0930-1600:23456".into();
+    let session_ends: Vec<i64> = data.time.iter().map(|open| open + 390 * 60_000).collect();
+    let program = request(SYMBOL, "'1D'", "close");
+    let same: Vec<_> = (1..=5).map(|day| Some(f64::from(day))).collect();
+    let before = [None, Some(1.0), Some(2.0), Some(3.0), Some(4.0)];
+    for (after_open, expected) in [
+        (390 * 60_000, &same[..]),
+        (570 * 60_000, &before[..]),
+        (24 * HOUR, &before[..]),
+    ] {
+        let mut bars = daily(&data);
+        bars.time_close = data.time.iter().map(|open| open + after_open).collect();
+        bars.close = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        for symbol in ["NASDAQ:AAPL", "NAS/DAQ:MSFT"] {
+            let feeds = data.request_feeds.entry(symbol.into()).or_default();
+            feeds.insert("1D".into(), bars.clone());
+        }
+        for closes in [Vec::new(), session_ends.clone()] {
+            data.time_close = closes;
+            assert_eq!(plot(&program, &data), expected, "{after_open}");
+        }
+        data.time_close.clear();
+    }
+}

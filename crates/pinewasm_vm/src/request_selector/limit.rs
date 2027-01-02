@@ -175,10 +175,10 @@ impl Vm {
     /// Count exact host keys only after resolution. Normalize aliases for the
     /// quota, without changing the host lookup. Legacy keys with separators
     /// inside an argument cannot prove distinctness.
-    fn count_external_key(
+    pub(super) fn count_external_key(
         &mut self,
         func: pinewasm_hir::RequestFunc,
-        key: &str,
+        name: &str,
         pc: usize,
     ) -> Result<(), RuntimeError> {
         use pinewasm_hir::RequestFunc as F;
@@ -187,7 +187,7 @@ impl Vm {
             F::CurrencyRate | F::Seed | F::Economic => false,
             F::Quandl | F::SecurityExpression => return Ok(()),
         };
-        let Some((head, path)) = key.split_once('/') else {
+        let Some((head, path)) = name.split_once('/') else {
             return Ok(());
         };
         let Some((first, tail)) = path.split_once('/') else {
@@ -313,6 +313,36 @@ impl Vm {
         if period.is_empty() {
             return Ok(());
         }
+        self.count_intrabar_call(period, source, pc)
+    }
+
+    /// Count a lower-timeframe request that runs as a program: once for all its outputs.
+    /// Each call has a program of its own, so two of them can hold the same expression.
+    /// Those of one timeframe share a count, as on higher timeframes.
+    pub(crate) fn count_intrabar_program(
+        &mut self,
+        program: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        self.prepare_request_counts(pc, budget)?;
+        if !self.counts_request(pc) || self.request_feeds.feeds.contains_key(&pc) {
+            return Ok(());
+        }
+        let request = self.program.request_programs.get(program as usize);
+        let Some(feed) = request.and_then(|request| request.intrabars.as_ref()) else {
+            return Ok(());
+        };
+        let period = feed.timeframe.clone();
+        self.count_intrabar_call(&period, "", pc)
+    }
+
+    fn count_intrabar_call(
+        &mut self,
+        period: &str,
+        source: &str,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
         let seconds = timeframe_in_seconds(period);
         let context = Context::new(seconds, chart_calendar_alignment(period), false, false);
         self.reserve_vm_bytes(256usize.saturating_add(source.len()), pc)?;

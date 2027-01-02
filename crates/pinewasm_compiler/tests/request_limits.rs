@@ -298,6 +298,33 @@ fn plotted_averages_and_extrema_keep_their_requested_sources() {
 }
 
 #[test]
+fn programs_count_one_call() {
+    for n in [63, 64] {
+        let (decls, sum) = terms(n, price);
+        for last in [
+            "array.sum(request.security_lower_tf('','1',close-open))",
+            "array.sum(request.security_lower_tf('','1',bar_index+1))",
+            "array.sum(request.security_lower_tf('','1',close,calc_bars_count=5))",
+            "request.security(syminfo.tickerid,'D',close,calc_bars_count=5)",
+        ] {
+            check(&format!("{decls}plot({sum}+{last}+{last})\n"), n == 64);
+        }
+        for values in ["[close,open]", "[close-open,high-low]"] {
+            check(
+                &format!("{decls}[a,b]=request.security_lower_tf('','1',{values})\nplot({sum}+array.sum(a)+array.sum(b))\n"),
+                n == 64,
+            );
+        }
+    }
+    // Two programs with the same expression are not shown to be different calls.
+    let (decls, sum) = terms(63, price);
+    check(
+        &format!("{decls}f()=>array.sum(request.security_lower_tf('','1',close-open))\nplot({sum}+f()+f()+array.sum(request.security_lower_tf('','1',close-open)))\n"),
+        false,
+    );
+}
+
+#[test]
 fn a_lower_timeframe_tuple_is_one_executed_call() {
     use pinewasm_compiler::{compile_and_run, MarketData, RunOptions};
     let data = MarketData {

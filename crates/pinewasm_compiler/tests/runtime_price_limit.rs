@@ -157,6 +157,7 @@ fn quota_aliasing_does_not_grant_access_to_a_fresh_live_pair() {
                 volume: 1.,
                 time: 86_400_000,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: true,
             }],
         }),
@@ -431,6 +432,10 @@ fn a_request_reached_from_a_late_chart_slot_still_counts() {
 fn conditional_intrabar_and_compound_calls_share_the_limit() {
     for extra in [
         "array.sum(request.security_lower_tf('','5',close))",
+        "array.sum(request.security_lower_tf('','5',close-open))",
+        "array.sum(request.security_lower_tf('','5',bar_index+1))",
+        "array.sum(request.security_lower_tf('','5',close,calc_bars_count=1))",
+        "request.security(syminfo.tickerid,'D',close,calc_bars_count=1)",
         "request.security('X:T','D',high-low)",
         "request.security(syminfo.tickerid,'D',ta.ema(close,2))",
     ] {
@@ -501,5 +506,104 @@ fn a_plot_can_use_a_conditional_request_through_a_moving_average() {
             dividends(64)
         ));
         check(&run_program(&p, &data(3), &RunOptions::default()), Some(1));
+    }
+}
+
+#[test]
+fn data_named_in_the_run_counts_each_series_once() {
+    for (bars, name) in [
+        (64, "'X:T'+str.tostring(bar_index)"),
+        (65, "'X:T'+str.tostring(bar_index)"),
+        // Names of one symbol.
+        (90, "'X:T'+str.tostring(bar_index%64)"),
+        (
+            90,
+            "(bar_index%2==0?'X:T':'x:t')+str.tostring(bar_index%64)",
+        ),
+        (90, "(bar_index%2==0?'X:T':'T')+str.tostring(bar_index%64)"),
+    ] {
+        let p = program(&format!("plot(request.dividends({name}))"));
+        let out = run_program(&p, &data(bars), &RunOptions::default());
+        check(&out, (bars == 65).then_some(64));
+    }
+    // A fixed read of the same series adds nothing.
+    for (name, over) in [("X:T0", false), ("X:T64", true)] {
+        let p = program(&format!(
+            "s=bar_index==0?'X:T1':'{name}'\nplot({}+request.dividends(s))",
+            dividends(64)
+        ));
+        let out = run_program(&p, &data(2), &RunOptions::default());
+        check(&out, over.then_some(1));
+    }
+    for body in ["u=q", "u=nz(q)+1", "u=q\nu:=0."] {
+        let request = "request.dividends('X:T'+str.tostring(bar_index))";
+        let p = program(&format!("{}\nplot(close)", body.replace('q', request)));
+        check(&run_program(&p, &data(80), &RunOptions::default()), None);
+    }
+}
+
+#[test]
+fn a_lower_timeframe_program_is_one_call_for_all_its_values() {
+    let tuple = "[a,b]=request.security_lower_tf('','5',[close-open,high-low])";
+    for (symbols, over) in [(63, false), (64, true)] {
+        let p = program(&format!(
+            "float total=0.
+for i=1 to {symbols}
+    total+=nz(request.security('X:T'+str.tostring(i),'D',close))
+{tuple}
+plot(total+array.size(a)+array.size(b))"
+        ));
+        let out = run_program(&p, &data(2), &RunOptions::default());
+        check(&out, over.then_some(0));
+    }
+}
+
+/// An arm that can stop the run lies behind the end of the script.
+#[test]
+fn an_arm_that_can_stop_the_run_is_no_loop() {
+    let call = "request.security('X:T'+str.tostring(bar_index),'D',close)";
+    let arm = "if bar_index<0\n        runtime.error('no')\n    ";
+    for (body, expected) in [
+        (format!("f()=>\n    {arm}{call}\nx=f()\nplot(x)"), Some(64)),
+        (
+            format!("f()=>\n    {arm}{call}\nx=f()\ny=x+1.\nplot(close)"),
+            None,
+        ),
+        (
+            format!("x={call}\nif bar_index<0\n    runtime.error('no')\nplot(x)"),
+            Some(64),
+        ),
+        (
+            format!("x={call}\ny=x+1.\nif bar_index<0\n    runtime.error('no')\nplot(close)"),
+            None,
+        ),
+    ] {
+        let p = program(&body);
+        check(
+            &run_program(&p, &data(70), &RunOptions::default()),
+            expected,
+        );
+    }
+    // The values before the check are used after it.
+    let p = program(&format!(
+        "x={}\nif bar_index<0\n    runtime.error('no')\nplot(x+(bar_index>0?request.dividends('X:T64'):0.))",
+        dividends(64)
+    ));
+    check(&run_program(&p, &data(2), &RunOptions::default()), Some(1));
+}
+
+/// A run that starts again for more history asks for the same data again.
+#[test]
+fn a_run_that_starts_again_counts_its_requests_once() {
+    for (symbols, over) in [(64, false), (65, true)] {
+        let p = program(&format!(
+            "float total=0.
+for i=1 to {symbols}
+    total+=nz(request.security('X:T'+str.tostring(i),'D',close))
+x=close*2
+plot(total+nz(x[bar_index]))"
+        ));
+        let out = run_program(&p, &data(1_200), &RunOptions::default());
+        check(&out, over.then_some(0));
     }
 }
