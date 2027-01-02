@@ -824,7 +824,21 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   `const` `tf` is passed to `time` as a literal; any other is evaluated on
   every execution. Bucketing by `floor(time_ms / (tf_seconds × 1000))` is not used
   for this call.
-  With no argument, `timeframe.in_seconds()` measures the chart timeframe.
+  With no argument, `timeframe.in_seconds()` measures the chart timeframe, or
+  inside a request the requested one. An empty string, or one of spaces alone,
+  measures the same timeframe (**assumed**, from the meaning that `time("")`
+  has: `an_empty_timeframe_in_seconds_is_the_charts`,
+  `an_empty_timeframe_in_seconds_is_the_requested_one_in_a_request`). So
+  `timeframe.in_seconds(input.timeframe(""))` is the length of the chart
+  timeframe until the user selects another one. A string declared as
+  `string s = na` is empty text, so it measures the chart timeframe too. Any
+  other missing string gives `na`. A constant empty string that the
+  compiler works out, such as a literal, is compiled as the omitted argument, so
+  its result is `simple int`. The compiler does not work out the value of a
+  `switch` or an `if`. When all its parts are constants, the length keeps the
+  type `const int`, also when the string turns out empty and the run gives the
+  length of the chart timeframe
+  (`the_length_of_a_constant_that_is_not_folded_stays_const`).
 - **`timestamp(...)`** interprets numeric calendar fields on the exchange
   clock by default. On a New York feed, `timestamp(2024, 1, 1)` is midnight
   there, or 05:00 UTC. Without a host timezone the exchange clock is UTC.
@@ -2613,7 +2627,9 @@ text reads (`a_worked_out_timeframe_reads_what_the_literal_reads`), with one
 difference on the chart's own symbol. `na`, `""`, and a timeframe that uses a
 property of the chart and names the chart's own, such as
 `timeframe.from_seconds(timeframe.in_seconds())` or a choice that gives
-`timeframe.period`, read the chart's own bars, as `timeframe.period` does. A
+`timeframe.period`, read the chart's own bars, as `timeframe.period` does.
+`timeframe.in_seconds` of a string that is empty in the run counts as a
+property of the chart here. A
 timeframe names the chart's own when it has the same length and the same calendar
 unit, as `"1D"` has on a chart `D`. A literal, an input and a choice among them
 that name the chart's period read the chart's own bars too
@@ -2637,7 +2653,9 @@ there as well. The names are compared as they are. On the chart
 `NASDAQ:AAPL`, `nasdaq:aapl` and `BATS:AAPL` are other symbols. A name that the
 script writes out, or builds from constants alone, is always the host's, also
 when it is the chart's own; write `syminfo.tickerid` for the chart
-(`only_the_charts_exact_names_read_the_chart`).
+(`only_the_charts_exact_names_read_the_chart`). `timeframe.in_seconds` of an empty
+string is no constant here, because it is the chart's length
+(`a_symbol_chosen_by_the_length_of_an_empty_timeframe_is_worked_out`).
 
 **Which series is read.** The request takes the first of these that there is:
 

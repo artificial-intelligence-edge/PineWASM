@@ -1588,7 +1588,8 @@ pub enum PureFunc {
 
     // ---- timeframe.* functions -------------------------------------------
     /// `timeframe.in_seconds(timeframe)` — the length of a timeframe string
-    /// in seconds. Returns `int`. An omitted argument reads the chart timeframe.
+    /// in seconds. Returns `int`. An omitted or empty argument reads the chart
+    /// timeframe.
     TimeframeInSeconds,
     /// `timeframe.from_seconds(seconds)` — the shortest chart timeframe at
     /// least that long (`604800` → `"1W"`). Returns `string`.

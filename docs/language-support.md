@@ -2329,7 +2329,9 @@ from bar to bar, because they follow the trading day and its sessions.
   chart's, every bar after the first is a change. Hosts must set
   `MarketData.timeframe`. `tf` is a `series string`. A literal, `const`,
   input or computed one all lower onto `time(tf)`. With no argument,
-  `timeframe.in_seconds()` measures the chart timeframe.
+  `timeframe.in_seconds()` measures the chart timeframe, or inside a request
+  the requested one. An empty string does the same (assumed), so an
+  `input.timeframe("")` left as it is has the length of the chart timeframe.
 
 **Drawing-style constants.** The drawing namespaces contribute a set
 of enum-like *style* constants — `xloc.*`, `yloc.*`, `extend.*`,

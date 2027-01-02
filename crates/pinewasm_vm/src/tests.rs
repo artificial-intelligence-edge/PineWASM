@@ -26293,6 +26293,129 @@ fn a_month_in_timeframe_in_seconds() {
     assert_eq!(crate::timeframe_in_seconds("1M"), 2_592_000);
 }
 
+/// An empty timeframe is the omitted one in every form that a script can give
+/// it, on every chart. A declared `string` that is `na` is empty text. Any other `na`
+/// stays `na`.
+#[test]
+fn an_empty_timeframe_in_seconds_is_the_charts() {
+    let program = compile(
+        r#"indicator("T")
+tf = input.timeframe("", "Input TF")
+const string fixed = ""
+measure(string x) => timeframe.in_seconds(x)
+measureDefault(x = "") => timeframe.in_seconds(timeframe = x)
+string blank = bar_index % 2 == 0 ? "" : " "
+var string kept = "D"
+kept := ""
+string unset = na
+missing = bar_index < 0 ? "D" : na
+picked = switch tf
+    "" => timeframe.in_seconds(tf)
+    => -1
+plot(timeframe.in_seconds())
+plot(timeframe.in_seconds(""))
+plot(timeframe.in_seconds(timeframe = "  "))
+plot(timeframe.in_seconds(fixed))
+plot(timeframe.in_seconds(tf))
+plot(measure(""))
+plot(measure(tf))
+plot(measureDefault())
+plot(timeframe.in_seconds(blank))
+plot(timeframe.in_seconds(kept))
+plot(timeframe.in_seconds(str.trim(" ")))
+plot(picked)
+plot(timeframe.in_seconds(unset))
+plot(timeframe.in_seconds(missing))
+if timeframe.in_seconds() > timeframe.in_seconds(tf)
+    runtime.error("too low")
+"#,
+    );
+    let json = serde_json::to_string(&program).expect("serializes");
+    let stored: pinewasm_csil::CsilProgram = serde_json::from_str(&json).expect("deserializes");
+    for (chart, seconds) in [
+        ("30S", 30.0),
+        ("60", 3_600.0),
+        ("240", 14_400.0),
+        ("1D", 86_400.0),
+        (" 1W ", 604_800.0),
+        ("1M", 2_628_003.0),
+        ("3M", 7_884_009.0),
+        // The chart's own metadata keeps its nominal day.
+        ("", 86_400.0),
+        ("4H", 86_400.0),
+    ] {
+        let mut data = data_from_close(&[1.0, 2.0, 3.0]);
+        data.timeframe = chart.to_owned();
+        for program in [&program, &stored] {
+            let outcome = run(program, &data, &RunOptions::default());
+            assert!(outcome.errors.is_empty(), "{chart:?}: {:?}", outcome.errors);
+            let (na, lengths) = outcome.plots.split_last().expect("plots");
+            assert_eq!(lengths.len(), 13);
+            for (index, plot) in lengths.iter().enumerate() {
+                assert_eq!(
+                    floats(&plot.values),
+                    vec![Some(seconds); 3],
+                    "{chart:?}, plot {index}"
+                );
+            }
+            assert_eq!(floats(&na.values), vec![None; 3], "{chart:?}");
+        }
+    }
+    // A selected timeframe is measured itself, here above the chart's.
+    let mut data = data_from_close(&[1.0]);
+    data.timeframe = "60".to_owned();
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, pinewasm_hir::InputValue::String("1W".to_owned()));
+    let outcome = run(&program, &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    for (index, seconds) in [(0, 3_600.0), (1, 3_600.0), (4, 604_800.0), (6, 604_800.0)] {
+        assert_eq!(
+            floats(&outcome.plots[index].values),
+            vec![Some(seconds)],
+            "plot {index}"
+        );
+    }
+}
+
+/// Inside a request an empty timeframe is the requested one, as the omitted
+/// argument is.
+#[test]
+fn an_empty_timeframe_in_seconds_is_the_requested_one_in_a_request() {
+    let source = |timeframe: &str, argument: &str| {
+        format!(
+            "indicator(\"T\")\ntf = input.timeframe(\"\")\n\
+             measure() => timeframe.in_seconds(\"\")\n\
+             plot(request.security(syminfo.tickerid, \"{timeframe}\", {argument}))\n"
+        )
+    };
+    let hour = 3_600_000;
+    for (chart, step, requested, seconds) in [
+        ("60", hour, "240", 14_400.0),
+        ("60", hour, "", 3_600.0),
+        ("1D", DAY_MS, "1W", 604_800.0),
+        ("1W", 7 * DAY_MS, "3M", 7_884_009.0),
+    ] {
+        // 2024-01-01, a Monday, 00:00 UTC.
+        let data = spaced_feed(1_704_067_200_000, step, 40, chart);
+        for argument in [
+            "timeframe.in_seconds()",
+            "timeframe.in_seconds(\"\")",
+            "timeframe.in_seconds(tf)",
+            "timeframe.in_seconds(bar_index % 2 == 0 ? \"\" : tf)",
+            "measure()",
+        ] {
+            let plots = run_data(&source(requested, argument), &data);
+            assert_eq!(
+                plots[0].last(),
+                Some(&Some(seconds)),
+                "{chart} -> {requested:?}: {argument}"
+            );
+        }
+    }
+}
+
 #[test]
 fn timeframe_in_seconds_and_from_seconds_round_trip() {
     // timeframe.in_seconds("1W") == 604800.
