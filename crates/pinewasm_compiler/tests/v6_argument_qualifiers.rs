@@ -11,17 +11,18 @@
 
 use pinewasm_compiler::{
     compile, compile_and_run, compile_with_libraries, CompileOptions, Diagnostic, InputValue,
-    MarketData, RunOptions, Value,
+    MarketData, RunOptions, Severity, Value,
 };
 
 /// The codes and messages of the errors of `body`, an indicator without its
-/// first two lines.
+/// first two lines. Warnings are left out.
 fn errors(body: &str) -> Vec<String> {
     let source = format!("//@version=6\nindicator(\"Q\")\n{body}\nplot(close)\n");
     let result = compile(&source, CompileOptions::default());
     let errors: Vec<String> = result
         .diagnostics
         .iter()
+        .filter(|d| d.severity == Severity::Error)
         .map(|d| format!("{}: {}", d.code.as_deref().unwrap_or(""), d.message))
         .collect();
     assert_eq!(result.success, errors.is_empty(), "{source}\n{errors:?}");

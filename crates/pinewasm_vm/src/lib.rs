@@ -2717,12 +2717,29 @@ pub struct RequestedFeed {
     pub supplied: bool,
 }
 
+/// One series that a scalar `request.*` call named while the script ran, such as
+/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+///
+/// A host can supply a missing one under this name in [`MarketData::request_data`]
+/// and rerun the program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedData {
+    /// The key of [`MarketData::request_data`], as constant identifiers give it.
+    pub name: String,
+    /// Whether the host supplied the series. A bar of it can still be `na`.
+    pub supplied: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOutcome {
     /// Unique per-bar request contexts in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
+    /// Host series that requests named in the run, in historical first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_data: Vec<RequestedData>,
     /// Numeric plot outputs in compiled slot order.
     pub plots: Vec<PlotSeries>,
     /// Color-only chart outputs in compiled slot order.
@@ -3199,6 +3216,7 @@ fn session_limit_error(attempted_bars: usize) -> RuntimeError {
 fn empty_outcome(error: RuntimeError) -> RunOutcome {
     RunOutcome {
         requested_feeds: Vec::new(),
+        requested_data: Vec::new(),
         plots: Vec::new(),
         visuals: Vec::new(),
         fills: Vec::new(),
@@ -7042,6 +7060,7 @@ impl Vm {
 
         RunOutcome {
             requested_feeds: self.request_feeds.discovered.clone(),
+            requested_data: self.request_feeds.requested_data.clone(),
             plots,
             visuals,
             fills,
@@ -16470,6 +16489,9 @@ impl Vm {
             }
             CsilInstr::ReadDynamicSecurity { spec } => {
                 self.exec_dynamic_security(*spec, pc, budget)?;
+            }
+            CsilInstr::ReadDynamicRequest { func } => {
+                self.exec_dynamic_request(*func, pc, budget)?;
             }
             CsilInstr::ReadSecurity {
                 selector,

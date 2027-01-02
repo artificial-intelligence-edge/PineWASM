@@ -265,6 +265,14 @@ const CHANGING_REQUEST: &str =
 const WINDOW_SIZED_ON_CALL: &str =
     "CallTa: its length sizes a window and is read when the call runs";
 
+/// Why no compiled module can hold a `ReadDynamicRequest` instruction.
+fn changing_identifiers(func: RequestFunc) -> String {
+    format!(
+        "request.{}: its identifiers are read each time the call runs",
+        func.member()
+    )
+}
+
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
 /// Real sites index the module's site table, which never comes near them.
 /// Neither call reads or writes scratch cell 0, the per-bar budget cell.
@@ -802,15 +810,15 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             "string literal above the character limit requires interpreter".into(),
         ));
     }
-    if program
-        .functions
-        .iter()
-        .flat_map(|f| &f.code)
-        .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }))
-    {
-        // Until the host contract includes feed discovery, these reads need
-        // the interpreter, including on paths dead to a signal slice.
-        return Err(AotError::UnsupportedOpcode(CHANGING_REQUEST.into()));
+    // Until the host contract includes feed discovery, these reads need
+    // the interpreter, including on paths dead to a signal slice.
+    for instr in program.functions.iter().flat_map(|f| &f.code) {
+        let reason = match instr {
+            CsilInstr::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
+            CsilInstr::ReadDynamicRequest { func } => changing_identifiers(*func),
+            _ => continue,
+        };
+        return Err(AotError::UnsupportedOpcode(reason));
     }
     if program.functions.iter().any(|function| {
         function.code.iter().any(
@@ -1869,6 +1877,7 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
             selector: Some(_), ..
         } => format!("request.{}", RequestFunc::SecurityExpression.member()),
         I::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
+        I::ReadDynamicRequest { func } => changing_identifiers(*func),
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }

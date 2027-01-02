@@ -1143,6 +1143,9 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         HirExprKind::ReadDynamicSecurity { spec, args } => {
             (CallKind::ReadDynamicSecurity(*spec), args.len())
         }
+        HirExprKind::ReadDynamicRequest { func, args } => {
+            (CallKind::ReadDynamicRequest(*func), args.len())
+        }
         HirExprKind::ReadSecurity {
             selector,
             symbol_input,
@@ -1507,6 +1510,7 @@ impl LowerHost<HirExpr, HirStmt> for HirHost<'_> {
             | HirExprKind::CallPure { args, .. }
             | HirExprKind::CallCollection { args, .. }
             | HirExprKind::ReadDynamicSecurity { args, .. }
+            | HirExprKind::ReadDynamicRequest { args, .. }
             | HirExprKind::CallPivotPointLevels { args }
             | HirExprKind::BuildFootprintRequest { args }
             | HirExprKind::NewObject { fields: args, .. } => &args[index],

@@ -116,6 +116,14 @@ impl Vm {
                 "per-bar request.security requires the interpreter".into(),
                 pc,
             )),
+            CsilInstr::ReadDynamicRequest { func } => Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "request.{} with per-bar identifiers requires the interpreter",
+                    func.member()
+                ),
+                pc,
+            )),
             CsilInstr::ReadSecurity {
                 selector,
                 symbol_input,

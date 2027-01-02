@@ -276,7 +276,9 @@ See [the clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,
 bar counts, optional realtime traces, and timing data. It includes
 [`requestedFeeds`](#supplying-feeds-on-demand) when the script runs a
-per-execution price request. A language-level `na` is serialized as `null`.
+per-execution price request, and
+[`requestedData`](#supplying-named-series-on-demand) when another request names its
+data while the script runs. A language-level `na` is serialized as `null`.
 
 ## Wire rules
 
@@ -482,40 +484,32 @@ and bytes, and stop when the host cannot supply another pair. The script
 controls the names. Let the host decide which symbols and periods it can
 serve.
 
-## Constructed ticker IDs
+## Supplying named series on demand
 
-A `ticker.*` result is a string. Pass that same string as the symbol in
-a `requestData` key. For example, with a weekly close request for
-`ticker.heikinashi(ticker.new("Z", "A", session.extended))`, the host
-provides a price per chart bar under this key.
+`request.financial`, `request.dividends`, `request.earnings`, `request.splits`,
+`request.economic`, `request.currency_rate` and `request.seed` can [take identifiers
+that change while the script runs](runtime.md#identifiers-read-on-each-execution). Each
+name is a key of `market.requestData`, the same one that constant identifiers
+give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The interpreter reads a
+missing one as `na` and reports it in `result.requestedData`, as `{ name, supplied }`. The
+field is absent when no call named its data in the run. Supply one number for each
+chart bar under that name and run the same program again:
 
-```text
-security/@ticker1+Z|A|extended||||heikinashi/1W/close
+```ts
+const result = runProgram(program, { ...chart, requestData });
+for (const { name, supplied } of result.requestedData ?? []) {
+  if (!supplied) requestData.set(name, await loadSeries(name));
+}
 ```
 
-The reserved `@ticker1+` form has seven fields followed by any chart arguments.
-
-```text
-@ticker1+prefix|ticker|session|adjustment|backadjustment|settlement|chart
-```
-
-A ticker with no setting and no chart kind keeps its ordinary spelling, so
-`ticker.new("Z", "A")` is `Z:A` and uses the same host keys.
-
-Use empty fields for unspecified settings. The session field holds the value
-of the constant, `regular` or `extended`, and the adjustment field its full
-name, such as `adjustment.splits`. Back-adjustment and settlement take `on`
-or `off`. An inherited setting preserves any existing value.
-Chart arguments follow the kind, separated by `|`, in call order after
-binding named arguments. Within a field, encode `%`, `|` and `/` as
-`%25`, `%7C` and `%2F` respectively. Only a well-formed versioned ID is
-decoded. Ordinary symbols such as `XYZ:A` stay ordinary.
-
-`ticker.standard` in this example gives `Z:A`. Supplying prices only for
-`Z:A` leaves the modified request missing. PineWASM does not infer a
-session, adjust a price or generate nonstandard bars from a symbol name.
-After recompiling a script that used the old colon-delimited constructors,
-update the host's keys to the new format.
+A new value can change what the script asks for next, so repeat this with a limit on
+the attempts, as for [feeds](#supplying-feeds-on-demand). The script controls the names.
+Let the host decide which ones it can serve, and do not accept a name with more parts
+than its function has identifiers: one that [holds a
+slash](runtime.md#identifiers-read-on-each-execution) can stand for other identifiers as
+well. A host that does not read
+`requestedData` sees the same `na` values as for a constant name that it does not
+supply. Requests with constant identifiers are not listed.
 
 ## Series for symbols that are worked out in the run
 

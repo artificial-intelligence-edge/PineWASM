@@ -821,6 +821,7 @@ impl Analyzer<'_> {
                 && matches!(
                     expr.kind,
                     HirExprKind::ReadDynamicSecurity { .. }
+                        | HirExprKind::ReadDynamicRequest { .. }
                         | HirExprKind::ReadSecurity { .. }
                         | HirExprKind::ReadSecurityExpr { .. }
                         | HirExprKind::ReadRequestProgram { .. }
@@ -1413,6 +1414,7 @@ pub fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
         | HirExprKind::CallTaState { args, .. }
         | HirExprKind::CallCollection { args, .. }
         | HirExprKind::ReadDynamicSecurity { args, .. }
+        | HirExprKind::ReadDynamicRequest { args, .. }
         | HirExprKind::CallPivotPointLevels { args }
         | HirExprKind::BuildFootprintRequest { args }
         | HirExprKind::NewObject { fields: args, .. }
@@ -1562,6 +1564,7 @@ pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut
         | HirExprKind::CallTaState { args, .. }
         | HirExprKind::CallCollection { args, .. }
         | HirExprKind::ReadDynamicSecurity { args, .. }
+        | HirExprKind::ReadDynamicRequest { args, .. }
         | HirExprKind::CallPivotPointLevels { args }
         | HirExprKind::BuildFootprintRequest { args }
         | HirExprKind::NewObject { fields: args, .. }

@@ -1095,9 +1095,9 @@ impl LogLevel {
 /// sourcing is a host concern. Parameter names and arity are regression-tested
 /// by the semantic analyzer. Selectors are constant except for chart-symbol
 /// references in corporate-action and financial requests, which the VM binds
-/// to the run's market metadata. Other dynamic identifiers are rejected, and
-/// trailing feed controls are not executed, so these interfaces are only
-/// partially implemented.
+/// to the run's market metadata. Identifiers that are known only in the run
+/// travel as operands of `ReadDynamicRequest` instead. Trailing feed controls
+/// are not executed, so these interfaces are only partially implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestFunc {
@@ -1198,7 +1198,26 @@ impl RequestFunc {
             RequestFunc::Financial | RequestFunc::Seed | RequestFunc::Quandl => 3,
         }
     }
+
+    /// The leading parameters that name the host's series, in the order that its key
+    /// has them. None for a request without a key that a script can choose.
+    pub fn identifiers(self) -> &'static [&'static str] {
+        let count = match self {
+            RequestFunc::SecurityExpression | RequestFunc::Quandl => 0,
+            RequestFunc::Financial => 3,
+            RequestFunc::Dividends
+            | RequestFunc::Earnings
+            | RequestFunc::Splits
+            | RequestFunc::Economic
+            | RequestFunc::CurrencyRate
+            | RequestFunc::Seed => 2,
+        };
+        &self.param_names()[..count]
+    }
 }
+
+/// The longest key of a host series that a script can put together in the run.
+pub const MAX_REQUEST_KEY_BYTES: usize = 64 * 1024;
 
 /// A pivot-point calculation system for `ta.pivot_point_levels(type, anchor)`.
 /// Each variant computes the 11-slot pivot array
@@ -3447,6 +3466,13 @@ pub enum HirExprKind {
         spec: DynamicSecurity,
         args: Vec<HirExpr>,
     },
+    /// A scalar `request.*` call with an identifier that is read each time the call
+    /// executes. `args` are the strings of [`RequestFunc::identifiers`] and then
+    /// the bool that says whether an `na` one gives `na`.
+    ReadDynamicRequest {
+        func: RequestFunc,
+        args: Vec<HirExpr>,
+    },
     /// `request.security(sym, tf, expr)` restricted to a plain builtin series
     /// `expression`. `source` is the requested OHLCV/derived series,
     /// `htf_seconds` the requested higher-timeframe length (positive literal
@@ -4721,6 +4747,12 @@ fn dump_expr_kind(
         }
         HirExprKind::ReadDynamicSecurity { spec, args } => {
             let _ = writeln!(out, "ReadDynamicSecurity {spec:?} : {ty}");
+            for arg in args {
+                dump_expr(out, program, arg, depth + 1, annotate);
+            }
+        }
+        HirExprKind::ReadDynamicRequest { func, args } => {
+            let _ = writeln!(out, "ReadDynamicRequest {} : {ty}", func.member());
             for arg in args {
                 dump_expr(out, program, arg, depth + 1, annotate);
             }

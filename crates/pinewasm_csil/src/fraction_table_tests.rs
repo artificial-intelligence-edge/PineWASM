@@ -173,6 +173,9 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
                 lookahead_on: false,
             },
         },
+        I::ReadDynamicRequest {
+            func: pinewasm_hir::RequestFunc::Financial,
+        },
         I::CallPivotPointLevels { argc: 3 },
         I::BuildFootprintRequest,
         I::CallCollection {
@@ -212,7 +215,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
 
 /// The number of `CsilInstr` variants that pop at least one value: the arms
 /// of `expected_instr` other than its last one. Raise it with a new arm.
-const OPERAND_TAKING_VARIANTS: usize = 63;
+const OPERAND_TAKING_VARIANTS: usize = 64;
 
 /// The expected description of each opcode. Exhaustive: a new opcode needs
 /// an arm, and one that pops a value needs a sample above.
@@ -250,6 +253,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::CallPure { .. } => "1:Numeric[]",
         I::CallCollection { .. } => "2:Other[1]",
         I::ReadDynamicSecurity { .. } => "2:Other[]",
+        I::ReadDynamicRequest { .. } => "4:Other[]",
         I::CallPivotPointLevels { .. } => "3:Other[]",
         // (ticks per row, value area, imbalance).
         I::BuildFootprintRequest => "3:Other[0]",

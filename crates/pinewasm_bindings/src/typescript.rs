@@ -381,6 +381,12 @@ export interface RequestedFeed {
   readonly supplied: boolean;
 }
 
+/** One `requestData` series that a request named while the script ran. */
+export interface RequestedData {
+  readonly name: string;
+  readonly supplied: boolean;
+}
+
 export interface MarketData {
   readonly open: ReadonlyArray<number>;
   readonly high: ReadonlyArray<number>;
@@ -528,7 +534,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number };
 }
 
 export type DisplayKind =
@@ -1108,6 +1114,7 @@ export interface VmProfile {
  */
 export interface RunResult {
   readonly requestedFeeds?: ReadonlyArray<RequestedFeed>;
+  readonly requestedData?: ReadonlyArray<RequestedData>;
   readonly diagnostics: ReadonlyArray<Diagnostic>;
   readonly runtimeErrors: ReadonlyArray<RuntimeError>;
   readonly plots: ReadonlyArray<PlotSeries>;

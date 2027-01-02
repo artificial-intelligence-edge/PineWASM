@@ -1369,6 +1369,7 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
         && !matches!(
             instr,
             CsilInstr::ReadDynamicSecurity { .. }
+                | CsilInstr::ReadDynamicRequest { .. }
                 | CsilInstr::ReadSecurity { .. }
                 | CsilInstr::ReadSecurityExpr { .. }
                 | CsilInstr::ReadRequestProgram { .. }
@@ -2604,6 +2605,11 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
         CsilInstr::CallCollection { func, argc } => tables.collection_reqs(*func, *argc),
         // Arguments are emitted in signature order; the stack is top-first.
         CsilInstr::ReadDynamicSecurity { .. } => vec![Req::Exact(Str), Req::Exact(Str)],
+        CsilInstr::ReadDynamicRequest { func } => {
+            let mut reqs = vec![Req::Exact(Bool)];
+            reqs.resize_with(func.identifiers().len() + 1, || Req::Exact(Str));
+            reqs
+        }
         CsilInstr::CallPivotPointLevels { .. } => {
             vec![Req::Exact(Bool), Req::Exact(Bool), Req::Exact(Str)]
         }
@@ -2779,7 +2785,7 @@ fn typed_pushes<T: TypedTables>(
         // Direct `request.security` sources and host-backed `request.*` reads
         // are floats. Compound security expressions preserve a boolean root
         // result when their HIR tree carries the explicit result marker.
-        CsilInstr::ReadDynamicSecurity { .. } |
+        CsilInstr::ReadDynamicSecurity { .. } | CsilInstr::ReadDynamicRequest { .. } |
         CsilInstr::ReadSecurity { .. } | CsilInstr::ReadRequest { .. } => vec![F64],
         CsilInstr::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => vec![Bool],
         CsilInstr::ReadSecurityExpr { .. } => vec![F64],
@@ -4008,11 +4014,9 @@ fn validate_ta_input_formulas(
     };
     let inline = crate::ta_inputs::secondary_formulas(program);
     let abi = program.header.runtime_abi_version;
-    let dynamic = program
-        .functions
-        .iter()
-        .flat_map(|f| &f.code)
-        .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
+    let code = || program.functions.iter().flat_map(|f| &f.code);
+    let identifiers = code().any(|instr| matches!(instr, CsilInstr::ReadDynamicRequest { .. }));
+    let dynamic = code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
     let runtime_parameters = program
         .ta_states
         .iter()
@@ -4021,7 +4025,9 @@ fn validate_ta_input_formulas(
         .ta_states
         .iter()
         .any(pinewasm_hir::TaStateDecl::reads_length_on_call);
-    let required = if runtime_lengths {
+    let required = if identifiers {
+        Some(crate::DYNAMIC_REQUEST_ABI_VERSION)
+    } else if runtime_lengths {
         Some(crate::TA_RUNTIME_LENGTH_ABI_VERSION)
     } else if runtime_parameters {
         Some(crate::TA_RUNTIME_PARAMETER_ABI_VERSION)
@@ -4050,8 +4056,14 @@ fn validate_ta_input_formulas(
                 "runtime ABI 7 requires a per-execution price request".into(),
             ));
         }
+        _ if abi == crate::DYNAMIC_REQUEST_ABI_VERSION && !identifiers => {
+            errors.push(ValidationError::Header(
+                "runtime ABI 10 requires a request with per-execution identifiers".into(),
+            ));
+        }
         _ if !dynamic
             && !runtime_parameters
+            && !identifiers
             && abi == crate::REQUEST_SELECTOR_ABI_VERSION
             && crate::request_selectors::works_out_a_symbol(program) => {}
         Some(required) if abi != required => {
@@ -4361,6 +4373,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::DYNAMIC_SECURITY_ABI_VERSION,
             crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
             crate::TA_RUNTIME_LENGTH_ABI_VERSION,
+            crate::DYNAMIC_REQUEST_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {

@@ -1666,6 +1666,7 @@ impl<'r> Analyzer<'r> {
         }
         self.record_slot_origin(slot, origin, source_closed);
         self.keep_const_input_value(slot, value);
+        self.note_slot_sources(slot, value);
     }
 
     /// The ternary conditional `cond ? a : b`. The condition always expects
@@ -2340,9 +2341,10 @@ impl<'r> Analyzer<'r> {
         // branch already promotes the join to `Series`.
         self.symbols[slot_symbol.0 as usize].qualifier = qualifier;
 
-        self.temporal_binding(slot_symbol, &cond_hir);
-        self.temporal_binding(slot_symbol, &then_val);
-        self.temporal_binding(slot_symbol, &else_val);
+        for value in [&cond_hir, &then_val, &else_val] {
+            self.temporal_binding(slot_symbol, value);
+            self.note_slot_sources(slot_symbol, value);
+        }
         let selected = [(cond_hir.clone(), then_val.clone())];
         self.record_selected_value(slot_symbol, qualifier, &selected, &else_val, true);
         let branches = crate::branch_prefixes::finish_branches(
@@ -2611,9 +2613,9 @@ impl<'r> Analyzer<'r> {
         let mut plain = true;
         for arm in arms {
             let value = self.coerce_arm_value(arm.value, arm.is_na, &result_ty, span);
-            self.temporal_binding(slot_symbol, &value);
-            if let Some(condition) = &arm.cond {
-                self.temporal_binding(slot_symbol, condition);
+            for value in [&value].into_iter().chain(&arm.cond) {
+                self.temporal_binding(slot_symbol, value);
+                self.note_slot_sources(slot_symbol, value);
             }
             qualifier = qualifier.join(value.qualifier);
             plain &= arm.block.is_empty() && arm.before.is_empty();

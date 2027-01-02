@@ -44,11 +44,38 @@ pub(crate) struct RequestFeeds {
     /// First-use order for the host. Different sites can share a feed.
     pub(super) discovered: Vec<crate::RequestedFeed>,
     by_name: HashMap<String, HashMap<String, usize>>,
+    /// The series that the identifiers of the other requests named on historical
+    /// bars, in first-use order, and the same names to look them up by.
+    pub(super) requested_data: Vec<crate::RequestedData>,
+    /// It also has the names of fixed requests that a live bar read this way.
+    named_data: HashSet<String>,
+    /// The fixed requests that ran for the first time on a live bar. History did
+    /// not read what they name.
+    first_run_live: HashSet<usize>,
     /// The names of the host's series that the script's requests ask for, once a
     /// request has to know them.
     requested: Option<HashSet<String>>,
     /// At most the nine plain-price source names, each a static string.
     dynamic_prices: HashSet<&'static str>,
+}
+
+impl RequestFeeds {
+    /// Whether a fixed request read the host's series `name` on a historical bar.
+    fn fixed_request_read(&self, name: &str) -> bool {
+        self.feeds.iter().any(|(pc, feed)| {
+            matches!(feed, RequestFeed::Host(read) if **read == *name)
+                && !self.first_run_live.contains(pc)
+        })
+    }
+}
+
+/// `name` as a message shows it.
+fn shortened(name: &str) -> std::borrow::Cow<'_, str> {
+    const SHOWN: usize = 120;
+    match name.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}...", &name[..end]).into(),
+        None => name.into(),
+    }
 }
 
 /// Where a request takes its values.
@@ -286,6 +313,115 @@ impl Vm {
             }
         };
         self.push(value, pc)
+    }
+
+    /// Read the host series that the identifiers on the stack name. The name is the
+    /// one that a call with the same constants looks up.
+    pub(crate) fn exec_dynamic_request(
+        &mut self,
+        func: pinewasm_hir::RequestFunc,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let mistyped = |vm: &Self, expected: &str| {
+            let message = format!("request.{}: expected {expected}", func.member());
+            vm.fail(RuntimeErrorKind::TypeMismatch, message, pc)
+        };
+        let ignores_invalid = match self.pop(pc)? {
+            Value::Bool(ignores) => ignores,
+            Value::Na => false,
+            _ => return Err(mistyped(self, "a bool")),
+        };
+        let params = func.identifiers();
+        let mut identifiers = Vec::with_capacity(params.len());
+        for _ in params {
+            identifiers.push(match self.pop(pc)? {
+                Value::String(text) => Some(text),
+                Value::Na => None,
+                _ => return Err(mistyped(self, "a string identifier")),
+            });
+        }
+        identifiers.reverse();
+        let mut name = func.member().to_owned();
+        let bytes = identifiers.iter().flatten().map(|text| text.len() + 1);
+        let bytes = bytes.fold(name.len(), usize::saturating_add);
+        self.charge_extra_work(budget, bytes as u64, pc)?;
+        if let Some(missing) = identifiers.iter().position(Option::is_none) {
+            if ignores_invalid {
+                return self.push(Value::Na, pc);
+            }
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!("request.{}: `{}` is na", func.member(), params[missing]),
+                pc,
+            ));
+        }
+        // A currency is worth one of itself, without data from the host.
+        if func == pinewasm_hir::RequestFunc::CurrencyRate && identifiers[0] == identifiers[1] {
+            return self.push(Value::from_f64(1.0), pc);
+        }
+        if bytes > pinewasm_hir::MAX_REQUEST_KEY_BYTES {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "request.{}: its identifiers take more than {} bytes",
+                    func.member(),
+                    pinewasm_hir::MAX_REQUEST_KEY_BYTES
+                ),
+                pc,
+            ));
+        }
+        name.reserve_exact(bytes - name.len());
+        for text in identifiers.iter().flatten() {
+            name.push('/');
+            name.push_str(text);
+        }
+        let series = self.data.request_data.get(&name);
+        let sample = series.and_then(|series| series.get(self.bar).copied());
+        if !self.request_feeds.named_data.contains(&name) {
+            let supplied = series.is_some();
+            self.record_requested_data(func, name, supplied, pc, budget)?;
+        }
+        self.push(sample.map_or(Value::Na, Value::from_f64), pc)
+    }
+
+    /// List the series `name` for the host, once for the whole script. A live bar
+    /// reads only what the script asked for on historical bars, also with a fixed
+    /// request.
+    fn record_requested_data(
+        &mut self,
+        func: pinewasm_hir::RequestFunc,
+        name: String,
+        supplied: bool,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        const MAX_REQUESTED_DATA: usize = 4096;
+        // The two copies of the name and the entries that hold them.
+        const ENTRY_OVERHEAD: usize = 128;
+        let refusal = if self.realtime_active {
+            self.charge_extra_work(budget, self.request_feeds.feeds.len() as u64, pc)?;
+            if self.request_feeds.fixed_request_read(&name) {
+                self.reserve_vm_bytes(name.len() + ENTRY_OVERHEAD, pc)?;
+                self.request_feeds.named_data.insert(name);
+                return Ok(());
+            }
+            format!(
+                "cannot ask for new data on a realtime bar: no historical bar read `{}`",
+                shortened(&name)
+            )
+        } else if self.request_feeds.requested_data.len() >= MAX_REQUESTED_DATA {
+            format!("exceeds the limit of {MAX_REQUESTED_DATA} distinct series")
+        } else {
+            self.reserve_vm_bytes(name.len() * 2 + ENTRY_OVERHEAD, pc)?;
+            self.request_feeds.named_data.insert(name.clone());
+            self.request_feeds
+                .requested_data
+                .push(crate::RequestedData { name, supplied });
+            return Ok(());
+        };
+        let message = format!("request.{} {refusal}", func.member());
+        Err(self.fail(RuntimeErrorKind::Unsupported, message, pc))
     }
 
     fn requested_pair(
@@ -710,6 +846,9 @@ impl Vm {
                 self.reserve_vm_bytes(name.len(), pc)?;
             }
             self.request_feeds.feeds.insert(pc, feed);
+            if self.realtime_active {
+                self.request_feeds.first_run_live.insert(pc);
+            }
         }
         let Some(RequestFeed::Host(name)) = self.request_feeds.feeds.get(&pc) else {
             return Ok(None);

@@ -233,9 +233,9 @@ pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 pub use pinewasm_vm::{
     AlertEvent, BarMagnifierReport, DrawingObject, Drawings, ExternalSourceLane, FillSeries,
     HostFootprint, HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries,
-    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions,
-    RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto,
-    Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedData, RequestedFeed,
+    RunOptions, RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo,
+    TableCellDto, Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
     DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
     DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
 };
@@ -1266,6 +1266,9 @@ pub struct RunResult {
     /// Dynamic price feeds, in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
+    /// Host series that other requests named in the run, in historical first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_data: Vec<RequestedData>,
     /// Ordered compile-stage diagnostics, including warnings on success.
     /// Direct [`run_program`] calls leave this empty.
     pub diagnostics: Vec<Diagnostic>,
@@ -1397,6 +1400,7 @@ pub fn compile_and_run_with_libraries_profiled(
         return RunResult {
             diagnostics: compiled.diagnostics.clone(),
             requested_feeds: Vec::new(),
+            requested_data: Vec::new(),
             runtime_errors: Vec::new(),
             plots: Vec::new(),
             visuals: Vec::new(),
@@ -1419,6 +1423,7 @@ pub fn compile_and_run_with_libraries_profiled(
     RunResult {
         diagnostics: compiled.diagnostics.clone(),
         requested_feeds: outcome.requested_feeds,
+        requested_data: outcome.requested_data,
         runtime_errors: outcome.errors,
         plots: outcome.plots,
         visuals: outcome.visuals,
@@ -1484,6 +1489,7 @@ pub fn run_program_profiled(
 ) -> RunResult {
     let empty = |runtime_errors| RunResult {
         requested_feeds: Vec::new(),
+        requested_data: Vec::new(),
         diagnostics: Vec::new(),
         runtime_errors,
         plots: Vec::new(),
@@ -1699,6 +1705,7 @@ fn run_result_from_outcome(outcome: pinewasm_vm::RunOutcome, run_ms: Option<f64>
     RunResult {
         diagnostics: Vec::new(),
         requested_feeds: outcome.requested_feeds,
+        requested_data: outcome.requested_data,
         runtime_errors: outcome.errors,
         plots: outcome.plots,
         visuals: outcome.visuals,

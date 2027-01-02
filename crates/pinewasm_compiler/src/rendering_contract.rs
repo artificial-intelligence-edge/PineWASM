@@ -571,6 +571,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     "RequestedFeed",
                     json(domain::<pinewasm_vm::RequestedFeed>()),
                 ),
+                (
+                    "RequestedData",
+                    json(domain::<pinewasm_vm::RequestedData>()),
+                ),
                 ("RunResult", json(domain::<crate::RunResult>())),
                 (
                     "CompileResult",
@@ -750,6 +754,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "taRuntimeLengths",
                     json(pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION),
+                ),
+                (
+                    "dynamicRequests",
+                    json(pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION),
                 ),
             ]),
         ),
@@ -1162,6 +1170,7 @@ mod tests {
                 "plots",
                 "profile",
                 "realtimeTrace",
+                "requestedData",
                 "requestedFeeds",
                 "runMs",
                 "runtimeErrors",
@@ -1347,7 +1356,8 @@ mod tests {
                 "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION,
                 "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
                 "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
-                "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION
+                "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION,
+                "dynamicRequests": pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION
             })
         );
         assert_eq!(

@@ -3386,6 +3386,7 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
@@ -6240,6 +6241,11 @@ impl<'p> TypeInference<'p> {
             }
             I::ReadDynamicSecurity { .. } => {
                 return Err(AotError::UnsupportedOpcode(crate::CHANGING_REQUEST.into()));
+            }
+            I::ReadDynamicRequest { func } => {
+                return Err(AotError::UnsupportedOpcode(crate::changing_identifiers(
+                    *func,
+                )));
             }
             I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequest { .. } => {
                 self.host_site[pc] = true;

@@ -714,6 +714,7 @@ mod tests {
             | I::ReadBuiltinDynamic { .. }
             | I::ReadInput { .. }
             | I::ReadDynamicSecurity { .. }
+            | I::ReadDynamicRequest { .. }
             | I::ReadSecurity { .. }
             | I::ReadSecurityExpr { .. }
             | I::ReadRequestProgram { .. }

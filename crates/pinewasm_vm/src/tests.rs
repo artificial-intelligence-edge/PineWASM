@@ -11134,6 +11134,7 @@ mod collection_sizes;
 mod daily_closes;
 #[path = "tests/day_session_buckets.rs"]
 mod day_session_buckets;
+mod dynamic_identifiers;
 mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
@@ -25759,11 +25760,10 @@ fn request_splits_earnings_economic_default_na_and_read_host_value() {
 }
 
 #[test]
-fn request_non_constant_identifier_is_e0242() {
-    // The identifying arguments must be constant string literals so the VM can
-    // fold them into a selector; a runtime expression is rejected.
+fn request_changing_identifier_is_e0242_without_dynamic_requests() {
+    // Only dynamic requests can change what they ask for.
     let codes = security_error_codes(
-        "//@version=6\nindicator(\"E\")\ns = syminfo.ticker\nplot(request.economic(s, \"GDP\"))\n",
+        "//@version=6\nindicator(\"E\", dynamic_requests = false)\ns = close > open ? \"US\" : \"EU\"\nplot(request.economic(s, \"GDP\"))\n",
     );
     assert!(codes.iter().any(|c| c == "E0242"), "got {codes:?}");
 }

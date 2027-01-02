@@ -132,6 +132,11 @@ pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
 /// other parameters there.
 pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
 
+/// A scalar `request.*` call that reads its identifiers from the stack, and a run
+/// that lists the host series it asked for. It includes everything the lower
+/// versions allow.
+pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -1288,6 +1293,12 @@ pub enum CsilInstr {
     LimitRequest {
         expression: u32,
     },
+
+    /// Pop a bool, then the strings of [`RequestFunc::identifiers`], last one first.
+    /// Push the current bar's value of the host series that they name.
+    ReadDynamicRequest {
+        func: RequestFunc,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1379,6 +1390,10 @@ impl CsilInstr {
             CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::EmaSimpleDynamic { .. }
             | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
+            CsilInstr::ReadDynamicRequest { func } => Fixed {
+                pops: func.identifiers().len() as u32 + 1,
+                pushes: 1,
+            },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },
             CsilInstr::Pop
             | CsilInstr::StoreUserSlotCurrent { .. }
