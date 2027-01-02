@@ -3187,6 +3187,91 @@ fn the_largest_string_budget_is_no_budget() {
     assert_eq!(seen.finished, 2, "{seen:?}");
 }
 
+#[test]
+fn request_string_limits_apply_before_the_host_lookup() {
+    let program = compile_csil("//@version=6\nindicator(\"Strings\")\ns = input.string(\"X\")\nplot(bar_index == 1 ? request.security(s + s, \"D\", close) : 0.0)\n");
+    let data = synthetic_data(3);
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, InputValue::String("x".repeat(20481)));
+    let vm = run(&program, &data, &options);
+    let error = vm.errors.first().expect("overlong symbol");
+    assert_eq!(
+        error.kind,
+        pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+    );
+    assert_eq!(error.bar_index, Some(1));
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!(chart.status, 5);
+    assert_eq!(chart.error, wire!(error));
+}
+
+#[test]
+fn linked_string_length_limits_follow_the_executed_branch() {
+    for expression in [
+        r#"str.repeat("é", 40961)"#,
+        r#"str.repeat("x", 40960) + "x""#,
+        r#"array.join(array.new_string(40961, "水"), "")"#,
+        r#""{0}{0}", str.repeat("🌲", 20481)"#,
+    ] {
+        let source = format!("//@version=6\nindicator(\"Strings\")\nif bar_index == 1\n    log.info({expression})\nplot(close)\n");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let data = synthetic_data(3);
+        let options = RunOptions::default();
+        let vm = run(&program, &data, &options);
+        let error = vm.errors.first().expect("overlong string");
+        assert_eq!(
+            error.kind,
+            pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+        );
+        assert_eq!(error.bar_index, Some(1));
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(chart.status, 5, "{expression}");
+        assert_eq!(chart.error, wire!(error));
+    }
+}
+
+#[test]
+fn a_literal_past_the_limit_must_not_silently_succeed_natively() {
+    let source = format!(
+        "//@version=6\nindicator(\"Strings\")\ns=\"{}\"\nplot(str.length(s))\n",
+        "x".repeat(40961)
+    );
+    let program = compile_csil(&source);
+    let data = synthetic_data(2);
+    let options = RunOptions::default();
+    let vm = run(&program, &data, &options);
+    let error = vm.errors.first().expect("overlong literal");
+    assert_eq!(
+        error.kind,
+        pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+    );
+    assert!(matches!(
+        compile_chart_wasm_program(&program),
+        Err(pinewasm_aot::AotError::UnsupportedOpcode(message)) if message.contains("string literal")
+    ));
+    let wrapper = pinewasm_aot::compile_program_to_wasm(&program).unwrap();
+    assert!(wrapper
+        .layout
+        .native_blocker
+        .as_ref()
+        .is_some_and(|reason| reason.contains("string literal")));
+    let conditional = format!("//@version=6\nindicator(\"Strings\")\nif bar_index == 2\n    log.info(\"{}\")\nplot(close)\n", "x".repeat(40961));
+    let program = compile_csil(&conditional);
+    let short = run(&program, &data, &options);
+    assert!(short.errors.is_empty());
+    assert_eq!(short.bars_executed, 2);
+    let longer = run(&program, &synthetic_data(3), &options);
+    assert_eq!(longer.errors[0].bar_index, Some(2));
+    assert_eq!(
+        longer.errors[0].kind,
+        pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+    );
+}
+
 /// Even a run without hosted instructions charges each native string push.
 #[test]
 fn a_native_string_constant_respects_the_interpreters_budget() {

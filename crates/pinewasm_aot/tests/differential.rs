@@ -3151,6 +3151,54 @@ fn string_repeat_work_budget_matches_interpreter_host_path() {
 }
 
 #[test]
+fn request_string_limits_apply_before_the_host_lookup() {
+    let program = compile_csil("//@version=6\nindicator(\"Strings\")\ns = input.string(\"X\")\nplot(bar_index == 1 ? request.security(s + s, \"D\", close) : 0.0)\n");
+    let data = synthetic_data(3);
+    let mut options = RunOptions::default();
+    options
+        .inputs
+        .insert(0, InputValue::String("x".repeat(20481)));
+    let vm = run(&program, &data, &options);
+    let error = vm.errors.first().expect("overlong symbol");
+    assert_eq!(
+        error.kind,
+        pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+    );
+    assert_eq!(error.bar_index, Some(1));
+    let module = compile_program(&program).expect("compiles");
+    let compiled = run_aot(&module, &program, &data, &options);
+    let host = compiled.host_error.expect("overlong symbol");
+    assert_eq!(host.kind, error.kind);
+    assert_eq!(host.bar_index, error.bar_index);
+    assert_eq!(host.message, error.message);
+}
+
+#[test]
+fn string_length_boundary_matches_the_interpreter_in_hosted_wasm() {
+    for expression in [
+        "str.repeat(\"🌲\", 40961)",
+        "str.repeat(\"x\", 40960) + \"y\"",
+        "array.join(array.new_string(40961, \"é\"), \"\")",
+        r#""{0}{0}", str.repeat("🌲", 20481)"#,
+    ] {
+        let source = format!("//@version=6\nindicator(\"Strings\")\nif bar_index == 1\n    log.info({expression})\nplot(close)\n");
+        let program = compile_csil(&source);
+        let data = synthetic_data(3);
+        let options = RunOptions::default();
+        let vm = run(&program, &data, &options);
+        let module = compile_program(&program).unwrap();
+        let compiled = run_aot(&module, &program, &data, &options);
+        let error = compiled.host_error.expect("overlong string");
+        assert_eq!(
+            error.kind,
+            pinewasm_vm::RuntimeErrorKind::StringLimitExceeded
+        );
+        assert_eq!(error.bar_index, Some(1));
+        assert_eq!(error.message, vm.errors[0].message);
+    }
+}
+
+#[test]
 fn substring_boundaries_preserve_structured_errors_through_compiled_wasm() {
     for expression in [
         "str.substring(\"abc\", -1)",

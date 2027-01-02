@@ -2188,6 +2188,25 @@ the script through indexed accessor functions:
 | `time_now` | none | what `timenow` reads on every bar, in epoch milliseconds. Without it `timenow` is the close of the last bar. It has no limit and no cost. See [the clock that `timenow` reads](#the-clock-that-timenow-reads). **Verified**: `run_clock_sets_timenow_on_every_bar`, `a_run_without_a_tick_clock_keeps_no_clocks` |
 | `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
 
+### String length and the allocation budget
+
+A script string can contain at most 40,960 characters. The interpreter
+counts Unicode scalar values, as `str.length` does. The Pine manual does not
+name the unit, so this is **assumed**. A 40,960-character
+string is legal even when each character occupies several UTF-8 bytes.
+Creating a longer value stops execution with `StringLimitExceeded`.
+The rule includes string inputs, formatted log messages and text used to
+select a request. Reading metadata that the host supplies, such as
+`syminfo.description`, is not limited, also through a variable. Each string
+made from it is, and so is an element read from a collection that holds it. A
+combined host key may be longer than any individual argument.
+
+An overlong literal in a skipped branch causes no error until the branch
+runs. The compiler retains the literal push even for an unread assignment.
+Native modules that cannot enforce that check leave execution to the
+interpreter. Increasing the cumulative string budget cannot make a single
+oversized value legal.
+
 ### Sizing a run for a long chart
 
 The string budget counts bytes allocated throughout the run. For example,

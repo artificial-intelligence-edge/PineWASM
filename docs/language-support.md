@@ -716,6 +716,12 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   An ordinary statement newline or end of input before the closing quote is
   `E0102` (unterminated string literal).
 
+A [Pine string](https://www.tradingview.com/pine-script-docs/concepts/strings/)
+holds at most 40,960 characters. PineWASM counts Unicode code points, as
+`str.length` does; the manual does not name the unit, so this is assumed.
+The limit applies when the script evaluates a string and is independent of the
+[run's allocation budget](runtime.md#string-length-and-the-allocation-budget).
+
 **Empty and unavailable strings.** A [string declaration](https://www.tradingview.com/pine-script-reference/v6/#type_string)
 such as `string s = na` initializes `s` to `""`. The same rule applies to
 persistent declarations, the literal cast `string(na)` and an omitted
@@ -772,10 +778,9 @@ A field also accepts an array of int, float, bool or string. Each array takes
 one argument position. For example, `str.format("{0}", array.from(2, 3))`
 returns `"[2, 3]"`. Every numeric element follows the default above or the
 `number` pattern of the field. A `date`, `time` or `choice` field with an
-array stays literal. The formatter charges work for each use of an array. A
-message expanded from arrays can contain at most 40,960 code points and
-remains subject to the VM byte limit. See [coverage](pine-v6-coverage.md)
-for the limits.
+array stays literal. The formatter charges work for each use of an array. The
+message has the same 40,960-character limit as any string. See
+[coverage](pine-v6-coverage.md) for the limits.
 
 `str.match` uses Rust's
 `fancy-regex` engine to return the first matched substring, including

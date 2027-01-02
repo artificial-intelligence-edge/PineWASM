@@ -3461,6 +3461,16 @@ impl CollectionFunc {
     }
 }
 
+/// Pine counts the same Unicode scalar values as `str.length`. The
+/// independent run and instruction budgets account for UTF-8 bytes.
+pub const MAX_STRING_CHARS: usize = 40_960;
+
+/// Whether the UTF-8 text contains more characters than Pine allows.
+pub fn exceeds_string_limit(s: &str) -> bool {
+    s.len() > MAX_STRING_CHARS
+        && (s.len() > MAX_STRING_CHARS * 4 || s.chars().count() > MAX_STRING_CHARS)
+}
+
 #[cfg(test)]
 mod ta_formula_tests {
     use super::*;

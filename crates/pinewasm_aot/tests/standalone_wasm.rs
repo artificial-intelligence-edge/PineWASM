@@ -6155,12 +6155,15 @@ fn held_text_input_refusals() {
     assert_invalid(&[(1, SECRET)], 1, "not a text input");
     assert_invalid(&[(2, SECRET)], 2, "select its value with params instead");
 
-    let at_limit = "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES);
+    // Two bytes per character reach the byte limit below the limit on the
+    // characters of a string.
+    let marked = |bytes: usize| {
+        let rest = bytes - SECRET.len();
+        format!("{SECRET}{}{}", "é".repeat(rest / 2), "a".repeat(rest % 2))
+    };
+    let at_limit = "é".repeat(MAX_INPUT_ACTIVE_STRING_BYTES / 2);
     compile_held(source, 0, &[(0, &at_limit)], true).expect("a value at the limit compiles");
-    let over = format!(
-        "{SECRET}{}",
-        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES + 1 - SECRET.len())
-    );
+    let over = marked(MAX_INPUT_ACTIVE_STRING_BYTES + 1);
     assert_invalid(
         &[(0, &over)],
         0,
@@ -6174,10 +6177,7 @@ fn held_text_input_refusals() {
         many.push_str(&format!("s{i} = input.string(\"\", \"S{i}\")\n"));
     }
     many.push_str("plot(s0 == \"\" and close > open ? 1 : -1, \"Signal\")\n");
-    let value = format!(
-        "{SECRET}{}",
-        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES - SECRET.len())
-    );
+    let value = marked(MAX_INPUT_ACTIVE_STRING_BYTES);
     let held: Vec<(u32, &str)> = (0..=count as u32).map(|id| (id, value.as_str())).collect();
     standalone_eligibility(
         &compile_csil(&many),

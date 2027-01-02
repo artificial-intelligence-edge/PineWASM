@@ -7083,6 +7083,18 @@ impl Vm {
         }
     }
 
+    #[cold]
+    fn string_length_error(&self, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::StringLimitExceeded,
+            format!(
+                "string exceeds the limit of {} characters",
+                format::MAX_STRING_CHARS
+            ),
+            pc,
+        )
+    }
+
     /// The `StringLimitExceeded` error for a failed cumulative-string charge.
     #[cold]
     fn string_limit_error(&self, attempted: usize, pc: usize) -> RuntimeError {
@@ -7625,6 +7637,20 @@ impl Vm {
 
     #[inline(always)]
     fn push(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
+        if let Value::String(s) = &value {
+            if format::exceeds_string_limit(s) {
+                return Err(self.string_length_error(pc));
+            }
+        }
+        self.push_unlimited_text(value, pc)
+    }
+
+    /// Push what a built-in variable or a slot holds. The host supplies texts
+    /// such as the chart's timeframe, so their length is not the script's to
+    /// answer for. The limit applies to each string the script makes from one.
+    /// A slot holds such a text or a string that was checked when it was made.
+    #[inline(always)]
+    fn push_unlimited_text(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
         if !vm_stack_push::push_within_limit(&mut self.stack, self.options.max_stack_depth, value) {
             return Err(self.overflow(pc));
         }
@@ -13313,9 +13339,9 @@ impl Vm {
                 } else {
                     ""
                 };
-                // `render_join_element` allocates one temporary string per
-                // cell and `join` then allocates the result. Reserve an upper
-                // bound for both before either allocation. Direct string
+                // Charge the rendered elements and the final string before
+                // allocating either. Preserve the existing conservative
+                // charge even for elements we can borrow. Direct string
                 // cells use their exact byte length; floats are counted without
                 // allocation. Remaining scalar variants fit in 64 bytes.
                 let (item_count, rendered_bytes) = match self.heap.get(h) {
@@ -13359,14 +13385,29 @@ impl Vm {
                         )
                     })?;
                 self.reserve_string_bytes(allocation_bytes, pc)?;
-                let joined = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
-                        .iter()
-                        .map(render_join_element)
-                        .collect::<Vec<_>>()
-                        .join(sep),
-                    _ => String::new(),
-                };
+                // The reservation can overestimate numbers and the host may
+                // allow a very large byte budget. Bound the actual output as
+                // it grows, without collecting temporary copies of the array.
+                let byte_limit = format::MAX_STRING_CHARS * 4;
+                let mut joined = String::with_capacity(joined_bytes.min(byte_limit));
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get(h) {
+                    for (index, item) in items.iter().enumerate() {
+                        let rendered;
+                        let text = match item {
+                            Value::String(text) => text.as_str(),
+                            _ => {
+                                rendered = render_join_element(item);
+                                rendered.as_str()
+                            }
+                        };
+                        let separator = if index == 0 { "" } else { sep };
+                        if joined.len() + separator.len() + text.len() > byte_limit {
+                            return Err(self.string_length_error(pc));
+                        }
+                        joined.push_str(separator);
+                        joined.push_str(text);
+                    }
+                }
                 Ok(Value::String(joined))
             }
 
@@ -14295,7 +14336,8 @@ impl Vm {
                 (Value::Ref(handle), Some(Value::String(format))) => {
                     let (text, written) = self.collection_string(*handle, Some(format), pc)?;
                     self.charge_extra_work(budget, written as u64, pc)?;
-                    text.map_or(Value::Na, Value::String)
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))?
                 }
                 _ => self.str_tostring(&args[0], args.get(1), pc)?,
             },
@@ -14486,7 +14528,13 @@ impl Vm {
                     self.pure_str(func, &args[1], pc)?,
                     self.pure_str(func, &args[2], pc)?,
                 ) {
-                    (Some(src), Some(target), Some(rep)) => str_replace_all(src, target, rep),
+                    (Some(src), Some(target), Some(rep)) => {
+                        let replaced = str_replace_all(src, target, rep);
+                        if matches!(replaced, Value::Na) {
+                            return Err(self.string_length_error(pc));
+                        }
+                        replaced
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14512,7 +14560,17 @@ impl Vm {
                     Some(v) => self.pure_str(func, v, pc)?.map(str::to_string),
                 };
                 match (source, count, separator) {
-                    (Some(s), Some(n), Some(sep)) => str_repeat(s, n, &sep),
+                    (Some(s), Some(n), Some(sep)) => {
+                        let count = n as usize;
+                        if s.len()
+                            .saturating_mul(count)
+                            .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)))
+                            > crate::format::MAX_STRING_CHARS * 4
+                        {
+                            return Err(self.string_length_error(pc));
+                        }
+                        str_repeat(s, n, &sep)
+                    }
                     _ => Value::Na,
                 }
             }
@@ -15014,7 +15072,10 @@ impl Vm {
         if let Value::Ref(handle) = value {
             return self
                 .collection_string(*handle, fmt, pc)
-                .map(|(text, _)| text.map_or(Value::Na, Value::String));
+                .and_then(|(text, _)| {
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))
+                });
         }
         Ok(Value::String(tostring_value(value, fmt, self.data.mintick)))
     }
@@ -15022,8 +15083,8 @@ impl Vm {
     /// `str.tostring` of an array (`[1, 22, -3]`) or a matrix (one
     /// bracketed row per line). Each element is written as `str.tostring`
     /// writes that scalar, with the same format; `na` elements read "NaN".
-    /// Like the other string-growing operations, a result longer than
-    /// [`MAX_STRING_LEN`] is `na` (`None`). Without a format the length is
+    /// A result past the defensive byte cap returns `None`, which the
+    /// caller turns into a length error. Without a format the length is
     /// known exactly beforehand, so an over-long result is not written at
     /// all; with one, the length is checked after each element, so the text
     /// never grows past the cap by more than one element. Also returns the
@@ -15059,7 +15120,7 @@ impl Vm {
         let complete = match self.heap.get(handle) {
             Some(HeapObj::Array { items, .. }) => write_line(&mut out, items),
             // As in `collection_string_len`: every row writes at least three
-            // bytes, so a taller matrix is `na` without writing.
+            // bytes, so reject taller matrices without writing.
             Some(HeapObj::Matrix { rows, .. })
                 if rows.saturating_mul(3) > MAX_STRING_LEN.saturating_add(1) =>
             {
@@ -15137,7 +15198,7 @@ impl Vm {
 
     /// The bytes `collection_string` writes, projected before allocation: the
     /// exact length, 0 when that exceeds [`MAX_STRING_LEN`] (the result is
-    /// then `na` and nothing is written, as for `str.repeat`), or `None` with
+    /// rejected before allocation), or `None` with
     /// a `format`, whose output grows with the value (digit grouping on a
     /// large float). A formatted result is charged at the bytes written.
     fn collection_string_bytes(&self, handle: HandleId, format: Option<&Value>) -> Option<usize> {
@@ -15178,8 +15239,8 @@ impl Vm {
     }
 
     /// The same placeholders are used by `str.format` and formatted logs.
-    /// Limit a single expanded result even if the cumulative run limit is
-    /// larger. An array is read only when its placeholder is used. Each use
+    /// The character limit of a string applies here because a log message is
+    /// never pushed on the stack. An array is read only when its placeholder is used. Each use
     /// pays for the entire array and each element's copy of the number pattern.
     fn format_message(
         &mut self,
@@ -15189,26 +15250,13 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<String, RuntimeError> {
         if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
-            return format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::StringLimitExceeded,
-                    format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
-                    pc,
-                )
-            });
+            return format::message(fmt, subs, self.data.mintick)
+                .ok_or_else(|| self.string_length_error(pc));
         }
-        const MAX_CHARS: usize = 40_960;
-        let too_long = |vm: &Self| {
-            vm.fail(
-                RuntimeErrorKind::StringLimitExceeded,
-                format!("formatted array exceeds the limit of {MAX_CHARS} characters"),
-                pc,
-            )
-        };
         let text = format::format_placeholders(fmt, subs, |out, value, pattern| {
             // Bound the temporary output even when one array or scalar is
             // repeated many times. Count Unicode scalars once on completion.
-            const MAX_BYTES: usize = MAX_CHARS * 4;
+            const MAX_BYTES: usize = format::MAX_STRING_CHARS * 4;
             let written = if let Value::Ref(handle) = value {
                 // Date and time fields take one timestamp, never an array.
                 let style = match pattern {
@@ -15246,13 +15294,13 @@ impl Vm {
             };
             if out.len() > MAX_BYTES {
                 self.charge_extra_work(budget, out.len() as u64, pc)?;
-                return Err(too_long(self));
+                return Err(self.string_length_error(pc));
             }
             Ok(written)
         })?;
         self.charge_extra_work(budget, text.len() as u64, pc)?;
-        if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
-            return Err(too_long(self));
+        if format::exceeds_string_limit(&text) {
+            return Err(self.string_length_error(pc));
         }
         Ok(text)
     }
@@ -16179,7 +16227,7 @@ impl Vm {
                     }
                 } else {
                     let value = self.read_builtin(*source, *offset);
-                    self.push(value, pc)?;
+                    self.push_unlimited_text(value, pc)?;
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {
@@ -16217,7 +16265,7 @@ impl Vm {
                     }
                     _ => {}
                 }
-                self.push(value, pc)?;
+                self.push_unlimited_text(value, pc)?;
             }
             CsilInstr::ReadBuiltinDynamic { source } => {
                 self.exec_read_builtin_dynamic(*source, pc)?;
@@ -16236,7 +16284,7 @@ impl Vm {
                     Ok(cell) => cell.unwrap_or(Value::Na),
                     Err(offset) => return Err(self.dynamic_history_too_deep(offset, limit, pc)),
                 };
-                self.push(value, pc)?;
+                self.push_unlimited_text(value, pc)?;
             }
             CsilInstr::ReadInput { input } => {
                 let value = self.resolve_input(*input, pc)?;

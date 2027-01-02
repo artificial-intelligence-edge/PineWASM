@@ -310,6 +310,24 @@ pub fn lower_mir_with_pass_record(mir: &MirBody) -> Result<LoweredWithPassRecord
             stage += 1;
         }
     })?;
+    // An overlong string constant keeps the unoptimized code. Its
+    // coalescing certificate is the identity at that same boundary.
+    if coalescing.is_none()
+        && program
+            .constants
+            .iter()
+            .any(|s| pinewasm_hir::exceeds_string_limit(s))
+    {
+        let source = PassSnapshot {
+            code: program.main().code.clone(),
+            source_map: program.main().source_map.clone(),
+        };
+        coalescing = Some(CoalescingCapture {
+            keep_mask: vec![true; source.code.len()],
+            target: source.clone(),
+            source,
+        });
+    }
     Ok(LoweredWithPassRecord {
         program,
         coalescing: coalescing.expect("capture is constructed when enabled"),
@@ -377,11 +395,23 @@ fn lower_mir_with_outcome(
         max_stack: ctx.max_stack,
     };
 
-    optimize(
-        &mut ctx.code,
-        &mut ctx.source_map,
-        &mir.metadata.series_slots,
-    );
+    // Pushing an oversized string faults even when its destination is
+    // never read. The slot-only pass and its budget-reference replay have
+    // no constant pool to distinguish such pushes. Keep the pre-pass
+    // program in this exceptional case, so the branch that executes the
+    // push determines whether and where it faults.
+    if !ctx
+        .constants
+        .strings
+        .iter()
+        .any(|s| pinewasm_hir::exceeds_string_limit(s))
+    {
+        optimize(
+            &mut ctx.code,
+            &mut ctx.source_map,
+            &mir.metadata.series_slots,
+        );
+    }
 
     let mut program = assemble_program(mir, ctx);
     program.request_programs = request_programs;
@@ -2782,6 +2812,37 @@ mod coalescing_tests {
                 CsilInstr::Return
             ]
         );
+    }
+
+    #[test]
+    fn oversized_dead_string_stores_keep_an_identity_capture() {
+        for extra in [0, 1] {
+            let text = "🌲".repeat(pinewasm_hir::MAX_STRING_CHARS + extra);
+            let source =
+                format!("//@version=6\nindicator(\"Length\")\nunused = \"{text}\"\nplot(close)\n");
+            let parsed = pinewasm_parse::parse(&source);
+            let analysis = pinewasm_semantics::analyze(&parsed.program);
+            let mir = pinewasm_mir::lower(&analysis.hir);
+            let ordinary = lower_mir(&mir).unwrap();
+            let capture = lower_mir_with_pass_record(&mir).unwrap();
+            assert_eq!(capture.program, ordinary);
+            assert_eq!(lower_mir_validated(&mir).unwrap(), ordinary);
+            crate::validate(&ordinary).unwrap();
+            assert_eq!(
+                ordinary
+                    .main()
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, CsilInstr::PushStr(_))),
+                extra == 1
+            );
+            if extra == 1 {
+                assert!(ordinary.main().budget_reference.is_none());
+                assert_eq!(capture.coalescing.source, capture.coalescing.target);
+                assert!(capture.coalescing.keep_mask.iter().all(|&keep| keep));
+                assert_eq!(capture.coalescing.source.code, ordinary.main().code);
+            }
+        }
     }
 
     #[test]

@@ -26,6 +26,8 @@ mod session_flags;
 mod slot_branch;
 mod slot_pairs;
 mod store_read;
+#[path = "string_length_tests.rs"]
+mod string_length_tests;
 mod table_displacement;
 
 fn compile(source: &str) -> CsilProgram {
@@ -206,8 +208,8 @@ fn collection_strings_reserve_exactly_what_they_write() {
             None
         );
     }
-    // Past `MAX_STRING_LEN` the result is `na` and nothing is reserved, as
-    // for `str.repeat`. With a format the writer stops at the cap instead of
+    // Past `MAX_STRING_LEN` the call fails without reserving the result.
+    // With a format the writer stops at the cap instead of
     // building the whole text first.
     let long = vm
         .heap
@@ -221,7 +223,10 @@ fn collection_strings_reserve_exactly_what_they_write() {
         vm.projected_pure_string_bytes(PureFunc::StrTostring, &args),
         Some(0)
     );
-    assert_eq!(vm.str_tostring(&args[0], None, 0).unwrap(), Value::Na);
+    assert_eq!(
+        vm.str_tostring(&args[0], None, 0).unwrap_err().kind,
+        RuntimeErrorKind::StringLimitExceeded
+    );
     let wide = vm
         .heap
         .alloc(HeapObj::Array {
@@ -230,7 +235,7 @@ fn collection_strings_reserve_exactly_what_they_write() {
         })
         .unwrap();
     // A zero-column matrix holds no cells to charge, so its rows must not be
-    // walked: past the cap it is `na` at once, in the projection and the writer.
+    // walked. Both the projection and the writer can stop immediately.
     let tall = vm
         .heap
         .alloc(HeapObj::Matrix {
@@ -245,12 +250,16 @@ fn collection_strings_reserve_exactly_what_they_write() {
         vm.projected_pure_string_bytes(PureFunc::StrTostring, &args),
         Some(0)
     );
-    assert_eq!(vm.str_tostring(&args[0], None, 0).unwrap(), Value::Na);
+    assert_eq!(
+        vm.str_tostring(&args[0], None, 0).unwrap_err().kind,
+        RuntimeErrorKind::StringLimitExceeded
+    );
     let pattern = Value::String("0".repeat(crate::MAX_STRING_LEN / 100));
     assert_eq!(
         vm.str_tostring(&Value::Ref(wide), Some(&pattern), 0)
-            .unwrap(),
-        Value::Na
+            .unwrap_err()
+            .kind,
+        RuntimeErrorKind::StringLimitExceeded
     );
 }
 
@@ -8345,11 +8354,13 @@ fn messages_bound_wide_fields_and_repeated_arguments() {
 
     let args = [Value::String("é".repeat(1_000))];
     assert_eq!(
-        crate::format::message(&"{0}".repeat(500), &args, 0.01)
+        crate::format::message(&"{0}".repeat(40), &args, 0.01)
             .unwrap()
-            .len(),
-        1_000_000
+            .chars()
+            .count(),
+        40_000
     );
+    assert!(crate::format::message(&"{0}".repeat(41), &args, 0.01).is_none());
     assert!(crate::format::message(&"{0}".repeat(501), &args, 0.01).is_none());
 }
 
@@ -8839,14 +8850,20 @@ fn str_concat_metering_charges_result_length() {
 
 #[test]
 fn str_concat_caps_length_instead_of_growing_unbounded() {
-    // A concatenation whose result would exceed MAX_STRING_LEN (1M bytes)
-    // yields `na` instead of allocating — this is what stops `s := s + s` from
-    // doubling into gigabytes. 600k + 600k = 1.2M > cap → na (str.length(na) is
-    // na, so the guard plots -1). The point is it terminates without OOM.
-    let out = plot_one_bar(
-        "indicator(\"D\")\na = str.repeat(\"x\", 600000)\nb = a + a\nn = str.length(b)\nplot(na(n) ? -1.0 : n)\n",
+    // Each operand fits by itself. The first doubling past the character
+    // limit stops the bar, long before it can reach the allocation guard.
+    let out = run_outcome(
+        r#"indicator("D")
+s = str.repeat("x", 20481)
+s := s + s
+plot(str.length(s))
+"#,
+        &[1.0],
+        &RunOptions::default(),
     );
-    assert_eq!(out, vec![Some(-1.0)]);
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(out.errors[0].kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(out.bars_executed, 0);
 }
 
 #[test]

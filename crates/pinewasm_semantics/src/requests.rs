@@ -3753,6 +3753,7 @@ impl<'r> Analyzer<'r> {
 
         let mut ok = true;
         let mut selector = String::from(member);
+        let mut oversized_argument = None;
         for (idx, ((param, kind), arg)) in param_names
             .iter()
             .zip(param_kinds.iter())
@@ -3793,6 +3794,12 @@ impl<'r> Analyzer<'r> {
                     self.defer_temporal_fixedness_at(&hir, &callee, param, arg.span());
                 }
                 if let HirExprKind::ConstString(value) = &hir.kind {
+                    // Once joined, the key cannot distinguish slashes within
+                    // an argument from the separators between arguments.
+                    if pinewasm_hir::exceeds_string_limit(value.as_str()) {
+                        oversized_argument.get_or_insert(hir);
+                        continue;
+                    }
                     selector.push('/');
                     selector.push_str(value.as_str());
                 } else if idx == 0
@@ -3867,6 +3874,27 @@ impl<'r> Analyzer<'r> {
         if func == RequestFunc::Quandl {
             return HirExpr {
                 kind: HirExprKind::ConstNa,
+                ty: Type::Float,
+                qualifier: Qualifier::Series,
+                span,
+            };
+        }
+        if let Some(argument) = oversized_argument {
+            // Use the normal string push at the call site. Skipped requests
+            // stay skipped, and a fault always precedes any host lookup or
+            // folding of identical currencies. The result is unreachable.
+            let slot = self.allocate_synthetic_slot(Type::String, argument.span);
+            self.temporal_binding(SymbolId(slot.0), &argument);
+            return HirExpr {
+                kind: HirExprKind::EvalSequence {
+                    bindings: vec![(slot, argument)],
+                    result: Box::new(HirExpr {
+                        kind: HirExprKind::ConstNa,
+                        ty: Type::Float,
+                        qualifier: Qualifier::Series,
+                        span,
+                    }),
+                },
                 ty: Type::Float,
                 qualifier: Qualifier::Series,
                 span,

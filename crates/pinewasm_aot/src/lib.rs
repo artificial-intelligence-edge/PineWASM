@@ -787,6 +787,18 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
         );
         return Err(AotError::InvalidProgram(first));
     }
+    // A native string push is only a handle. It does not run the VM
+    // length check, so keep oversized literals in the interpreter. A
+    // dead branch must still be allowed to skip the offending push.
+    if program
+        .constants
+        .iter()
+        .any(|text| pinewasm_hir::exceeds_string_limit(text))
+    {
+        return Err(AotError::UnsupportedOpcode(
+            "string literal above the character limit requires interpreter".into(),
+        ));
+    }
     if program
         .functions
         .iter()
@@ -2322,6 +2334,16 @@ fn check_held_text_inputs(
                 format!(
                     "held_text_inputs value for input {id} is {} bytes, over the {MAX_INPUT_ACTIVE_STRING_BYTES}-byte limit",
                     value.len()
+                ),
+            ));
+        }
+        // A script stops when it reads such an input, and the module would not.
+        if pinewasm_hir::exceeds_string_limit(value) {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs value for input {id} is over the {}-character limit of a string",
+                    pinewasm_hir::MAX_STRING_CHARS
                 ),
             ));
         }

@@ -583,23 +583,25 @@ pub(crate) fn group_separated(digits: &str, group: usize) -> String {
     out
 }
 
-/// Expand a message whose arguments are all scalars. A message with an
-/// array argument has stricter limits, see `Vm::format_message`.
+/// Expand a message whose arguments are all scalars. `None` when the result
+/// is over the character limit of a string. The check while writing counts
+/// bytes, so repeated arguments cannot build a large temporary first.
 pub(crate) fn message(fmt: &str, subs: &[Value], mintick: f64) -> Option<String> {
+    const MAX_BYTES: usize = MAX_STRING_CHARS * 4;
     let result = format_placeholders(fmt, subs, |out, value, pattern| {
         if let Value::String(text) = value {
-            if text.len() > MAX_STRING_LEN.saturating_sub(out.len()) {
+            if text.len() > MAX_BYTES.saturating_sub(out.len()) {
                 return Err(());
             }
         }
         let written = append_scalar(out, value, pattern, mintick);
-        if out.len() > MAX_STRING_LEN {
+        if out.len() > MAX_BYTES {
             return Err(());
         }
         Ok(written)
     })
     .ok()?;
-    (result.len() <= MAX_STRING_LEN).then_some(result)
+    (!exceeds_string_limit(&result)).then_some(result)
 }
 
 #[derive(Clone, Copy)]
@@ -1006,12 +1008,13 @@ pub(crate) fn str_substring(source: &str, begin: f64, end: Option<f64>) -> Resul
     ))
 }
 
-/// Defensive upper bound (in bytes) on any string a single VM operation will
-/// build. This cap is generous for ordinary scripts while ensuring
-/// string-growing ops (`str.repeat`, `+`/`StrConcat`,
-/// `str.replace[_all]`, …) can never allocate unboundedly — e.g. a doubling
-/// loop like `s := s + s` yields `na` instead of exhausting memory.
+/// Defensive upper bound (in bytes) on what a single VM operation will build
+/// before the character limit of a string ([`MAX_STRING_CHARS`]) is checked.
+/// A helper here returns `na` past it. The VM turns that into
+/// `StringLimitExceeded`, as for any string over the character limit.
 pub(crate) const MAX_STRING_LEN: usize = 1_000_000;
+
+pub(crate) use pinewasm_hir::{exceeds_string_limit, MAX_STRING_CHARS};
 
 /// The empty pattern matches each Unicode scalar boundary once, including
 /// both ends. A match count made before allocation bounds the expansion.
@@ -1054,8 +1057,9 @@ pub(crate) fn str_replace_nth(
 }
 
 /// `str.repeat(source, count[, separator])`. `count = 0` → empty string;
-/// negative counts are treated as 0. A large count that would exceed a
-/// defensive size cap yields `na` rather than allocating unboundedly.
+/// negative counts are treated as 0. A count that would exceed the
+/// defensive size cap yields `na` rather than allocating unboundedly. The VM
+/// stops such a call with `StringLimitExceeded` before it gets here.
 ///
 /// The loop below runs `count` times, so `count` must be bounded by the size
 /// cap before it starts. The cap bounds it only when a repeat contributes at
