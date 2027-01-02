@@ -109,7 +109,7 @@ pub enum TaFunc {
     Cci,
     /// `ta.cmo(source, length)` — Chande momentum oscillator:
     /// `100 * (sum_up - sum_down) / (sum_up + sum_down)` over the last
-    /// `length` bar-to-bar changes.
+    /// `length` gains and the last `length` losses of the bar-to-bar changes.
     Cmo,
     /// `ta.cog(source, length)` — center of gravity:
     /// `-Σ source[i]·(i+1) / Σ source[i]` (i = 0 the newest bar).
@@ -959,8 +959,8 @@ impl TaFunc {
             // ta.bb rescans the window for its population stdev.
             | TaFunc::Bb
             | TaFunc::Bbw => TaCost::Length { extra: 0 },
-            // Window of `length + 1` values (the current bar plus `length`
-            // predecessors / changes).
+            // `length + 1` values: the current bar plus `length`
+            // predecessors or changes.
             TaFunc::Cmo | TaFunc::PercentRank | TaFunc::Rising | TaFunc::Falling => TaCost::Length { extra: 1 },
             // Window of `leftbars + rightbars + 1` values.
             TaFunc::PivotHigh | TaFunc::PivotLow => TaCost::Pivots,

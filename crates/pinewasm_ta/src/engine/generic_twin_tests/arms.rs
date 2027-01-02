@@ -707,8 +707,8 @@ fn generic_selection_and_weighting_twins_match_the_shipped_engine() {
     }
 }
 
-/// One site's recursive twin state (`ta.sar`, `ta.tsi`, `ta.supertrend`,
-/// `ta.dmi`).
+/// One site's scalar twin state (`ta.sar`, `ta.tsi`, `ta.supertrend`,
+/// `ta.dmi`, and the held result of `ta.stoch` in `prev`).
 #[derive(Default)]
 struct RecursiveSite {
     sar: Sar<f64>,
@@ -775,7 +775,7 @@ fn generic_oscillator_and_trend_twins_match_the_shipped_engine() {
                 .iter()
                 .map(|d| {
                     let cap = length_of(d);
-                    let site = WindowSite::new(cap, 0, cells_for(d).max(2 * cap));
+                    let site = WindowSite::new(cap, cap, cells_for(d).max(2 * cap));
                     let rec = RecursiveSite {
                         prev: f64::NAN,
                         ..RecursiveSite::default()
@@ -801,7 +801,9 @@ fn generic_oscillator_and_trend_twins_match_the_shipped_engine() {
                     let (site, rec) = &mut sites[k];
                     let twin = match func {
                         TaFunc::Stoch => nan3(stoch_arm_generic(
-                            &mut site.pring,
+                            &mut site.ring,
+                            &mut site.ring2,
+                            &mut rec.prev,
                             &mut site.cells,
                             args[0],
                             args[1],
@@ -1125,13 +1127,14 @@ fn generic_momentum_and_interpolation_twins_match_the_shipped_engine() {
             let lanes = bars(&mut rng, mode, n);
             let mut run = Run::new(&decls);
             let mut engine = run.engine();
+            let mut previous = f64::NAN;
             let mut sites: Vec<WindowSite> = decls
                 .iter()
                 .map(|d| {
                     let length = length_of(d);
                     // The shipped ring shapes (`state::site_shape`).
                     let cap = match d.func().unwrap() {
-                        TaFunc::Mom | TaFunc::Roc | TaFunc::Cmo => length.saturating_add(1),
+                        TaFunc::Mom | TaFunc::Roc => length.saturating_add(1),
                         _ => length,
                     };
                     WindowSite::new(cap, cap, 2 * cap)
@@ -1164,7 +1167,9 @@ fn generic_momentum_and_interpolation_twins_match_the_shipped_engine() {
                         }
                         TaFunc::Wma => wma_arm_generic(ring, cells, x),
                         TaFunc::Cci => cci_arm_generic(ring, cells, x),
-                        TaFunc::Cmo => cmo_arm_generic(ring, cells, x),
+                        TaFunc::Cmo => {
+                            cmo_arm_generic(&mut previous, ring, &mut site.ring2, cells, x)
+                        }
                         _ => percentile_linear_interpolation_arm_generic(
                             ring,
                             cells,

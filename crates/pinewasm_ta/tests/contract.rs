@@ -325,13 +325,243 @@ fn a_sum_keeps_the_last_present_observations_across_a_gap() {
 
 #[test]
 fn a_window_is_poisoned_by_one_na_and_recovers() {
-    // The deviation of a window with a missing cell is na.
-    let out = run(TaFunc::Stdev, &[2], &[1.0, 3.0, f64::NAN, 4.0, 6.0]);
+    // The interpolated percentile of a window with a missing cell is na.
+    let median = [2, 50.0f64.to_bits() as i64];
+    let out = run(
+        TaFunc::PercentileLinearInterpolation,
+        &median,
+        &[1.0, 3.0, f64::NAN, 4.0, 6.0],
+    );
     assert!(out[0].is_nan(), "warm-up is na");
-    assert_eq!(out[1], 1.0);
+    assert_eq!(out[1], 2.0);
     // Bars 2 and 3 each hold the na cell.
     assert!(out[2].is_nan() && out[3].is_nan());
-    assert_eq!(out[4], 1.0, "the window recovers once the na scrolls out");
+    assert_eq!(out[4], 5.0, "the window recovers once the na scrolls out");
+}
+
+#[test]
+fn deviations_keep_the_last_present_observations_across_a_gap() {
+    let out = run(TaFunc::Stdev, &[2], &[1.0, 3.0, f64::NAN, 4.0, 6.0]);
+    assert!(out[0].is_nan(), "warm-up is na");
+    assert_eq!(&out[1..], [1.0, 1.0, 0.5, 1.0]);
+}
+
+/// Each bar of a source with gaps gives the last result of the same source
+/// without the missing bars.
+#[test]
+fn gapped_statistics_equal_the_statistics_of_the_present_values() {
+    let source: Vec<f64> = (0..90u32)
+        .map(|bar| {
+            if bar % 5 == 1 || bar % 17 < 4 || (40..60).contains(&bar) {
+                f64::NAN
+            } else {
+                f64::from((bar * bar * 13) % 37)
+            }
+        })
+        .collect();
+    let present: Vec<f64> = source.iter().copied().filter(|x| !x.is_nan()).collect();
+    for length in [1i64, 2, 3, 14] {
+        for (func, params) in [
+            (TaFunc::Stdev, vec![length, 1]),
+            (TaFunc::Stdev, vec![length, 0]),
+            (TaFunc::Variance, vec![length, 1]),
+            (TaFunc::Variance, vec![length, 0]),
+        ] {
+            let dense = run(func, &params, &present);
+            let mut seen = 0;
+            for (bar, (&x, actual)) in source.iter().zip(run(func, &params, &source)).enumerate() {
+                seen += usize::from(!x.is_nan());
+                let expected = seen.checked_sub(1).map_or(f64::NAN, |last| dense[last]);
+                assert!(
+                    actual.to_bits() == expected.to_bits()
+                        || (actual.is_nan() && expected.is_nan()),
+                    "{func:?} {params:?} bar {bar}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// `ta.cmo` against a direct scan of its two series: a missing change is a
+/// zero gain and no loss.
+#[test]
+fn momentum_sums_count_gains_on_every_bar_and_only_known_losses() {
+    let dense: Vec<f64> = (0..90u32)
+        .map(|bar| f64::from((bar * bar * 13) % 37) * 0.1)
+        .collect();
+    let gapped: Vec<f64> = (0..90)
+        .map(|bar| {
+            if bar < 2 || bar % 5 == 1 || bar % 17 == 4 || (40..60).contains(&bar) {
+                f64::NAN
+            } else {
+                dense[bar]
+            }
+        })
+        .collect();
+    for source in [&dense, &gapped] {
+        for length in [1usize, 2, 3, 14] {
+            let out = run(TaFunc::Cmo, &[length as i64], source);
+            let (mut gains, mut losses) = (Vec::new(), Vec::new());
+            let (mut previous, mut values) = (f64::NAN, 0);
+            for (bar, &x) in source.iter().enumerate() {
+                let change = x - previous;
+                previous = x;
+                gains.push(if change >= 0.0 { change } else { 0.0 });
+                losses.extend(
+                    Some(if change >= 0.0 { 0.0 } else { -change }).filter(|loss| !loss.is_nan()),
+                );
+                let expected = if gains.len() < length || losses.len() < length {
+                    f64::NAN
+                } else {
+                    let up: f64 = gains[gains.len() - length..].iter().sum();
+                    let down: f64 = losses[losses.len() - length..].iter().sum();
+                    100.0 * (up - down) / (up + down)
+                };
+                assert!(
+                    out[bar].to_bits() == expected.to_bits()
+                        || (out[bar].is_nan() && expected.is_nan()),
+                    "length {length} bar {bar}: {} != {expected}",
+                    out[bar]
+                );
+                values += usize::from(!expected.is_nan());
+            }
+            assert!(values > 40, "length {length}: {values}");
+        }
+    }
+    // Without gaps, the first result needs `length + 1` values.
+    let first = run(TaFunc::Cmo, &[14], &dense);
+    assert_eq!(first.iter().position(|v| !v.is_nan()), Some(14));
+}
+
+/// A missing source of `ta.stoch` repeats the last present result. The na of
+/// a flat window is not a result to repeat.
+#[test]
+fn a_missing_stoch_source_holds_the_last_present_result() {
+    let na = f64::NAN;
+    let bars = [
+        // (source, high, low)
+        [na, 4.0, 0.0],
+        [1.0, 4.0, 0.0],
+        [na, 9.0, -9.0],
+        [5.0, 5.0, 5.0],
+        [5.0, 5.0, 5.0],
+        [na, 5.0, 5.0],
+        [3.0, 7.0, 3.0],
+    ];
+    let decls = [Decl::new(TaFunc::Stoch, &[2]).unwrap()];
+    let layout = Layout::plan(&decls);
+    let mut states = vec![State::Invalid; 1];
+    let mut cells = vec![na; layout.cells as usize];
+    let mut engine = Engine::init(&decls, &mut states, &mut cells, &mut []);
+    let lanes = Flat {
+        open: na,
+        high: na,
+        low: na,
+        close: na,
+        volume: na,
+    };
+    for _ in 0..2 {
+        let out: Vec<Option<f64>> = (0u32..)
+            .zip(bars)
+            .map(|(bar, args)| engine.advance(0, args, &lanes, bar).unwrap().value)
+            .map(|value| (!value.is_nan()).then_some(value))
+            .collect();
+        let wide = Some(100.0 * 14.0 / 18.0);
+        assert_eq!(
+            out,
+            [None, Some(25.0), Some(25.0), wide, None, wide, Some(0.0)]
+        );
+        // The held result belongs to one run.
+        engine.reset();
+    }
+}
+
+/// `ta.cmo`, `ta.stoch` and `ta.wpr` have two windows each. They must stay inside
+/// their own cells, and a reset must clear both.
+#[test]
+fn paired_windows_stay_inside_their_site() {
+    let bar_at = |bar: u32| {
+        let price = f64::from((bar * bar * 7) % 31);
+        let high = if bar % 3 == 1 { f64::NAN } else { price + 2.0 };
+        let low = if bar % 4 == 2 { f64::NAN } else { price - 2.0 };
+        (price, high, low)
+    };
+    let drive = |engine: &mut Engine<'_>, sites: u32| -> Vec<Vec<u64>> {
+        (0..40)
+            .map(|bar| {
+                let (price, high, low) = bar_at(bar);
+                let lanes = Flat {
+                    open: price,
+                    high,
+                    low,
+                    close: price,
+                    volume: 1.0,
+                };
+                (0..sites)
+                    .map(|site| {
+                        let out = engine.advance(site, [price, high, low], &lanes, bar);
+                        out.expect("advanceable").value.to_bits()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let decls = [
+        Decl::new(TaFunc::MathSum, &[4]).unwrap(),
+        Decl::new(TaFunc::Stoch, &[5]).unwrap(),
+        Decl::new(TaFunc::MathSum, &[4]).unwrap(),
+        Decl::new(TaFunc::Wpr, &[5]).unwrap(),
+        Decl::new(TaFunc::MathSum, &[4]).unwrap(),
+        Decl::new(TaFunc::Cmo, &[5]).unwrap(),
+        Decl::new(TaFunc::MathSum, &[4]).unwrap(),
+    ];
+    let layout = Layout::plan(&decls);
+    assert_eq!(layout.cells, 4 * 4 + 3 * 10);
+    let mut states = vec![State::Invalid; decls.len()];
+    let mut cells = vec![f64::NAN; layout.cells as usize];
+    let mut scratch = vec![f64::NAN; layout.scratch as usize];
+    let mut engine = Engine::init(&decls, &mut states, &mut cells, &mut scratch);
+    let first = drive(&mut engine, 7);
+    engine.reset();
+    assert_eq!(
+        first,
+        drive(&mut engine, 7),
+        "a reset run repeats the first"
+    );
+
+    // Scan the last five present highs and lows independently.
+    let (mut highs, mut lows, mut prices) = (Vec::new(), Vec::new(), Vec::new());
+    let mut values = 0;
+    for (bar, row) in first.iter().enumerate() {
+        let (price, high, low) = bar_at(bar as u32);
+        prices.push(price);
+        highs.extend(Some(high).filter(|x| !x.is_nan()));
+        lows.extend(Some(low).filter(|x| !x.is_nan()));
+        if prices.len() >= 4 {
+            let sum: f64 = prices[prices.len() - 4..].iter().sum();
+            let sums = [row[0], row[2], row[4], row[6]];
+            assert_eq!(sums, [sum.to_bits(); 4], "bar {bar}");
+        }
+        let (stoch, wpr) = (f64::from_bits(row[1]), f64::from_bits(row[3]));
+        if highs.len() < 5 || lows.len() < 5 {
+            assert!(stoch.is_nan() && wpr.is_nan(), "bar {bar}");
+            continue;
+        }
+        let top = highs[highs.len() - 5..]
+            .iter()
+            .fold(f64::MIN, |a, &b| a.max(b));
+        let bottom = lows[lows.len() - 5..]
+            .iter()
+            .fold(f64::MAX, |a, &b| a.min(b));
+        assert_eq!(
+            stoch,
+            100.0 * (price - bottom) / (top - bottom),
+            "bar {bar}"
+        );
+        assert_eq!(wpr, 100.0 * (price - top) / (top - bottom), "bar {bar}");
+        values += 1;
+    }
+    assert!(values > 30);
 }
 
 #[test]

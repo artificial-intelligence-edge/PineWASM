@@ -6097,6 +6097,30 @@ plot(ta.correlation(x, y, 3))
 }
 
 #[test]
+fn sparse_deviations_and_ranges_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse deviations")
+n = input.int(2, minval=1, maxval=12)
+x = bar_index % 7 < 3 ? na : close
+h = bar_index % 11 == 0 ? na : high
+l = bar_index % 5 == 0 ? na : low
+plot(ta.stdev(x, n))
+plot(ta.variance(x, n, false))
+plot(ta.cmo(x, n))
+plot(ta.stoch(close, h, l, n))
+plot(ta.stoch(x, h, l, n))
+plot(ta.wpr(n))
+"#;
+    for n in [1, 2, 9] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_source_matches(source, &options, &[1, 50]);
+    }
+}
+
+#[test]
 fn linked_message_fields_match_the_interpreter() {
     let source = r#"//@version=6
 indicator("Substitutions")

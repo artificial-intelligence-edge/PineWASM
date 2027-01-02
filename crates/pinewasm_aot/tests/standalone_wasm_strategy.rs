@@ -616,17 +616,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "44691d17b2844b13f72f2533528c62934928591075705ec63db7241730c4f80c",
+        "4821214023b3e9df2392f8973b89523a97064504b55e8a244de4e3fb88878c39",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "e803ea951a0ffc10b7956337f9c6891a7fc7acbdb3cf1e2c28444e4d92c2cd42",
+        "87877145c1e6da2540c958562745c1bb3d442266de5e91731989e574b29ee093",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "3b394aeab7e6604c49345a5ffa423094ebd125235f7a460640b1c907f30495ce",
+        "a45d091354ab4c5b0be2adc90fc4111e577b3f265ed6add8958c57bed1c67bd6",
     ),
 ];
 
@@ -667,7 +667,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "c3553556be8b16ff4adecd7631c15134c2e576afbd1a1e7ee31e63ad58224f65".to_owned(),
+        "33212ce65a6ef3994c4ecb13e5aec139d4a112b469275ef60aea6a65b984fb16".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -943,6 +943,31 @@ r = ta.correlation(x, x, 2)
 if bar_index == 2 and na(c) and g < -1 and r > 0.9
     strategy.entry("L", strategy.long)
 if bar_index == 3 and c > 60 and g < -1 and r > 0.9
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_deviations_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse deviations")
+p = bar_index + 1.0
+x = bar_index == 2 ? na : p
+d = ta.stdev(x, 2)
+v = ta.variance(x, 2)
+c = ta.cmo(bar_index == 1 ? 0.0 : x, 1)
+k = ta.stoch(p, x + 1, x - 1, 2)
+s = ta.stoch(x, p + 2, p - 2, 2)
+if bar_index == 2 and d == 0.5 and v == 0.25 and c == -100 and k == 100 and s == 60
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and d == 1 and v == 1 and c == -100 and k == 75 and s == 60
     strategy.entry("S", strategy.short)
 "#;
     let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))

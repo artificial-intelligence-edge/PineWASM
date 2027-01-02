@@ -18903,6 +18903,42 @@ plot(ta.correlation(x, y, 3))
 }
 
 #[test]
+fn sparse_deviations_and_ranges_match_in_both_module_paths() {
+    let source = r#"//@version=6
+indicator("Sparse deviations")
+x = bar_index % 37 < 23 ? na : close
+h = bar_index % 11 == 0 ? na : high
+l = bar_index % 7 == 0 ? na : low
+plot(ta.stdev(x, 5))
+plot(ta.variance(x, 5, false))
+plot(ta.cmo(x, 5))
+plot(ta.stoch(close, h, l, 5))
+plot(ta.stoch(x, h, l, 5))
+plot(ta.wpr(5))
+"#;
+    let mut data = synthetic_data(256);
+    differential(source, &data);
+    let program = compile_csil(source);
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            module_type: StandaloneWasmModuleType::Indicator,
+            signal_plot: None,
+        },
+    )
+    .expect("native sparse deviations");
+    assert_standalone_wasm_plot_matches_vm(&program, &wasm, &data, "sparse deviations");
+    // `ta.wpr` reads the market data itself, so its gaps are in the bars.
+    // The JSON bars of a standalone module cannot have such gaps.
+    for bar in (9..256).step_by(13) {
+        data.high[bar] = f64::NAN;
+        data.low[bar - 2] = f64::NAN;
+        data.close[bar - 4] = f64::NAN;
+    }
+    differential(source, &data);
+}
+
+#[test]
 fn session_flags_follow_shortened_closes_and_keep_history_across_host_calls() {
     let program = compile_csil(
         r#"//@version=6

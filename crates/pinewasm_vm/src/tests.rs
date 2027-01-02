@@ -33259,3 +33259,286 @@ plot(ticker.standard(k) == "Z:A" ? 1 : 0)"#,
     );
     assert_eq!(plots, vec![vec![Some(1.)]; 3]);
 }
+
+/// Compare a plot with hand-computed values; `None` is na.
+fn assert_lane(actual: &[Option<f64>], expected: &[Option<f64>], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}");
+    for (bar, (a, e)) in actual.iter().zip(expected).enumerate() {
+        match (a, e) {
+            (Some(a), Some(e)) => assert!((a - e).abs() < 1e-9, "{what} bar {bar}: {a} != {e}"),
+            _ => assert_eq!(a, e, "{what} bar {bar}"),
+        }
+    }
+}
+
+/// The sources of the next test. Their windows of three present values
+/// are [4, 1, 3], [1, 3, 9] (held for three bars), [3, 9, 6] and [9, 6, 2].
+const GAPPED_CLOSES: [f64; 10] = [
+    f64::NAN,
+    4.,
+    1.,
+    f64::NAN,
+    3.,
+    9.,
+    f64::NAN,
+    f64::NAN,
+    6.,
+    2.,
+];
+
+/// Four warm-up bars, then one value per window of [`GAPPED_CLOSES`].
+fn gapped_lane(windows: [f64; 4]) -> Vec<Option<f64>> {
+    let [a, b, c, d] = windows.map(Some);
+    vec![None, None, None, None, a, b, b, b, c, d]
+}
+
+#[test]
+fn deviation_windows_count_present_observations() {
+    for length in ["3", "input.int(3)"] {
+        let plots = run_close(
+            &format!(
+                "//@version=6\nindicator(\"Gaps\")\nn = {length}\nplot(ta.variance(close, n))\n\
+                 plot(ta.variance(close, n, false))\nplot(ta.stdev(close, n))\n\
+                 plot(ta.stdev(length=n, source=close, biased=false))\n"
+            ),
+            &GAPPED_CLOSES,
+        );
+        let population = [14. / 9., 104. / 9., 6., 74. / 9.];
+        let sample = [7. / 3., 52. / 3., 9., 37. / 3.];
+        assert_lane(&plots[0], &gapped_lane(population), "variance");
+        assert_lane(&plots[1], &gapped_lane(sample), "sample variance");
+        assert_lane(&plots[2], &gapped_lane(population.map(f64::sqrt)), "stdev");
+        assert_lane(
+            &plots[3],
+            &gapped_lane(sample.map(f64::sqrt)),
+            "sample stdev",
+        );
+    }
+    // One observation has no spread, and no sample form.
+    let plots = run_close(
+        "indicator(\"One\")\nplot(ta.variance(close, 1))\nplot(ta.variance(close, 1, false))\n",
+        &GAPPED_CLOSES,
+    );
+    assert_eq!(plots[0][0], None);
+    assert_eq!(plots[0][1..], [Some(0.); 9]);
+    assert_eq!(plots[1], [None; 10]);
+}
+
+#[test]
+fn momentum_sums_keep_gains_and_losses_apart_across_gaps() {
+    for length in ["3", "input.int(3)"] {
+        // The second plot is the formula written out.
+        let plots = run_close(
+            &format!(
+                "//@version=6\nindicator(\"Gaps\")\nn = {length}\nplot(ta.cmo(close, n))\n\
+                 m = ta.change(close)\na = math.sum(m >= 0 ? m : 0.0, n)\n\
+                 b = math.sum(m >= 0 ? 0.0 : -m, n)\nplot(100 * (a - b) / (a + b))\n"
+            ),
+            &[10., 12., 11., 13., f64::NAN, 14., 13., 15., 18., 17.],
+        );
+        // Bars 4 and 5 have no change. Each adds a zero gain, and the losses
+        // stay [0, 1, 0].
+        assert_lane(
+            &plots[0],
+            &[
+                None,
+                None,
+                None,
+                Some(60.),
+                Some(100. / 3.),
+                Some(100. / 3.),
+                Some(-100.),
+                Some(100. / 3.),
+                Some(200. / 3.),
+                Some(200. / 3.),
+            ],
+            "cmo",
+        );
+        assert_eq!(plots[0], plots[1]);
+    }
+    let flat = run_close(
+        "indicator(\"Flat\")\nplot(ta.cmo(close, 2))\n",
+        &[5., 5., 5., f64::NAN, 5.],
+    );
+    assert_eq!(flat[0], [None; 5]);
+}
+
+#[test]
+fn stoch_and_wpr_keep_highs_and_lows_apart() {
+    let na = f64::NAN;
+    let data = ohlcv(
+        &[1.; 8],
+        &[10., 12., na, 11., 13., na, na, 14.],
+        &[2., na, 4., 3., 1., na, 5., 3.],
+        &[5., 6., 7., 8., na, 6., 9., 4.],
+        &[1.; 8],
+    );
+    for length in ["2", "input.int(2)"] {
+        let plots = run_data(
+            &format!(
+                "//@version=6\nindicator(\"Gaps\")\nn = {length}\n\
+                 plot(ta.stoch(close, high, low, n))\nplot(ta.wpr(n))\n\
+                 plot(ta.stoch(length=n, low=low, high=high, source=close))\n"
+            ),
+            &data,
+        );
+        // Bar 2 reads the highs [10, 12] and the lows [2, 4]. Bar 5 reads
+        // the high and the low of bar 4, whose own source is missing and
+        // holds the result of bar 3.
+        let mut stoch = [
+            None,
+            None,
+            Some(50.),
+            Some(500. / 9.),
+            Some(500. / 9.),
+            Some(125. / 3.),
+            Some(200. / 3.),
+            Some(100. / 11.),
+        ];
+        assert_lane(&plots[0], &stoch, "stoch");
+        assert_lane(&plots[2], &stoch, "named stoch");
+        // A missing close gives no `ta.wpr`.
+        stoch[4] = None;
+        assert_lane(&plots[1], &stoch.map(|v| v.map(|v| v - 100.)), "wpr");
+    }
+}
+
+#[test]
+fn stoch_and_wpr_wait_for_full_windows_of_highs_and_lows() {
+    let mut data = ohlcv(
+        &[1.; 4],
+        &[10., 12., f64::NAN, 11.],
+        &[2., 3., 4., 3.],
+        &[5., 6., 7., 8.],
+        &[1.; 4],
+    );
+    let source = "//@version=6\nindicator(\"Warm-up\")\nplot(ta.stoch(close, high, low, 3))\n\
+                  plot(ta.wpr(3))\n";
+    // Two highs do not fill the window on bar 2. Bar 3 reads the highs
+    // [10, 12, 11] and the lows [3, 4, 3].
+    let plots = run_data(source, &data);
+    assert_lane(&plots[0], &[None, None, None, Some(500. / 9.)], "stoch");
+    assert_lane(&plots[1], &[None, None, None, Some(-400. / 9.)], "wpr");
+
+    // A call that runs on every other bar counts its own calls.
+    data.high[2] = 9.;
+    let plots = run_data(
+        "//@version=6\nindicator(\"Calls\")\nfloat k = na\nif bar_index % 2 == 0\n    \
+         k := ta.stoch(close, high, low, 2)\nplot(k)\n",
+        &data,
+    );
+    assert_lane(&plots[0], &[None, None, Some(62.5), None], "calls");
+}
+
+#[test]
+fn bands_equal_average_and_deviation_across_gaps() {
+    // Single gaps, and one gap of nine bars that is longer than the window.
+    let missing = |bar: usize| bar % 7 == 3 || (20..29).contains(&bar);
+    let closes: Vec<f64> = (0..48)
+        .map(|bar| {
+            if missing(bar) {
+                f64::NAN
+            } else {
+                100. + ((bar * bar * 7) % 23) as f64
+            }
+        })
+        .collect();
+    let plots = run_close(
+        "//@version=6\nindicator(\"Identity\")\n[m, u, l] = ta.bb(close, 5, 1.5)\n\
+         a = ta.sma(close, 5)\nd = ta.stdev(close, 5)\n\
+         plot(m)\nplot(u)\nplot(l)\nplot(ta.bbw(close, 5, 1.5))\n\
+         plot(a)\nplot(a + 1.5 * d)\nplot(a - 1.5 * d)\nplot(300 * d / a)\n\
+         plot(d * d)\nplot(ta.variance(close, 5))\n",
+        &closes,
+    );
+    for (band, composed) in [(0, 4), (1, 5), (2, 6), (3, 7), (8, 9)] {
+        assert_lane(&plots[band], &plots[composed], &format!("plot {band}"));
+    }
+    // Bar 5 has the fifth present close. Every later bar has a value.
+    for plot in &plots {
+        assert_eq!(plot.iter().position(Option::is_some), Some(5));
+        assert!(plot[5..].iter().all(Option::is_some));
+        assert_eq!(plot[19..29], [plot[19]; 10], "the long gap holds");
+    }
+}
+
+#[test]
+fn an_all_missing_source_gives_no_statistic() {
+    let plots = run_close(
+        "//@version=6\nindicator(\"Missing\")\nplot(ta.stdev(close, 2))\n\
+         plot(ta.variance(close, 2))\nplot(ta.cmo(close, 2))\n\
+         plot(ta.stoch(1, close, close, 2))\nplot(ta.stoch(close, 2, 1, 2))\n\
+         plot(ta.wpr(2))\n",
+        &[f64::NAN; 6],
+    );
+    assert_eq!(plots, vec![vec![None; 6]; 6]);
+}
+
+#[test]
+fn requested_statistics_skip_missing_sources_like_direct_calls() {
+    let plots = run_data(
+        "//@version=6\nindicator(\"Requests\")\nx = bar_index == 5 ? na : close\n\
+         d = ta.stdev(x, 3)\nk = ta.stoch(x, x, low, 3)\nplot(d)\nplot(k)\n\
+         plot(request.security(syminfo.tickerid, timeframe.period, d))\n\
+         plot(request.security(syminfo.tickerid, timeframe.period, k))\n",
+        &nine_daily_closes(),
+    );
+    assert_eq!(plots[0], plots[2]);
+    assert_eq!(plots[1], plots[3]);
+    assert!(plots.iter().all(|p| p[2..].iter().all(Option::is_some)));
+}
+
+#[test]
+fn sparse_windows_roll_back_across_ticks() {
+    let program = compile(
+        "//@version=6\nindicator(\"Ticks\")\nx = close > 50 ? na : close\n\
+         plot(ta.variance(x, 2))\nplot(ta.stoch(close, x, -close, 2))\n\
+         plot(ta.stoch(x - 1, close, -close, 2))\nplot(ta.cmo(x, 1))\n",
+    );
+    let options = RunOptions {
+        realtime_trace: true,
+        realtime: Some(RealtimeSim {
+            ticks: vec![tick(2, 99., false), tick(2, 7., false), tick(2, 99., true)],
+        }),
+        ..RunOptions::default()
+    };
+    let outcome = run(&program, &data_from_close(&[1., 3.]), &options);
+    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+    let trace = outcome.realtime_trace.expect("trace requested");
+    assert_eq!(trace.len(), 3);
+    // At 99 the highs stay [1, 3] while the lows become [-3, -99].
+    // The third plot holds its result of bar 1. The last one compares 7 with
+    // the 3 of bar 1, and has neither a gain nor a loss at 99.
+    let held = [Some(1.), Some(100. * 198. / 102.), Some(500. / 6.), None];
+    let present = [Some(4.), Some(100.), Some(1300. / 14.), Some(100.)];
+    for (update, expected) in trace.iter().zip([held, present, held]) {
+        assert_lane(&floats(&update.values), &expected, "tick");
+    }
+}
+
+#[test]
+fn a_missing_source_costs_a_full_window() {
+    for call in [
+        "ta.stdev(x, 100)",
+        "ta.stoch(1, x, x, 100)",
+        "ta.cmo(x, 100)",
+    ] {
+        let program = compile(&format!(
+            "//@version=6\nindicator(\"Cost\")\nx = close\nplot({call})\n"
+        ));
+        let cost = |close: f64| {
+            (0..400u64).find(|&limit| {
+                let options = RunOptions {
+                    max_instructions_per_bar: limit,
+                    ..RunOptions::default()
+                };
+                run(&program, &data_from_close(&[close]), &options)
+                    .errors
+                    .is_empty()
+            })
+        };
+        let missing = cost(f64::NAN).expect("the budget is large enough");
+        assert!(missing > 100, "{call}: {missing}");
+        assert_eq!(Some(missing), cost(1.), "{call}");
+    }
+}

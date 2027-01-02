@@ -358,22 +358,30 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `ta_engine_call_inside_a_branch_warns_w0004` /
   `ta_engine_call_in_var_initializer_warns_w0004`
   (`crates/pinewasm_semantics/src/tests.rs`).
-  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw`, `ta.dev`, `ta.wma`,
-  `ta.median`, `ta.mode` and `ta.range` use the last `length` present source
-  observations. They return `na` until that many exist. A missing source then
+  **Warm-up and seeding.** `math.sum`, `ta.bb`, `ta.bbw`, `ta.dev`, `ta.stdev`,
+  `ta.variance`, `ta.wma`, `ta.median`, `ta.mode` and `ta.range` use the last
+  `length` present source observations. They return `na` until that many exist. A missing source then
   retains the window and its established result. The call still pays for its
   full length. `ta.cci` uses the newest present observations for mean and
   deviation. Its numerator needs the current price, so a missing current price
   produces `na`. `ta.cog` weights the most recent present observations.
   `ta.correlation` counts complete pairs from the same bar. These last two
   functions hold their result through a gap.
+  `ta.cmo` sums the last `length` gains and the last `length` losses of the
+  change from the bar before. A change with a missing source on either side
+  adds a zero gain and no loss, so the result can move on that bar.
   `ta.hma` advances both its source and intermediate windows only on a
   present price, so a held inner average never counts twice.
+  `ta.stoch` and `ta.wpr` count present highs and present lows in two separate
+  windows, and return `na` until both are full. A missing source of `ta.stoch`
+  holds its last result. A missing close of `ta.wpr` gives `na` on that bar only.
   The money-flow sums in `ta.mfi` skip missing products. Direction
   still compares adjacent bars. `ta.rising` and `ta.falling` compare a
   present current value with the preceding `length` present values.
-  A missing current value returns false. Other fixed windows can require
-  consecutive values. `ta.mom` and `ta.roc` need only the two endpoints.
+  A missing current value returns false. The windows of `ta.alma`, `ta.swma`,
+  `ta.linreg`, `ta.percentile_linear_interpolation`,
+  `ta.percentile_nearest_rank`, `ta.percentrank` and `ta.rci` need consecutive
+  present values. `ta.mom` and `ta.roc` need only the two endpoints.
   Recursive functions (`ta.ema`,
   `ta.rma`, and their derivatives `ta.rsi`, `ta.atr`) seed with the mean
   of the first `length` **non-na** inputs — equal to the sma on the seed

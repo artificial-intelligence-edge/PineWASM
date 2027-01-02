@@ -33,6 +33,10 @@ const CALLS: &[(&str, &str)] = &[
     ("a = ta.mfi(s, {})", "length"),
     ("a = ta.wpr({})", "length"),
     ("a = ta.stoch(s, high, low, {})", "length"),
+    (
+        "a = ta.stoch(close, s, bar_index % 7 == 3 ? na : low, {})",
+        "length",
+    ),
     ("a = ta.percentrank(s, {})", "length"),
     (
         "a = ta.percentile_linear_interpolation(s, {}, 40)",
