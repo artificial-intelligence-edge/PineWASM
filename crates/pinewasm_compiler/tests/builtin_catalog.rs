@@ -1,6 +1,8 @@
 //! The builtin catalog reports each builtin table completely and in a stable
 //! order.
-use pinewasm_compiler::{builtin_catalog, BuiltinSeries, COMPILER_VERSION};
+use pinewasm_compiler::{
+    builtin_catalog, compile, BuiltinSeries, CompileOptions, COMPILER_VERSION,
+};
 use pinewasm_hir::drawing::drawing_function_surface;
 use pinewasm_semantics::BuiltinRegistry;
 use serde_json::Value;
@@ -341,6 +343,25 @@ fn lower_tf_rows_report_a_series_symbol() {
     let rows = &entry(&catalog, "functions", "request.security_lower_tf")["tables"]["registry"];
     let qualifiers = [0, 1].map(|row| rows[row]["maxQualifier"].as_str());
     assert_eq!(qualifiers, [Some("series"), Some("const")]);
+}
+
+/// Both can change between bars, so a `series string` compiles for each.
+#[test]
+fn security_rows_report_a_series_symbol_and_timeframe() {
+    let catalog = builtin_catalog();
+    let rows = &entry(&catalog, "functions", "request.security")["tables"]["registry"];
+    for (row, name, arguments) in [
+        (0, "symbol", "text, \"1W\""),
+        (1, "timeframe", "syminfo.tickerid, text"),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"t\")\ntext = close > open ? \"1D\" : \"1W\"\nplot(request.security({arguments}, close))\n"
+        );
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{name}: {:?}", result.diagnostics);
+        assert_eq!(rows[row]["name"], name);
+        assert_eq!(rows[row]["maxQualifier"], "series", "{name}");
+    }
 }
 
 #[test]

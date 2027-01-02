@@ -1957,10 +1957,9 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (synthetic-chart standard OHLC and
-/// realtime tick scheduling) remain explicit metadata rather than being
-/// silently discarded; the runtime capability report documents whether the
-/// supplied feed can realize them.
+/// that require chart-host facilities (synthetic-chart standard OHLC) remain
+/// explicit metadata rather than being silently discarded; the runtime
+/// capability report documents whether the supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -2022,7 +2021,8 @@ pub struct StrategyInfo {
     /// value of `0` also permits one entry, and N >= 2 permits N entries.
     #[serde(default = "default_strategy_pyramiding")]
     pub pyramiding: u32,
-    /// Extra ticks by which price must exceed a historical limit before fill.
+    /// Extra ticks by which price must pass a limit before it fills.
+    /// **Honored** on historical bars and live ticks. Defaults to `0`.
     #[serde(default)]
     pub backtest_fill_limits_assumption: u32,
     /// `process_orders_on_close` — when true, orders are eligible to fill on
@@ -2030,26 +2030,29 @@ pub struct StrategyInfo {
     /// **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub process_orders_on_close: bool,
-    /// Exit allocation rule: `FIFO` (default) or `ANY`.
+    /// Exit allocation rule: `FIFO` (default) or `ANY`. **Honored**.
     #[serde(default = "default_strategy_close_entries_rule")]
     pub close_entries_rule: String,
-    /// `calc_on_every_tick` — recalculate on each supplied realtime update.
-    /// **Honored** by the emulator when realtime updates are present in the
-    /// execution input. Defaults to `false`.
+    /// `calc_on_every_tick` — recalculate on each supplied realtime update,
+    /// not only on the closing tick. **Honored** when realtime updates are
+    /// present in the execution input. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_tick: bool,
     /// `calc_on_order_fills` — also calculate on each tick that fills an
     /// order. **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub calc_on_order_fills: bool,
-    /// `currency` — account currency token (metadata only). Defaults to
-    /// `"NONE"`.
+    /// `currency` — account currency token. **Honored**: amounts convert from
+    /// the symbol currency with the host's rates, and 1 to 1 without them.
+    /// Defaults to `"NONE"`, which converts nothing.
     #[serde(default = "default_strategy_currency")]
     pub currency: String,
-    /// `margin_long` — long margin percent. Defaults to `100.0`.
+    /// `margin_long` — percentage of a long position's value that equity must
+    /// cover. **Honored**: limits new orders and causes margin calls. `0`
+    /// turns both off. Defaults to `100.0`.
     #[serde(default = "default_strategy_margin")]
     pub margin_long: f64,
-    /// `margin_short` — short margin percent. Defaults to `100.0`.
+    /// `margin_short` — the same for short positions. Defaults to `100.0`.
     #[serde(default = "default_strategy_margin")]
     pub margin_short: f64,
     /// Respect explicit plot call order when rendering visuals.
@@ -2065,6 +2068,7 @@ pub struct StrategyInfo {
     #[serde(default = "default_strategy_drawing_count")]
     pub max_polylines_count: Option<u32>,
     /// Initial calculation window; zero means all available history.
+    /// **Honored** by the interpreter.
     #[serde(default)]
     pub calc_bars_count: u32,
     /// Annual risk-free rate used by strategy performance ratios.
@@ -2083,9 +2087,9 @@ pub struct StrategyInfo {
     /// Draw strategy visuals behind the chart's candles.
     #[serde(default = "default_true")]
     pub behind_chart: bool,
-    /// Execute on every available historical tick. This is a host run setting,
-    /// not a `strategy()` declaration parameter; PineWASM's host run override
-    /// sets it.
+    /// `calc_on_every_history_tick` — execute on every available historical
+    /// tick. **Honored** by the interpreter. A host run override wins over the
+    /// declaration. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_history_tick: bool,
     /// The default strategy alert message from the last standalone

@@ -164,11 +164,14 @@ pub enum BuiltinSeries {
     StrategyClosedTrades,
     /// `strategy.opentrades` — count of currently open lots, `series int`.
     StrategyOpenTrades,
-    /// `strategy.max_drawdown` — largest realized-equity peak-to-trough drop so
-    /// far (>= 0), `series float`.
+    /// `strategy.max_drawdown` — largest fall (>= 0) from the highest equity of
+    /// the closed trades so far to equity with all open trades at a bar's worst
+    /// price, before their entry fees, `series float`.
     StrategyMaxDrawdown,
-    /// `strategy.max_runup` — largest realized-equity trough-to-peak rise so far
-    /// (>= 0), `series float`.
+    /// `strategy.max_runup` — largest rise (>= 0) of any trade, open trades
+    /// included: from the lowest equity of the trades closed before its entry to
+    /// equity at the entry plus the trade's best open profit, before its entry
+    /// fee, `series float`.
     StrategyMaxRunup,
     /// `strategy.avg_trade` — `netprofit / closedtrades` (`na` when none), `series float`.
     StrategyAvgTrade,

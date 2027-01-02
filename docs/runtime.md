@@ -1779,14 +1779,55 @@ The defaults in this table are PineWASM's own choices.
 | `commission_type`         | `"percent"` | honored — assumed enum `{percent, cash_per_contract, cash_per_order}`                                                  |
 | `commission_value`        | `0.0`       | honored                                                                                                                |
 | `slippage`                | `0`         | honored (ticks of adverse fill)                                                                                        |
-| `pyramiding`              | `0`         | honored (concurrent-entry cap)                                                                                         |
+| `pyramiding`              | `1`         | honored (concurrent-entry cap; `0` also allows one entry)                                                              |
 | `process_orders_on_close` | `false`     | honored (same-bar-close fills)                                                                                         |
-| `calc_on_every_tick`      | `false`     | metadata — the tick-vs-close behavior maps onto the `RunOptions.realtime` tick model (see the indicator section above) |
+| `calc_on_every_tick`      | `false`     | honored on live ticks — `true` runs the strategy on every tick of a live bar, `false` only on its closing tick         |
 | `calc_on_order_fills`     | `false`     | also runs the strategy on each tick that fills one or more orders (interpreter only)                                    |
-| `currency`                | `"NONE"`    | honored (converts profit and equity when the host supplies the currency rate)                                          |
-| `margin_long`             | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
-| `margin_short`            | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
+| `currency`                | `"NONE"`    | honored with host rates — the account currency; amounts convert at 1 to 1 without a rate (interpreter only)            |
+| `margin_long`             | `100.0`     | honored — percentage of a long position's value that equity must cover; `0` turns the check off                        |
+| `margin_short`            | `100.0`     | honored — the same for short positions                                                                                 |
 | `use_bar_magnifier`       | `false`     | honored on historical bars that have lower bars — see [bar magnifier](#bar-magnifier) (interpreter only)               |
+| `close_entries_rule`      | `"FIFO"`    | honored — `"FIFO"` closes the oldest entry first, `"ANY"` the entry that the exit names                                |
+| `backtest_fill_limits_assumption` | `0` | honored — ticks by which the price must pass a limit before it fills, on historical bars and live ticks                |
+| `calc_on_every_history_tick` | `false`  | honored — `true` runs the strategy at the open, high, low and close of each historical bar (interpreter only)          |
+| `calc_bars_count`         | `0`         | honored — runs the strategy only on the last bars, this many; `0` runs it on all bars (interpreter only)               |
+
+**Margin is on by default.** With the default of 100, equity must cover the
+whole value of a position. This changes trades in two ways:
+
+- An order that opens or adds to a position does not fill if equity cannot
+  cover the margin of the whole position. An order that reverses a position can
+  still close the old one. Only the part that would open the new position is
+  dropped. A market `strategy.entry` is normally rejected as a whole, so the old
+  position stays open. It is checked at the last price before the fill, so after
+  a price gap it can fill and cause a margin call at once. See
+  [Market-entry funding](#market-entry-funding).
+- If the price moves against an open position and equity no longer covers its
+  margin, a margin call closes part or all of it. The quantity that would cover
+  the shortfall is rounded down to whole `syminfo.mincontract` steps. The call
+  closes four times that quantity, or one unit if it is zero, but never more
+  than the position.
+
+A historical bar is checked at its open, high, low and close, in the order of
+the price path, and a live bar at each tick. The margin call closes at the
+checked price, before slippage. After a price gap this is the open, not the high
+or low. Margin is checked once more after the script has run at a bar's close. A
+shortfall found there is closed at the open of the next bar.
+
+For example, a strategy with a capital of 100 sells one unit short at 100. If
+the next price is 150, equity is 50 and the margin is 150, so the margin call
+closes the trade at 150. With `margin_short = 0` the trade stays open. At 100,
+the margin of a long position falls by the same amount as equity, so a falling
+price normally causes no margin call. Fees can still cause one. So can rounding,
+if the position uses all of the equity. A value of `0` removes both rules for
+that direction (**verified**: `margin_defaults_to_100_and_zero_turns_it_off`,
+`margin_calls_close_at_the_price_that_was_checked`,
+`an_uncovered_reversal_closes_the_old_position_except_for_a_market_entry`).
+
+`calc_on_every_tick` has no effect on historical bars. Orders can still fill on
+every live tick when it is `false`. Only the script waits for the closing tick,
+unless `calc_on_order_fills` runs it after a fill (**verified**:
+`calc_on_every_tick_runs_a_strategy_on_every_live_tick`).
 
 With `calc_on_order_fills = true`, the script runs once on each tick that
 fills orders, however many it fills
@@ -1830,7 +1871,10 @@ closing tick). A run that only an immediate close causes sees the same prices
 as the run that made the close
 (`a_run_after_an_immediate_close_keeps_the_prices_of_its_tick`).
 Orders from any of these runs can fill only from that point in the price path
-onward. Standalone strategy modules refuse `calc_on_order_fills`.
+onward. Standalone strategy modules refuse `calc_on_order_fills`,
+`calc_on_every_history_tick` and `calc_bars_count`. They convert no currencies:
+a script with an account `currency` runs only if the data has the same quote
+currency.
 
 The enum-like string parameters (`default_qty_type`, `commission_type`) are
 validated against the assumed token sets above; an out-of-set token is

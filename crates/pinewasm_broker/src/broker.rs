@@ -4514,9 +4514,9 @@ impl Broker {
             .iter()
             .map(|lot| lot.entry_commission_per_unit * lot.qty.abs())
             .sum();
-        // Reuse the metrics core over the trades closed so far so the running
-        // net/gross/drawdown/run-up carry the exact same arithmetic as the final
-        // summary. `openprofit` enters equity but not the realized drawdown curve.
+        // Take the running totals from `metrics`, like the final summary. Its
+        // net/gross figures count the trades closed so far. Its drawdown and
+        // run-up also count the open trades at each bar's prices.
         let m = self.metrics(open_profit);
         let na_if = |cond: bool, v: f64| if cond { f64::NAN } else { v };
         let pct = |value: f64, basis: f64| {
