@@ -1172,7 +1172,7 @@ const MAX_BARS_BACK_DEFAULT: u32 = 500;
 const MAX_PLOT_COUNTS: u32 = 64;
 
 /// Variables one scope may declare.
-const MAX_VARIABLES_PER_SCOPE: usize = 1_000;
+const MAX_VARIABLES_PER_SCOPE: usize = 1_200;
 
 /// `E0209` for `[]` written directly on an object field (`obj.field[1]`,
 /// `(arr.get(0).field)[1]`). A field read is `series`, so the generic "must be

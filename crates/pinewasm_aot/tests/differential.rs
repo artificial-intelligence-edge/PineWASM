@@ -1682,6 +1682,19 @@ fn differential_program(
     outcome
 }
 
+/// A scope may declare 1,200 variables, and each keeps its value from bar to
+/// bar in the emitted module as in the interpreter.
+#[test]
+fn a_scope_with_1200_variables_matches_the_interpreter() {
+    let chain: String = (1..1200)
+        .map(|i| format!("var v{i} = 0.0\nv{i} := v{i} + v{}\n", i - 1))
+        .collect();
+    let source = format!(
+        "//@version=6\nindicator(\"V\")\nvar v0 = 0.0\nv0 := v0 + close\n{chain}plot(v1199)\nplot(v600[1])\n"
+    );
+    differential_with(&source, &support::synthetic_data(12), "1,200 variables");
+}
+
 /// `and` and `or` whose right side needs statements of its own, so the
 /// result is kept in a hidden variable. For each choice of the input, the
 /// module gives the interpreter's values: a length and a risk limit chosen

@@ -200,7 +200,7 @@ pub const E0251: &str = "E0251";
 /// This is a local temporal-fixedness limitation, not a claim that the script is invalid.
 pub const E0252: &str = "E0252";
 /// A script limit is exceeded: more than 64 plot counts,
-/// or more than 1,000 variables in one scope.
+/// or more than 1,200 variables in one scope.
 pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
 /// plot handle as a ternary operand.

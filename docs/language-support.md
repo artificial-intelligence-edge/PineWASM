@@ -1446,10 +1446,12 @@ Each branch body is an indented block. `else if` chains desugar to an
   an `if` branch, loop, or user function, or a `plot()`/`hline()` call as a
   ternary operand, is `E0254`; compute a conditional series locally and pass
   that value to one top-level plot call.
-- A scope may declare at most 1,000 variables, and a script may use at most 64
+- A scope may declare at most 1,200 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
-  either limit is `E0253`.
+  either limit is `E0253`. The variables in a `for` or `for...in` header count
+  in the loop body, and the parameters of a function do not count in its body
+  (both **assumed**).
 
 **`for` loop** — `for counter = start to end [by step]` runs its indented
 body once for each value the counter takes.
@@ -3707,7 +3709,7 @@ assignment.
 | E0249 | error | `//@version=` below 6. PineWASM implements version 6 semantics only, so the script must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)) |
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
-| E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,000 variables declared in one scope. |
+| E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
 | E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
