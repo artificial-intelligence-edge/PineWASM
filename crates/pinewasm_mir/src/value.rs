@@ -91,6 +91,12 @@ pub enum Value {
         /// Handle to the run-local collection.
         HandleId,
     ),
+    /// A collection reached through a previous bar. The restriction belongs
+    /// to this reference. Other references to the same object can be current.
+    HistoricalRef(
+        /// Handle to the run-local collection.
+        HandleId,
+    ),
 }
 
 // Color provenance identifies a palette entry, not a different Pine
@@ -105,7 +111,9 @@ impl PartialEq for Value {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
-            (Self::Ref(a), Self::Ref(b)) => a == b,
+            (Self::Ref(a) | Self::HistoricalRef(a), Self::Ref(b) | Self::HistoricalRef(b)) => {
+                a == b
+            }
             (
                 Self::Color {
                     r: ar,
@@ -154,9 +162,13 @@ pub fn ref_handle(value: &Value) -> Option<HandleId> {
     value.as_ref()
 }
 
-/// Overwrite `value` with the reference `Value::Ref(handle)`.
+/// Rebase a heap reference, preserving access through a previous bar.
 pub fn set_ref(value: &mut Value, handle: HandleId) {
-    *value = Value::Ref(handle);
+    *value = if matches!(value, Value::HistoricalRef(_)) {
+        Value::HistoricalRef(handle)
+    } else {
+        Value::Ref(handle)
+    };
 }
 
 impl Value {
@@ -188,7 +200,7 @@ impl Value {
     /// The handle if this value is a collection reference, else `None`.
     pub fn as_ref(&self) -> Option<HandleId> {
         match self {
-            Value::Ref(h) => Some(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Some(*h),
             _ => None,
         }
     }
@@ -233,7 +245,7 @@ impl Value {
             Value::Color { .. } => "color",
             // A bare handle has no element type without the heap; the generic
             // label is only used in defense-in-depth diagnostics.
-            Value::Ref(_) => "collection",
+            Value::Ref(_) | Value::HistoricalRef(_) => "collection",
         }
     }
 
@@ -246,7 +258,7 @@ impl Value {
             Value::Float(v) => v.to_string(),
             Value::String(s) => format!("{s:?}"),
             Value::Color { r, g, b, t, .. } => Value::color_hex(*r, *g, *b, *t),
-            Value::Ref(h) => format!("ref#{}", h.0),
+            Value::Ref(h) | Value::HistoricalRef(h) => format!("ref#{}", h.0),
         }
     }
 }
@@ -298,7 +310,7 @@ impl Serialize for Value {
             // `null` (na) — the same one-way policy as `Int`/`Color`. Hosts
             // that need collection contents read them through a dedicated
             // accessor, not the plot wire format.
-            Value::Ref(_) => serializer.serialize_none(),
+            Value::Ref(_) | Value::HistoricalRef(_) => serializer.serialize_none(),
         }
     }
 }
@@ -480,6 +492,22 @@ mod tests {
         assert_eq!(r.as_ref(), Some(HandleId(7)));
         assert_eq!(copy.as_ref(), Some(HandleId(7)));
         assert_eq!(Value::Float(1.0).as_ref(), None);
+    }
+
+    #[test]
+    fn historical_handles_keep_access_mode_when_rebased() {
+        let mut read = Value::HistoricalRef(HandleId(7));
+        let mut current = Value::Ref(HandleId(7));
+        assert_eq!(current, read);
+        assert_eq!(ref_handle(&read), current.as_ref());
+        assert_eq!(read.render(), current.render());
+        assert_eq!(serde_json::to_string(&read).unwrap(), "null");
+        set_ref(&mut read, HandleId(3));
+        set_ref(&mut current, HandleId(3));
+        assert!(matches!(read, Value::HistoricalRef(HandleId(3))));
+        assert!(matches!(current, Value::Ref(HandleId(3))));
+        assert_eq!(read, current);
+        assert_ne!(read, Value::Ref(HandleId(7)));
     }
 
     #[test]

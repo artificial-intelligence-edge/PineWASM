@@ -214,16 +214,6 @@ fill(plot(close>open?close:na),plot(open),color=color.new(color.red,80),fillgaps
 
 const REQUEST: &str = "request.security(syminfo.tickerid, \"1W\", close)";
 
-// Bind the result in a statement branch so this test isolates the
-// restrictions imposed by the enclosing control flow.
-fn request_in_branch(expression: bool) -> String {
-    if expression {
-        REQUEST.to_owned()
-    } else {
-        format!("_ = {REQUEST}")
-    }
-}
-
 #[test]
 fn request_controls_cover_if_switch_forms_without_treating_function_scope_as_control() {
     for (selector, rejected) in [
@@ -237,8 +227,7 @@ fn request_controls_cover_if_switch_forms_without_treating_function_scope_as_con
                 for fallback in [false, true] {
                     for wrapped in [false, true] {
                         let prefix = if expression { "value = " } else { "" };
-                        let direct = request_in_branch(expression);
-                        let call = if wrapped { "fetch()" } else { direct.as_str() };
+                        let call = if wrapped { "fetch()" } else { REQUEST };
                         let (selected, other) = if fallback {
                             ("close", call)
                         } else {
@@ -271,11 +260,10 @@ fn earlier_switch_conditions_control_later_and_default_requests() {
         for expression in [false, true] {
             for fallback in [false, true] {
                 let prefix = if expression { "value = " } else { "" };
-                let direct = request_in_branch(expression);
                 let (later, default) = if fallback {
-                    ("close", direct.as_str())
+                    ("close", REQUEST)
                 } else {
-                    (direct.as_str(), "close")
+                    (REQUEST, "close")
                 };
                 let body = format!("enabled = {earlier}\n{prefix}switch\n    enabled => close\n    true => {later}\n    => {default}");
                 let program = source(&body, false);

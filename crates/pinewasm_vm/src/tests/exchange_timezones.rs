@@ -102,6 +102,53 @@ fn a_wall_clock_timestamp_resolves_gaps_and_overlaps() {
 }
 
 #[test]
+fn numeric_timestamp_uses_the_exchange_on_each_run_and_legacy_csil_stays_utc() {
+    let source = concat!(
+        "indicator(\"Calendar\")\n",
+        "plot(timestamp(2024, 1, 1))\n",
+        "plot(timestamp(day=1, year=2024, month=7))\n",
+        "plot(timestamp(2024, 3, 10, 2, 30))\n",
+        "plot(timestamp(2024, 11, 3, 1, 30))\n",
+        "plot(timestamp(2024, 1, 1 + bar_index, second=5))\n",
+        "plot(timestamp(2024, 1, int(na)))\n",
+        "plot(timestamp(\"UTC\", 2024, 1, 1))\n",
+        "plot(timestamp(\"2024-01-01\"))\n",
+    );
+    let program = compile(source);
+    let wire = serde_json::to_string(&program).unwrap();
+    assert!(wire.contains("TimestampExchange"));
+    let decoded = serde_json::from_str(&wire).unwrap();
+    // The previous six-argument tag has the same stack signature but always
+    // represents UTC. Its wire meaning must survive a new reader.
+    let legacy = serde_json::from_str(&wire.replace("TimestampExchange", "Timestamp")).unwrap();
+    let mut data = new_york(feed(MAR_9, HOUR, 2, "60"), "");
+    let read = |program, data: &MarketData| {
+        let result = run(program, data, &RunOptions::default());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result
+            .plots
+            .iter()
+            .map(|p| floats(&p.values))
+            .collect::<Vec<_>>()
+    };
+    let values = read(&decoded, &data);
+    let jan = 1_704_067_200_000.0;
+    assert_eq!(values[0], [Some(jan + 5.0 * HOUR as f64); 2]);
+    assert_eq!(values[1][0], Some(1_719_806_400_000.0));
+    assert_eq!(values[2][0], Some(1_710_055_800_000.0));
+    assert_eq!(values[3][0], Some(1_730_611_800_000.0));
+    assert_eq!(values[4][1], Some(jan + 29.0 * HOUR as f64 + 5_000.0));
+    assert_eq!(values[5], [None; 2]);
+    assert_eq!(values[6][0], Some(jan));
+    assert_eq!(values[7][0], Some(jan));
+    assert_eq!(read(&legacy, &data)[0][0], Some(jan));
+    data.syminfo.timezone = "UTC+05:30".into();
+    assert_eq!(read(&decoded, &data)[0][0], Some(jan - 19_800_000.0));
+    data.syminfo.timezone = "UTC".into();
+    assert_eq!(read(&decoded, &data), read(&legacy, &data));
+}
+
+#[test]
 fn a_timezone_pinewasm_does_not_know_stops_the_run() {
     let data = feed(MAR_9, HOUR, 3, "60");
     for source in [
@@ -377,6 +424,7 @@ fn a_live_session_refuses_buckets_once_appended_bars_cross_a_clock_change() {
             volume: 1.0,
             time: NOV_3_4H + bar as i64 * 30 * 60_000,
             trading_day: None,
+            time_now: None,
             is_bar_close: true,
         };
         let outcome = session.advance(std::slice::from_ref(&tick));
@@ -445,6 +493,7 @@ fn tick(bar: usize, time: i64) -> Tick {
         volume: 1.0,
         time,
         trading_day: None,
+        time_now: None,
         is_bar_close: true,
     }
 }

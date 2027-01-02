@@ -463,14 +463,18 @@ fn a_tuple_ta_call_that_stands_alone_keeps_the_rules_for_state() {
 }
 
 #[test]
-fn a_loop_that_ends_in_a_tuple_call_has_no_value() {
+fn a_loop_that_ends_in_a_tuple_call_returns_the_tuple() {
     for body in [
         "h() =>\n    for i = 0 to 1\n        inner(i)\nx = h()\nplot(close)\n",
         "h() =>\n    for i = 0 to 1\n        y = i\n        inner(y)\nplot(h())\n",
     ] {
-        let (success, errors) = errors(body);
-        assert!(!success, "{body}");
-        assert!(codes(&errors).contains(&"E0227"), "{body}\n{errors:?}");
+        assert_only_e0225(body);
+    }
+    for body in [
+        "h() =>\n    for i = 1 to 3\n        inner(i)\n[p, q] = h()\nplot(p + q)\n",
+        "[p, q] = for i = 1 to 3\n    inner(i)\nplot(p + q)\n",
+    ] {
+        assert_eq!(float_values(&plots(body)[0]), [Some(9.0); 12], "{body}");
     }
 }
 
@@ -771,8 +775,18 @@ fn a_literal_tail_may_stand_beside_a_loop() {
             let sizes = float_values(&plots(&format!("{g}g(close, c)\nplot(a.size())\n"))[0]);
             // The loop runs on the eight bars that close below their open.
             assert_eq!(sizes[11], Some(24.0), "{g}");
-            let (_, read) = errors(&format!("{g}[p, q] = g(close, c)\nplot(p)\n"));
-            assert_eq!(codes(&read), ["E0227"], "{g}\n{read:?}");
+            // Read, the loop gives the tuple of its last iteration.
+            let read = plots(&format!("{g}[p, q] = g(close, c)\nplot(p)\nplot(q)\n"));
+            let (p, q) = (float_values(&read[0]), float_values(&read[1]));
+            let bars = market();
+            for bar in 0..12 {
+                let first = match bars.close[bar] > bars.open[bar] {
+                    true => bars.close[bar],
+                    false if g.contains("while") => 3.0,
+                    false => 2.0,
+                };
+                assert_eq!((p[bar], q[bar]), (Some(first), Some(first * 2.0)), "{g}");
+            }
         }
         // The other branches still have to agree with it.
         for (other, code) in [
@@ -786,13 +800,16 @@ fn a_literal_tail_may_stand_beside_a_loop() {
             assert_eq!(codes(&errors), [code], "{literal}, {other}\n{errors:?}");
         }
     }
-    // Only the last expression of a branch may be a literal.
+    // Only the last expression of a branch or a loop may be a literal.
     for body in [
         "    if k\n        [x, x]\n        inner(x)\n    else\n        for i = 0 to 1\n            inner(i)\n",
-        "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\n",
+        "    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\n            inner(i)\n",
     ] {
         assert_only_e0225(&format!("g(x, bool k) =>\n{body}g(close, c)\nplot(close)\n"));
     }
+    let literal = "g(x, bool k) =>\n    if k\n        inner(x)\n    else\n        for i = 0 to 1\n            [i, i]\ng(close, c)\nplot(close)\n";
+    let (success, errors) = errors(literal);
+    assert!(success, "{errors:?}");
 }
 
 /// An element can hold its effect itself, not only in the body of a helper
@@ -1054,9 +1071,11 @@ fn a_function_may_end_in_a_request_that_returns_a_tuple() {
         "g() => close\nf() => request.security(syminfo.tickerid, \"60\", g())\nplot(f())\n",
         "plot(request.security(syminfo.tickerid, \"60\", close))\n",
     );
-    // A request tuple used as a scalar fails even if it has only one element.
+    // A request's tuple used as one value is still the error it was, even of
+    // one element, and so is a request line with a tuple.
     for body in [
         format!("f() => {request}\nplot(f())\n"),
+        format!("{request}\nplot(close)\n"),
         "f() => request.security(syminfo.tickerid, \"60\", [close])\nplot(f())\n".to_string(),
         "g() => [close]\nf() => request.security(syminfo.tickerid, \"60\", g())\nplot(f())\n"
             .to_string(),
@@ -1064,72 +1083,4 @@ fn a_function_may_end_in_a_request_that_returns_a_tuple() {
         let (success, found) = errors(&body);
         assert!(!success && codes(&found).contains(&"E0225"), "{found:?}");
     }
-}
-
-#[test]
-fn direct_request_statements_require_a_consumer() {
-    for (target, call) in [
-        ("v", r#"request.security(syminfo.tickerid, "D", close)"#),
-        (
-            "[a, b]",
-            r#"request.security(syminfo.tickerid, "D", [open, close])"#,
-        ),
-        (
-            "v",
-            r#"request.security_lower_tf(syminfo.tickerid, "1", close)"#,
-        ),
-        ("v", r#"request.currency_rate("EUR", "USD")"#),
-        (
-            "v",
-            r#"request.financial("NASDAQ:AAPL", "TOTAL_REVENUE", "FQ")"#,
-        ),
-        ("v", r#"request.economic("US", "GDP")"#),
-        ("v", r#"request.dividends("NASDAQ:AAPL")"#),
-        ("v", r#"request.splits("NASDAQ:AAPL", splits.numerator)"#),
-        ("v", r#"request.earnings("NASDAQ:AAPL")"#),
-        ("v", r#"request.seed("feed", "ACME", close)"#),
-        (
-            "v",
-            r#"request.quandl("CFTC/SB_FO_ALL", barmerge.gaps_off, 0)"#,
-        ),
-        ("v", "request.footprint(100)"),
-    ] {
-        let check = |body: &str| {
-            let source = format!("indicator(\"Test\")\n{body}\nplot(close)\n");
-            compile(&source, CompileOptions::default())
-        };
-        let bound = check(&format!("{target} = {call}"));
-        assert!(bound.success, "{call}: {:?}", bound.diagnostics);
-        for body in [
-            call.to_owned(),
-            format!("({call})"),
-            format!("if close > open\n    {call}"),
-            format!("for i = 1 to 2\n    {call}"),
-        ] {
-            let result = check(&body);
-            let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
-            assert_eq!(errors.len(), 1, "{body}: {:?}", result.diagnostics);
-            assert_eq!(errors[0].code.as_deref(), Some("E0242"), "{body}");
-            assert!(errors[0].message.contains("cannot be used as a statement"));
-        }
-    }
-}
-
-#[test]
-fn request_results_in_function_branch_and_loop_tails_still_compile() {
-    let source = r#"indicator("Test")
-fetch() => request.security(syminfo.tickerid, "D", close)
-a = if close > open
-    request.security(syminfo.tickerid, "D", open)
-else
-    request.currency_rate("USD", "USD")
-loop_result() =>
-    for i = 1 to 2
-        request.security(syminfo.tickerid, "D", close)
-plot(fetch())
-plot(a)
-plot(loop_result())
-"#;
-    let result = compile(source, CompileOptions::default());
-    assert!(result.success, "{:?}", result.diagnostics);
 }

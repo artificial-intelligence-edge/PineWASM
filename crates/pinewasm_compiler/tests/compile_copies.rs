@@ -96,13 +96,11 @@ fn inlined_code_is_not_copied_for_each_expression_around_it() {
         sum("p(x)", 35),
         sum("q(close)", 35)
     );
-    // Consume each result so the loop-dependent expression, rather than
-    // a bare request statement, exercises the expansion limit.
     let looped = format!(
         "p(x) => x\nq(x) => {}\nu(x) => {}\nfor i = 0 to 1\n{}plot(close)",
         sum("p(x)", 30),
         sum("q(x)", 30),
-        "    _ = request.security(\"\", \"D\", u(i))\n".repeat(200)
+        "    request.security(\"\", \"D\", u(i))\n".repeat(200)
     );
     let text = "x".repeat(780);
     let elements: Vec<String> = (0..800).map(|n| format!("a{n}")).collect();
