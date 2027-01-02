@@ -819,9 +819,10 @@ pub(crate) enum BarDates {
     /// The last date of a weekly or monthly chart bar
     /// ([`SessionShape::last_date`]).
     Last(SessionShape, CalendarPeriod),
-    /// The close, an instant on the exchange clock. Subtracting one millisecond
-    /// keeps a bar that closes exactly at midnight in the calendar day it
-    /// completed.
+    /// The close, an instant on the exchange clock, or a whole day after the open
+    /// of a daily bar without a supplied close ([`MarketData::span_end_at`]).
+    /// Subtracting one millisecond keeps a bar that closes exactly at midnight in
+    /// the calendar day it completed.
     Close,
 }
 
@@ -834,7 +835,7 @@ impl BarDates {
     }
 
     /// As in weeks, except that a daily bar has the day that it covers. It
-    /// closes 24 hours after its stamp, which can be the next day, and the last
+    /// reaches 24 hours past its stamp, which can be the next day, and the last
     /// day of a month has to stay in it.
     fn in_months(data: &MarketData) -> Self {
         let daily = timeframe_in_seconds(&data.timeframe) == 86_400;
@@ -855,7 +856,7 @@ impl BarDates {
             Self::Covered(hours) => hours.date_of(&zone, data.time_at(i)),
             Self::Last(shape, period) => shape.last_date(&zone, data.time_at(i), period),
             Self::Close => {
-                let last = data.time_close_at(i).saturating_sub(1);
+                let last = data.span_end_at(i).saturating_sub(1);
                 last.saturating_add(data.exchange_offset_at(last).saturating_mul(1000))
                     .div_euclid(DAY_MS)
             }
@@ -1577,7 +1578,8 @@ pub(super) fn host_bar(feed: &crate::RequestTimeframeBars, bar: usize) -> HtfBar
 
 /// Place the supplied bars of the chart's own symbol on the executed prefix.
 /// Nothing trades between two chart bars, so a bar that closes in such a gap
-/// is known on the chart bar before it. The final chart bar
+/// is known on the chart bar before it, and a daily chart bar without a supplied
+/// close reaches over the gap after its session. The final chart bar
 /// cannot use a later open outside that prefix to publish a forming bucket.
 pub(super) fn host_bar_buckets(
     data: &MarketData,
@@ -1598,7 +1600,7 @@ pub(super) fn host_bar_buckets(
     for (chart_bar, &bucket) in bucket_of.iter().enumerate() {
         bars[bucket].last_chart_bar = chart_bar;
         if bars[bucket].publication_chart_bar == usize::MAX
-            && (data.time_close_at(chart_bar) >= feed.time_close[bucket]
+            && (data.span_end_at(chart_bar) >= feed.time_close[bucket]
                 || (chart_bar + 1 < n && data.time_at(chart_bar + 1) >= feed.time_close[bucket]))
         {
             bars[bucket].publication_chart_bar = chart_bar;

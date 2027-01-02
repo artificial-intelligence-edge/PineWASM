@@ -454,6 +454,23 @@ fn requested_close_round_trips_as_a_request_program() {
     validate(&loaded).expect("requested clock reads");
 }
 
+#[test]
+fn requested_pivot_levels_round_trip_as_a_request_program() {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"Levels\")\nplot(request.security(syminfo.tickerid, \"D\", ta.pivot_point_levels(\"DM\", close > open).get(0)))\n",
+    );
+    assert_eq!(
+        program.header.runtime_abi_version,
+        crate::REQUEST_PROGRAM_ABI_VERSION
+    );
+    let code = &program.request_programs[0].program.functions[0].code;
+    assert!(code.contains(&CsilInstr::CallPivotPointLevels { argc: 3 }));
+    let json = serde_json::to_string(&program).expect("json");
+    let loaded: CsilProgram = serde_json::from_str(&json).expect("the program again");
+    assert_eq!(loaded, program);
+    validate(&loaded).expect("requested pivot levels");
+}
+
 /// A request program gets no room that a script does not have, and nothing that
 /// would reach past its own plots.
 #[test]
@@ -464,7 +481,7 @@ fn validator_rejects_malformed_request_programs() {
         level: pinewasm_hir::LogLevel::Info,
         argc: 0,
     };
-    let cases: [(&str, Change); 26] = [
+    let cases: [(&str, Change); 28] = [
         ("requires runtime ABI 5", |p| {
             p.header.runtime_abi_version = 1;
         }),
@@ -515,6 +532,17 @@ fn validator_rejects_malformed_request_programs() {
                 gaps_on: false,
                 lookahead_on: false,
             };
+        }),
+        ("may not contain READ_PIVOT_LEVELS", |p| {
+            p.request_programs[0].program.functions[0].code[0] = CsilInstr::ReadPivotLevels {
+                system: pinewasm_hir::PivotSystem::Traditional,
+                anchor_seconds: 86_400,
+            };
+        }),
+        // Its call takes three operands there as well.
+        ("CALL_PIVOT_POINT_LEVELS argc 2, expected 3", |p| {
+            p.request_programs[0].program.functions[0].code[0] =
+                CsilInstr::CallPivotPointLevels { argc: 2 };
         }),
         ("may not contain ALERT", |p| {
             p.request_programs[0].program.functions[0].code[0] = CsilInstr::Alert;

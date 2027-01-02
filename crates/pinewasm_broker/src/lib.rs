@@ -54,8 +54,8 @@
 //! let lane = broker.posture();                   // sign(position) ∈ {1, 0, -1}
 //! ```
 //!
-//! [`Broker::process_bar_ticks`] follows `run_strategy_history_bar`'s
-//! broker phases: the bar decomposes into the four ordered OHLC
+//! [`Broker::process_bar_ticks`] follows `run_strategy_history_bar`'s broker
+//! phases without lower bars: the bar decomposes into the four ordered OHLC
 //! vertices (high first iff `|high-open| <= |open-low|`), each adjacent pair
 //! forms a fill segment whose open is the previous vertex (so crossed
 //! stop/limit orders fill at their trigger price, not the extreme), and the

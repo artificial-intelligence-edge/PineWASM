@@ -858,7 +858,7 @@ if barstate.islast
     market_core_draw := market_core_draw + (na(table(market_core_tb)) ? 0.0 : 1.0) + (na(linefill(market_core_lf)) ? 0.0 : 1.0)
 
 // ---------------------------------------------------------------------------
-// max_bars_back(): top-level effect-only form, const int length 1..=5000.
+// max_bars_back(): effect-only form, const int num 1..=5000.
 // ---------------------------------------------------------------------------
 max_bars_back(close, 1500)
 market_core_acc := market_core_acc + nz(close[300], 0.0) * 0.0

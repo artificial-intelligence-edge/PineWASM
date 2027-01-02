@@ -680,6 +680,7 @@ impl<'r> Analyzer<'r> {
         let qualifier = value.qualifier;
         let slot = self.allocate_synthetic_slot(ty.clone(), span);
         self.symbols[slot.0 as usize].qualifier = qualifier;
+        self.parameter_source(SymbolId(slot.0), &value);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: SymbolId(slot.0),
             value,

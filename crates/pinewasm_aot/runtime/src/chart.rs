@@ -377,6 +377,9 @@ fn init(plan: &[u8], request: &[u8]) -> Result<State, String> {
         sites,
     )
     .linked();
+    if let Some(why) = host.data_refusal() {
+        return Err(why.into());
+    }
     if let Some(why) = host.strategy_refusal() {
         return Err(why.into());
     }

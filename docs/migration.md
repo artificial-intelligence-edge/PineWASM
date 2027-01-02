@@ -18,6 +18,13 @@ v6 can express the original behavior, each rewrite carries a class (exact,
 exactWithHoisting, approximate or diagnostic) that states how closely it keeps
 the v5 behavior.
 
+`// @version=5`, `//@version = 5` and `//@Version=5` declare version 5 too.
+The compiler, the language server and `pinewasm migrate` read them alike. A
+script with no version line compiles as v6 with warning `W0013`, and is not
+migrated. State its version first. If a line such as `// @version = 2` is the
+release number of the script itself, do not migrate the script: add
+`//@version=6` on a line of its own.
+
 ## Using it
 
 `pinewasm` is the command-line binary. `cargo xtask build` builds it at
@@ -66,6 +73,11 @@ Every rewrite belongs to one of four classes, reported with each finding:
 The rewrite splices edits into the original text instead of reprinting the
 script, so comments, blank lines, and formatting outside the rewritten
 expressions are preserved byte for byte.
+
+A rewrite may need lines of its own, for an `if` block, a temporary or a helper
+function. A statement that shares its line with others (`a = 1, b = 2`) then
+moves to its own line first: line breaks replace the commas around it. The
+rewrite never moves the other statements into the `if` block.
 
 ## Rules
 
@@ -204,8 +216,7 @@ unusual or where the v5 code almost certainly meant the v6 behavior:
 
 - The migrator reads source through PineWASM's parser. Scripts using syntax
   the parser does not accept yet are reported as `parseError` and left
-  unchanged; the largest remaining gap is several statements on one line
-  separated by commas. The parser's input limits apply as well: a script over
+  unchanged. The parser's input limits apply as well: a script over
   1 MiB is `parseError`, and so is one whose v6 text would pass that limit,
   because the migrator returns a whole migration or none.
 - Built-in type words such as `int`, `float`, `bool`, `string`, and `type` are
@@ -268,7 +279,7 @@ rules together; each script's `.findings` file lists which.
 | A1 | `golden::version_directive_becomes_6` | `findings::statuses_for_inputs_that_are_not_migrated` |
 | B2 | `golden::duplicate_argument_keeps_the_first`, `rules::b2_repeat_inside_a_function_keeps_the_first`, `rules::b2_positional_then_named_title_keeps_the_positional` | `rules::b2_distinct_arguments_are_untouched` |
 | B3 | `golden::input_source_confirm_is_named`, `golden::time_bars_back_is_named`, `rules::b3_time_bars_back_in_ternary_branches_on_the_chart_timeframe` | `rules::b3_short_positional_lists_and_named_arguments_are_untouched` |
-| C1 | `golden::when_moves_into_if_and_evaluates_stateful_arguments_first`, `golden::positional_when_on_strategy_close`, `golden::when_true_is_dropped`, `golden::when_in_single_line_function_body`, `rules::c1_when_inside_if_loop_and_function_bodies`, `rules::c1_positional_when_on_cancel_and_close_all` | `rules::c1_orders_without_when_are_untouched` |
+| C1 | `golden::when_moves_into_if_and_evaluates_stateful_arguments_first`, `golden::positional_when_on_strategy_close`, `golden::when_true_is_dropped`, `golden::when_in_single_line_function_body`, `rules::c1_when_inside_if_loop_and_function_bodies`, `rules::c1_positional_when_on_cancel_and_close_all`, `composition::rewrites_that_need_a_line_split_a_shared_line` | `rules::c1_orders_without_when_are_untouched` |
 | C2 | `golden::exit_pair_keeps_v5_precedence`, `golden::trailing_exit_pairs_keep_v5_absolute_precedence`, `golden::exit_pair_with_constant_absolute_drops_relative`, `golden::exit_pair_hoists_stateful_arguments_in_source_order`, `rules::c2_pairs_inside_an_if_block_and_a_function`, `rules::c2_explicit_na_absolute_is_dropped` | `rules::c2_unpaired_levels_are_untouched` |
 | C3 | `golden::strategy_margins_default_to_zero`, `rules::c3_only_the_missing_margin_is_added` | `rules::c3_explicit_margins_and_indicators_are_untouched` |
 | D1 | `golden::numeric_condition_is_cast_to_bool`, `golden::numeric_operand_of_boolean_equality_is_cast_to_bool`, `golden::numeric_branch_of_boolean_conditional_is_cast`, `rules::d1_numbers_used_as_conditions_in_functions_loops_and_switches` | `rules::d1_boolean_conditions_are_untouched` |

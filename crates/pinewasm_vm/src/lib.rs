@@ -31,8 +31,9 @@ use pinewasm_csil::{
     TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
 };
 use pinewasm_hir::{
-    BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr, InputActiveExpr,
-    InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget,
+    text_functions, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr,
+    InputActiveExpr, InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc,
+    TaInputTarget,
 };
 use pinewasm_mir::heap::{
     CollectionKind, ElemType, Heap, HeapLimitKind, HeapObj, HeapRestoreError,
@@ -263,6 +264,7 @@ mod broker {
 }
 mod array_get;
 mod array_math;
+mod bar_magnifier;
 mod constant_pow;
 mod display_binding;
 mod format;
@@ -330,6 +332,7 @@ mod vm_stack_push;
 /// Re-exported from `pinewasm_broker` at its public path.
 pub use pinewasm_broker::strategy_metrics;
 
+use bar_magnifier::{BarMagnifier, Path, PathPoint};
 use broker::Broker;
 use format::{
     default_num_string, parse_pine_number, str_repeat, str_replace_all, str_replace_nth,
@@ -422,6 +425,10 @@ pub struct MarketData {
     /// requests. Unlike `requestTimeClose`, these carry the requested bars'
     /// actual values, so `request.security` history can remain correct when
     /// chart bars are sparse or omit entire requested periods.
+    ///
+    /// The magnifier timeframe of the chart is accepted too, although it is
+    /// below the chart timeframe ("Bar magnifier" in docs/runtime.md). Only
+    /// the broker reads those bars, and they can cover a part of the chart.
     #[serde(default, rename = "requestBars")]
     pub request_bars: std::collections::HashMap<String, RequestTimeframeBars>,
     /// Named host bars for per-execution prices, keyed by exact symbol then timeframe.
@@ -799,8 +806,9 @@ pub struct SymInfo {
     // ---- SYMINFO fundamentals (host-or-default, `na` by default). Company
     // fundamental / analyst data the headless VM reads from these OPTIONAL
     // host fields; there is no fundamentals feed. Names
-    // follow the `syminfo.*` field names. Integer counts / epoch-ms dates are
-    // `Option<i64>`; share counts and price targets are `Option<f64>`. ----
+    // follow the `syminfo.*` field names. Integer counts (the total share
+    // count included) and epoch-ms dates are `Option<i64>`; the float share
+    // count, the price targets and the estimate count are `Option<f64>`. ----
     /// `syminfo.employees` — number of employees. `None` → `na`.
     #[serde(default)]
     pub employees: Option<i64>,
@@ -1026,8 +1034,9 @@ impl Default for MarketData {
     }
 }
 
-/// Host supplied OHLCV bars for one requested timeframe. Arrays are ordered
-/// oldest first and must cover the full chart time range.
+/// Host supplied OHLCV bars for one timeframe. Arrays are ordered oldest first.
+/// Requested bars must cover the full chart time range. Bars for the bar
+/// magnifier can cover a part of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestTimeframeBars {
     /// Requested-bar open instants in epoch milliseconds.
@@ -1103,6 +1112,22 @@ fn validate_request_bars(label: &str, feed: &RequestTimeframeBars) -> Result<(),
     }
     Ok(())
 }
+
+/// Where a bar ends that has no supplied close, such as
+/// [`pinewasm_tz::SessionShape::chart_close_before`]: from its open, the open of the
+/// next bar and its width.
+type BarEnd = fn(
+    pinewasm_tz::SessionShape,
+    &pinewasm_tz::TimeZone<'_>,
+    i64,
+    Option<i64>,
+    i64,
+    Option<pinewasm_tz::CalendarPeriod>,
+) -> Option<i64>;
+
+/// [`pinewasm_tz::SessionShape::span_end`], which does not depend on the next bar.
+const SPAN_END: BarEnd =
+    |shape, zone, open, _, width, period| shape.span_end(zone, open, width, period);
 
 impl MarketData {
     /// Number of chart bars, defined by the close-price lane.
@@ -1315,8 +1340,19 @@ impl MarketData {
                 )));
             }
             if key.0 < timeframe_in_seconds(&self.timeframe) {
+                let magnifier = bar_magnifier::magnifier_timeframe(&self.timeframe);
+                if magnifier.and_then(resample::host_timeframe_key) == Some(key) {
+                    validate_request_bars(&format!("requestBars `{tf}`"), feed)?;
+                    continue;
+                }
+                let accepted = magnifier.map_or(String::new(), |lower| {
+                    format!(
+                        ". The bar magnifier of a `{}` chart reads `{lower}`",
+                        self.timeframe
+                    )
+                });
                 return Err(malformed(format!(
-                    "requestBars timeframe `{tf}` is below the chart timeframe"
+                    "requestBars timeframe `{tf}` is below the chart timeframe{accepted}"
                 )));
             }
             validate_request_bars(&format!("requestBars `{tf}`"), feed)?;
@@ -1381,7 +1417,8 @@ impl MarketData {
     }
 
     /// The close time (epoch ms) of bar `index`, from `timeClose` when
-    /// supplied. Without it weeks and months follow the exchange calendar.
+    /// supplied. Without it weeks and months follow the exchange calendar, and a
+    /// `1D` bar ends with the session of its trading day when the hours name it.
     /// A single daytime session can shorten its final intraday bar.
     /// Execution rejects an unrepresentable close before evaluating a script.
     ///
@@ -1390,6 +1427,39 @@ impl MarketData {
     /// Panics when a supplied `time` or `timeClose` lane is indexed outside
     /// its bounds. Execution validates these lengths before reading them.
     pub fn time_close_at(&self, index: usize) -> i64 {
+        self.end_at(index, self.open_after(index), self.close_rule())
+    }
+
+    /// When the bar after `index` opens, if the feed has one.
+    fn open_after(&self, index: usize) -> Option<i64> {
+        let next = index + 1;
+        if self.time.is_empty() {
+            (next < self.bars()).then(|| self.time_at(next))
+        } else {
+            self.time.get(next).copied()
+        }
+    }
+
+    /// How a bar without a supplied close ends. A tick chart has the nominal
+    /// length of a day, but its bars do not cover sessions.
+    fn close_rule(&self) -> BarEnd {
+        if session::tick_timeframe(&self.timeframe) {
+            SPAN_END
+        } else {
+            pinewasm_tz::SessionShape::chart_close_before
+        }
+    }
+
+    /// How far bar `index` reaches when bars are dated or completed: to its
+    /// [close](Self::time_close_at), except that a daily bar without a supplied
+    /// close keeps its 24 hours ([`pinewasm_tz::SessionShape::span_end`]).
+    pub(crate) fn span_end_at(&self, index: usize) -> i64 {
+        self.end_at(index, None, SPAN_END)
+    }
+
+    /// The supplied close of bar `index`, or else the one that `end` works out for a
+    /// bar before one that opens at `next`.
+    fn end_at(&self, index: usize, next: Option<i64>, end: BarEnd) -> i64 {
         if let Some(close) = vm_ops::time_close_lane(&self.time_close, index) {
             return close;
         }
@@ -1398,12 +1468,13 @@ impl MarketData {
         let Some(width) = seconds.checked_mul(1000) else {
             return vm_ops::time_close_fallback(open, seconds);
         };
-        self.chart_close(open, width).unwrap_or(i64::MAX)
+        let (zone, period) = (self.exchange_zone(), self.calendar_period());
+        end(self.session_shape(), &zone, open, next, width, period).unwrap_or(i64::MAX)
     }
 
     fn chart_close(&self, open: i64, width: i64) -> Option<i64> {
-        self.session_shape()
-            .chart_close(&self.exchange_zone(), open, width, self.calendar_period())
+        let (zone, period) = (self.exchange_zone(), self.calendar_period());
+        self.close_rule()(self.session_shape(), &zone, open, None, width, period)
     }
 
     /// The weeks or months of the chart, `None` for bars of a fixed width.
@@ -1538,7 +1609,12 @@ fn merge_order_fill_alerts(alerts: &mut Vec<AlertEvent>, broker: &mut Broker) {
 /// The wire strategy section of a finished run: `broker`'s results marked
 /// at `final_close`. Shared by [`Vm::outcome`] and the AOT host's strategy
 /// drain, so a native chart run reports exactly what the interpreter would.
-fn strategy_outcome(initial_capital: f64, broker: Broker, final_close: f64) -> StrategyOutcome {
+fn strategy_outcome(
+    initial_capital: f64,
+    broker: Broker,
+    final_close: f64,
+    bar_magnifier: Option<BarMagnifierReport>,
+) -> StrategyOutcome {
     let outcome = broker.into_outcome(final_close);
     let metrics = outcome.metrics;
     StrategyOutcome {
@@ -1578,6 +1654,7 @@ fn strategy_outcome(initial_capital: f64, broker: Broker, final_close: f64) -> S
         max_drawdown_percent: Some(outcome.max_drawdown_percent),
         open_entry_commission: Some(outcome.open_entry_commission),
         max_runup: metrics.max_runup,
+        bar_magnifier,
     }
 }
 
@@ -1614,6 +1691,13 @@ pub struct Tick {
     /// timezone rather than carrying the previous day forward.
     #[serde(default)]
     pub trading_day: Option<i64>,
+    /// What `timenow` reads on this tick, in epoch milliseconds. The bar keeps
+    /// the value of its last tick once it is over. `None` keeps the value that
+    /// an earlier tick supplied. If none did, `timenow` follows
+    /// [`RunOptions::time_now`]. Every `i64` is accepted, also one that is lower
+    /// than the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_now: Option<i64>,
     /// True on the tick that closes the bar: the execution commits and the
     /// next tick starts a new bar. `barstate.isconfirmed` is true on exactly
     /// this execution.
@@ -1818,6 +1902,12 @@ pub struct RunOptions {
     /// for security: they are predictable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub random_seed: Option<i64>,
+    /// What `timenow` reads on every bar, in epoch milliseconds. `None` gives
+    /// the close of the last bar. The VM never reads the system clock, so the
+    /// same options give the same result. A live tick can bring a later value
+    /// ([`Tick::time_now`]). Every `i64` is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_now: Option<i64>,
     /// Host overrides for `input.*` declarations, keyed by the input **id**
     /// (its index in `CsilProgram::inputs`). An override replaces the declared
     /// default for that input for the whole run; an id with no entry uses the
@@ -1886,6 +1976,7 @@ impl Default for RunOptions {
             realtime_trace: false,
             profile: false,
             random_seed: None,
+            time_now: None,
             inputs: HashMap::new(),
             external_sources: HashMap::new(),
             strategy: StrategyRunOverrides::default(),
@@ -1933,7 +2024,8 @@ pub struct StrategyRunOverrides {
     pub margin_long: Option<f64>,
     /// Required short-position margin percentage.
     pub margin_short: Option<f64>,
-    /// Whether historical fills consult lower-timeframe data when the host supplies it.
+    /// Whether historical fills follow the lower-timeframe bars that the host
+    /// supplies in [`MarketData::request_bars`].
     pub use_bar_magnifier: Option<bool>,
     /// Whether fills on synthetic chart types use standard OHLC prices.
     pub fill_orders_on_standard_ohlc: Option<bool>,
@@ -2494,6 +2586,31 @@ pub struct StrategyOutcome {
     /// `strategy.max_runup` — largest trade-anchored intrabar account
     /// run-up (>= 0).
     pub max_runup: f64,
+    /// What the bar magnifier did. Present only when `use_bar_magnifier` is
+    /// on for the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_magnifier: Option<BarMagnifierReport>,
+}
+
+/// What the bar magnifier did in the history of a run.
+///
+/// Every historical bar that the strategy ran on is in one of the three
+/// counts. A last bar that realtime ticks run again is in none. A chart
+/// timeframe without a magnifier timeframe leaves them zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarMagnifierReport {
+    /// The timeframe whose bars the magnifier reads from
+    /// [`MarketData::request_bars`]. Absent when the chart timeframe has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    /// Bars whose fills followed the supplied lower bars.
+    pub bars_magnified: u32,
+    /// Bars without a lower bar. They kept the default price path.
+    pub bars_without_data: u32,
+    /// Bars whose lower bars do not have the chart bar's open, high, low and
+    /// close. They kept the default price path.
+    pub bars_not_matching: u32,
 }
 
 /// Per-instruction profiling counters, present on the outcome only when
@@ -3362,6 +3479,9 @@ struct Vm {
     /// One engine state per `ta_states` declaration (`CALL_TA` call site),
     /// over the shared cell region their ring buffers index into.
     ta_state: ta::TaStates,
+    /// Per `CALL_TA` site that sizes its window when it runs: the most bytes
+    /// charged for it. Not rolled back.
+    ta_window_bytes: Vec<usize>,
     /// Invalid run-constant lengths reported only when their call executes.
     invalid_ta_calls: ta_input_install::InvalidCalls,
     /// Runtime-simple EMA lengths share the TA engine's smoothing primitive,
@@ -3384,7 +3504,8 @@ struct Vm {
     window_scratch: Vec<f64>,
     bar: usize,
     /// Effective bar count for this run (`min(data.bars(), max_bars)`).
-    /// `last_bar_index`/`last_bar_time`/`timenow` reference `bars - 1`.
+    /// `last_bar_index` and `last_bar_time` reference `bars - 1`, and so does
+    /// `timenow` when the host supplies no clock.
     bars: usize,
     /// Remaining cumulative instruction units for the whole run. Unlike the
     /// local per-bar counter this is never reset at a bar or realtime-tick
@@ -3522,7 +3643,8 @@ struct Vm {
     /// While live ticks can follow: the engine of each request program, kept so
     /// that a tick runs only the requested bars that changed.
     request_runs: request_program::KeptRuns,
-    /// Which chart bars have been live, from the first live tick on.
+    /// Which chart bars have been live, from the first live tick on, and the
+    /// clocks that their ticks supplied.
     live_bars: Option<request_program::LiveBars>,
     /// When this run is a request program's: what it takes from the chart.
     requesting_chart: Option<request_program::RequestingChart>,
@@ -3532,6 +3654,9 @@ struct Vm {
     /// while the feed holds the ones reached so far (see
     /// [`Vm::with_complete_feed`]).
     replayed_history_bar: Option<ReplayedBar>,
+    /// The lower bars the broker walks and the count of the bars it walked,
+    /// when `use_bar_magnifier` is on.
+    bar_magnifier: Option<BarMagnifier>,
     /// The timeframe each `request.security` read resolved to, keyed by
     /// instruction offset. Inputs and the chart's timeframe are fixed for a
     /// run, so realtime ticks keep the entries.
@@ -3851,6 +3976,9 @@ struct CommittedBarStart {
     bar: usize,
     state: StateSnapshot,
     broker: Option<broker::BarStartCheckpoint>,
+    /// The bar magnifier's report before a history bar, because a re-run bar
+    /// is no longer history. `None` for a realtime bar, which is in no count.
+    magnified: Option<BarMagnifierReport>,
 }
 
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
@@ -4720,8 +4848,8 @@ pub(crate) mod vm_offset {
         Cell(usize),
     }
 
-    /// Decode the whole-integer payload; Pine int division may also carry a
-    /// fractional runtime value, which the VM truncates before this kernel.
+    /// Decode the whole-integer payload. A fractional runtime value does not
+    /// come here: `vm_f64_ops::history_offset` rounds it down.
     #[inline]
     pub(crate) fn decode_offset(raw: Option<i64>) -> Option<u64> {
         match raw {
@@ -5066,6 +5194,25 @@ fn elem_type_of_value(value: &Value) -> Option<ElemType> {
     }
 }
 
+/// What a result without data is. A bool is never `na`, so it is false.
+/// <https://www.tradingview.com/pine-script-docs/language/type-system/#bool>
+pub(crate) fn missing_value(is_bool: bool) -> Value {
+    if is_bool {
+        Value::Bool(false)
+    } else {
+        Value::Na
+    }
+}
+
+/// The script value of a requested number, which holds a bool as `0.0`/`1.0`.
+pub(crate) fn requested_value(value: Option<f64>, is_bool: bool) -> Value {
+    match value {
+        None => missing_value(is_bool),
+        Some(value) if is_bool => Value::Bool(value != 0.0),
+        Some(value) => Value::from_f64(value),
+    }
+}
+
 /// A cell of a numeric slot that holds something else.
 struct NotNumeric;
 
@@ -5396,13 +5543,18 @@ fn sort_indices(items: &[Value], descending: bool) -> Vec<usize> {
     idx
 }
 
+/// Whether a value is `na` or an empty string, which Pine treats as a missing
+/// string.
+fn missing_or_empty(value: &Value) -> bool {
+    value.is_na() || matches!(value, Value::String(text) if text.is_empty())
+}
+
 /// Comparison for the sort functions. na elements and empty strings sort as
 /// the greatest values. Numbers compare
 /// numerically and strings by code point; `descending` reverses the order.
 fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let missing = |v: &Value| v.is_na() || matches!(v, Value::String(s) if s.is_empty());
-    let ord = match (missing(a), missing(b)) {
+    let ord = match (missing_or_empty(a), missing_or_empty(b)) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
@@ -5433,14 +5585,13 @@ fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
 /// one field cannot hold, are ordered by their type so that the order is total.
 fn sort_key_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let missing = |v: &Value| v.is_na() || matches!(v, Value::String(s) if s.is_empty());
     let rank = |v: &Value| match v {
         Value::Int(_) => 0,
         Value::Float(_) => 1,
         Value::String(_) => 2,
         _ => 3,
     };
-    let ord = match (missing(a), missing(b)) {
+    let ord = match (missing_or_empty(a), missing_or_empty(b)) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
@@ -5478,6 +5629,13 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Float(x), Value::Float(y)) => x == y,
         (l, r) => std::mem::discriminant(l) == std::mem::discriminant(r) && l == r,
     }
+}
+
+/// Whether two map keys name the same pair. `na` is one key of its own, so it
+/// matches `na` here, unlike in [`values_equal`] and in the script's `==`. An
+/// empty string is a missing string, so it is that same key.
+fn same_map_key(a: &Value, b: &Value) -> bool {
+    (missing_or_empty(a) && missing_or_empty(b)) || values_equal(a, b)
 }
 
 /// Count a float's Display representation without allocating the temporary
@@ -5868,6 +6026,7 @@ fn vm_preallocation_bytes_for_rings(
     )?;
 
     bytes = bytes.checked_add(ta_bytes)?;
+    bytes = bytes.checked_add(ta::TaStates::sized_header_bytes(&program.ta_states)?)?;
     if options.profile {
         let instructions = program.main().code.len();
         add_product(
@@ -5898,6 +6057,10 @@ fn vm_preallocation_bytes_for_rings(
                 .checked_mul(size_of::<f64>())?
                 .checked_add(2usize.checked_mul(size_of::<i64>())?)?,
         )?;
+        if sim.ticks.iter().any(|tick| tick.time_now.is_some()) {
+            // One clock for each live bar, of which there are no more than ticks.
+            add_product(&mut bytes, realtime_ticks, size_of::<Option<i64>>())?;
+        }
 
         // The first appended bar turns an omitted time lane into a full
         // historical lane before adding the realtime value, and so does the
@@ -6320,12 +6483,14 @@ impl Vm {
             Value::Na,
         );
         let heap = Heap::with_limit(options.max_collection_elements);
+        let mut run_data = data.clone();
+        let magnifier_bars = run_data.take_magnifier_bars();
         Ok(Vm {
             program: Arc::clone(&program_owner),
             daily_clock: data.daily_clock_key().cloned(),
             session_clock: session_flags::SessionClock::default(),
             market_hours: data.market_hours(),
-            data: data.clone(),
+            data: run_data,
             options: Arc::new(options.clone()),
             user_slots: layout.user_slots,
             slot_mask: layout.slot_mask,
@@ -6352,6 +6517,7 @@ impl Vm {
             // One engine state per ta_states declaration; a site's state
             // advances only when its CALL_TA instruction executes.
             ta_state: ta::TaStates::new(&program.ta_states),
+            ta_window_bytes: Vec::new(),
             invalid_ta_calls,
             dynamic_ema: vec![None; program.series_slots.len()],
             sma: sma::States::new(program, run_cells),
@@ -6431,6 +6597,10 @@ impl Vm {
             requesting_chart: None,
             request_memo: RequestMemoReservation::default(),
             replayed_history_bar: None,
+            bar_magnifier: strategy_info
+                .as_ref()
+                .filter(|strategy| strategy.use_bar_magnifier)
+                .map(|_| BarMagnifier::new(&data.timeframe, magnifier_bars)),
             request_timeframes: HashMap::new(),
             request_feeds: request_selector::RequestFeeds::default(),
             pivot_hlc_memo: HashMap::new(),
@@ -6499,7 +6669,12 @@ impl Vm {
                     .broker
                     .as_mut()
                     .map(|broker| broker.bar_start_checkpoint(bar));
-                self.committed_bar_start = Some(CommittedBarStart { bar, state, broker });
+                self.committed_bar_start = Some(CommittedBarStart {
+                    bar,
+                    state,
+                    broker,
+                    magnified: self.bar_magnifier.as_ref().map(|it| it.report.clone()),
+                });
             }
             if let Some(broker) = self.broker.as_mut() {
                 let key = strategy_risk_session_key(&self.data, bar);
@@ -6734,6 +6909,7 @@ impl Vm {
                 strategy.initial_capital,
                 broker.expect("strategy scripts construct a broker"),
                 final_close,
+                self.bar_magnifier.as_ref().map(|it| it.report.clone()),
             )
         });
         let profile = self.profile.as_ref().map(|profile| {
@@ -6900,6 +7076,18 @@ impl Vm {
                 Err(self.heap_limit_err(error, pc))
             }
         }
+    }
+
+    #[cold]
+    fn string_length_error(&self, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::StringLimitExceeded,
+            format!(
+                "string exceeds the limit of {} characters",
+                format::MAX_STRING_CHARS
+            ),
+            pc,
+        )
     }
 
     /// The `StringLimitExceeded` error for a failed cumulative-string charge.
@@ -7110,6 +7298,11 @@ impl Vm {
                     "realtime bar size arithmetic overflowed",
                 )
             })?;
+        self.reserve_persistent(bytes)
+    }
+
+    /// Reserve `bytes` that a live tick adds for the rest of the run.
+    fn reserve_persistent(&mut self, bytes: usize) -> Result<(), RuntimeError> {
         self.make_room(bytes);
         let persistent = self.bytes_reserved.checked_add(bytes).ok_or_else(|| {
             vm_memory_limit_error(
@@ -7439,6 +7632,20 @@ impl Vm {
 
     #[inline(always)]
     fn push(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
+        if let Value::String(s) = &value {
+            if format::exceeds_string_limit(s) {
+                return Err(self.string_length_error(pc));
+            }
+        }
+        self.push_unlimited_text(value, pc)
+    }
+
+    /// Push what a built-in variable or a slot holds. The host supplies texts
+    /// such as the chart's timeframe, so their length is not the script's to
+    /// answer for. The limit applies to each string the script makes from one.
+    /// A slot holds such a text or a string that was checked when it was made.
+    #[inline(always)]
+    fn push_unlimited_text(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
         if !vm_stack_push::push_within_limit(&mut self.stack, self.options.max_stack_depth, value) {
             return Err(self.overflow(pc));
         }
@@ -7463,6 +7670,15 @@ impl Vm {
     /// Non-finite input data is normalized to `na` at the read boundary.
     fn runtime_history_offset(value: Value) -> Option<u64> {
         vm_ops::history_offset(&value)
+    }
+
+    /// A run-time window length: the whole part of the number, unlike a
+    /// history offset, which rounds down.
+    fn runtime_window_length(value: Value) -> Option<u64> {
+        vm_ops::history_offset(&match value {
+            Value::Float(x) => Value::Float(x.trunc()),
+            other => other,
+        })
     }
 
     /// `source` is the built-in series the offset reads, if it reads one.
@@ -7596,16 +7812,15 @@ impl Vm {
             }
             BuiltinSeries::Close => Value::from_f64(c),
             BuiltinSeries::TimeClose => Value::Int(self.data.time_close_at(index)),
-            // `timenow`/`last_bar_*` reference the run's last bar; they hold
-            // the same value on every bar, so the history offset only shifts
-            // which bar we read them "on" — the value is bar-independent. An
-            // empty run (bars == 0) can't reach here (index < bar < bars).
-            //
-            // `timenow` is deterministic here: it equals the last bar's CLOSE
-            // time and does not read the wall clock.
+            // `last_bar_*` reference the run's last bar; they hold the same
+            // value on every bar, so the history offset only shifts which bar
+            // we read them "on" — the value is bar-independent. An empty run
+            // (bars == 0) can't reach here (index < bar < bars).
             // `last_bar_time` is the last bar's open time.
-            // Inside a request it is the chart's.
-            BuiltinSeries::Timenow => Value::Int(self.timenow()),
+            //
+            // `timenow` never reads the system clock. It depends on the bar once
+            // a live tick has supplied a clock.
+            BuiltinSeries::Timenow => Value::Int(self.timenow_at(index)),
             // Calendar series: decompose the bar open time in the exchange
             // (fixed-offset) timezone. `weekofyear` is the ISO 8601 week
             // (1..=53) of the bar's open date; `na` when the date's ISO
@@ -7717,8 +7932,9 @@ impl Vm {
             // visible-bar-time viewport accessors and the
             // `dividends.future_*` / `earnings.future_*` events. Each reads
             // a per-run host value (`na` when an optional field is absent;
-            // the headless VM has no viewport). Integer counts / epoch-ms
-            // dates are ints; amounts, share counts and price targets are
+            // the headless VM has no viewport). Integer counts (the total
+            // share count included) and epoch-ms dates are ints; amounts, the
+            // float share count, the price targets and the estimate count are
             // floats (`na` when non-finite). ----
             BuiltinSeries::SyminfoMintick => self.read_host(vm_ops::HostSeries::SyminfoMintick),
             BuiltinSeries::SyminfoMinmove => self.read_host(vm_ops::HostSeries::SyminfoMinmove),
@@ -7874,13 +8090,35 @@ impl Vm {
         )
     }
 
-    /// `timenow`: the close of the last chart bar. Inside a request it is the
-    /// chart's, as it was when the requested bar ran.
-    fn timenow(&self) -> i64 {
-        match &self.requesting_chart {
-            Some(chart) => chart.timenow,
-            None => self.data.time_close_at(self.bars - 1),
+    /// `timenow` on bar `index`: the clock of the bar's last tick once a tick has
+    /// supplied one, or else the run's clock, or the close of the last bar.
+    /// Inside a request it is the chart's, as it was when the requested bar ran.
+    fn timenow_at(&self, index: usize) -> i64 {
+        if let Some(chart) = &self.requesting_chart {
+            let recorded = chart.recorded.as_ref().and_then(|clocks| clocks.get(index));
+            return recorded.copied().unwrap_or(chart.timenow);
         }
+        let run_clock = self.options.time_now;
+        match self.live_bars.as_ref().filter(|live| live.has_clock()) {
+            Some(live) => live.timenow(&self.data, run_clock, index),
+            None => run_clock.unwrap_or_else(|| self.data.time_close_at(self.bars - 1)),
+        }
+    }
+
+    /// Note the clock of a tick on chart bar `bar`. The one-shot preflight has
+    /// reserved the clocks of its ticks. A session reserves them here.
+    fn record_tick_clock(&mut self, bar: usize, supplied: Option<i64>) -> Result<(), RuntimeError> {
+        let Some(live) = &self.live_bars else {
+            return Ok(());
+        };
+        let cells = live.new_clock_cells(bar, supplied.is_some());
+        if cells > 0 && self.options.realtime.is_none() {
+            self.reserve_persistent(cells.saturating_mul(std::mem::size_of::<Option<i64>>()))?;
+        }
+        if let Some(live) = &mut self.live_bars {
+            live.set_clock(bar, supplied);
+        }
+        Ok(())
     }
 
     /// `timeframe.main_period`: the chart's timeframe, inside a request too.
@@ -8350,17 +8588,11 @@ impl Vm {
             });
             self.security_expr_memo.insert(key, series);
         }
-        Ok(self
+        let value = self
             .security_expr_memo
             .get(&key)
-            .and_then(|s| s.get(self.bar).copied().flatten())
-            .map_or(Value::Na, |value| {
-                if expr.result_is_bool() {
-                    Value::Bool(value != 0.0)
-                } else {
-                    Value::from_f64(value)
-                }
-            }))
+            .and_then(|s| s.get(self.bar).copied().flatten());
+        Ok(requested_value(value, expr.result_is_bool()))
     }
 
     fn reserve_compound_memo(&mut self, expr: &HtfExpr, pc: usize) -> Result<usize, RuntimeError> {
@@ -8850,7 +9082,7 @@ impl Vm {
     /// secondary context's own state, distinct from `main`'s. Called once per
     /// HTF bar in ascending order, so each ta slot's history is exactly the
     /// source values of the buckets seen so far. `None` models an HTF-side
-    /// `na` and propagates through arithmetic/comparison.
+    /// `na`: it propagates through arithmetic, and a comparison with it is false.
     // These are the independent state stores needed to evaluate one nested
     // request expression without conflating it with the chart context.
     #[allow(clippy::too_many_arguments)]
@@ -8876,7 +9108,9 @@ impl Vm {
                 bucket,
                 realtime_bucket,
             ),
-            HtfExpr::Const(v) => Some(*v),
+            // An enum choice without a branch and a history read with an `na`
+            // offset are resolved to a NaN constant, which is a missing value.
+            HtfExpr::Const(v) => (!v.is_nan()).then_some(*v),
             HtfExpr::BarstateIslast => Some(if bucket as usize + 1 == lanes.0.len() {
                 1.0
             } else {
@@ -9073,8 +9307,9 @@ impl Vm {
         }
     }
 
-    /// Apply an [`HtfExpr`] binary operator to two optional operands, with
-    /// `na`-propagation. Comparisons use script float tolerance and yield
+    /// Apply an [`HtfExpr`] binary operator to two optional operands.
+    /// Arithmetic on a missing operand is missing. A comparison with one is
+    /// false, as outside a request. Comparisons use script float tolerance and yield
     /// `1.0`/`0.0` (the secondary context is float-typed); this does not add
     /// exact integer representation to that context. Division/remainder by
     /// zero yields a non-finite value, normalized to `na`. The serialized
@@ -9088,7 +9323,10 @@ impl Vm {
         r: Option<f64>,
     ) -> Option<f64> {
         use pinewasm_hir::BinOp;
-        let (l, r) = (l?, r?);
+        let (l, r) = match (l, r) {
+            (Some(l), Some(r)) => (l, r),
+            _ => return op.is_comparison().then_some(0.0),
+        };
         let v = match op {
             BinOp::Add => l + r,
             BinOp::Sub => l - r,
@@ -11050,14 +11288,9 @@ impl Vm {
         }
     }
 
-    /// The receiver-taking `map.*` operations. Resolves the receiver handle
-    /// (`na` → structured error), then reads/mutates the heap map. Maps are
-    /// insertion-ordered: `put` overwrites in place (keeping position) or
-    /// appends; `keys`/`values` project in insertion order. Every void mutator
-    /// returns `Value::Na`.
-    /// Coerce a map key and reject `na`: an `na` key can never be found by
-    /// `values_equal` (na compares unequal to everything), so accepting one
-    /// would create an unreachable, unremovable entry. Keys are non-na.
+    /// Coerce a map key. A Pine bool has no `na`: without data it is false. So
+    /// only a program that is built by hand can push `na` for a bool key, which
+    /// stops the run. `na` of any other type is a key.
     fn map_key(
         &self,
         func: CollectionFunc,
@@ -11066,16 +11299,21 @@ impl Vm {
         pc: usize,
     ) -> Result<Value, RuntimeError> {
         let key = self.coerce_element(func, key_ty, raw, pc)?;
-        if key.is_na() {
+        if key.is_na() && key_ty == ElemType::Bool {
             return Err(self.fail(
                 RuntimeErrorKind::TypeMismatch,
-                "map key must not be `na`".to_string(),
+                "a `bool` map key must not be `na`".to_string(),
                 pc,
             ));
         }
         Ok(key)
     }
 
+    /// The receiver-taking `map.*` operations. Resolves the receiver handle
+    /// (`na` → structured error), then reads/mutates the heap map. Maps are
+    /// insertion-ordered: `put` overwrites in place (keeping position) or
+    /// appends; `keys`/`values` project in insertion order. Every void mutator
+    /// returns `Value::Na`.
     fn call_map_op(
         &mut self,
         func: CollectionFunc,
@@ -11101,7 +11339,7 @@ impl Vm {
                 self.reserve_string_bytes(key_bytes, pc)?;
                 let found = match self.heap.get(h) {
                     Some(HeapObj::Map { entries, .. }) => {
-                        entries.iter().any(|(k, _)| values_equal(k, &key))
+                        entries.iter().any(|(k, _)| same_map_key(k, &key))
                     }
                     _ => false,
                 };
@@ -11114,7 +11352,7 @@ impl Vm {
                 self.reserve_string_bytes(key_bytes, pc)?;
                 let existing = match self.heap.get(h) {
                     Some(HeapObj::Map { entries, .. }) => {
-                        entries.iter().position(|(k, _)| values_equal(k, &key))
+                        entries.iter().position(|(k, _)| same_map_key(k, &key))
                     }
                     _ => None,
                 };
@@ -11129,7 +11367,7 @@ impl Vm {
                 self.reserve_string_bytes(value_bytes, pc)?;
                 let out = match (self.heap.get(h), existing) {
                     (Some(HeapObj::Map { entries, .. }), Some(idx)) => entries[idx].1.clone(),
-                    _ => Value::Na,
+                    _ => missing_value(val_ty == ElemType::Bool),
                 };
                 Ok(out)
             }
@@ -11144,7 +11382,7 @@ impl Vm {
                 // append.
                 let existing = match self.heap.get(h) {
                     Some(HeapObj::Map { entries, .. }) => {
-                        entries.iter().position(|(k, _)| values_equal(k, &key))
+                        entries.iter().position(|(k, _)| same_map_key(k, &key))
                     }
                     _ => None,
                 };
@@ -11153,7 +11391,7 @@ impl Vm {
                         let prev = std::mem::replace(&mut entries[idx].1, val);
                         return Ok(prev);
                     }
-                    Ok(Value::Na)
+                    Ok(missing_value(val_ty == ElemType::Bool))
                 } else {
                     self.heap
                         .reserve_growth(h, 1)
@@ -11162,7 +11400,7 @@ impl Vm {
                         entries.push((key, val));
                     }
                     // A new key had no previous value.
-                    Ok(Value::Na)
+                    Ok(missing_value(val_ty == ElemType::Bool))
                 }
             }
 
@@ -11173,7 +11411,7 @@ impl Vm {
                 let removed = if let Some(HeapObj::Map { entries, .. }) = self.heap.get_mut(h) {
                     entries
                         .iter()
-                        .position(|(k, _)| values_equal(k, &key))
+                        .position(|(k, _)| same_map_key(k, &key))
                         .map(|idx| {
                             let (_, value) = entries.remove(idx);
                             give_back_room(entries);
@@ -11187,7 +11425,7 @@ impl Vm {
                         self.heap.release(1);
                         Ok(v)
                     }
-                    None => Ok(Value::Na),
+                    None => Ok(missing_value(val_ty == ElemType::Bool)),
                 }
             }
 
@@ -11311,7 +11549,7 @@ impl Vm {
                             .filter(|(key, _)| {
                                 !dst_entries
                                     .iter()
-                                    .any(|(dst_key, _)| values_equal(dst_key, key))
+                                    .any(|(dst_key, _)| same_map_key(dst_key, key))
                             })
                             .count();
                         let clone_bytes = self.projected_string_clone_bytes(
@@ -11336,7 +11574,7 @@ impl Vm {
                     // Overwrite in place, else reserve and append.
                     let existing = match self.heap.get(h) {
                         Some(HeapObj::Map { entries, .. }) => {
-                            entries.iter().position(|(ek, _)| values_equal(ek, &k))
+                            entries.iter().position(|(ek, _)| same_map_key(ek, &k))
                         }
                         _ => None,
                     };
@@ -11579,7 +11817,7 @@ impl Vm {
             // ---- add_row / add_col ---------------------------------------
             F::MatrixAddRow => {
                 // An `na` index or array is the omitted optional: append, and
-                // fill the new row with `na`.
+                // fill the new row with `na`, or with false in a bool matrix.
                 let idx = if matches!(args[1], Value::Na) {
                     rows as i64
                 } else {
@@ -11635,7 +11873,7 @@ impl Vm {
                     return Err(error);
                 }
                 let new_row = if line_h.is_none() {
-                    vec![Value::Na; width]
+                    vec![missing_value(elem_ty == ElemType::Bool); width]
                 } else {
                     match self.array_line(func, &args[2], elem_ty, pc) {
                         Ok(line) => line,
@@ -11727,7 +11965,7 @@ impl Vm {
                     return Err(error);
                 }
                 let new_col = if line_h.is_none() {
-                    vec![Value::Na; height]
+                    vec![missing_value(elem_ty == ElemType::Bool); height]
                 } else {
                     match self.array_line(func, &args[2], elem_ty, pc) {
                         Ok(line) => line,
@@ -12814,9 +13052,9 @@ impl Vm {
                 Ok(out)
             }
             F::ArrayGet => {
-                // A na index yields na, even on a nonempty array.
+                // A na index selects no cell, even in a nonempty array.
                 if args[1].is_na() {
-                    return Ok(Value::Na);
+                    return Ok(missing_value(elem_ty == ElemType::Bool));
                 }
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
@@ -13096,9 +13334,9 @@ impl Vm {
                 } else {
                     ""
                 };
-                // `render_join_element` allocates one temporary string per
-                // cell and `join` then allocates the result. Reserve an upper
-                // bound for both before either allocation. Direct string
+                // Charge the rendered elements and the final string before
+                // allocating either. Preserve the existing conservative
+                // charge even for elements we can borrow. Direct string
                 // cells use their exact byte length; floats are counted without
                 // allocation. Remaining scalar variants fit in 64 bytes.
                 let (item_count, rendered_bytes) = match self.heap.get(h) {
@@ -13142,14 +13380,29 @@ impl Vm {
                         )
                     })?;
                 self.reserve_string_bytes(allocation_bytes, pc)?;
-                let joined = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
-                        .iter()
-                        .map(render_join_element)
-                        .collect::<Vec<_>>()
-                        .join(sep),
-                    _ => String::new(),
-                };
+                // The reservation can overestimate numbers and the host may
+                // allow a very large byte budget. Bound the actual output as
+                // it grows, without collecting temporary copies of the array.
+                let byte_limit = format::MAX_STRING_CHARS * 4;
+                let mut joined = String::with_capacity(joined_bytes.min(byte_limit));
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get(h) {
+                    for (index, item) in items.iter().enumerate() {
+                        let rendered;
+                        let text = match item {
+                            Value::String(text) => text.as_str(),
+                            _ => {
+                                rendered = render_join_element(item);
+                                rendered.as_str()
+                            }
+                        };
+                        let separator = if index == 0 { "" } else { sep };
+                        if joined.len() + separator.len() + text.len() > byte_limit {
+                            return Err(self.string_length_error(pc));
+                        }
+                        joined.push_str(separator);
+                        joined.push_str(text);
+                    }
+                }
                 Ok(Value::String(joined))
             }
 
@@ -13496,10 +13749,10 @@ impl Vm {
     }
 
     /// Evaluate one pure builtin over its popped arguments (in argument
-    /// order). Every function propagates `na` (any `na` argument → `na`
-    /// result) except `na()`/`nz()`; domain errors (√-1, log 0, asin 2,
-    /// overflow) surface as `na` through the usual non-finite → `na`
-    /// normalization.
+    /// order). Most functions propagate `na` (any `na` argument → `na`
+    /// result); docs/runtime.md describes the exceptions. Domain errors (√-1,
+    /// log 0, asin 2, overflow) surface as `na` through the usual
+    /// non-finite → `na` normalization.
     /// Resolve the optional trailing `timezone` argument shared by the
     /// `weekofyear`/`year`/`month`/... calendar function forms, and
     /// `str.format_time`. `None` (argument omitted) uses `syminfo.timezone`;
@@ -14068,16 +14321,18 @@ impl Vm {
             }
 
             // ---- str.* namespace -----------------------------------------
-            // All are na-propagating: any `na` argument yields `na`. String
-            // operands are extracted with `pure_str`; the compiled programs
-            // pass exactly the operand shapes the checker/validator enforce.
+            // Most yield `na` for any `na` argument; docs/runtime.md describes the
+            // exceptions. String operands are extracted with `pure_str`; the
+            // compiled programs pass exactly the operand shapes the
+            // checker/validator enforce.
             // A formatted collection's length is known only once it is
             // written: charge the bytes written, whether or not they fit.
             PureFunc::StrTostring => match (&args[0], args.get(1)) {
                 (Value::Ref(handle), Some(Value::String(format))) => {
                     let (text, written) = self.collection_string(*handle, Some(format), pc)?;
                     self.charge_extra_work(budget, written as u64, pc)?;
-                    text.map_or(Value::Na, Value::String)
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))?
                 }
                 _ => self.str_tostring(&args[0], args.get(1), pc)?,
             },
@@ -14087,8 +14342,7 @@ impl Vm {
             },
             PureFunc::StrLength => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
-                // Unicode code points, not bytes.
-                Some(s) => Value::Int(s.chars().count() as i64),
+                Some(s) => Value::Int(text_functions::length(s)),
             },
             // Split a ticker id on its first `:`. An id with no prefix has no
             // exchange to report (`na`) and is entirely its own symbol name.
@@ -14109,30 +14363,18 @@ impl Vm {
                     },
                 }
             }
-            PureFunc::StrUpper | PureFunc::StrLower => {
-                match self.pure_str(func, &args[0], pc)? {
-                    None => Value::Na,
-                    Some(s) => {
-                        // ASCII-only case change (non-ASCII letters are
-                        // left unchanged).
-                        let mapped: String = if func == PureFunc::StrUpper {
-                            s.chars().map(|c| c.to_ascii_uppercase()).collect()
-                        } else {
-                            s.chars().map(|c| c.to_ascii_lowercase()).collect()
-                        };
-                        Value::String(mapped)
-                    }
-                }
-            }
+            PureFunc::StrUpper | PureFunc::StrLower => match self.pure_str(func, &args[0], pc)? {
+                None => Value::Na,
+                Some(s) => Value::String(if func == PureFunc::StrUpper {
+                    text_functions::upper(s)
+                } else {
+                    text_functions::lower(s)
+                }),
+            },
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Pine removes ASCII space and controls at either edge.
-                // Unicode whitespace and interior characters are preserved.
-                Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
-                        .to_owned(),
-                ),
+                Some(s) => Value::String(text_functions::trim(s).to_string()),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
                 match (
@@ -14144,7 +14386,7 @@ impl Vm {
                         PureFunc::StrStartswith => hay.starts_with(needle),
                         _ => hay.ends_with(needle),
                     }),
-                    _ => Value::Na,
+                    _ => missing_value(true),
                 }
             }
             PureFunc::StrPos => match (
@@ -14153,10 +14395,9 @@ impl Vm {
             ) {
                 // Code-point index of the first occurrence, or `na` if absent.
                 // Returns na, not -1, so `na(str.pos(...))` works as a guard.
-                (Some(hay), Some(needle)) => match hay.find(needle) {
-                    Some(byte_idx) => Value::Int(hay[..byte_idx].chars().count() as i64),
-                    None => Value::Na,
-                },
+                (Some(hay), Some(needle)) => {
+                    text_functions::position(hay, needle).map_or(Value::Na, Value::Int)
+                }
                 _ => Value::Na,
             },
             PureFunc::StrMatch => match (
@@ -14222,7 +14463,13 @@ impl Vm {
                     self.pure_str(func, &args[1], pc)?,
                     self.pure_str(func, &args[2], pc)?,
                 ) {
-                    (Some(src), Some(target), Some(rep)) => str_replace_all(src, target, rep),
+                    (Some(src), Some(target), Some(rep)) => {
+                        let replaced = str_replace_all(src, target, rep);
+                        if matches!(replaced, Value::Na) {
+                            return Err(self.string_length_error(pc));
+                        }
+                        replaced
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14248,7 +14495,17 @@ impl Vm {
                     Some(v) => self.pure_str(func, v, pc)?.map(str::to_string),
                 };
                 match (source, count, separator) {
-                    (Some(s), Some(n), Some(sep)) => str_repeat(s, n, &sep),
+                    (Some(s), Some(n), Some(sep)) => {
+                        let count = n as usize;
+                        if s.len()
+                            .saturating_mul(count)
+                            .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)))
+                            > crate::format::MAX_STRING_CHARS * 4
+                        {
+                            return Err(self.string_length_error(pc));
+                        }
+                        str_repeat(s, n, &sep)
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14349,9 +14606,14 @@ impl Vm {
                 }),
                 None => Value::Na,
             },
-            // timeframe.in_seconds(tf): na argument propagates to na.
+            // timeframe.in_seconds(tf): na argument propagates to na. An
+            // empty one is the timeframe that the omitted argument reads: the
+            // chart's, or inside a request the requested one.
             PureFunc::TimeframeInSeconds => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
+                Some(s) if s.trim().is_empty() => {
+                    Value::Int(pine_timeframe_in_seconds(&self.data.timeframe))
+                }
                 Some(s) => {
                     // The default argument is the trimmed chart period.
                     if s != self.data.timeframe.trim() {
@@ -14745,7 +15007,10 @@ impl Vm {
         if let Value::Ref(handle) = value {
             return self
                 .collection_string(*handle, fmt, pc)
-                .map(|(text, _)| text.map_or(Value::Na, Value::String));
+                .and_then(|(text, _)| {
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))
+                });
         }
         Ok(Value::String(tostring_value(value, fmt, self.data.mintick)))
     }
@@ -14753,8 +15018,8 @@ impl Vm {
     /// `str.tostring` of an array (`[1, 22, -3]`) or a matrix (one
     /// bracketed row per line). Each element is written as `str.tostring`
     /// writes that scalar, with the same format; `na` elements read "NaN".
-    /// Like the other string-growing operations, a result longer than
-    /// [`MAX_STRING_LEN`] is `na` (`None`). Without a format the length is
+    /// A result past the defensive byte cap returns `None`, which the
+    /// caller turns into a length error. Without a format the length is
     /// known exactly beforehand, so an over-long result is not written at
     /// all; with one, the length is checked after each element, so the text
     /// never grows past the cap by more than one element. Also returns the
@@ -14790,7 +15055,7 @@ impl Vm {
         let complete = match self.heap.get(handle) {
             Some(HeapObj::Array { items, .. }) => write_line(&mut out, items),
             // As in `collection_string_len`: every row writes at least three
-            // bytes, so a taller matrix is `na` without writing.
+            // bytes, so reject taller matrices without writing.
             Some(HeapObj::Matrix { rows, .. })
                 if rows.saturating_mul(3) > MAX_STRING_LEN.saturating_add(1) =>
             {
@@ -14868,7 +15133,7 @@ impl Vm {
 
     /// The bytes `collection_string` writes, projected before allocation: the
     /// exact length, 0 when that exceeds [`MAX_STRING_LEN`] (the result is
-    /// then `na` and nothing is written, as for `str.repeat`), or `None` with
+    /// rejected before allocation), or `None` with
     /// a `format`, whose output grows with the value (digit grouping on a
     /// large float). A formatted result is charged at the bytes written.
     fn collection_string_bytes(&self, handle: HandleId, format: Option<&Value>) -> Option<usize> {
@@ -14909,8 +15174,8 @@ impl Vm {
     }
 
     /// The same placeholders are used by `str.format` and formatted logs.
-    /// Limit a single expanded result even if the cumulative run limit is
-    /// larger. An array is read only when its placeholder is used. Each use
+    /// The character limit of a string applies here because a log message is
+    /// never pushed on the stack. An array is read only when its placeholder is used. Each use
     /// pays for the entire array and each element's copy of the number pattern.
     fn format_message(
         &mut self,
@@ -14920,26 +15185,13 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<String, RuntimeError> {
         if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
-            return format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::StringLimitExceeded,
-                    format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
-                    pc,
-                )
-            });
+            return format::message(fmt, subs, self.data.mintick)
+                .ok_or_else(|| self.string_length_error(pc));
         }
-        const MAX_CHARS: usize = 40_960;
-        let too_long = |vm: &Self| {
-            vm.fail(
-                RuntimeErrorKind::StringLimitExceeded,
-                format!("formatted array exceeds the limit of {MAX_CHARS} characters"),
-                pc,
-            )
-        };
         let text = format::format_placeholders(fmt, subs, |out, value, pattern| {
             // Bound the temporary output even when one array or scalar is
             // repeated many times. Count Unicode scalars once on completion.
-            const MAX_BYTES: usize = MAX_CHARS * 4;
+            const MAX_BYTES: usize = format::MAX_STRING_CHARS * 4;
             let written = if let Value::Ref(handle) = value {
                 // Date and time fields take one timestamp, never an array.
                 let style = match pattern {
@@ -14977,13 +15229,13 @@ impl Vm {
             };
             if out.len() > MAX_BYTES {
                 self.charge_extra_work(budget, out.len() as u64, pc)?;
-                return Err(too_long(self));
+                return Err(self.string_length_error(pc));
             }
             Ok(written)
         })?;
         self.charge_extra_work(budget, text.len() as u64, pc)?;
-        if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
-            return Err(too_long(self));
+        if format::exceeds_string_limit(&text) {
+            return Err(self.string_length_error(pc));
         }
         Ok(text)
     }
@@ -15396,6 +15648,78 @@ impl Vm {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Make the window of a TA call that reads its length when it runs ready
+    /// for this execution, and charge the call.
+    ///
+    /// The first call allocates the window for the length it reads. On a live
+    /// bar the rollback before the next tick takes the window away, so a later
+    /// tick can allocate it again. Its memory was charged then, and only what
+    /// a longer window adds is charged again.
+    #[inline(never)]
+    fn prepare_ta_window(
+        &mut self,
+        state: u32,
+        decl: &pinewasm_hir::TaStateDecl,
+        budget: &mut u64,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let read = decl.runtime_params.count_ones() as usize;
+        let Some(base) = self.stack.len().checked_sub(read) else {
+            return Err(self.fail(
+                RuntimeErrorKind::StackUnderflow,
+                "operand stack underflow (validator should have rejected this program)".into(),
+                pc,
+            ));
+        };
+        let call = match ta::CallParams::read(decl, &self.stack[base..]) {
+            Ok(call) => call,
+            Err(error) => return Err(self.refused_ta_param(decl, error, pc)),
+        };
+        // One unit was already charged at dispatch.
+        let work = decl.func.engine_cost(call.as_slice()).saturating_sub(1);
+        if let Some(size) = self.ta_state.window_size(state) {
+            if call.as_slice().first() != Some(&size) {
+                return Err(self.fail(
+                    RuntimeErrorKind::InvalidTaLength,
+                    format!(
+                        "{} {} changed during the run",
+                        decl.func.name(),
+                        decl.runtime_param_name(0).unwrap_or("length")
+                    ),
+                    pc,
+                ));
+            }
+            self.charge_instructions(budget, work, pc)?;
+            self.profile_extra(pc, work);
+            self.ta_state.set_beside_window(state, decl, &call);
+            return Ok(());
+        }
+        let sized = pinewasm_hir::TaStateDecl {
+            func: decl.func,
+            params: call.as_slice().to_vec(),
+            runtime_params: 0,
+        };
+        let work = work.saturating_add(ta::window_cells(&sized));
+        self.charge_instructions(budget, work, pc)?;
+        self.profile_extra(pc, work);
+        // What the literal call reserves before the run. The copy for the
+        // rollback of a live bar is outside the limit for both
+        // (`RunOptions::max_vm_bytes_per_run`).
+        let bytes =
+            ta::TaStates::allocation_bytes(std::slice::from_ref(&sized)).unwrap_or(usize::MAX);
+        let index = state as usize;
+        if self.ta_window_bytes.len() <= index {
+            self.ta_window_bytes.resize(index + 1, 0);
+        }
+        let more = bytes.saturating_sub(self.ta_window_bytes[index]);
+        if more > 0 {
+            self.reserve_vm_bytes(more, pc)?;
+            self.ta_window_bytes[index] = bytes;
+        }
+        self.ta_state.size_window(state, &sized);
         Ok(())
     }
 
@@ -15838,7 +16162,7 @@ impl Vm {
                     }
                 } else {
                     let value = self.read_builtin(*source, *offset);
-                    self.push(value, pc)?;
+                    self.push_unlimited_text(value, pc)?;
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {
@@ -15876,7 +16200,7 @@ impl Vm {
                     }
                     _ => {}
                 }
-                self.push(value, pc)?;
+                self.push_unlimited_text(value, pc)?;
             }
             CsilInstr::ReadBuiltinDynamic { source } => {
                 self.exec_read_builtin_dynamic(*source, pc)?;
@@ -15895,7 +16219,7 @@ impl Vm {
                     Ok(cell) => cell.unwrap_or(Value::Na),
                     Err(offset) => return Err(self.dynamic_history_too_deep(offset, limit, pc)),
                 };
-                self.push(value, pc)?;
+                self.push_unlimited_text(value, pc)?;
             }
             CsilInstr::ReadInput { input } => {
                 let value = self.resolve_input(*input, pc)?;
@@ -16032,7 +16356,7 @@ impl Vm {
             }
             CsilInstr::WindowMeanDynamic { slot } => {
                 let value = self.pop(pc)?;
-                let length = Self::runtime_history_offset(value).ok_or_else(|| {
+                let length = Self::runtime_window_length(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
                         format!("ta.sma length must be an integer from 1 to {MAX_WINDOW_LENGTH}"),
@@ -16050,7 +16374,7 @@ impl Vm {
             }
             CsilInstr::WindowExtremumDynamic { slot, highest } => {
                 let value = self.pop(pc)?;
-                let length = Self::runtime_history_offset(value).ok_or_else(|| {
+                let length = Self::runtime_window_length(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
                         format!(
@@ -16285,12 +16609,17 @@ impl Vm {
                 if let Some(binding) = self.invalid_ta_calls.state(*state).copied() {
                     return Err(self.invalid_ta_length(program, &binding, pc));
                 }
-                // Honest metering: window-rescanning functions cost
-                // their window length in total (one unit was already
-                // charged at dispatch); O(1) functions cost 1.
-                let extra = decl.func.engine_cost(&decl.params).saturating_sub(1);
-                self.charge_instructions(budget, extra, pc)?;
-                self.profile_extra(pc, extra);
+                let sizes_window = decl.sizes_window_on_call();
+                if sizes_window {
+                    self.prepare_ta_window(*state, decl, budget, pc)?;
+                } else {
+                    // Honest metering: window-rescanning functions cost
+                    // their window length in total (one unit was already
+                    // charged at dispatch); O(1) functions cost 1.
+                    let extra = decl.func.engine_cost(&decl.params).saturating_sub(1);
+                    self.charge_instructions(budget, extra, pc)?;
+                    self.profile_extra(pc, extra);
+                }
 
                 let operands = decl.func.engine_operand_count();
                 let arity = decl.operand_count();
@@ -16306,7 +16635,7 @@ impl Vm {
                 // The TA bridge only borrows them, so avoid moving them
                 // through an initialized Value buffer on every call.
                 let base = self.stack.len() - arity;
-                if decl.runtime_params != 0 {
+                if decl.runtime_params != 0 && !sizes_window {
                     if let Err(error) = self.ta_state.install_runtime_params(
                         *state,
                         decl,
@@ -17121,9 +17450,31 @@ impl Vm {
         }
     }
 
-    /// Execute one historical strategy bar as the broker emulator's four
-    /// ordered OHLC ticks. Script state rolls back to the bar-open snapshot
-    /// between executions (except `varip`), while broker orders/fills persist.
+    /// The prices the broker visits in history bar `bar`: those of the lower
+    /// bars when the bar magnifier has them, or the bar's own four.
+    fn history_path(&mut self, bar: usize) -> Result<Path, RuntimeError> {
+        let Some(magnifier) = self.bar_magnifier.as_mut() else {
+            return Ok(Path::of_chart_bar(&self.data, bar));
+        };
+        magnifier
+            .path(&self.data, bar, &mut self.instructions_remaining)
+            .map_err(|()| RuntimeError {
+                kind: RuntimeErrorKind::RunInstructionLimitExceeded,
+                message: format!(
+                    "run exceeded the cumulative limit of {} instructions",
+                    self.options.max_instructions_per_run
+                ),
+                bar_index: Some(bar as u32),
+                instruction_offset: None,
+                span: None,
+            })
+    }
+
+    /// Execute one historical strategy bar as the broker emulator's ordered
+    /// ticks: the bar's own four OHLC prices, or those of each of its lower
+    /// bars under the bar magnifier. Script state rolls back to the bar-open
+    /// snapshot between executions (except `varip`), while broker orders/fills
+    /// persist.
     /// This realizes `calc_on_order_fills` and the
     /// `calc_on_every_history_tick` flag without exposing future high/low data
     /// to an earlier tick.
@@ -17135,13 +17486,7 @@ impl Vm {
             self.data.close[bar],
             self.data.volume[bar],
         );
-        // Visit the extreme nearer the open first (PineWASM path model).
-        let high_first = (high - open).abs() <= (open - low).abs();
-        let path = if high_first {
-            [open, high, low, close]
-        } else {
-            [open, low, high, close]
-        };
+        let path = self.history_path(bar)?;
         // Close-only historical scripts never execute
         // before the closing vertex, so there is no script state to roll back.
         // Keep the full path for order-fill or every-history-tick recalculation.
@@ -17151,7 +17496,8 @@ impl Vm {
         let bar_snapshot = needs_rollback.then(|| self.snapshot(bar));
         let mut running_high = open;
         let mut running_low = open;
-        let mut previous_price = open;
+        // Whether the script ran since its state was last the bar's start.
+        let mut ran = false;
         self.replayed_history_bar = Some(ReplayedBar {
             bar,
             high,
@@ -17160,33 +17506,39 @@ impl Vm {
             volume,
         });
 
-        for (tick_index, price) in path.into_iter().enumerate() {
-            if tick_index > 0 {
+        for point in path {
+            let PathPoint { price, last, .. } = point;
+            if std::mem::take(&mut ran) {
                 if let Some(snapshot) = bar_snapshot.as_ref() {
                     self.restore(bar, snapshot)?;
                 }
             }
             running_high = running_high.max(price);
             running_low = running_low.min(price);
+            if last {
+                // Lower prices can stop a fraction of a tick short of them.
+                running_high = running_high.max(high);
+                running_low = running_low.min(low);
+            }
             // The broker consumes the path prices directly. Only script
             // execution observes the feed, so close-only strategies need no
             // intermediate OHLCV writes. Keep the closing write even for
             // those strategies: it preserves the path-derived extrema when
             // supplied OHLC values are not internally ordered.
-            if needs_rollback || tick_index == 3 {
+            if needs_rollback || last {
                 self.data.high[bar] = running_high;
                 self.data.low[bar] = running_low;
                 self.data.close[bar] = price;
-                self.data.volume[bar] = volume * (tick_index as f64 + 1.0) / 4.0;
+                self.data.volume[bar] = point.volume;
             }
-            self.bar_is_new = tick_index == 0;
-            self.bar_is_confirmed = tick_index == 3;
+            self.bar_is_new = point.first;
+            self.bar_is_confirmed = last;
 
             let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
-                broker.process_tick_segment(bar, previous_price, price)
+                broker.process_tick_segment(bar, point.previous, price)
             });
             if let Some(broker) = self.broker.as_mut() {
-                // Each historical call represents one available OHLC vertex.
+                // Each historical call represents one price of the path.
                 // Existing lots accumulate the path vertex by vertex, while a
                 // lot opened on this segment cannot inherit earlier extrema.
                 broker.observe_market(bar, price, price, price, price);
@@ -17198,8 +17550,9 @@ impl Vm {
                         broker.calc_on_order_fills(),
                     )
                 });
-            let regular_execution = every_history_tick || tick_index == 3;
-            if regular_execution || (fills > 0 && on_fill) {
+            let regular_execution = every_history_tick || last;
+            ran = regular_execution || (fills > 0 && on_fill);
+            if ran {
                 if let Some(broker) = self.broker.as_mut() {
                     broker.capture_script_snapshot(bar);
                 }
@@ -17243,7 +17596,7 @@ impl Vm {
                     self.data.high[bar] = running_high;
                     self.data.low[bar] = running_low;
                     self.data.close[bar] = price;
-                    self.data.volume[bar] = volume * (tick_index as f64 + 1.0) / 4.0;
+                    self.data.volume[bar] = point.volume;
                     if let Some(broker) = self.broker.as_mut() {
                         broker.record_snapshot(bar, price, price, price, price);
                     }
@@ -17269,7 +17622,7 @@ impl Vm {
                 )?;
             }
 
-            if tick_index == 3 {
+            if last {
                 let (process_close, on_fill) =
                     self.broker.as_ref().map_or((false, false), |broker| {
                         (broker.process_on_close(), broker.calc_on_order_fills())
@@ -17297,7 +17650,6 @@ impl Vm {
                     }
                 }
             }
-            previous_price = price;
         }
 
         self.data.high[bar] = high;
@@ -17356,16 +17708,19 @@ impl Vm {
                 self.live_bars
                     .get_or_insert_with(|| request_program::LiveBars::new(bar, self.bars))
                     .tick(bar, first_tick_on_bar);
+                self.record_tick_clock(bar, tick.time_now)?;
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
                     // The bar-start snapshot of the last committed bar, if this
                     // tick re-runs it. An append makes it stale.
-                    let (committed_start, committed_broker) = self
+                    let (committed_start, committed_broker, magnified) = self
                         .committed_bar_start
                         .take()
                         .filter(|start| !opening_new_bar && start.bar == bar)
-                        .map_or((None, None), |start| (Some(start.state), start.broker));
+                        .map_or((None, None, None), |start| {
+                            (Some(start.state), start.broker, start.magnified)
+                        });
                     if opening_new_bar {
                         self.append_bar(tick.time, tick.trading_day)?;
                     }
@@ -17420,6 +17775,11 @@ impl Vm {
                                     span: None,
                                 });
                             }
+                        }
+                        if let (Some(magnifier), Some(report)) =
+                            (self.bar_magnifier.as_mut(), magnified)
+                        {
+                            magnifier.report = report;
                         }
                     } else if bar > 0 {
                         // Re-running the last committed bar with no recorded
@@ -17623,6 +17983,7 @@ impl Vm {
                         bar,
                         state,
                         broker: self.open_bar_broker_start.take(),
+                        magnified: None,
                     })
                 } else {
                     None
@@ -18112,6 +18473,9 @@ pub(crate) struct AotVmState {
     /// The bar whose pre-body broker work has run and whose post-body work
     /// has not: every earlier bar is complete.
     broker_open: Option<usize>,
+    /// The interpreter's message for market data it rejects
+    /// ([`MarketData::validate`]), whatever the program.
+    data_refusal: Option<String>,
     /// Why this run's strategy cannot follow the native bar loop whatever
     /// bars it runs, when it cannot: a setting that recalculates the script
     /// ([`aot_strategy_refusal`]) or market data the interpreter rejects.
@@ -18142,8 +18506,9 @@ pub(crate) struct AotVmState {
 /// tick (`calc_on_every_history_tick`), or only over a trailing window
 /// (`calc_bars_count`) changes which executions happen, so those settings
 /// refuse. They arrive through `options.strategy` too, so they are checked
-/// after the overrides apply.
-fn aot_strategy_refusal(info: &StrategyInfo) -> Option<&'static str> {
+/// after the overrides apply. So does `use_bar_magnifier` with lower bars in
+/// `data`: only the interpreter walks them.
+fn aot_strategy_refusal(info: &StrategyInfo, data: &MarketData) -> Option<&'static str> {
     if info.calc_on_order_fills {
         return Some("calc_on_order_fills recalculates the script after fills");
     }
@@ -18152,6 +18517,9 @@ fn aot_strategy_refusal(info: &StrategyInfo) -> Option<&'static str> {
     }
     if info.calc_bars_count > 0 {
         return Some("calc_bars_count skips the script on early bars");
+    }
+    if info.use_bar_magnifier && data.has_magnifier_bars() {
+        return Some("use_bar_magnifier walks lower-timeframe bars");
     }
     None
 }
@@ -18189,12 +18557,7 @@ fn closing_tick_shows_supplied_bar(data: &MarketData, bar: usize) -> bool {
     ) else {
         return false;
     };
-    let high_first = (high - open).abs() <= (open - low).abs();
-    let path = if high_first {
-        [open, high, low, close]
-    } else {
-        [open, low, high, close]
-    };
+    let path = bar_magnifier::ohlc_path(open, high, low, close);
     let (mut running_high, mut running_low) = (open, open);
     for price in path {
         running_high = running_high.max(price);
@@ -18234,12 +18597,14 @@ impl AotVmState {
                 &data.syminfo.currency,
             )
         });
-        // The broker reads every lane, so a feed the interpreter would reject
-        // (`MarketData::validate`) goes there for its structured error.
+        // Hosted instructions, linked requests and the broker read the data
+        // as checked, so a feed the interpreter would reject goes there for
+        // its structured error.
+        let data_refusal = data.validate().err().map(|error| error.message);
         let run_refusal = strategy_info.as_ref().and_then(|strategy| {
-            aot_strategy_refusal(strategy).or_else(|| {
-                data.validate()
-                    .err()
+            aot_strategy_refusal(strategy, &data).or_else(|| {
+                data_refusal
+                    .as_ref()
                     .map(|_| "the market data is malformed")
             })
         });
@@ -18250,6 +18615,7 @@ impl AotVmState {
         AotVmState {
             broker,
             broker_open: None,
+            data_refusal,
             run_refusal,
             unshown_bar,
             module_roots: Vec::new(),
@@ -18437,6 +18803,12 @@ impl AotVmState {
         }
     }
 
+    /// The interpreter's message when it rejects this run's market data,
+    /// for an indicator as for a strategy.
+    pub(crate) fn data_refusal(&self) -> Option<&str> {
+        self.data_refusal.as_deref()
+    }
+
     /// Why a strategy run over the first `bars` bars cannot follow the
     /// native bar loop, or `None` when it can (always `None` for an
     /// indicator). A bar past `bars` never runs, so it cannot refuse.
@@ -18484,6 +18856,8 @@ impl Vm {
             visual_colors: std::mem::take(&mut st.visual_colors),
             fill_colors: std::mem::take(&mut st.fill_colors),
             ta_state: std::mem::take(&mut st.ta_state),
+            // A module does not run a call that sizes its window.
+            ta_window_bytes: Vec::new(),
             // Native CALL_TA instructions perform their check in the module.
             invalid_ta_calls: ta_input_install::InvalidCalls::default(),
             dynamic_ema: std::mem::take(&mut st.dynamic_ema),
@@ -18529,6 +18903,9 @@ impl Vm {
             requesting_chart: None,
             request_memo: st.request_memo,
             replayed_history_bar: None,
+            // A hosted run has no history loop: [`Vm::aot_strategy_outcome`]
+            // makes the report.
+            bar_magnifier: None,
             request_timeframes: std::mem::take(&mut st.request_timeframes),
             request_feeds: std::mem::take(&mut st.request_feeds),
             pivot_hlc_memo: std::mem::take(&mut st.pivot_hlc_memo),
@@ -18688,6 +19065,14 @@ impl Vm {
             strategy.initial_capital,
             broker,
             final_close,
+            // Lower bars refuse the run ([`aot_strategy_refusal`]), so no bar
+            // had them. The bar that stopped the run counts too.
+            strategy.use_bar_magnifier.then(|| {
+                BarMagnifierReport::without_data(
+                    &self.data.timeframe,
+                    (bars_executed + 1).min(bars),
+                )
+            }),
         ))
     }
 }
