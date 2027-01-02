@@ -335,6 +335,7 @@ fn absent_and_matching_periods_keep_chart_behavior_and_unavailable_inputs_fail_c
                 time: START + 3 * HOUR,
                 trading_day: None,
                 is_bar_close: true,
+                time_now: None,
             }],
         }),
         ..RunOptions::default()
@@ -609,6 +610,26 @@ plot(request.security('', '240', ta.sma(close,2)))",
 }
 
 #[test]
+fn a_request_counts_its_bars_from_the_last_confirmed_one() {
+    let p = program(
+        "timeframe='120'",
+        "plot(request.security('', '120', bar_index, calc_bars_count=3))
+plot(request.security('', '240', ta.cum(close), calc_bars_count=1))
+plot(request.security('', '240', close))",
+    );
+    let result = checked(&p, &market(11), &RunOptions::default());
+    // Five calculation bars are over, and the last three are bars 0 to 2 of the request.
+    let counted = lane(&result, 0);
+    assert_eq!(counted[5..10], [Some(0.), None, Some(1.), None, Some(2.)]);
+    assert!(counted[..5].iter().all(Option::is_none));
+    // The third four-hour bar alone is in the window of one bar.
+    let mut last = vec![None; 11];
+    last[9] = Some(10.);
+    assert_eq!(lane(&result, 1), last);
+    assert_eq!(lane(&result, 2)[9], Some(10.));
+}
+
+#[test]
 fn changing_unconfirmed_prices_never_changes_an_earlier_output() {
     for gaps in [true, false] {
         let p = program(
@@ -815,4 +836,139 @@ fn sparse_prices_do_not_move_calculation_opens() {
         d.time_close[0] = d.time[0] + 24 * HOUR;
         assert_eq!(lane(&run(&d, tf), 0), [Some(START as f64)]);
     }
+}
+
+#[test]
+fn footprints_and_other_host_rows_are_refused() {
+    let mut d = market(4);
+    d.footprint_data.insert("footprint".into(), vec![None; 4]);
+    for body in [
+        "fp = request.footprint(100)\nplot(na(fp) ? 0 : fp.delta())",
+        "fp = request.footprint(100, 70, 300)\nplot(na(fp) ? 0 : fp.rows().size())",
+        "n = input.int(100)\nfp = request.footprint(n)\nplot(na(fp) ? 0 : fp.delta())",
+        "plot(request.security_lower_tf(syminfo.tickerid, '30', close).size())",
+        "plot(request.security_lower_tf(syminfo.tickerid, '30', close * 2).size())",
+        "plot(request.dividends('NYSE:A'))",
+        "plot(request.security(bar_index % 2 == 0 ? 'X' : 'Y', '240', close))",
+    ] {
+        let p = program("timeframe='120'", body);
+        let out = run_program(&p, &d, &RunOptions::default());
+        assert_eq!(out.runtime_errors[0].kind, Error::Unsupported, "{body}");
+        assert!(
+            out.runtime_errors[0].message.contains("host-backed"),
+            "{body}: {:?}",
+            out.runtime_errors
+        );
+    }
+}
+
+#[test]
+fn a_period_works_beside_other_program_features() {
+    use pinewasm_csil::VARIP_FIELDS_ABI_VERSION;
+    for (args, body, abi, expected) in [
+        (
+            "",
+            "n = input.int(2)\nplot(ta.highestbars(high, 1 + n / 2) + ta.stdev(close, 1 + n / 2))",
+            INDICATOR_TIMEFRAME_ABI_VERSION,
+            [None, None, None, Some(1.), None, Some(1.)],
+        ),
+        (
+            "",
+            "type T\n    varip int n = 0\nvar t = T.new()\nt.n += 1\nplot(t.n)",
+            VARIP_FIELDS_ABI_VERSION,
+            [None, Some(1.), None, Some(2.), None, Some(3.)],
+        ),
+        // The count is one of calculation bars.
+        (
+            ",calc_bars_count=2",
+            "plot(bar_index * 10 + nz(close[1]))",
+            INDICATOR_TIMEFRAME_ABI_VERSION,
+            [None, None, None, Some(0.), None, Some(14.)],
+        ),
+    ] {
+        let p = program(&format!("timeframe='120'{args}"), body);
+        assert_eq!(p.header.runtime_abi_version, abi, "{body}");
+        validate(&p).unwrap();
+        let out = checked(&p, &market(6), &RunOptions::default());
+        assert_eq!(lane(&out, 0), expected, "{body}");
+        // The setting alone, not the number, says that there is a period.
+        let mut forged = p.clone();
+        let meta = forged.metadata.indicator.as_mut().unwrap();
+        (meta.timeframe, meta.timeframe_gaps) = (None, None);
+        assert_eq!(
+            validate(&forged).is_ok(),
+            abi != INDICATOR_TIMEFRAME_ABI_VERSION,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_history_buffer_grows_on_calculation_bars() {
+    let p = program("timeframe='120'", "x = close * 1\nplot(x[bar_index])");
+    let out = checked(&p, &market(1_100), &RunOptions::default());
+    let values = lane(&out, 0);
+    assert!(values
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .all(|value| *value == Some(2.)));
+}
+
+#[test]
+fn session_flags_follow_the_supplied_daily_clock() {
+    let mut d = market(12);
+    d.syminfo.session_hours = "0000-0800".into();
+    let hours = [0, 1, 2, 3, 4, 5, 24, 25, 26, 27, 28, 29];
+    d.time = hours.map(|h| START + h * HOUR).into();
+    d.time_close = d.time.iter().map(|t| t + HOUR).collect();
+    let body = "plot(session.islastbar ? 1 : 0)\nplot(session.isfirstbar ? 1 : 0)";
+    let p = program("timeframe='120'", body);
+    let (on, off) = (Some(1.), Some(0.));
+    let confirmed =
+        |values: Vec<Option<f64>>| values.into_iter().flatten().map(Some).collect::<Vec<_>>();
+    // The session names two more hours.
+    let out = checked(&p, &d, &RunOptions::default());
+    assert_eq!(confirmed(lane(&out, 0)), [off; 6]);
+    // The host knows that both days closed after six.
+    let closes = (0..12).map(|i| START + (i / 6 * 24 + 6) * HOUR).collect();
+    d.request_time_close.insert("D".into(), closes);
+    let out = checked(&p, &d, &RunOptions::default());
+    assert_eq!(confirmed(lane(&out, 0)), [off, off, on, off, off, on]);
+    assert_eq!(confirmed(lane(&out, 1)), [on, off, off, on, off, off]);
+}
+
+#[test]
+fn a_daily_bar_reaches_over_the_hours_after_its_session() {
+    // Monday to Friday, twice, without supplied closes.
+    let mut d = market(10);
+    d.timeframe = "1D".into();
+    d.syminfo.session_hours = "0930-1600".into();
+    d.time = (0..10)
+        .map(|i| START + (i / 5 * 7 + i % 5) * 24 * HOUR + 34_200_000)
+        .collect();
+    d.time_close.clear();
+    let week = |i: i64| START + i * 7 * 24 * HOUR;
+    d.request_bars.insert(
+        "1W".into(),
+        RequestTimeframeBars {
+            time: [0, 1].map(|i| week(i) + 34_200_000).into(),
+            // Midnight after the last session.
+            time_close: [0, 1].map(|i| week(i) + 5 * 24 * HOUR).into(),
+            open: vec![0., 5.],
+            high: vec![6., 11.],
+            low: vec![-1., 4.],
+            close: vec![5., 10.],
+            volume: vec![50., 50.],
+        },
+    );
+    let p = program("timeframe='W'", "plot(close)");
+    let out = checked(&p, &d, &RunOptions::default());
+    let request = program(
+        "overlay=true",
+        "plot(request.security(syminfo.tickerid, 'W', close, barmerge.gaps_on))",
+    );
+    let requested = checked(&request, &d, &RunOptions::default());
+    assert_eq!(lane(&out, 0)[4], Some(5.));
+    assert_eq!(lane(&out, 0), lane(&requested, 0));
 }

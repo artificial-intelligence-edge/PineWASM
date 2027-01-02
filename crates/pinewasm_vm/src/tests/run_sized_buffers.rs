@@ -258,7 +258,7 @@ fn a_prepared_program_sizes_its_buffers_for_each_run() {
 }
 
 /// State that must survive a growth step: the observations of `ta.sma`, which
-/// skip `na`, and of `ta.wma`, which do not; a `var` total and its history; and
+/// skip `na`, as does `ta.wma`; a `var` total and its history; and
 /// a `varip` count. The session re-runs its last history bar first, so it holds
 /// a kept bar start when the next bar doubles the buffers.
 #[test]
@@ -299,24 +299,33 @@ fn growth_after_a_rerun_keeps_every_value() {
     }
 }
 
-/// `calc_bars_count` skips bars but not bar numbers, so the buffers are sized
+/// Legacy `calc_bars_count` skips bars but not bar numbers, so the buffers are sized
 /// by the bars of the feed. Here only bars 7 to 9 run, with windows over the
 /// bars that did.
 #[test]
 fn skipped_bars_still_count_toward_the_buffers() {
-    let program = compile(
-        "//@version=6\nstrategy(\"Skipped\", calc_bars_count = 3)\nplot(ta.lowest(close, bar_index - 6))\nplot(ta.mode(close, bar_index + 1))\n",
+    let mut program = compile(
+        "//@version=6\nstrategy(\"Skipped\", calc_bars_count = 3)\nplot(ta.lowest(close, bar_index - 6))\nplot(ta.mode(close, bar_index + 1))\nplot(ta.mode(close, bar_index - 6))\n",
     );
+    // Reconstruct the old artifact and keep exercising absolute offsets.
+    program.metadata.rebase_calculated_bars = false;
+    program.header.runtime_abi_version = pinewasm_csil::RUNTIME_ABI_VERSION;
+    pinewasm_csil::validate(&program).unwrap();
     let data = rising(10);
     let vm = Vm::new(&program, &data, &RunOptions::default()).expect("admitted");
     assert_eq!(vm.run_cells, 16);
     let outcome = run(&program, &data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert_eq!(floats(&outcome.plots[0].values)[7..], [Some(8.0); 3]);
-    // The window over every bar holds bars 7 to 9 once each. A ring sized by
-    // the three bars that run would read them again and again, and 9 would
-    // outnumber 8 on bar 9.
-    assert_eq!(floats(&outcome.plots[1].values)[7..], [Some(8.0); 3]);
+    // The buffer holds all ten positions. Only the last three can supply
+    // observations. An absolute length of 8, 9, or 10 cannot be warm yet.
+    assert_eq!(
+        vm.sma.ring_cells().into_iter().filter(|&n| n == 16).count(),
+        3
+    );
+    assert_eq!(floats(&outcome.plots[1].values)[7..], [None; 3]);
+    // A window of 1, 2, or 3 sees each executed bar once. Ties pick 8.
+    assert_eq!(floats(&outcome.plots[2].values)[7..], [Some(8.0); 3]);
 }
 
 /// A run with many ticks for each bar plans for the bars they append, not for
@@ -434,5 +443,48 @@ fn a_tick_with_an_impossible_bar_number_reserves_nothing() {
         assert_eq!(outcome.bars_executed, 3, "{bar_index}");
         assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
         assert_eq!(outcome.errors[0].kind, RuntimeErrorKind::InvalidProgram);
+    }
+}
+
+#[test]
+fn calculated_bars_charge_the_original_feed_and_materialized_clock() {
+    let data = rising(10);
+    for kind in ["indicator", "strategy"] {
+        let mut program = compile(&format!(
+            "//@version=6\n{kind}('Small',calc_bars_count=3)\nplot(time)\nplot(close[2])\n"
+        ));
+        let options = RunOptions::default();
+        let expected = crate::vm_preallocation_bytes(
+            &program,
+            &data,
+            &options,
+            data.bars(),
+            program.history_ring() as usize,
+        )
+        .unwrap();
+        let mut options = RunOptions {
+            max_vm_bytes_per_run: expected,
+            ..options
+        };
+        let vm = Vm::new(&program, &data, &options).unwrap();
+        assert_eq!(
+            vm.data.time,
+            (7..10).map(|i| data.time_at(i)).collect::<Vec<_>>()
+        );
+        assert_eq!(vm.run_cells, 16);
+        assert_eq!(vm.bars, 3);
+        assert_eq!(vm.bytes_reserved, expected);
+        // The script holds only its own bars. The full chart is held once.
+        assert_eq!([vm.data.close.capacity(), vm.data.time.capacity()], [3, 3]);
+        let whole = crate::calculation_window::feed_bytes(&data, 3);
+        assert_eq!(whole, Some((3 * 6 + data.bars()) * 8));
+        options.max_vm_bytes_per_run -= 1;
+        assert!(
+            matches!(Vm::new(&program,&data,&options),Err(e) if e.kind==RuntimeErrorKind::VmMemoryLimitExceeded)
+        );
+        program.header.runtime_abi_version = 0;
+        assert!(
+            matches!(Vm::new(&program,&data,&RunOptions::default()),Err(e) if e.kind==RuntimeErrorKind::InvalidProgram)
+        );
     }
 }

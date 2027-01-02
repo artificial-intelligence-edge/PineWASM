@@ -54,6 +54,113 @@ pub(super) fn changes_frame(program: &CsilProgram, data: &MarketData) -> bool {
         })
 }
 
+/// Only a run over history can change the bars that the script calculates on.
+pub(super) fn refuse_other_frame(
+    program: &CsilProgram,
+    data: &MarketData,
+) -> Result<(), RuntimeError> {
+    if changes_frame(program, data) {
+        return Err(unsupported(
+            "indicator timeframe projection requires a historical batch",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `instruction` reads rows of the host that are aligned to the chart's
+/// bars. They have no meaning on other bars, and the calculation feed leaves
+/// them out, so the read would give `na` in silence. An instruction that is not
+/// listed counts as one that does.
+fn reads_host_rows(instruction: &CsilInstr, has_host_clock: bool) -> bool {
+    use CsilInstr as I;
+    match instruction {
+        // A fixed request for the script's own feed can run again over the
+        // confirmed bars, but not with a clock that the host made for the chart.
+        I::ReadSecurity {
+            selector,
+            symbol_input,
+            ..
+        }
+        | I::ReadSecurityExpr {
+            selector,
+            symbol_input,
+            ..
+        } => has_host_clock || selector.is_some() || symbol_input.is_some(),
+        // So can one that counts its bars from the last confirmed one.
+        I::ReadRequestProgram { .. } | I::LimitRequest { .. } => has_host_clock,
+        I::PushNa
+        | I::PushBool(_)
+        | I::PushI64(_)
+        | I::PushF64(_)
+        | I::PushStr(_)
+        | I::PushColor { .. }
+        | I::Dup
+        | I::Pop
+        | I::ReadBuiltin { .. }
+        | I::ReadUserSlot { .. }
+        | I::ReadBuiltinDynamic { .. }
+        | I::ReadUserSlotDynamic { .. }
+        | I::StoreUserSlotCurrent { .. }
+        | I::ReadInput { .. }
+        | I::ReadPivotLevels { .. }
+        | I::CallPivotPointLevels { .. }
+        | I::ReadTimeTf { .. }
+        | I::FootprintRowByPrice
+        | I::WindowMean { .. }
+        | I::WindowMeanDynamic { .. }
+        | I::WindowExtremumDynamic { .. }
+        | I::WindowStatisticDynamic { .. }
+        | I::WindowPivotDynamic { .. }
+        | I::EmaSimpleDynamic { .. }
+        | I::CallPure { .. }
+        | I::CallCollection { .. }
+        | I::CallTa { .. }
+        | I::IntAdd
+        | I::IntSub
+        | I::IntMul
+        | I::IntDiv
+        | I::PineIntDiv
+        | I::IntRem
+        | I::IntNeg
+        | I::F64Add
+        | I::F64Sub
+        | I::F64Mul
+        | I::F64Div
+        | I::F64Rem
+        | I::F64Neg
+        | I::IntToF64
+        | I::StrConcat
+        | I::Select
+        | I::CmpGt
+        | I::CmpGe
+        | I::CmpLt
+        | I::CmpLe
+        | I::CmpEq
+        | I::CmpNe
+        | I::BoolAnd
+        | I::BoolOr
+        | I::BoolNot
+        | I::Jump { .. }
+        | I::JumpIfFalse { .. }
+        | I::JumpIfExact { .. }
+        | I::JumpIfSlotWritten { .. }
+        | I::PlotF64 { .. }
+        | I::PlotStyledF64 { .. }
+        | I::VisualColor { .. }
+        | I::FillColor { .. }
+        | I::RuntimeError
+        | I::NewObject { .. }
+        | I::CopyObject { .. }
+        | I::GetField { .. }
+        | I::SetField { .. }
+        | I::ReadDrawingsAll { .. }
+        | I::Log { .. }
+        | I::AlertCondition
+        | I::Return => false,
+        _ => true,
+    }
+}
+
 // Include the resampling workspace, projected OHLCV and clock lanes,
 // lookup tables, and the expanded plots, colors and palette indices.
 // The ordinary VM separately budgets its own feed clone and output.
@@ -71,7 +178,7 @@ fn reservation(p: &CsilProgram, d: &MarketData, groups: usize, rows: usize) -> O
         .checked_mul(size_of::<Value>())?
         .checked_add(roles.checked_mul(size_of::<Value>() + size_of::<Option<u32>>())?)?;
     let workspace = groups.checked_mul(
-        size_of::<HtfBar>() + 5 * size_of::<f64>() + 4 * size_of::<i64>() + size_of::<u32>(),
+        size_of::<HtfBar>() + 5 * size_of::<f64>() + 5 * size_of::<i64>() + size_of::<u32>(),
     )?;
     let chart = d
         .bars()
@@ -93,6 +200,7 @@ fn reservation(p: &CsilProgram, d: &MarketData, groups: usize, rows: usize) -> O
         &s.prefix,
         &s.session,
         &s.session_hours,
+        &s.regular_session_hours,
         &s.volumetype,
         &s.main_tickerid,
         &s.isin,
@@ -209,32 +317,15 @@ impl Plan {
                 "external input sources need values on the indicator timeframe",
             ));
         }
-        // A fixed request for the script's own feed can run again over
-        // the confirmed bars. Never reinterpret host rows in a new frame
-        // or silently discard a supplied grouping clock for a nested read.
+        // Never reinterpret host rows in a new frame or silently discard a
+        // supplied grouping clock for a nested read.
         let has_host_clock = !data.request_bars.is_empty() || !data.request_time_close.is_empty();
-        let requires_host = program
-            .functions
-            .iter()
-            .flat_map(|f| &f.code)
-            .any(|instruction| match instruction {
-                CsilInstr::ReadSecurity {
-                    selector,
-                    symbol_input,
-                    ..
-                }
-                | CsilInstr::ReadSecurityExpr {
-                    selector,
-                    symbol_input,
-                    ..
-                } => has_host_clock || selector.is_some() || symbol_input.is_some(),
-                CsilInstr::ReadRequestProgram { .. } => has_host_clock,
-                CsilInstr::ReadDynamicSecurity { .. }
-                | CsilInstr::ReadRequest { .. }
-                | CsilInstr::ReadSecurityLowerTf { .. }
-                | CsilInstr::BuildFootprint { .. } => true,
-                _ => false,
-            });
+        let requested = program.request_programs.iter().map(|r| &r.program);
+        let requires_host = std::iter::once(program)
+            .chain(requested)
+            .flat_map(|program| &program.functions)
+            .flat_map(|function| &function.code)
+            .any(|instruction| reads_host_rows(instruction, has_host_clock));
         if requires_host {
             return Err(unsupported(
                 "host-backed requests need feeds on the indicator timeframe",
@@ -280,7 +371,7 @@ impl Plan {
         }
         // The host's lane has the days of the bars that traded, so read it
         // before the opens move to where their periods start.
-        let mut days = request_program::trading_days(data, &buckets, seconds).map_err(|_| {
+        let mut days = request_program::trading_days(data, &buckets, seconds, 0).map_err(|_| {
             unsupported("indicator timeframe needs a trading day for each calculation bar")
         })?;
         let mut ends = set_clock(data, &mut buckets, &mut days, seconds, calendar)?;
@@ -305,7 +396,9 @@ impl Plan {
         let mut published = Vec::with_capacity(count);
         for (bucket, &end) in buckets.bars.iter().zip(&ends) {
             at = at.max(bucket.last_chart_bar);
-            while at < rows && data.time_close_at(at) < end {
+            // A daily bar without a supplied close reaches over the hours after
+            // its session, as it does for a request.
+            while at < rows && data.span_end_at(at) < end {
                 at += 1;
             }
             if at < rows {
@@ -334,6 +427,14 @@ impl Plan {
         days.truncate(confirmed);
         let bars = &buckets.bars[..confirmed];
         let lane = |f: fn(&HtfBar) -> f64| bars.iter().map(f).collect();
+        // The session flags of an intraday period follow the host's daily closes.
+        let daily = data.daily_clock_key().filter(|_| seconds < 86_400);
+        let daily = daily.map(|key| {
+            let closes = &data.request_time_close[key];
+            let day = bars.iter().zip(&ends);
+            let day = day.map(|(bar, &end)| closes[bar.last_chart_bar].max(end));
+            (key.clone(), day.collect())
+        });
         let frame = MarketData {
             open: lane(|b| b.open),
             high: lane(|b| b.high),
@@ -349,6 +450,7 @@ impl Plan {
             chart_left_visible_bar_time: data.chart_left_visible_bar_time,
             chart_right_visible_bar_time: data.chart_right_visible_bar_time,
             upcoming_events: data.upcoming_events.clone(),
+            request_time_close: daily.into_iter().collect(),
             ..MarketData::default()
         };
         frame.validate()?;

@@ -34,3 +34,25 @@ fn indicator_period_cannot_run_a_native_chart_bar_loop() {
     p.header.runtime_abi_version = 0;
     assert!(compile_program_to_wasm(&p).is_err());
 }
+
+#[test]
+fn a_later_feature_does_not_hide_the_indicator_period() {
+    for body in [
+        "n = input.int(2)\nplot(ta.stdev(close, 1 + n / 2))",
+        "type T\n    varip int n = 0\nvar t = T.new()\nt.n += 1\nplot(t.n)",
+    ] {
+        let src = format!("//@version=6\nindicator('Other period', timeframe='120')\n{body}\n");
+        let p = compile(&src, CompileOptions::default()).program.unwrap();
+        let portable = compile_program_to_wasm(&p).unwrap();
+        assert_eq!(
+            portable.layout.execution_mode,
+            ExecutionMode::InterpreterHosted,
+            "{body}"
+        );
+        assert!(compile_program(&p).is_err(), "{body}");
+        assert!(compile_standalone_program(&p).is_err(), "{body}");
+        if chart_runtime_linked() {
+            assert!(compile_chart_wasm_program(&p).is_err(), "{body}");
+        }
+    }
+}

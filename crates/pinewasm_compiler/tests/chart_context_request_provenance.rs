@@ -292,7 +292,7 @@ fn declared_simple_parameters_capture_the_argument_proof_before_strengthening() 
 #[test]
 fn library_global_and_parameter_origins_survive_namespace_swaps_without_laundering() {
     let library = r#"//@version=6
-library("Request guards")
+library("RequestGuards")
 simple bool localEnabled = true
 simple bool hostEnabled = chart.is_standard
 export literal() => localEnabled
@@ -676,7 +676,7 @@ fn derived_simple_result_aliases_and_sequential_captures_keep_source_proof() {
 #[test]
 fn derived_simple_switch_library_results_keep_call_specific_source_proof() {
     let library = r#"//@version=6
-library("Simple switch origins")
+library("SimpleSwitchOrigins")
 simple bool chosen = true
 export captured() =>
     gate = switch chosen
