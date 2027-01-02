@@ -57,12 +57,12 @@ surface lives at its crate root and is grouped as follows:
 
 | Surface | Items |
 | --- | --- |
-| Compilation | `compile`, `compile_with_libraries`, `compile_with_libraries_profiled`, `CompileOptions`, `CompileResult`, `PhaseTimings`, `NowMs`, and compiler input-size constants |
+| Compilation | `compile`, `compile_with_libraries`, `compile_with_libraries_profiled`, `CompileOptions`, `ChartType`, `CompileResult`, `PhaseTimings`, `NowMs`, and compiler input-size constants |
 | Execution | `compile_and_run`, `compile_and_run_with_libraries`, `compile_and_run_with_libraries_profiled`, `run_program`, `run_program_profiled`, `RunResult`, and `IncrementalSession` |
 | Artifact and version identity | `Program`, `COMPILER_VERSION`, `VersionInfo`, `version_info`, and `rendering_contract` |
 | Builtin metadata | `builtin_catalog`: the builtin tables the compiler consults (registry signatures, TA engine signatures, collection call surfaces, drawing-call overloads, builtin series, namespaced constants, type casts, `footprint`/`volume_row` accessors, `strategy()` declaration parameters) as one JSON document, each table under its own key. Calls analyzed without a table (`request.footprint`, `library()`, `footprint.get_row_by_price`) are not listed. Its layout is versioned by `formatVersion` and is tooling metadata, not a stable host contract |
 | Host inputs and controls | `MarketData`, `RequestTimeframeBars`, `SymInfo`, `UpcomingEvents`, `HostFootprint`, `HostVolumeRow`, `RunOptions`, `RealtimeSim`, `Tick`, input metadata/override types, external-source types, strategy overrides, and default resource-limit constants |
-| Host outputs and failures | `RequestedFeed`, diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
+| Host outputs and failures | `RequestedFeed`, `RequestedData`, diagnostics/source locations, `Value`/`HandleId`, plot/visual/fill metadata and lanes, drawings, logs, alerts, strategy outcomes/report types, VM profiles, and runtime error types |
 
 `MarketData::validate` exposes the same lane and metadata checks that the
 interpreter and incremental-session constructors apply before execution. A
@@ -74,7 +74,14 @@ inspect `RunResult::requested_feeds` after a successful run. To supply a missing
 pair, add its `RequestTimeframeBars` under the exact symbol and timeframe in
 `MarketData::request_feeds` and call `run_program` again. Both collections
 default to empty on deserialization. Rust callers that spell out every field
-in a struct literal must add the new fields.
+in a struct literal must add the new fields. That also holds for
+`RunOptions::time_now` and `Tick::time_now`, the
+[clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
+For [identifiers read on each
+execution](runtime.md#identifiers-read-on-each-execution) and for [requests in a
+currency](runtime.md#currency-of-dividends-earnings-and-financials),
+`RunResult::requested_data` names the missing entries of
+`MarketData::request_data` in the same way.
 
 <details>
 <summary>Exact supported compiler-root item manifest</summary>
@@ -102,8 +109,10 @@ reexport ArrowRuntimeColorers = pinewasm_hir::ArrowRuntimeColorers
 reexport ArrowStaticColorOrigin = pinewasm_hir::ArrowStaticColorOrigin
 reexport ArrowStaticColors = pinewasm_hir::ArrowStaticColors
 reexport ArrowStaticRoleColor = pinewasm_hir::ArrowStaticRoleColor
+reexport BarMagnifierReport = pinewasm_vm::BarMagnifierReport
 reexport BoundStyleScalar = pinewasm_hir::BoundStyleScalar
 reexport BuiltinSeries = pinewasm_hir::builtins::BuiltinSeries
+reexport ChartType = pinewasm_hir::builtins::ChartType
 reexport DEFAULT_MAX_COLLECTION_ELEMENTS = pinewasm_mir::heap::DEFAULT_MAX_COLLECTION_ELEMENTS
 reexport DEFAULT_MAX_INSTRUCTIONS_PER_BAR = pinewasm_vm::DEFAULT_MAX_INSTRUCTIONS_PER_BAR
 reexport DEFAULT_MAX_INSTRUCTIONS_PER_RUN = pinewasm_vm::DEFAULT_MAX_INSTRUCTIONS_PER_RUN
@@ -154,6 +163,7 @@ reexport PolyPointDto = pinewasm_vm::PolyPointDto
 reexport Program = pinewasm_csil::CsilProgram
 reexport RealtimeSim = pinewasm_vm::RealtimeSim
 reexport RequestTimeframeBars = pinewasm_vm::RequestTimeframeBars
+reexport RequestedData = pinewasm_vm::RequestedData
 reexport RequestedFeed = pinewasm_vm::RequestedFeed
 reexport RunOptions = pinewasm_vm::RunOptions
 reexport RuntimeError = pinewasm_vm::RuntimeError
@@ -213,10 +223,15 @@ field ArrowStaticRoleColor::g
 field ArrowStaticRoleColor::origin
 field ArrowStaticRoleColor::r
 field ArrowStaticRoleColor::t
+field BarMagnifierReport::bars_magnified
+field BarMagnifierReport::bars_not_matching
+field BarMagnifierReport::bars_without_data
+field BarMagnifierReport::timeframe
 field BoundStyleScalar::expression
 field BoundStyleScalar::field
 field CompileOptions::chart_background
 field CompileOptions::chart_foreground
+field CompileOptions::chart_type
 field CompileOptions::disable_distance_scan_optimization
 field CompileOptions::emit_ast
 field CompileOptions::emit_csil
@@ -439,6 +454,8 @@ field RequestTimeframeBars::open
 field RequestTimeframeBars::time
 field RequestTimeframeBars::time_close
 field RequestTimeframeBars::volume
+field RequestedData::name
+field RequestedData::supplied
 field RequestedFeed::supplied
 field RequestedFeed::symbol
 field RequestedFeed::timeframe
@@ -452,9 +469,11 @@ field RunOptions::max_stack_depth
 field RunOptions::max_string_bytes_per_run
 field RunOptions::max_vm_bytes_per_run
 field RunOptions::profile
+field RunOptions::random_seed
 field RunOptions::realtime
 field RunOptions::realtime_trace
 field RunOptions::strategy
+field RunOptions::time_now
 field RunResult::alerts
 field RunResult::bars_executed
 field RunResult::compile
@@ -465,6 +484,7 @@ field RunResult::logs
 field RunResult::plots
 field RunResult::profile
 field RunResult::realtime_trace
+field RunResult::requested_data
 field RunResult::requested_feeds
 field RunResult::run_ms
 field RunResult::runtime_errors
@@ -481,6 +501,7 @@ field Span::source
 field Span::start
 field StrategyOutcome::account_currency
 field StrategyOutcome::avg_trade
+field StrategyOutcome::bar_magnifier
 field StrategyOutcome::closed_trades
 field StrategyOutcome::currency_conversion_complete
 field StrategyOutcome::currency_rates
@@ -605,6 +626,7 @@ field StrategyTrade::pnl
 field StrategyTrade::qty
 field StrategyTrade::sign
 field SymInfo::basecurrency
+field SymInfo::cftc_code
 field SymInfo::country
 field SymInfo::currency
 field SymInfo::current_contract
@@ -627,6 +649,7 @@ field SymInfo::recommendations_hold
 field SymInfo::recommendations_sell
 field SymInfo::recommendations_sell_strong
 field SymInfo::recommendations_total
+field SymInfo::regular_session_hours
 field SymInfo::root
 field SymInfo::sector
 field SymInfo::session
@@ -668,6 +691,7 @@ field Tick::is_bar_close
 field Tick::low
 field Tick::open
 field Tick::time
+field Tick::time_now
 field Tick::trading_day
 field Tick::volume
 field UnsupportedVisualOption::field
@@ -687,6 +711,7 @@ field Value::Color.r
 field Value::Color.t
 field Value::DisplacedTable.0
 field Value::Float.0
+field Value::HistoricalRef.0
 field Value::Int.0
 field Value::Ref.0
 field Value::String.0
@@ -710,6 +735,8 @@ field VmProfile::span_start
 field VmProfile::units
 method BuiltinSeries::chart_bars_only
 method BuiltinSeries::current_read_qualifier
+method BuiltinSeries::has_extended_history
+method BuiltinSeries::history_limit
 method BuiltinSeries::is_bool
 method BuiltinSeries::is_input
 method BuiltinSeries::is_input_source
@@ -721,6 +748,7 @@ method BuiltinSeries::is_string
 method BuiltinSeries::marks_session_bar
 method BuiltinSeries::name
 method BuiltinSeries::needs_bar_end
+method BuiltinSeries::needs_bar_time
 method BuiltinSeries::value_type
 method CompileOptions::all
 method Diagnostic::error
@@ -865,6 +893,7 @@ variant BuiltinSeries::StrategyPositionEntryName
 variant BuiltinSeries::StrategyPositionSize
 variant BuiltinSeries::StrategyWinTrades
 variant BuiltinSeries::SyminfoBasecurrency
+variant BuiltinSeries::SyminfoCftcCode
 variant BuiltinSeries::SyminfoCountry
 variant BuiltinSeries::SyminfoCurrency
 variant BuiltinSeries::SyminfoCurrentContract
@@ -922,6 +951,13 @@ variant BuiltinSeries::Timenow
 variant BuiltinSeries::Volume
 variant BuiltinSeries::WeekOfYear
 variant BuiltinSeries::Year
+variant ChartType::HeikinAshi
+variant ChartType::Kagi
+variant ChartType::LineBreak
+variant ChartType::PointFigure
+variant ChartType::Range
+variant ChartType::Renko
+variant ChartType::Standard
 variant DisplayKind::Barcolor
 variant DisplayKind::Bgcolor
 variant DisplayKind::Hline
@@ -1107,6 +1143,7 @@ variant Value::Bool
 variant Value::Color
 variant Value::DisplacedTable
 variant Value::Float
+variant Value::HistoricalRef
 variant Value::Int
 variant Value::Na
 variant Value::Ref

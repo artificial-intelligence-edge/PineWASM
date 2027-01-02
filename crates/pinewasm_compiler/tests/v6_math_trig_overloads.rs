@@ -22,7 +22,7 @@ fn unary_math_functions_accept_const_input_simple_and_series_qualifiers() {
         ));
         body.push_str(&format!("float r_{index} = {name}(close)\n"));
     }
-    let source = format!("//@version=6\nindicator(\"unary math overloads\")\n{body}");
+    let source = format!("//@version=6\nindicator(\"unary math overloads\")\n{body}plot(r_0)\n");
     let result = compile(&source, CompileOptions::default());
     assert!(result.success, "{source}\n{:?}", result.diagnostics);
 }

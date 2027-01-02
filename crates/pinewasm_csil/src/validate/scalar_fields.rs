@@ -236,6 +236,7 @@ mod tests {
             name: "λ雪".into(),
             persistent: true,
             varip: true,
+            user_objects: false,
             lane: None,
         });
         p.header.csil_version = u32::MAX;

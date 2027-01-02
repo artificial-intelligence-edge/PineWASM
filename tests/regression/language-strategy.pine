@@ -123,25 +123,25 @@ strategy_request_input_t_std = ticker.standard("ACME")
 strategy_request_input_t_std_default = ticker.standard()
 strategy_request_input_t_inh = ticker.inherit(strategy_request_input_t_ha, "PAIR")
 
-// Canonical forms of the ticker ID strings.
-strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_ha == "heikinashi:ACME")
-strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_std == "standard:ACME")
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_new, "new:TEST:ACME"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_new2, "new:TEST:ACME"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_mod, "modify:"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_kagi, "kagi:ACME:"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_lb, "linebreak:ACME:"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_pf, "pointfigure:ACME:"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_renko, "renko:ACME:"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_inh, "inherit:"))
-strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_std_default, "standard:"))
+// Each generated ID names one base symbol and its modifiers.
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_ha == "@ticker1+|ACME|||||heikinashi")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_std == "ACME")
+strategy_request_input_checks += strategy_request_input_note(str.startswith(strategy_request_input_t_new, "@ticker1+TEST|ACME|") and strategy_request_input_t_new == "@ticker1+TEST|ACME|regular|adjustment.splits|||")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_new2 == "@ticker1+TEST|ACME|||on||")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_mod == "@ticker1+TEST|ACME|extended|adjustment.splits|||")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_kagi == "@ticker1+|ACME|||||kagi|3")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_lb == "@ticker1+|ACME|||||linebreak|3")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_pf == "@ticker1+|ACME|||||pointfigure|hl|ATR|14|3")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_renko == "@ticker1+|ACME|||||renko|ATR|14|true")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_inh == "@ticker1+|PAIR|||||heikinashi")
+strategy_request_input_checks += strategy_request_input_note(strategy_request_input_t_std_default == syminfo.tickerid)
 
 strategy_request_input_acc += str.length(strategy_request_input_t_new) + str.length(strategy_request_input_t_mod) + str.length(strategy_request_input_t_ha) + str.length(strategy_request_input_t_kagi) + str.length(strategy_request_input_t_lb) + str.length(strategy_request_input_t_pf) + str.length(strategy_request_input_t_renko) + str.length(strategy_request_input_t_std) + str.length(strategy_request_input_t_std_default) + str.length(strategy_request_input_t_inh) + str.length(strategy_request_input_t_new2)
 
 // ---------------------------------------------------------------------------
 // request.* built-ins: security (plain/compound, gaps, lookahead, aliases),
 // security_lower_tf, dividends, splits, earnings, financial, economic, seed,
-// currency_rate, footprint, quandl (deprecated stub)
+// currency_rate, footprint, quandl (retired feed, ignored invalid symbol)
 // ---------------------------------------------------------------------------
 
 // Plain same-feed resampling, defaults (gaps_off, lookahead_off).
@@ -174,8 +174,8 @@ strategy_request_input_fin = request.financial("EXCHANGE:ACME", "TOTAL_REVENUE",
 strategy_request_input_eco = request.economic("US", "GDP")
 strategy_request_input_seed = request.seed("seed_source", "ASSET_SIGNAL", close)
 strategy_request_input_fx = request.currency_rate("EUR", "USD")
-// Deprecated: PineWASM returns na for every call.
-strategy_request_input_qdl = request.quandl("DATASET/SERIES", barmerge.gaps_off, 0)
+// The feed is retired. This opt-out returns na instead of stopping the run.
+strategy_request_input_qdl = request.quandl("DATASET/SERIES", barmerge.gaps_off, 0, ignore_invalid_symbol = true)
 
 strategy_request_input_checks += strategy_request_input_note(na(strategy_request_input_div))
 strategy_request_input_checks += strategy_request_input_note(na(strategy_request_input_div2))
