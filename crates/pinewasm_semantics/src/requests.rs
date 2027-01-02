@@ -1937,7 +1937,7 @@ impl<'r> Analyzer<'r> {
                 if self
                     .builtin_function(&callee.name, false)
                     .is_some_and(|func| {
-                        (func.name == "ta.vwap" && args.len() == 3)
+                        (func.name == "ta.vwap" && Self::ta_vwap_bands(args))
                             || matches!(func.kind, BuiltinFunctionKind::Ta(ta) if ta.is_tuple())
                     }) =>
             {

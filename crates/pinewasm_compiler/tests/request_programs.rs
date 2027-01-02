@@ -2003,6 +2003,27 @@ fn at_the_hours(values: &[Option<f64>]) -> Vec<Option<f64>> {
 }
 
 #[test]
+fn ta_vwap_omitted_anchor_advances_on_the_requested_chart() {
+    let chart = chart();
+    let read = "\nplot(v)\nplot(upper)\nplot(lower)";
+    let explicit = "[v, upper, lower] = ta.vwap(close, timeframe.change(\"1D\"), 2)";
+    let direct = plots_of(&script(&format!("{explicit}{read}"), &[]), &hours(&chart));
+    assert!(direct[0][23].is_none());
+    assert!(direct[0][24].is_some());
+    let request = "request.security(syminfo.tickerid, \"60\", ta.vwap(close, stdev_mult=2))";
+    for init in [
+        format!("[v, upper, lower] = {request}"),
+        format!("f() => {request}\n[v, upper, lower] = f()"),
+    ] {
+        let requested = plots_of(&script(&format!("{init}{read}"), &[]), &chart);
+        assert_eq!(requested.len(), 3);
+        for (values, expected) in requested.iter().zip(&direct) {
+            assert_eq!(&at_the_hours(values), expected);
+        }
+    }
+}
+
+#[test]
 fn a_tuple_hands_back_floats_ints_and_bools_of_one_run() {
     let function = "f() =>\n    var int rises = 0\n    up = close > open\n    if up\n        rises += 1\n    [up ? high : low, rises, up]\n";
     let requested = format!(

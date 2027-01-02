@@ -51,8 +51,7 @@ pub enum TaParamKind {
     /// literal, a calculation of constants or an input is baked as
     /// `f64::to_bits`; every other value up to the parameter's
     /// [`TaParam::max_qualifier`] is read on each call. Optional (trailing)
-    /// when `optional` — an omitted argument bakes no param (`ta.vwap`'s
-    /// `stdev_mult`, whose presence selects the banded tuple overload).
+    /// when `optional`. An omitted argument bakes no parameter.
     ConstFloat { positive: bool, optional: bool },
     /// A number within `0 ..= 100` inclusive (the `ta.percentile_*`
     /// percentage), baked or read as [`TaParamKind::ConstFloat`] is.
@@ -2597,9 +2596,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.wvad", TaFunc::Wvad, vec![]),
         ta_engine_function("ta.iii", TaFunc::Iii, vec![]),
         // Bare variable `ta.vwap`; function overloads are intercepted by the
-        // analyzer because `ta.vwap(source)`, `ta.vwap(source, anchor)`, and
-        // tuple `ta.vwap(source, anchor, stdev_mult)` map to distinct engine
-        // tags with different runtime operands.
+        // analyzer to bind the optional daily anchor and select a tuple
+        // whenever stdev_mult is supplied.
         ta_engine_function("ta.vwap", TaFunc::Vwap, vec![]),
         ta_engine_function(
             "ta.stoch",

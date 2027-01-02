@@ -5935,19 +5935,55 @@ fn ta_vwap_cumulative_from_bar_zero_and_constant_identity() {
 
 #[test]
 fn ta_vwap_source_overload_weights_the_supplied_source() {
-    let data = ohlcv(
-        &[0.0; 3],
-        &[10.0, 20.0, 30.0],
-        &[10.0, 20.0, 30.0],
-        &[10.0, 20.0, 30.0],
-        &[1.0, 3.0, 4.0],
+    // A preceding day lets the first daily pulse start the measured segment.
+    // Keep the original three unequal weights and also test a second pulse.
+    let prices = [90.0, 10.0, 20.0, 30.0, 50.0, 60.0];
+    let mut data = ohlcv(
+        &prices,
+        &prices,
+        &prices,
+        &prices,
+        &[1.0, 1.0, 3.0, 4.0, 1.0, 1.0],
     );
+    data.timeframe = "60".into();
+    data.time = vec![
+        0,
+        86_400_000,
+        90_000_000,
+        93_600_000,
+        172_800_000,
+        176_400_000,
+    ];
     let plots = run_data(
-        "indicator(\"VW\")\nplot(ta.vwap(close))\nplot(ta.vwap)\n",
+        "indicator(\"VW\")\nplot(ta.vwap(close))\nplot(ta.vwap)\n\
+         plot(ta.vwap(close, timeframe.change(\"1D\")))\n\
+         [v, u, l] = ta.vwap(stdev_mult=bar_index % 2, source=close)\n\
+         plot(v)\nplot(u)\nplot(l)\n",
         &data,
     );
-    assert_eq!(plots[0], vec![Some(10.0), Some(17.5), Some(23.75)]);
-    assert_eq!(plots[1], plots[0]);
+    assert_eq!(
+        plots[0],
+        vec![
+            None,
+            Some(10.0),
+            Some(17.5),
+            Some(23.75),
+            Some(50.0),
+            Some(55.0)
+        ]
+    );
+    assert_eq!(plots[0], plots[2]);
+    assert_eq!(plots[0], plots[3]);
+    assert_eq!(plots[1][0], Some(90.0));
+    assert_eq!(plots[1][1], Some(50.0));
+    assert_eq!(plots[4][2], Some(17.5));
+    assert_eq!(plots[4][5], Some(60.0));
+    assert_eq!(plots[5][5], Some(50.0));
+
+    // If a reset sees no volume, the previous day's sum cannot leak in.
+    data.volume[4] = 0.0;
+    let plots = run_data("indicator(\"VW\")\nplot(ta.vwap(close))\n", &data);
+    assert_eq!(&plots[0][4..], &[None, Some(60.0)]);
 }
 
 #[test]

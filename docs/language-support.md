@@ -3486,14 +3486,23 @@ or a hand-computed trace against an already-tested primitive.
 | `ta.dmi(di_length, adx_smoothing)` | `[+DI, −DI, ADX]` | Wilder's directional movement index (reads high/low/close; no source operand). `+DM`/`−DM` and the true range are `rma`-smoothed over `di_length`; `+DI = 100·rma(+DM)/rma(TR)`, `−DI` mirrored; `DX = 100·|+DI − −DI|/(+DI + −DI)`; `ADX = rma(DX, adx_smoothing)`. All three are in `[0, 100]`; `na` during warm-up (*assumed* seeding, shared with `ta.rma`/`ta.atr`). |
 | `ta.supertrend(factor, atr_period)` | `[supertrend, direction]` | SuperTrend trailing stop (reads high/low/close; no source operand). `atr = ta.atr(atr_period)`, `src = hl2`; `upperBasic = src + factor·atr`, `lowerBasic = src − factor·atr`; the final bands lock to the prior band unless the basic pierces it or `close[1]` crosses it (prev bands seeded to the current basic on the first valid bar). `direction` is **−1 in an uptrend, +1 in a downtrend** (`+1` on the first valid bar — *assumed*); `supertrend = direction == −1 ? lowerBand : upperBand`. `na` until the ATR seeds. Verified by a hand-computed rally-then-crash trace pinning both directions and both reversals. |
 
-The `ta.vwap(...)` function overloads are implemented: `ta.vwap(source)` returns
-the run-cumulative volume-weighted average of `source`, `ta.vwap(source, anchor)`
-resets on each `series bool` anchor pulse, and the banded
-`ta.vwap(source, anchor, stdev_mult)` returns the tuple `[vwap, upper, lower]`
-with `upper/lower = vwap ± stdev_mult·dev` (the volume-weighted population
-standard deviation accumulated since the reset). Anchored overloads produce `na`
-until the first true anchor starts a segment. The bare `ta.vwap` *variable*
-keeps its cumulative `hlc3` form (compatibility note 18).
+The [VWAP function](https://www.tradingview.com/pine-script-reference/v6/#fun_ta.vwap)
+takes a numeric source. With no anchor, `ta.vwap(source)` uses the same daily
+reset as `ta.vwap(source, timeframe.change("1D"))`. With an explicit
+`series bool` anchor, each true pulse starts a new segment including that bar.
+Both forms produce `na` until the first pulse. PineWASM's `timeframe.change`
+is false on its first execution, so the default skips the initial day
+(*assumed* for that day). The
+daily buckets follow the chart or requested context and inherit the
+[session and timeframe constraints](runtime.md#exchange-time-zones-and-sessions).
+Hosts without timestamps get synthetic daily bars.
+
+Supplying `stdev_mult` selects a three-result tuple, including when the anchor
+is skipped by name. For example, `[v, u, l] = ta.vwap(close, stdev_mult=2)`
+uses the daily reset. The upper and lower bands are `v ± stdev_mult * dev`,
+where `dev` is the volume-weighted population standard deviation since the
+latest reset. The bare `ta.vwap` *variable* keeps its cumulative `hlc3` form
+(compatibility note 18).
 
 ### Pure built-in functions — `na`, `nz`, and the `math.*` namespace
 
@@ -4460,10 +4469,10 @@ status.
     [`ternary_size_guard_skips_out_of_bounds_get`](../crates/pinewasm_vm/src/tests.rs),
     and [`series_ternary_branch_history_sites_warn_w0004`](../crates/pinewasm_semantics/src/tests.rs).
 18. **The bare `ta.vwap` variable accumulates from bar 0.** That variable form
-    keeps a running VWAP of `hlc3` from bar 0 and does not reset. The function overloads are implemented separately:
-    `ta.vwap(source)`, `ta.vwap(source, anchor)`, and the three-result
-    `ta.vwap(source, anchor, stddev_mult)` form; the anchor overload resets on
-    true pulses. Pinned by
+    keeps a running VWAP of `hlc3` from bar 0 and does not reset. The function
+    `ta.vwap(source)` uses a daily anchor. Supplying `stdev_mult` selects
+    the band tuple with either the daily or a caller-supplied anchor. Earlier
+    compiled `VwapSource` sites remain cumulative until recompiled. Pinned by
     [`ta_vwap_cumulative_from_bar_zero_and_constant_identity`](../crates/pinewasm_vm/src/tests.rs),
     [`ta_vwap_anchor_overload_resets_on_anchor_pulses`](../crates/pinewasm_vm/src/tests.rs),
     and

@@ -431,8 +431,8 @@ impl<'r> Analyzer<'r> {
         if is_cast_name(&callee.name) {
             return self.analyze_cast_call(&callee.name, args, span);
         }
-        if callee.name == "ta.vwap" && !args.is_empty() {
-            if allow_tuple && args.len() == 3 {
+        if callee.name == "ta.vwap" {
+            if allow_tuple && Self::ta_vwap_bands(args) {
                 let call = self.analyze_ta_vwap_tuple_call(args, span);
                 return self.forward_ta_tuple(call, span);
             }

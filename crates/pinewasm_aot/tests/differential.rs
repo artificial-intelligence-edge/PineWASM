@@ -16919,6 +16919,53 @@ fn hourly_timeframe_feed() -> MarketData {
 }
 
 #[test]
+fn ta_vwap_implicit_daily_anchor_matches_the_written_call_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    let program = compile_csil(
+        "//@version=6\nindicator(\"VW\")\n\
+         f() => ta.vwap(stdev_mult=bar_index % 3, source=close)\n\
+         [v, u, l] = f()\n\
+         [a, b, c] = ta.vwap(close, timeframe.change(\"1D\"), bar_index % 3)\n\
+         plot(ta.vwap(close))\nplot(v)\nplot(u)\nplot(l)\nplot(a)\nplot(b)\nplot(c)\n",
+    );
+    let out = differential_program(&program, &data, "daily VWAP");
+    assert_eq!(out.plots[0].values[0], Value::Na);
+    assert_eq!(out.plots[0].values[24], Value::Float(data.close[24]));
+    assert_eq!(out.plots[0].values, out.plots[1].values);
+    for i in 1..=3 {
+        assert_eq!(out.plots[i].values, out.plots[i + 3].values);
+    }
+
+    // A standalone module can serve the same literal daily bucket. Its
+    // caller supplies the chart clock and exchange session metadata.
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Indicator,
+        },
+    )
+    .expect("daily VWAP can run standalone");
+    let mut host = StandaloneWasmHost::new(&wasm);
+    let wire = standalone_wasm_wire(&data, None).replace(
+        "\"bars\":",
+        "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",\"bars\":",
+    );
+    host.evaluate(&wire).expect("VWAP with a chart clock");
+    for (slot, plot) in out.plots.iter().enumerate() {
+        let values = host.plot_lane(slot);
+        assert_eq!(values.len(), data.bars());
+        for (bar, expected) in plot.values.iter().enumerate() {
+            match expected {
+                Value::Na => assert!(values[bar].is_nan()),
+                Value::Float(v) => assert_eq!(v.to_bits(), values[bar].to_bits()),
+                other => panic!("expected a numeric VWAP lane, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn timeframe_change_with_a_runtime_timeframe_matches_the_literal_in_vm_and_wasm() {
     // Every `timeframe.change` lowers to ordinary statements over
     // `time(tf)`; a literal passes the literal to `time`, any other timeframe

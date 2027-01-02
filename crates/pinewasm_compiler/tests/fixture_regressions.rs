@@ -48,7 +48,9 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // synthetic feed each finite value is 8 / EMA20(close), ending at 0.064.
     // Scaling only those contributions by 100 yields the accumulator lane
     // bit for bit; every other fixture lane is unchanged.
-    plot("ta accumulator", 60, 0x4144_487c_d6d8_4e7d),
+    // The one-argument VWAP restarts each day. Writing its daily
+    // anchor explicitly gives this same accumulator on the 60 daily bars.
+    plot("ta accumulator", 60, 0x4144_4926_8b5f_232f),
     plot("ta checks passed", 60, 0x40a3_3800_0000_0000),
     // The two seed-7 calls advance one stream, the seed-3 call another.
     plot("math_str_color_acc", 60, 0x40fe_1070_d975_06a0),
