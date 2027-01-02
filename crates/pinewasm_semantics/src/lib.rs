@@ -392,6 +392,9 @@ struct Analyzer<'r> {
     /// across bars, so reassigning it anywhere in the script changes what the
     /// alias names from the next bar on.
     plot_handle_roots: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Variables of `plot_handles` that hold `na` instead on the bars where a
+    /// `:= na` ran, and their aliases.
+    cleared_plot_ids: HashSet<SymbolId>,
     /// `fill` endpoints that resolved through a `var`/`varip` symbol, keyed
     /// by that symbol. A `:=` of the symbol later in the source reports each
     /// one (`E0205`), since the band would otherwise keep the first-bar slot.
@@ -1661,6 +1664,7 @@ impl<'r> Analyzer<'r> {
             fills: Vec::new(),
             plot_handles: HashMap::new(),
             plot_handle_roots: HashMap::new(),
+            cleared_plot_ids: HashSet::new(),
             persistent_fill_endpoints: Vec::new(),
             block_tail: false,
             discarded_call: None,

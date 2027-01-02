@@ -1027,6 +1027,13 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
+        let cleared: Vec<HirExpr> = fill_resolved
+            .into_iter()
+            .flatten()
+            .zip(&checked)
+            .filter(|(end, _)| matches!(end, Some((_, Some(id))) if self.may_be_cleared(*id)))
+            .filter_map(|(_, id)| id.clone())
+            .collect();
         let mut take = |name: &str| {
             param_names
                 .iter()
@@ -1112,6 +1119,11 @@ impl<'r> Analyzer<'r> {
             DisplayKind::Hline => 0,
         };
         self.add_plot_counts(plot_counts, span);
+        let colors = if cleared.is_empty() {
+            colors
+        } else {
+            self.hide_cleared_fill(colors, cleared, span)
+        };
 
         // Build the surfaced data plots. Kinds with no data plot (color/id only)
         // fall through with an empty `data` and produce nothing.
@@ -1239,6 +1251,67 @@ impl<'r> Analyzer<'r> {
         let last = plots.pop();
         self.pending_stmts.extend(plots);
         last
+    }
+
+    /// Whether a `:= na` can have run on the variable `id` of a plot or hline ID, or on
+    /// the `var` that it is read from. That one can also be below the `fill`: a `:=` to
+    /// another ID there is an error of its own.
+    fn may_be_cleared(&self, id: SymbolId) -> bool {
+        let writes = &self.persistent_write_plan;
+        self.cleared_plot_ids.contains(&id)
+            || self
+                .plot_handle_persistent_roots(id)
+                .iter()
+                .any(|root| writes.can_write(self.symbols[root.0 as usize].decl_span))
+    }
+
+    /// The colors of a `fill` between IDs that may be `na`: each is `na` on the bars
+    /// where one of the `ids` is. Without a color there is none to draw on other bars.
+    fn hide_cleared_fill(
+        &mut self,
+        mut colors: Vec<(PlotColorRole, HirExpr)>,
+        ids: Vec<HirExpr>,
+        span: Span,
+    ) -> Vec<(PlotColorRole, HirExpr)> {
+        let missing = |ty: Type| HirExpr {
+            kind: HirExprKind::ConstNa,
+            ty,
+            qualifier: Qualifier::Const,
+            span,
+        };
+        if colors.is_empty() {
+            return vec![(PlotColorRole::Color, missing(Type::Color))];
+        }
+        for (_, color) in &mut colors {
+            // A color that changes state still runs on every bar.
+            let mut value = std::mem::replace(color, missing(Type::Color));
+            if !repeatable(&value) {
+                value = self.capture_into_slot(value);
+            }
+            for id in &ids {
+                let ty = value.ty.clone();
+                value = HirExpr {
+                    kind: HirExprKind::Ternary {
+                        cond: Box::new(HirExpr {
+                            kind: HirExprKind::CallPure {
+                                func: PureFunc::Na,
+                                args: vec![id.clone()],
+                            },
+                            ty: Type::Bool,
+                            qualifier: Qualifier::Series,
+                            span,
+                        }),
+                        then_e: Box::new(missing(ty.clone())),
+                        else_e: Box::new(value),
+                    },
+                    ty,
+                    qualifier: Qualifier::Series,
+                    span,
+                };
+            }
+            *color = value;
+        }
+        colors
     }
 
     /// `plotbar`/`plotcandle` surface one call as four OHLC plots, and each

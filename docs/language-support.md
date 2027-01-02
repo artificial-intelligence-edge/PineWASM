@@ -1084,7 +1084,7 @@ for a user function parameter with a declared type, as an argument of a type's
   boolean, so `na and x` and `not na` fail with `E0220`.
 - **The value of a `:=` reassignment** — `na` adopts the target
   variable's declared type: `x := na` stores an `na` of `x`'s nullable
-  type. Boolean targets reject this with `E0220`.
+  type. Boolean variables reject this with `E0220`.
 - **A type-annotated declaration** — the annotation supplies the type the
   initializer's bare `na` adopts: `float x = na` types `x` as float, `int n
   = na` as int. This is how to declare an `na`-initialized
@@ -1439,7 +1439,14 @@ flow skips the statement the variable's cell for that bar stays `na`.
   namespace, so `syminfo.mintick` is `E0211` after `syminfo = MyType.new()`.
 - Assigning a genuinely `void` call (for example, `x = array.clear(a)`) is
   `E0212`; `plot` and `hline` instead return compile-time handles that may be
-  bound and passed to `fill`.
+  bound and passed to `fill`. Pine infers these distinct ID types and has
+  no annotation keywords for them. A `fill` needs two IDs of the same
+  kind. A variable that holds an ID can be reassigned with `p := na`. A `fill`
+  then draws nothing on each bar where one of its two variables holds `na`, and
+  nothing at all if it has no color argument. The value of `?:`, `if` or
+  `switch` cannot be an ID (`E0220`), also where a branch is the call itself, as
+  in `cond ? plot(high) : na`. A history reference such as `p[1]` is not checked. A plot can still have missing samples, so
+  `p = plot(na)` returns a valid ID.
 - Without an explicit annotation, a variable's type and qualifier are inferred
   from its initializer.
 - A variable named `_` is unused: any number may be declared, several in
@@ -1737,12 +1744,13 @@ Each branch body is an indented block. `else if` chains desugar to an
   conditional series locally and pass that value to one top-level plot call. A
   user function is checked also when [no call reaches it](#uncalled-functions).
   A `plot()` or `hline()` call at the top level may stand inside an operand of
-  `and` or `or` or a branch of `?:`, for example as an argument of a user
-  function. It runs on every bar and draws its value there, also where the
-  operand is skipped; its arguments run after the left operand or the condition.
+  `and` or `or` or a branch of `?:` as an argument of a function, as in
+  `cond ? f(plot(high)) : 0`, but its ID cannot be the operand or the value of the
+  branch. It runs on every bar and draws its value there, also where the operand
+  is skipped; its arguments run after the left operand or the condition.
   A `plot()` or `hline()` call in the condition of a `switch` arm is different.
-  After the first arm, such a call does not run on a bar where an earlier arm matched, and its output is
-  empty there. Make the call on a line of its own before the `switch`.
+  After the first arm, such a call does not run on a bar where an earlier arm
+  matched, and its output is empty there. Make the call on a line of its own before the `switch`.
 - A scope may declare at most 1,200 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
@@ -4609,7 +4617,7 @@ assignment.
 | E0217 | error | `:=` target is not assignable: undeclared variable (declare it first with `=`), built-in series, function name, the counter of an enclosing `for` loop ("cannot reassign the loop counter"), or, inside a function, a global or caller variable or one of the function's own parameters |
 | E0218 | error | `:=` type mismatch: the value's type does not equal the variable's type (and is not the permitted int → float widening) |
 | E0219 | error | Invalid argument to a parameter of a stateful builtin that does not change during the run, or a `calc_bars_count` of a request that is `series`, negative or `na`. A length accepts every in-range `simple int`: an int literal or a propagated compile-time-known int binding (including an `input.int` default and a forwarded simple-int function argument); [calculated fixed](#calculated-fixed-arguments) expressions built from them with `+ - * / %` and `int`, `float`, `math.floor`, `math.ceil`, `math.round` (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`; and every other one, which [the call reads when it runs](#parameters-read-on-each-call). A `series` value where the length cannot change between bars, a float-typed length other than a pivot width, and a calculation of constants that the compiler can work out and that is `na` or out of range (`1 / 0`, `nz(-1)`) are rejected. Another constant form, such as a ternary, a function result or an `int` variable that holds `na`, is checked when the call runs (`InvalidTaLength`). The `num` of `max_bars_back` and a call inside a request for another symbol accept only the fixed forms. An int parameter of a chart call whose out-of-range value comes from input defaults is checked when the call runs instead: see "Lengths checked when the call runs" in [The `ta` namespace](#the-ta-namespace--stateful-built-in-functions). Documented runtime-length forms such as `ta.sma`, `ta.wma`, `ta.change` and the widths of `ta.pivothigh` and `ta.pivotlow` instead validate the current integer length at runtime. Pivot widths written as constants keep their own range rules. The [numbers and flags that are not lengths](#parameters-read-on-each-call), such as multipliers, percentages, SAR settings, the ALMA offset and sigma, and `biased`, are read on each call. They give this error for a constant out of range and for a value whose qualifier is too strong. Also a constant `currency` of `request.dividends`, `request.earnings` or `request.financial` that is neither a code of `currency.*` nor [three capital letters](runtime.md#currency-of-dividends-earnings-and-financials). |
-| E0220 | error | The `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, unary `-`, `if` conditions); also an `if`/`switch` expression whose value is used and whose every branch is `na` with no outer expected type; also `na`, or a missing branch, where a [merge setting](#merge-settings-of-requests) is needed; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
+| E0220 | error | A `plot` or `hline` ID as the value of `?:`, `if`, `switch` or a loop, or `na` in place of one other than in `p := na`; the `na` literal in a boolean context (booleans cannot be missing), or in a position whose expected type cannot be inferred (*unannotated* declarations, unannotated `var` initializers, unary `-`, `if` conditions); also an `if`/`switch` expression whose value is used and whose every branch is `na` with no outer expected type; also `na`, or a missing branch, where a [merge setting](#merge-settings-of-requests) is needed; carries a note pointing to type annotations (`float x = na`). See [the na literal](#lexical-structure) |
 | E0221 | error | Invalid argument to a pure builtin where E0205/E0219 do not fit: a relational violation such as an `nz` replacement whose type does not match the source's, or a void argument to the any-typed `na(x)` parameter |
 | E0222 | error | `for` loop bound/step error, or a stateful construct inside a loop body: a non-numeric `start`/`end`/`step` bound, or a stateful call other than [those that keep one value per bar](#stateful-calls-in-a-loop-body) inside a `for`/`while` body, or a stateful call among the statements that a `while` condition must run for every check, or a `ta.*` call that [cannot stand in the end of a `for`](#statements-and-scoping), such as an EMA whose source changes in the loop or a pivot with a width that is a float or is read on each execution (per-call-site state assumes once-per-bar execution — see [PineWASM-specific semantic rules](#pinewasm-specific-semantic-rules)). Numeric zero/negative steps compile and fail at runtime. |
 | E0223 | error | `break` or `continue` outside of a loop (including inside an `if` that is not itself inside a loop); it is only valid inside a `for` or `while` body |

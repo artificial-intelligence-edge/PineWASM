@@ -2532,6 +2532,11 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(plot_slot) = plot_handle {
             self.plot_handles.insert(id, plot_slot);
+            if matches!(value_hir.kind, HirExprKind::ReadVar { symbol, .. }
+                if self.cleared_plot_ids.contains(&symbol))
+            {
+                self.cleared_plot_ids.insert(id);
+            }
         }
         if !plot_handle_roots.is_empty() {
             self.plot_handle_roots.insert(id, plot_handle_roots);
@@ -2673,7 +2678,20 @@ impl<'r> Analyzer<'r> {
         let expected = self
             .lookup_variable(&name.name)
             .map(|id| self.symbols[id.0 as usize].ty.clone());
-        let value_hir = self.analyze_expr_expecting(value, expected.as_ref());
+        // Only a plain `:=` can take the ID of a plot or hline away.
+        let missing_id = Self::na_literal_span(value)
+            .zip(expected.clone())
+            .filter(|(_, ty)| matches!(ty, Type::Plot | Type::Hline));
+        let clears_id = missing_id.is_some();
+        let value_hir = match missing_id {
+            Some((span, ty)) => HirExpr {
+                kind: HirExprKind::ConstNa,
+                ty,
+                qualifier: Qualifier::Const,
+                span,
+            },
+            None => self.analyze_expr_expecting(value, expected.as_ref()),
+        };
         let rendering_value = self.rendering_inline.last(&value_hir);
 
         // A variable may shadow a built-in series; only an unshadowed
@@ -2870,7 +2888,11 @@ impl<'r> Analyzer<'r> {
         self.htf_expr_origins.remove(&symbol_id);
         self.current_feed_symbols.remove(&symbol_id);
         self.current_chart_timeframes.remove(&symbol_id);
-        self.invalidate_plot_handle(symbol_id);
+        if clears_id {
+            self.cleared_plot_ids.insert(symbol_id);
+        } else {
+            self.invalidate_plot_handle(symbol_id);
+        }
         self.note_sources(symbol_id, names);
 
         self.temporal_reassignment(symbol_id, &value_hir);

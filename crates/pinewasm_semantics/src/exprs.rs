@@ -277,16 +277,6 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// `na` as an ID of the type `ty`, where one may be missing.
-    pub(crate) fn missing_plot_id(ty: &Type, span: Span) -> HirExpr {
-        HirExpr {
-            kind: HirExprKind::ConstNa,
-            ty: ty.clone(),
-            qualifier: Qualifier::Const,
-            span,
-        }
-    }
-
     /// The `na` literal adopts the type its context expects; with no
     /// expectation it cannot be typed (`E0220`). An `Error` expectation
     /// means the context already failed — suppress the cascade.
@@ -297,6 +287,16 @@ impl<'r> Analyzer<'r> {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have type bool in Pine")
                         .with_label(span, "boolean values must be true or false"),
+                );
+                self.error_expr(span)
+            }
+            Some(ty @ (Type::Plot | Type::Hline)) => {
+                let kind = ty.describe();
+                self.error(
+                    codes::E0220,
+                    format!("a `{kind}` ID cannot be `na` here"),
+                    span,
+                    format!("use an ID that `{kind}()` returned; only `:=` can set one to `na`"),
                 );
                 self.error_expr(span)
             }
@@ -1742,17 +1742,7 @@ impl<'r> Analyzer<'r> {
             outer
         };
         let before_second = self.user_function_values;
-        let call_or_na = then_na != else_na
-            && matches!(first.0.ty, Type::Plot | Type::Hline)
-            && Self::is_plot_call_id(&first.0);
-        let second = if call_or_na {
-            (
-                Self::missing_plot_id(&first.0.ty, second_e.span()),
-                Vec::new(),
-            )
-        } else {
-            self.analyze_ternary_arm(second_e, second_expected, series_condition)
-        };
+        let second = self.analyze_ternary_arm(second_e, second_expected, series_condition);
         self.changing_controls = around;
         self.keep_selected_default_origin(&cond_hir, else_first, before_first, before_second);
         self.run_lifted_outputs(&mut cond_hir);
@@ -1865,6 +1855,9 @@ impl<'r> Analyzer<'r> {
             ConditionalStatefulContext::Ternary,
             false,
         );
+        if self.refuse_conditional_id(&branch.ty, span) {
+            return self.error_expr(span);
+        }
         branch.qualifier = branch.qualifier.join(cond_hir.qualifier);
         branch.span = span;
         branch
@@ -1928,6 +1921,9 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         };
+        if self.refuse_conditional_id(&ty, span) {
+            return self.error_expr(span);
+        }
 
         if self.has_chart_code(&then_stmts) || self.has_chart_code(&else_stmts) {
             let request = self.describe_choice_for_requests(&cond_hir, &then_hir, &else_hir);
@@ -2425,6 +2421,9 @@ impl<'r> Analyzer<'r> {
         else {
             return self.error_expr(span);
         };
+        if self.refuse_conditional_id(&result_ty, span) {
+            return self.error_expr(span);
+        }
 
         let qualifier = cond_hir
             .qualifier
@@ -2696,6 +2695,9 @@ impl<'r> Analyzer<'r> {
                 return self.error_expr(span);
             }
         };
+        if self.refuse_conditional_id(&result_ty, span) {
+            return self.error_expr(span);
+        }
         if !has_default && result_ty.is_ticker_option() {
             return self.analyze_na_literal(span, Some(&result_ty));
         }
@@ -3020,6 +3022,9 @@ impl<'r> Analyzer<'r> {
                 );
                 return None;
             }
+            if self.refuse_conditional_id(&ty, span) {
+                return None;
+            }
             resolved.push(ty);
         }
         let types = resolved;
@@ -3065,15 +3070,22 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// Whether the plot or hline ID `value` is a call in its place, `na` beside one, or a
-    /// `?:` of them. These may be the branches of a `?:`, but a variable that holds an ID
-    /// may not.
-    fn is_plot_call_id(value: &HirExpr) -> bool {
-        // Only a call gives a constant ID, and only such a `?:` has an ID for its value.
-        matches!(
-            value.kind,
-            HirExprKind::ConstInt(_) | HirExprKind::ConstNa | HirExprKind::Ternary { .. }
-        )
+    /// Report a `?:`, `if` or `switch` expression whose value is a plot or hline ID
+    /// (`E0220`). True if `ty` is one.
+    fn refuse_conditional_id(&mut self, ty: &Type, span: Span) -> bool {
+        if !matches!(ty, Type::Plot | Type::Hline) {
+            return false;
+        }
+        self.error(
+            codes::E0220,
+            format!(
+                "a conditional expression cannot return a `{}` ID",
+                ty.describe()
+            ),
+            span,
+            "use the variable that holds the ID instead",
+        );
+        true
     }
 
     /// Coerce one switch-arm value to the unified result type: an `na`-literal

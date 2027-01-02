@@ -9,8 +9,9 @@
 //!   `title`, `overlay` and `dynamic_requests` by name;
 //! - when any declaration sets `dynamic_requests = false`, a `request.*()`
 //!   call may not run in a local scope;
-//! - `alertcondition()` is global-only, and a `plot()` or `hline()` call in an operand
-//!   of `?:`, `and` or `or` is drawn on every bar;
+//! - `alertcondition()` is global-only;
+//! - a `plot()` or `hline()` call that is a function argument in an operand of `?:`,
+//!   `and` or `or` is drawn on every bar, and its ID is not such an operand itself;
 //! - `na()` takes no plot or hline ID;
 //! - `timeframe_gaps` needs a `timeframe` argument;
 //! - a function may not reassign its parameters;
@@ -355,7 +356,7 @@ fn plotted(body: &str) -> Vec<Vec<f64>> {
 
 #[test]
 fn a_plot_call_in_an_operand_is_drawn_on_every_bar() {
-    let head = "indicator(\"A\")\nf(p) => close > open\n";
+    let head = "indicator(\"A\")\nf(p) => close > open\nn(p) => 1\n";
     let high = [14.0, 16.0, 17.0, 15.0];
     for (call, drawn) in [("plot(high)", high), ("hline(1)", [1.0; 4])] {
         for body in [
@@ -379,13 +380,13 @@ fn a_plot_call_in_an_operand_is_drawn_on_every_bar() {
             format!("x = close > 10 ? false : f({call})"),
             format!("x = close > 10 ? close > 11 and f({call}) : false"),
             format!("x = close > 10 ? close > 11 ? f({call}) : false : false"),
-            format!("x = close > 10 ? {call} : na"),
-            format!("x = close > 10 ? na : {call}"),
-            format!("x = f(close > 10 ? {call} : na)"),
+            format!("x = close > 10 ? n({call}) : 0"),
+            format!("x = close > 10 ? n({call}) : na"),
+            format!("x = close > 10 ? 1 + n({call}) : 0"),
         ] {
             assert_eq!(plotted(&format!("{head}{body}")), [drawn], "{body}");
         }
-        let both = format!("{head}x = close > 10 ? {call} : close > 11 ? {call} : {call}");
+        let both = format!("{head}x = close > 10 ? n({call}) : close > 11 ? n({call}) : n({call})");
         assert_eq!(plotted(&both), [drawn; 3]);
     }
     // The result of the operator is what it is without the plot.
@@ -414,6 +415,30 @@ fn a_plot_in_an_operand_has_arguments_of_every_bar() {
     assert_eq!(plotted(&body), [[1.0; 4]]);
     let body = format!("{head}a = array.from(1, 2)\nx = a.pop() == 2 ? f(plot(a.size())) : false");
     assert_eq!(plotted(&body), [[1.0; 4]]);
+}
+
+#[test]
+fn a_plot_or_hline_id_is_no_operand() {
+    for call in ["plot(close)", "hline(1)"] {
+        for (body, code) in [
+            (format!("x = close > 10 and {call}"), "E0207"),
+            (format!("x = {call} or close > 10"), "E0207"),
+            (format!("x = 1 + {call}"), "E0207"),
+            (format!("x = close > 10 ? {call} : 0"), "E0207"),
+            (format!("x = close > 10 ? {call} : na"), "E0220"),
+            (format!("x = close > 10 ? {call} : {call}"), "E0220"),
+            // The branch of an `if` or `switch` is a local scope.
+            (format!("x = if close > 10\n    {call}"), "E0254"),
+            (
+                format!("x = switch\n    close > 10 => {call}\n    => 0"),
+                "E0254",
+            ),
+        ] {
+            let errors = errors(&format!("indicator(\"A\")\n{body}"));
+            assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+            assert_eq!(errors[0].0, code, "{body}: {errors:?}");
+        }
+    }
 }
 
 #[test]
