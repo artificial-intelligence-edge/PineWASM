@@ -1002,13 +1002,20 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   missing string gives `na`. A string declared as `string s = na` is empty
   text, which is not a date. An unrecognized runtime date or zone stops
   execution with `Unsupported` at the call site.
-- **`ticker.*`** — the nine interface functions (`new`/`modify`/
-  `heikinashi`/`kagi`/`linebreak`/`pointfigure`/`renko`/`standard`/`inherit`)
-  are `CALL_PURE` builtins returning a **deterministic canonical ticker-id
-  string** built from their arguments (`<prefix>:<arg0>[:<arg1>…]`;
-  `eval_ticker`). na-propagating. **Matrix note:** real symbology resolution is
-  a host concern — the id is an opaque canonical token, not a live symbol
-  string; the signatures are PineWASM's own canonical form.
+- **`ticker.*`** — a constructed ID carries a symbol and its modifiers.
+  `ticker.new` creates one. `ticker.modify` changes only supplied options.
+  `ticker.inherit` applies the first symbol's explicit modifiers to the second
+  symbol. A new chart construction replaces the previous chart kind and
+  arguments, keeping session and adjustment settings. `ticker.standard` returns
+  the base symbol, using the chart's `syminfo.tickerid` when the argument is
+  omitted. `syminfo.prefix(id)` and `syminfo.ticker(id)` read the base symbol
+  even after several calls. An `na` operand propagates. The
+  [market data host](browser.md#constructed-ticker-ids) supplies the requested
+  prices and decides which settings are available. Cached programs with the
+  original `Ticker`, `SyminfoPrefix` and `SyminfoTicker` calls keep their
+  colon-delimited strings. Recompile to use `StructuredTicker`, `TickerPrefix`
+  and `TickerSymbol`. These are new call variants, so earlier readers reject a
+  program using them.
 - **`syminfo.*`** are host-or-default reads off `MarketData::syminfo` /
   `mintick` (see the input struct above). A host that omits a field gets the
   listed default. `syminfo.expiration_date` (epoch ms, `simple int`)

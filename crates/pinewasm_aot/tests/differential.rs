@@ -13783,7 +13783,7 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         "total = 0.0\nfor row in fp.rows()\n    total += row.buy_volume() + row.up_price()\nplot(total)\nplot(fp.rows().size())\nplot(na(fp[1]) ? na : (fp[1]).vah().down_price())\n",
         // A footprint of an earlier bar is no collection, so the write is independent.
         "var kept = array.new_float()\nkept.push(footprint.delta(fp))\nprevious = fp[1]\nplot(na(previous) ? 0 : footprint.delta(previous))\nplot(kept.size())\n",
-        "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"heikinashi:AAA\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
+        "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"@ticker1+|AAA|||||heikinashi\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
     ] {
         let source = format!("{header}{body}");
         differential_with(&source, &data, body);

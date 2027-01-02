@@ -319,6 +319,8 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         PureFunc::StrTonumber
         | PureFunc::StrLength
         | PureFunc::StrUpper
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker
         | PureFunc::StrLower
@@ -446,7 +448,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         // or numbers, all stringifiable into the canonical ticker-id; the
         // registry signature enforces the precise per-function types, so the
         // structural CSIL check only needs "some value" per operand.
-        PureFunc::Ticker(_) => vec![Req::AnyValue; n],
+        PureFunc::Ticker(_) | PureFunc::StructuredTicker(_) => vec![Req::AnyValue; n],
         // type casts: int/float take a numeric operand; bool
         // accepts numeric-or-bool; color takes a color. `string(x)` reuses
         // `StrTostring`, so it is covered above.
@@ -490,6 +492,8 @@ pub fn pure_result_ty(func: PureFunc, argc: u8, popped: &[AbstractTy]) -> Abstra
         | PureFunc::StrRepeat
         | PureFunc::StrMatch
         | PureFunc::StrFormatTime
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker => Str,
         PureFunc::StrTonumber => F64,
@@ -512,7 +516,7 @@ pub fn pure_result_ty(func: PureFunc, argc: u8, popped: &[AbstractTy]) -> Abstra
         | PureFunc::TimestampExchange
         | PureFunc::TimestampTz
         | PureFunc::TimestampString => Int,
-        PureFunc::Ticker(_) => Str,
+        PureFunc::Ticker(_) | PureFunc::StructuredTicker(_) => Str,
         // type casts: the cast names its own result type.
         PureFunc::CastInt => Int,
         PureFunc::CastFloat => F64,

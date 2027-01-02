@@ -244,7 +244,10 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
         Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
         Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
-        Some(PureFunc::TimestampString) => return None,
+        Some(PureFunc::TimestampString) => PureFunc::StructuredTicker(TickerFunc::New),
+        Some(PureFunc::StructuredTicker(_)) => PureFunc::TickerPrefix,
+        Some(PureFunc::TickerPrefix) => PureFunc::TickerSymbol,
+        Some(PureFunc::TickerSymbol) => return None,
     })
 }
 
@@ -363,6 +366,9 @@ fn pure_funcs() -> Vec<PureFunc> {
         match current {
             PureFunc::Calendar(_) => funcs.extend(CALENDAR_FIELDS.map(PureFunc::Calendar)),
             PureFunc::Ticker(_) => funcs.extend(TICKER_FUNCS.map(PureFunc::Ticker)),
+            PureFunc::StructuredTicker(_) => {
+                funcs.extend(TICKER_FUNCS.map(PureFunc::StructuredTicker));
+            }
             PureFunc::StrategyClosedTrade(_) => {
                 funcs.extend(TRADE_ACCESSORS.map(PureFunc::StrategyClosedTrade));
             }
@@ -470,7 +476,7 @@ fn every_pure_row_holds_in_the_vm() {
     let mut rng = Rng(0x1A9E5);
     let funcs = pure_funcs();
     // Four float-returning color accessors supplement the rows listed above.
-    assert_eq!(funcs.len(), 75 - 4 + 7 + 9 + 18 + 18);
+    assert_eq!(funcs.len(), 78 - 5 + 7 + 9 + 9 + 18 + 18);
     // Function -> the cell kinds it returned.
     let mut seen: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut calls = 0u64;

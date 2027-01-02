@@ -92,7 +92,7 @@ Return	60	7929
 ReadDynamicSecurity	0	0
 BuildFootprintRows	2	0
 [CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor RuntimeError ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity
-[PureFunc] 75 variants, 48 exercised, 27 never exercised
+[PureFunc] 78 variants, 48 exercised, 30 never exercised
 Na	7	78
 Nz	3	516
 MathAbs	2	358
@@ -163,12 +163,15 @@ CastBool	0	95
 CastColor	0	0
 WeekOfYear	0	0
 Calendar	0	0
-Ticker	2	0
+Ticker	0	0
 SyminfoPrefix	0	0
 SyminfoTicker	0	0
 TimestampExchange	0	0
 TimestampString	0	0
-[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar SyminfoPrefix SyminfoTicker TimestampExchange TimestampString
+StructuredTicker	2	0
+TickerPrefix	0	0
+TickerSymbol	0	0
+[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar Ticker SyminfoPrefix SyminfoTicker TimestampExchange TimestampString TickerPrefix TickerSymbol
 ";
 
 pub const PINNED: &str = r"# [modules] A program line is `P<TAB><program id>`. Each tier line under it is
@@ -399,10 +402,10 @@ chart	native	4aafca57da4d8829eafbc682b1b49f5d9929b96bca6d76665d4c9a132e42f1a6	6	
 strategy	refused:StandaloneWasmNoDesignatedPlot
 indicator	ok	19ff5a5efd50b8248893241d926467f0a262211b00a2adf6eb62208393c61bdb	284	23dec5f3c860da0d76b01c4a458433ecf764330c40e5c926bd68338e5db9afe3
 P	fixture:fixed-color-control/regression/language-strategy.pine
-chart	native	00f6698b09a3ed546bb30fb8f40b6b0d3de9a9bf0d36c956e12e8bcb277ba96f	120	f21e2c7c74681e3c3d00e53ab7e8b3309e044995412448440eb0efd1061903b1
+chart	native	7e1e3de991ca95ed92677a610e726d3f4bdfffa994c943d2b3bd62514e1f36b4	120	0e528ec1cced363bfe178cd446748a5489eeac5314a8c98217be3f49dc0ce789
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/language-strategy.pine
-chart	native	9bb5b5267d558102916c53dc0ed7f37271cdc283b932fd830d550c3bc3d57869	120	0e54c5e77685faf111157c0ce3d947a1b71162aac3a3cd208ac691736daa87d5
+chart	native	b12a6dcae6edc5f618a251c29d0bcce5af1e181f458255bb504e442a75c341f7	120	1563c28b660c65596061e357f169c9da6a9aa51fd886377ae8e366c33f95aa45
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/migration-parity-loop-bound-v6.pine
 chart	native	e903f641103c491b316946373db11eb15bdb4bb3221ccf07421184e42d4fe7e8	22	198b3fd38a1a5670ed0f244cccdcb156848e788e26a84c95f9ed8dfd41f77198
@@ -48790,8 +48793,8 @@ F	fixture:fixed-color-control/regression/language-strategy.pine	chart
 111	3	d406912bebabc06f
 112	1960	9d68f718a1d87772
 113	294	7493d7d90a8c90fc
-114	64786	da572ba3718e20e8
-115	75886	ffcb9b8c1fba7c59
+114	65326	956ae469d65c743d
+115	75886	819ef0ae44401f26
 116	25	dc0e4a2bbcf119bf
 117	18	ea29c7402695deba
 118	53	413aabfd7b2e611b
@@ -48911,8 +48914,8 @@ F	fixture:regression/language-strategy.pine	chart
 111	3	d406912bebabc06f
 112	1960	9d68f718a1d87772
 113	294	7493d7d90a8c90fc
-114	65202	a27c32096a3bf9de
-115	75886	7aa628210e21d973
+114	65742	dc2e2ca1b53ccbfd
+115	75886	586e7e1062d6bcbf
 116	25	dc0e4a2bbcf119bf
 117	18	ea29c7402695deba
 118	53	413aabfd7b2e611b

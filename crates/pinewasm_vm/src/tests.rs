@@ -12346,11 +12346,12 @@ fn array_every_and_some_empty_array_vacuous_cases() {
 
 #[test]
 fn backadjustment_and_settlement_consts_are_usable_in_ticker_new() {
-    // Each selector keeps its own slot and the skipped slots stay empty.
+    // Named modifiers must fill their own slot when preceding options
+    // are omitted.
     assert_eq!(
         str_eq_check(
             "ticker.new(\"EXCHANGE\", \"ACME\", \"regular\", backadjustment = backadjustment.on)",
-            "new:EXCHANGE:ACME:regular::backadjustment.on"
+            "@ticker1+EXCHANGE|ACME|regular||on||"
         ),
         Some(1.0)
     );
@@ -12358,7 +12359,7 @@ fn backadjustment_and_settlement_consts_are_usable_in_ticker_new() {
     assert_eq!(
         str_eq_check(
             "ticker.modify(\"ACME\", \"regular\", settlement_as_close = settlement_as_close.inherit)",
-            "modify:ACME:regular:::settlement_as_close.inherit"
+            "@ticker1+|ACME|regular||||"
         ),
         Some(1.0)
     );
@@ -27608,28 +27609,106 @@ fn timestamp_na_field_is_na() {
 // ---- ticker.* interface functions -----------------------------------------
 
 #[test]
+fn ticker_composition_flattens_modifiers_and_preserves_the_base_symbol() {
+    let program = compile(
+        r#"//@version=6
+indicator("ID")
+a = ticker.new("X","A|%/β",session.extended,adjustment.splits,backadjustment.on,settlement_as_close.off)
+b = ticker.modify(ticker.heikinashi(a), session=session.regular, backadjustment=backadjustment.inherit)
+c = ticker.inherit(b, "Z:B")
+plot(ticker.standard(a) == "X:A|%/β" ? 1 : 0)
+plot(syminfo.prefix(b) == "X" and syminfo.ticker(b) == "A|%/β" ? 1 : 0)
+plot(b == "@ticker1+X|A%7C%25%2Fβ|regular|adjustment.splits|on|off|heikinashi" ? 1 : 0)
+plot(c == "@ticker1+Z|B|regular|adjustment.splits|on|off|heikinashi" ? 1 : 0)
+plot(ticker.standard(c) == "Z:B" and ticker.heikinashi(c) == c ? 1 : 0)
+plot(ticker.standard("heikinashi:ABC") == "heikinashi:ABC" ? 1 : 0)
+plot(ticker.standard("@ticker1+X|Y|||bad||") == "@ticker1+X|Y|||bad||" ? 1 : 0)
+plot(ticker.standard("@ticker1+X|%QQ|||||") == "@ticker1+X|%QQ|||||" ? 1 : 0)
+plot(ticker.standard("@ticker2+X|Y|||||") == "@ticker2+X|Y|||||" ? 1 : 0)
+plot(ticker.new("Z","A|B") != ticker.new("Z|A","B") ? 1 : 0)
+"#,
+    );
+    let out = run(
+        &program,
+        &data_from_close(&[1., 2.]),
+        &RunOptions::default(),
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.plots.len(), 10);
+    for (i, plot) in out.plots.iter().enumerate() {
+        assert_eq!(floats(&plot.values), vec![Some(1.); 2], "plot {i}");
+    }
+}
+
+#[test]
+fn ticker_encoding_enforces_the_string_limit_after_escaping() {
+    let out = run_outcome(
+        "indicator(\"ID\")\nplot(str.length(ticker.new(\"Z\", str.repeat(\"/\", 14000))))\n",
+        &[1.],
+        &RunOptions {
+            max_string_bytes_per_run: 40_960,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(out.errors[0].kind, RuntimeErrorKind::StringLimitExceeded);
+    assert_eq!(out.bars_executed, 0);
+}
+
+#[test]
+fn a_constructed_symbol_does_not_fall_back_to_unmodified_prices() {
+    let program = compile(
+        r#"//@version=6
+indicator("ID")
+a = ticker.heikinashi(ticker.new("Z", "A", session.extended))
+plot(request.security(a, "1W", close))
+plot(request.security(ticker.standard(a), "1W", close))
+"#,
+    );
+    let mut data = nine_daily_closes();
+    data.request_data
+        .insert("security/Z:A/1W/close".into(), vec![5.; 9]);
+    let first = run(&program, &data, &RunOptions::default());
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert_eq!(floats(&first.plots[0].values), vec![None; 9]);
+    assert_eq!(floats(&first.plots[1].values), vec![Some(5.); 9]);
+    data.request_data.insert(
+        "security/@ticker1+Z|A|extended||||heikinashi/1W/close".into(),
+        vec![6.; 9],
+    );
+    let second = run(&program, &data, &RunOptions::default());
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    for (i, n) in [6., 5.].into_iter().enumerate() {
+        assert_eq!(floats(&second.plots[i].values), vec![Some(n); 9]);
+    }
+}
+
+#[test]
 fn ticker_heikinashi_returns_deterministic_string() {
     // A non-empty, deterministic canonical ticker-id string.
     assert_eq!(
-        str_eq_check("ticker.heikinashi(\"ACME\")", "heikinashi:ACME"),
+        str_eq_check(
+            "ticker.heikinashi(\"ACME\")",
+            "@ticker1+|ACME|||||heikinashi"
+        ),
         Some(1.0)
     );
     // Standard/renko/kagi fold their args deterministically too.
+    assert_eq!(str_eq_check("ticker.standard(\"ACME\")", "ACME"), Some(1.0));
     assert_eq!(
-        str_eq_check("ticker.standard(\"ACME\")", "standard:ACME"),
+        str_eq_check(
+            "ticker.renko(\"ACME\", \"ATR\", 10)",
+            "@ticker1+|ACME|||||renko|ATR|10"
+        ),
         Some(1.0)
     );
     assert_eq!(
-        str_eq_check("ticker.renko(\"ACME\", \"ATR\", 10)", "renko:ACME:ATR:10"),
-        Some(1.0)
-    );
-    assert_eq!(
-        str_eq_check("ticker.kagi(\"ACME\", 3)", "kagi:ACME:3"),
+        str_eq_check("ticker.kagi(\"ACME\", 3)", "@ticker1+|ACME|||||kagi|3"),
         Some(1.0)
     );
     // new joins prefix + ticker.
     assert_eq!(
-        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "new:EXCHANGE:ACME"),
+        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
 }
@@ -29652,39 +29731,34 @@ fn ticker_optional_arguments_fill_gaps_without_changing_trailing_ids() {
     assert_eq!(
         str_eq_check(
             "ticker.renko(symbol = \"ACME\", style = \"ATR\", param = 14, source = \"Close\")",
-            "renko:ACME:ATR:14:false:Close"
+            "@ticker1+|ACME|||||renko|ATR|14|false|Close"
         ),
         Some(1.0)
     );
     // A *trailing* omission still emits no argument, so the canonical id of an
     // existing call is unchanged by the added optional parameters.
     assert_eq!(
-        str_eq_check("ticker.renko(\"ACME\", \"ATR\", 14)", "renko:ACME:ATR:14"),
+        str_eq_check(
+            "ticker.renko(\"ACME\", \"ATR\", 14)",
+            "@ticker1+|ACME|||||renko|ATR|14"
+        ),
         Some(1.0)
     );
     assert_eq!(
-        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "new:EXCHANGE:ACME"),
+        str_eq_check("ticker.new(\"EXCHANGE\", \"ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
-    assert_eq!(
-        str_eq_check("ticker.modify(\"ACME\")", "modify:ACME"),
-        Some(1.0)
-    );
+    assert_eq!(str_eq_check("ticker.modify(\"ACME\")", "ACME"), Some(1.0));
 }
 
 #[test]
 fn ticker_standard_without_a_symbol_reads_the_chart_ticker_id() {
-    // `symbol` defaults to the chart's own symbol. The canonical id cannot
-    // say "current", so the omitted argument materializes a `syminfo.tickerid`
-    // read rather than folding to a bare `standard` prefix.
+    // The omitted symbol comes from the chart's current ticker ID.
     let src = "indicator(\"T\")\n\
-               plot(ticker.standard() == \"standard:\" + syminfo.tickerid ? 1.0 : 0.0)\n";
+               plot(ticker.standard() == syminfo.tickerid ? 1.0 : 0.0)\n";
     assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
     assert_eq!(
-        str_eq_check(
-            "ticker.standard(\"EXCHANGE:ACME\")",
-            "standard:EXCHANGE:ACME"
-        ),
+        str_eq_check("ticker.standard(\"EXCHANGE:ACME\")", "EXCHANGE:ACME"),
         Some(1.0)
     );
 }
@@ -31664,4 +31738,55 @@ plot(ta.correlation(x, 1, n))"#
         }
         assert_eq!(plots[2], [None; 8]);
     }
+}
+
+#[test]
+fn cached_ticker_calls_keep_their_original_text_and_split_rules() {
+    use pinewasm_csil::CsilInstr;
+    let mut program = compile(
+        r#"//@version=6
+indicator("Cached ticker")
+s = ticker.heikinashi("X:Y")
+plot(s == "heikinashi:X:Y" ? 1 : 0)
+plot(syminfo.prefix(s) == "heikinashi" ? 1 : 0)
+plot(syminfo.ticker(s) == "X:Y" ? 1 : 0)"#,
+    );
+    let data = data_from_close(&[1.]);
+    let check = |program: &CsilProgram, expected: f64| {
+        let out = run(program, &data, &RunOptions::default());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.plots.len(), 3);
+        for plot in &out.plots {
+            assert_eq!(floats(&plot.values), [Some(expected)]);
+        }
+    };
+    check(&program, 0.);
+    for op in program.functions.iter_mut().flat_map(|f| &mut f.code) {
+        if let CsilInstr::CallPure { func, .. } = op {
+            *func = match *func {
+                PureFunc::StructuredTicker(f) => PureFunc::Ticker(f),
+                PureFunc::TickerPrefix => PureFunc::SyminfoPrefix,
+                PureFunc::TickerSymbol => PureFunc::SyminfoTicker,
+                f => f,
+            };
+        }
+    }
+    check(&program, 1.);
+}
+
+#[test]
+fn ticker_inheritance_changes_only_specified_fields_and_chart_kind() {
+    let plots = run_close(
+        r#"//@version=6
+indicator("Inheritance")
+src = ticker.modify("X:X", backadjustment=backadjustment.off)
+target = ticker.heikinashi(ticker.new("Z","A","night",adjustment.splits,backadjustment.on))
+s = ticker.inherit(src,target)
+plot(s == "@ticker1+Z|A|night|adjustment.splits|off||heikinashi" ? 1 : 0)
+k = ticker.kagi(style="ATR", symbol=s, param=3.5)
+plot(k == "@ticker1+Z|A|night|adjustment.splits|off||kagi|3.5|ATR" ? 1 : 0)
+plot(ticker.standard(k) == "Z:A" ? 1 : 0)"#,
+        &[10.],
+    );
+    assert_eq!(plots, vec![vec![Some(1.)]; 3]);
 }

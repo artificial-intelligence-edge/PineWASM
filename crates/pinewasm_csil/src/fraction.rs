@@ -428,7 +428,9 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         | PureFunc::StrategyConvertToAccount
         | PureFunc::StrategyConvertToSymbol
         | PureFunc::StrategyDefaultEntryQty => false,
-        PureFunc::Ticker(func) => ticker_reads_whole_part(func, operand),
+        PureFunc::Ticker(func) | PureFunc::StructuredTicker(func) => {
+            ticker_reads_whole_part(func, operand)
+        }
         // String, color or symbol parameters only.
         PureFunc::StrTonumber
         | PureFunc::StrLength
@@ -451,6 +453,8 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         | PureFunc::ColorTFloat
         | PureFunc::TimeframeInSeconds
         | PureFunc::CastColor
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker => false,
     }

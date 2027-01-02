@@ -289,6 +289,7 @@ mod ta;
 mod ta_input_install;
 mod ta_params;
 mod ta_site;
+mod ticker;
 
 /// Aeneas root for the current VM's bounded Color push transition.
 #[cfg(feature = "aeneas")]
@@ -14001,11 +14002,8 @@ impl Vm {
         }
     }
 
-    /// Fold a `ticker.*` call's arguments into a deterministic canonical
-    /// ticker-id string. The form is `<prefix>:<arg0>[:<arg1>...]` for the
-    /// derived-chart functions and a joined form for `new`/`modify`/`inherit`.
-    /// Any `na` argument yields `na`.
-    fn eval_ticker(func: TickerFunc, args: &[Value]) -> Value {
+    /// Use the same numeric formatting for current and cached ticker calls.
+    fn eval_ticker(func: TickerFunc, args: &[Value], structured: bool) -> Value {
         // Stringify one argument for the canonical id; `na` short-circuits the
         // whole result to na.
         fn token(v: &Value) -> Option<String> {
@@ -14020,15 +14018,16 @@ impl Vm {
                 Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => None,
             }
         }
-        let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
-        parts.push(func.canonical_prefix().to_string());
-        for a in args {
-            match token(a) {
-                Some(t) => parts.push(t),
-                None => return Value::Na,
-            }
+        let Some(mut parts) = args.iter().map(token).collect::<Option<Vec<_>>>() else {
+            return Value::Na;
+        };
+        if structured {
+            ticker::compose(func, &parts).map_or(Value::Na, Value::String)
+        } else {
+            // Older programs can display or compare the opaque spelling.
+            parts.insert(0, func.canonical_prefix().to_string());
+            Value::String(parts.join(":"))
         }
-        Value::String(parts.join(":"))
     }
 
     /// Conservative byte bound for rendering one scalar into a string.
@@ -14100,7 +14099,9 @@ impl Vm {
                         .saturating_add(placeholders.saturating_mul(max_sub)),
                 )
             }
-            PureFunc::SyminfoPrefix
+            PureFunc::TickerPrefix
+            | PureFunc::TickerSymbol
+            | PureFunc::SyminfoPrefix
             | PureFunc::SyminfoTicker
             | PureFunc::StrUpper
             | PureFunc::StrLower
@@ -14191,6 +14192,18 @@ impl Vm {
                 _ => 64,
             }),
             PureFunc::TimeframeFromSeconds => Some(64),
+            PureFunc::StructuredTicker(_) => Some(
+                // Each escaped byte needs at most three bytes. A finite
+                // decimal, even subnormal, fits in 327 bytes. Reserve the
+                // marker, chart kind and field delimiters separately.
+                args.iter()
+                    .map(|v| match v {
+                        Value::String(text) => text.len().saturating_mul(3),
+                        Value::Float(_) => 327,
+                        _ => 20,
+                    })
+                    .fold(64usize, usize::saturating_add),
+            ),
             PureFunc::Ticker(_) => Some(
                 args.iter()
                     .map(Self::rendered_value_bytes)
@@ -14527,6 +14540,10 @@ impl Vm {
                 None => Value::Na,
                 Some(s) => Value::Int(text_functions::length(s)),
             },
+            PureFunc::TickerPrefix | PureFunc::TickerSymbol => self
+                .pure_str(func, &args[0], pc)?
+                .and_then(|symbol| ticker::part(symbol, func == PureFunc::TickerPrefix))
+                .map_or(Value::Na, Value::String),
             // Split a ticker id on its first `:`. An id with no prefix has no
             // exchange to report (`na`) and is entirely its own symbol name.
             PureFunc::SyminfoPrefix | PureFunc::SyminfoTicker => {
@@ -14878,7 +14895,8 @@ impl Vm {
             // ticker.*(...): fold the arguments into a deterministic canonical
             // ticker-id string. Any na argument yields na. Real symbology resolution is a host
             // concern.
-            PureFunc::Ticker(tf) => Self::eval_ticker(tf, args),
+            PureFunc::Ticker(tf) => Self::eval_ticker(tf, args, false),
+            PureFunc::StructuredTicker(tf) => Self::eval_ticker(tf, args, true),
 
             // weekofyear(time[, timezone]): ISO 8601 week-of-year of the
             // decomposed date. na time/tz -> na; default tz `syminfo.timezone`.

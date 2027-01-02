@@ -3236,7 +3236,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
     vec![
         str_function(
             "ticker.new",
-            PureFunc::Ticker(TickerFunc::New),
+            PureFunc::StructuredTicker(TickerFunc::New),
             vec![
                 sym("prefix", true),
                 sym("ticker", true),
@@ -3252,7 +3252,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.modify",
-            PureFunc::Ticker(TickerFunc::Modify),
+            PureFunc::StructuredTicker(TickerFunc::Modify),
             vec![
                 sym("tickerid", true),
                 sym("session", false),
@@ -3264,7 +3264,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.heikinashi",
-            PureFunc::Ticker(TickerFunc::Heikinashi),
+            PureFunc::StructuredTicker(TickerFunc::Heikinashi),
             vec![sym("symbol", true)],
             PureResult::String,
         ),
@@ -3272,7 +3272,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         // analyze_pure_call. Both families also accept series arguments.
         str_function(
             "ticker.kagi",
-            PureFunc::Ticker(TickerFunc::Kagi),
+            PureFunc::StructuredTicker(TickerFunc::Kagi),
             vec![
                 string_param("symbol", true),
                 numeric_param("reversal", true),
@@ -3281,13 +3281,13 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.linebreak",
-            PureFunc::Ticker(TickerFunc::Linebreak),
+            PureFunc::StructuredTicker(TickerFunc::Linebreak),
             vec![sym("symbol", true), count("number_of_lines")],
             PureResult::String,
         ),
         str_function(
             "ticker.pointfigure",
-            PureFunc::Ticker(TickerFunc::Pointfigure),
+            PureFunc::StructuredTicker(TickerFunc::Pointfigure),
             vec![
                 sym("symbol", true),
                 sym("source", true),
@@ -3299,7 +3299,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.renko",
-            PureFunc::Ticker(TickerFunc::Renko),
+            PureFunc::StructuredTicker(TickerFunc::Renko),
             vec![
                 sym("symbol", true),
                 sym("style", true),
@@ -3311,7 +3311,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.standard",
-            PureFunc::Ticker(TickerFunc::Standard),
+            PureFunc::StructuredTicker(TickerFunc::Standard),
             // `symbol` is optional, defaulting to the chart's own
             // symbol. The canonical id has no way to say "current", so an
             // omitted argument materializes an explicit `syminfo.tickerid`
@@ -3324,7 +3324,7 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         ),
         str_function(
             "ticker.inherit",
-            PureFunc::Ticker(TickerFunc::Inherit),
+            PureFunc::StructuredTicker(TickerFunc::Inherit),
             vec![sym("from_tickerid", true), sym("symbol", true)],
             PureResult::String,
         ),
@@ -3334,13 +3334,13 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
         // function table and a bare read against the constant table.
         str_function(
             "syminfo.prefix",
-            PureFunc::SyminfoPrefix,
+            PureFunc::TickerPrefix,
             vec![sym("symbol", true)],
             PureResult::String,
         ),
         str_function(
             "syminfo.ticker",
-            PureFunc::SyminfoTicker,
+            PureFunc::TickerSymbol,
             vec![sym("symbol", true)],
             PureResult::String,
         ),
