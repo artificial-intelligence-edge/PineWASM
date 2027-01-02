@@ -326,6 +326,7 @@ fn live_ticks_give_the_values_of_a_run_over_the_finished_bars() {
             volume: 1.0,
             time: finished.time[last],
             trading_day: None,
+            time_now: None,
             is_bar_close: closes_bar,
         }]);
         assert!(

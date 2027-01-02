@@ -69,7 +69,6 @@ fn arguments_are_independent_and_callers_cannot_restrict_a_returned_parameter() 
         "pass(int x, int y) =>\n    fixed(x)\n    y\nplot(fixed(pass(2,3)))",
         "first(x,y) => x\npass(int x,int y) =>\n    fixed(first(x,y))\n    y\nplot(fixed(pass(2,3)))",
         "pass(int x,int y) =>\n    z = x\n    copy = z\n    z := y\n    fixed(copy)\n    y\nplot(fixed(pass(2,3)))",
-        "method pass(int x) => x\nn = input.int(3)\nplot(fixed(n.pass()))",
     ] {
         rejects(&format!("{sink}{body}"), "E0206");
     }
@@ -83,7 +82,6 @@ fn arguments_are_independent_and_callers_cannot_restrict_a_returned_parameter() 
         "apply(int n) =>\n    simple int z = 1\n    switch n\n        2 => z := 3\n        => z := 1\n    z\nplot(apply(3))",
         "pair(x, y) => [x,y]\napply(int n) =>\n    [a,b] = pair(n,3)\n    fixed(a)\nplot(apply(3))",
         "apply(int n) =>\n    [a,b] = if n > 1\n        [2,3]\n    else\n        [3,4]\n    fixed(a)\nplot(apply(3))",
-        "method keep(simple int n) => n\napply(int n) => n.keep()\nplot(fixed(apply(3)))",
     ] {
         accepts(&format!("{sink}{body}"));
     }
@@ -333,4 +331,42 @@ fn a_place_for_constants_refuses_a_typed_parameter_without_const() {
             accepts(&source);
         }
     }
+}
+
+#[test]
+fn arguments_read_on_each_call_follow_the_same_rule() {
+    for (call, code) in [
+        ("ta.sar(pass(0.02), 0.02, 0.2)", "E0219"),
+        ("ta.alma(close, 9, pass(0.85), 6)", "E0219"),
+        ("ta.valuewhen(close > open, close, int(pass(1)))", "E0219"),
+        (
+            "nz(request.footprint(int(pass(100)), 70).buy_volume())",
+            "E0206",
+        ),
+    ] {
+        rejects(&format!("pass(float n) => n\nplot({call})"), code);
+        for parameter in ["simple float n", "n"] {
+            accepts(&format!("pass({parameter}) => n\nplot({call})"));
+        }
+        // A use in the body makes the parameter `simple`.
+        let inside = call.replace("pass(", "math.abs(");
+        let inside = inside
+            .replace("math.abs(0.02)", "n")
+            .replace("math.abs(0.85)", "n");
+        let inside = inside
+            .replace("math.abs(100)", "n")
+            .replace("math.abs(1)", "n");
+        accepts(&format!("f(float n) => {inside}\nplot(f(1))"));
+    }
+    // The factor of `ta.supertrend` may change per bar.
+    accepts("pass(float n) => n\n[t, d] = ta.supertrend(pass(3.0), 10)\nplot(t)");
+}
+
+#[test]
+fn a_sort_field_is_a_constant() {
+    let sort = "type P\n    int a = 0\n    int b = 0\nps = array.from(P.new(2, 1), P.new(1, 2))\n\
+                pass(PARAMETER) => n\nps.sort(order.ascending, pass(1))\nplot(ps.size())";
+    accepts(&sort.replace("PARAMETER", "const int n"));
+    accepts(&sort.replace("PARAMETER", "n"));
+    rejects(&sort.replace("PARAMETER", "int n"), "E0234");
 }

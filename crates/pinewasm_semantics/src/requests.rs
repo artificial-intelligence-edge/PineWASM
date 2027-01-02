@@ -66,7 +66,22 @@ fn divides(tree: &HtfExpr) -> bool {
         HtfExpr::Binary { op, lhs, rhs, .. } => *op == BinOp::Div || divides(lhs) || divides(rhs),
         HtfExpr::Neg(inner)
         | HtfExpr::History { source: inner, .. }
-        | HtfExpr::HistoryRealtime { source: inner, .. } => divides(inner),
+        | HtfExpr::HistoryRealtime { source: inner, .. }
+        | HtfExpr::Ta {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        }
+        | HtfExpr::TaInput {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        }
+        | HtfExpr::TaFormula {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        } => divides(inner),
         _ => false,
     }
 }
@@ -77,7 +92,7 @@ const INEXACT_INTS: f64 = (1_u64 << 53) as f64;
 /// The least and the greatest value that the tree of an int can have, besides `na`. `None`
 /// where it may not give the int that a chart has: it divides, or a part of it has a
 /// fraction or can be 2^53 or more in size. All ints of a tree are made of constants, because
-/// its prices and its `ta.*` functions give floats. A constant with a fraction is what a
+/// its prices and other `ta.*` functions give floats. A constant with a fraction is what a
 /// function that divides was worked out into.
 fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
     let of_ends = |ends: [f64; 4]| {
@@ -103,6 +118,26 @@ fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
             let other = otherwise.as_deref().map_or(Some(one), whole_range)?;
             of_ends([one.0, one.1, other.0, other.1])
         }
+        // Integer change is exact on the float tree only if both endpoints
+        // and every possible difference stay in the exact range.
+        HtfExpr::Ta {
+            func: TaFunc::Change,
+            source,
+            ..
+        }
+        | HtfExpr::TaInput {
+            func: TaFunc::Change,
+            source,
+            ..
+        }
+        | HtfExpr::TaFormula {
+            func: TaFunc::Change,
+            source,
+            ..
+        } => {
+            let (lo, hi) = whole_range(source)?;
+            (lo - hi, hi - lo)
+        }
         HtfExpr::Binary { op, lhs, rhs, .. } => {
             let (lhs, rhs) = (whole_range(lhs)?, whole_range(rhs)?);
             match op {
@@ -120,6 +155,14 @@ fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
         _ => return None,
     };
     (least > -INEXACT_INTS && greatest < INEXACT_INTS).then_some((least, greatest))
+}
+
+/// What published versions accept of a request, apart from its expression.
+struct Published {
+    /// They take its symbol, its timeframe and its merge modes.
+    older: bool,
+    /// The call is in the end of a `for`, where they take only a tree.
+    in_for_end: bool,
 }
 
 /// The point to go back to before a requested expression is analyzed again.
@@ -149,6 +192,8 @@ struct RequestCheckpoint {
     nesting_reported: bool,
     request_nodes: usize,
     request_limit_reported: bool,
+    /// Whether each active function call has reported its skipped history.
+    warned_history: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +628,30 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Report a style or a display set where a request needs a string. Both are
+    /// constant text in the program, so their type is what tells them apart.
+    fn refuse_option_as_string(
+        &mut self,
+        callee: &str,
+        param: &str,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        if !value.ty.is_output_option() {
+            return false;
+        }
+        self.error(
+            codes::E0205,
+            format!(
+                "`{callee}` argument `{param}` must be string, found {}",
+                value.ty.describe()
+            ),
+            span,
+            "expected string",
+        );
+        true
+    }
+
     /// An empty or chart-symbol string resolves to the chart's own feed
     /// (`syminfo.tickerid`). A constant empty symbol, written directly or
     /// through a const binding, is read as `syminfo.tickerid`, so every later
@@ -848,7 +917,7 @@ impl<'r> Analyzer<'r> {
         // Older requests in an end use the values from before the loop.
         // A counted loop inside the request still rechecks its own end.
         let ends = std::mem::take(&mut self.for_ends);
-        let result = self.analyze_security_operands(args, span, shape);
+        let result = self.analyze_security_operands(args, span, shape, !ends.is_empty());
         self.for_ends = ends;
         result
     }
@@ -858,6 +927,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
         shape: RequestShape,
+        in_for_end: bool,
     ) -> HirExpr {
         // Bind by position then name, keeping the sparse layout: the optional
         // `gaps`/`lookahead` can be supplied by name independently (a named
@@ -908,7 +978,13 @@ impl<'r> Analyzer<'r> {
         );
         let chart_alias = self.chart_symbol_for_empty(&symbol_hir);
         let fixed_symbol = chart_alias.as_ref().unwrap_or(&symbol_hir);
-        let mut ok = !symbol_hir.ty.is_error();
+        let mut ok = !symbol_hir.ty.is_error()
+            && !self.refuse_option_as_string(
+                "request.security",
+                "symbol",
+                &symbol_hir,
+                symbol_arg.span(),
+            );
         let mut external_symbol: Option<String> = None;
         let mut symbol_input = None;
         let mut evaluator = Evaluator::Chart;
@@ -1124,8 +1200,11 @@ impl<'r> Analyzer<'r> {
         // For the chart's own symbol, an expression that the tree cannot hold
         // becomes a program of its own (`request_program.rs`).
         let before = self.diagnostics.mark();
-        let older = !dynamic && self.newer_calls.len() == newer;
-        let requested = self.analyze_requested(expression_arg, span, shape, evaluator, older);
+        let published = Published {
+            older: !dynamic && self.newer_calls.len() == newer,
+            in_for_end,
+        };
+        let requested = self.analyze_requested(expression_arg, span, shape, evaluator, published);
         if evaluator == Evaluator::Either {
             for diagnostic in self.diagnostics.kept_since_mut(before) {
                 if diagnostic.code.as_deref() == Some(codes::E0244) {
@@ -1511,7 +1590,16 @@ impl<'r> Analyzer<'r> {
             if expr.ty == Type::Int
                 && matches!(
                     expr.kind,
-                    HirExprKind::ConstInt(_) | HirExprKind::Binary { .. }
+                    HirExprKind::ConstInt(_)
+                        | HirExprKind::Binary { .. }
+                        | HirExprKind::TaCall {
+                            func: TaFunc::Change,
+                            ..
+                        }
+                        | HirExprKind::TaCallDynamic {
+                            func: TaFunc::Change,
+                            ..
+                        }
                 )
                 && !self.request_large_int.get()
                 && !divides(tree)
@@ -1543,15 +1631,21 @@ impl<'r> Analyzer<'r> {
     ///
     /// Returns `None` when an input supplies a length. Those bindings target
     /// the MACD's own state parameters, which no `ta.ema` node can carry.
+    /// The call is written in the request, so it reads no length when it runs.
     fn request_macd_elements(
         &mut self,
         state: u32,
         args: Vec<HirExpr>,
         span: Span,
     ) -> Option<Vec<HirExpr>> {
-        let [fast, slow, signal] = self.ta_states.get(state as usize)?.params[..] else {
+        let decl = self.ta_states.get(state as usize)?;
+        let [fast, slow, signal] = decl.params[..] else {
             return None;
         };
+        debug_assert_eq!(
+            decl.runtime_params, 0,
+            "a call written in a request reads no length when it runs"
+        );
         let follows_input = |param| {
             let target = pinewasm_hir::TaInputTarget::State { state, param };
             self.ta_input_bindings.find(target).is_some()
@@ -1565,6 +1659,7 @@ impl<'r> Analyzer<'r> {
             self.ta_states.push(TaStateDecl {
                 func: TaFunc::Ema,
                 params: vec![length],
+                runtime_params: 0,
             });
             id
         };
@@ -1604,6 +1699,8 @@ impl<'r> Analyzer<'r> {
     /// symbol any other one becomes a program that runs like the script does on
     /// a chart, so it is analyzed again as the chart's own code: its lengths
     /// follow the inputs as they do there, and its operands run left to right.
+    /// So does one whose tree would keep a length at the value the input defaults
+    /// give, except where only a tree is accepted.
     ///
     /// No expression may depend on something that a loop around the call changes,
     /// with one exception. Published versions accept a tree of a float or a bool in a loop
@@ -1616,7 +1713,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
         shape: RequestShape,
         evaluator: Evaluator,
-        older: bool,
+        Published { older, in_for_end }: Published,
     ) -> Option<RequestedExpression> {
         let in_a_loop = !self.inside_request && !self.loops_around.is_empty();
         if in_a_loop && self.refused_expressions > MAX_REFUSED_EXPRESSIONS {
@@ -1636,11 +1733,13 @@ impl<'r> Analyzer<'r> {
         let external = evaluator != Evaluator::Chart;
         let site = self.site(expression_arg.span());
         let known = !external && !nested && self.program_sites.contains(&site);
+        let outer = self.request_keeps_default.replace(false);
         let requested = if known {
             None
         } else {
             self.analyze_requested_as(expression_arg, span, shape, evaluator, nested)
         };
+        let keeps_default = self.request_keeps_default.replace(outer);
         let tree = (requested.as_ref()).is_some_and(|requested| {
             requested.ok
                 && !requested.needs_program
@@ -1650,14 +1749,22 @@ impl<'r> Analyzer<'r> {
         let int = (requested.iter()).any(|requested| requested.types.contains(&Type::Int));
         let as_published =
             older && tree && !int && (self.loop_depth == 0 || self.stateful_constructs == stateful);
-        let requested = if tree || external || nested {
+        // A program follows the inputs where the tree cannot. The end of a `for`, and a
+        // loop that changes what the expression depends on, take only the tree.
+        let only_tree =
+            as_published && (in_for_end || self.changed_by_a_loop(names, variables).is_some());
+        let follows = tree && keeps_default && !external && !nested && !only_tree;
+        let as_published = as_published && !follows;
+        let requested = if (tree && !follows) || external || nested {
             requested
         } else {
             self.rewind_request(&before);
             // A library that is first used here has its requests analyzed again, and the
             // errors of those that a loop refused are gone.
             self.refused_expressions = refused;
-            self.program_sites.insert(site);
+            if !tree {
+                self.program_sites.insert(site);
+            }
             self.analyze_requested_program(expression_arg, span, shape)
         };
         self.inside_request = nested;
@@ -1728,6 +1835,9 @@ impl<'r> Analyzer<'r> {
             nesting_reported: self.nesting_reported,
             request_nodes: self.request_nodes,
             request_limit_reported: self.request_limit_reported,
+            warned_history: (self.function_scope_bases.iter())
+                .map(|frame| frame.warned_history)
+                .collect(),
         }
     }
 
@@ -1762,6 +1872,10 @@ impl<'r> Analyzer<'r> {
         self.nesting_reported = before.nesting_reported;
         self.request_nodes = before.request_nodes;
         self.request_limit_reported = before.request_limit_reported;
+        // A warning that is gone can be reported again.
+        for (frame, &warned) in (self.function_scope_bases.iter_mut()).zip(&before.warned_history) {
+            frame.warned_history = warned;
+        }
     }
 
     /// The value or values of a requested expression.
@@ -1778,6 +1892,11 @@ impl<'r> Analyzer<'r> {
         let conditional = self.conditional_stateful_context.take();
         let initializer = std::mem::take(&mut self.in_var_initializer);
         let loop_depth = std::mem::take(&mut self.loop_depth);
+        // The same holds for a condition around a call of the function that
+        // contains the request.
+        let guards: Vec<_> = (self.function_scope_bases.iter_mut())
+            .map(|frame| frame.history_guard.take())
+            .collect();
         let mut inner = expression_arg;
         while let ast::Expr::Group { inner: grouped, .. } = inner {
             inner = grouped;
@@ -1814,6 +1933,9 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
+        for (frame, guard) in self.function_scope_bases.iter_mut().zip(guards) {
+            frame.history_guard = guard;
+        }
         self.loop_depth = loop_depth;
         self.in_var_initializer = initializer;
         self.conditional_stateful_context = conditional;
@@ -2231,6 +2353,7 @@ impl<'r> Analyzer<'r> {
         fallback: Span,
         value: i64,
     ) {
+        self.request_keeps_default.set(true);
         let site = target.and_then(|target| self.ta_input_sites.get(&target).copied());
         let (span, func, param) = match site {
             Some(site) => (site.span, site.func, site.param),
@@ -2246,6 +2369,20 @@ impl<'r> Analyzer<'r> {
                 external: self.request_lowering.get() == RequestLowering::Host,
                 follows_on_chart: false,
             });
+    }
+
+    /// The length of the TA call `state` in a tree. A call of the chart that
+    /// reads its length when it runs gives the one of the input defaults, and
+    /// `None` without a legal one. Its declaration holds only a placeholder.
+    fn tree_length(&self, state: u32) -> Option<i64> {
+        let decl = self.ta_states.get(state as usize)?;
+        if decl.runtime_params & 1 == 0 {
+            return decl.params.first().copied();
+        }
+        let target = pinewasm_hir::TaInputTarget::State { state, param: 0 };
+        let length = *self.input_default_lengths.get(&target)?;
+        self.record_request_default_length(Some(target), Span::dummy(), length);
+        Some(length)
     }
 
     /// Whether the length stored for a chart TA site is the one its input
@@ -2528,14 +2665,15 @@ impl<'r> Analyzer<'r> {
         // The length is the first parameter of the states here.
         let length_of = |state| pinewasm_hir::TaInputTarget::State { state, param: 0 };
         match &expr.kind {
-            // Slot-based ta.* (ta.sma/ta.change): the source lowers, the site
-            // takes its own secondary-context state slot.
+            // The compact evaluator subtracts numbers. Boolean transitions
+            // need typed requested bars. Integer differences also pass the
+            // exact-range check in lower_htf_expr.
             HirExprKind::TaCall {
                 func,
                 slot,
                 source,
                 length,
-            } if matches!(func, TaFunc::Sma | TaFunc::Change) => {
+            } if expr.ty != Type::Bool && matches!(func, TaFunc::Sma | TaFunc::Change) => {
                 let slot = slot.0;
                 let binding = self.ta_input_bindings.find(match func {
                     TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot },
@@ -2554,10 +2692,10 @@ impl<'r> Analyzer<'r> {
             HirExprKind::CallTaState {
                 func: TaFunc::Atr,
                 state,
-                args,
-            } if args.is_empty() => {
+                ..
+            } => {
                 let binding = self.ta_input_bindings.find(length_of(*state));
-                let length = *self.ta_states.get(*state as usize)?.params.first()?;
+                let length = self.tree_length(*state)?;
                 let length = u32::try_from(length)
                     .ok()
                     .filter(|length| (1..=100_000).contains(length))?;
@@ -2597,12 +2735,12 @@ impl<'r> Analyzer<'r> {
                 func: func @ (TaFunc::Ema | TaFunc::Hma | TaFunc::Vwma | TaFunc::Rsi | TaFunc::Wma),
                 state,
                 args,
-            } if args.len() == 1 => {
+            } if !args.is_empty() => {
                 let binding = self.ta_input_bindings.find(length_of(*state));
                 if binding.is_some_and(|binding| binding.negated) {
                     return None;
                 }
-                let length = *self.ta_states.get(*state as usize)?.params.first()?;
+                let length = self.tree_length(*state)?;
                 let length = u32::try_from(length).ok().filter(|length| {
                     (*func != TaFunc::Hma || *length >= 2) && (1..=100_000).contains(length)
                 })?;
@@ -2652,6 +2790,31 @@ impl<'r> Analyzer<'r> {
                     ta_slot,
                     length,
                     source: Box::new(src),
+                })
+            }
+            // A `ta.sma`, `ta.wma` or `ta.change` of the chart that reads a
+            // length without a formula keeps the default here.
+            HirExprKind::TaCallDynamic {
+                func: func @ (TaFunc::Sma | TaFunc::Wma | TaFunc::Change),
+                slot,
+                source,
+                length: length_expr,
+            } if expr.ty != Type::Bool => {
+                let target = match func {
+                    TaFunc::Change => pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
+                    _ => pinewasm_hir::TaInputTarget::Sma { slot: slot.0 },
+                };
+                let default = *self.input_default_lengths.get(&target)?;
+                let length = u32::try_from(default).ok()?;
+                let source = self.lower_htf_expr(source, next_ta_slot, next_history_slot)?;
+                let ta_slot = *next_ta_slot;
+                *next_ta_slot += 1;
+                self.record_request_default_length(Some(target), length_expr.span, default);
+                Some(HtfExpr::Ta {
+                    func: *func,
+                    ta_slot,
+                    length,
+                    source: Box::new(source),
                 })
             }
             // Other engine-backed ta.* remain E0244.
@@ -2789,8 +2952,8 @@ impl<'r> Analyzer<'r> {
             let value = offset.evaluate(&|_| None)?;
             let offset = match value {
                 InputValue::Int(x) => u32::try_from(x).ok()?,
-                InputValue::Float(x) if x.trunc() >= 0.0 && x.trunc() <= f64::from(u32::MAX) => {
-                    x.trunc() as u32
+                InputValue::Float(x) if x.floor() >= 0.0 && x.floor() <= f64::from(u32::MAX) => {
+                    x.floor() as u32
                 }
                 _ => return None,
             };
@@ -2815,10 +2978,10 @@ impl<'r> Analyzer<'r> {
             HirExprKind::ConstInt(value) => u32::try_from(*value).ok(),
             HirExprKind::ConstFloat(value)
                 if value.is_finite()
-                    && value.trunc() >= 0.0
-                    && value.trunc() <= f64::from(u32::MAX) =>
+                    && value.floor() >= 0.0
+                    && value.floor() <= f64::from(u32::MAX) =>
             {
-                Some(value.trunc() as u32)
+                Some(value.floor() as u32)
             }
             HirExprKind::IntToFloat(inner) => Self::htf_constant_history_offset(inner),
             _ => None,
@@ -3106,7 +3269,10 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe = match self.known_request_text(&tf_hir) {
+        let timeframe = match self
+            .known_request_text(&tf_hir)
+            .filter(|_| !tf_hir.ty.is_output_option())
+        {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3465,18 +3631,27 @@ impl<'r> Analyzer<'r> {
     /// Check known operands now. A host override, a series or a persistent
     /// value is checked when the call actually uses its string.
     pub(crate) fn check_const_timeframe(&mut self, name: &str, expr: &HirExpr) -> bool {
-        if expr.ty == Type::String
-            && expr.qualifier == Qualifier::Const
-            && !self.temporal_dependencies(expr)
-        {
-            if let Ok(ConstValue::String(text)) = self.fold_const(expr) {
-                if let Err(message) = pinewasm_hir::check_script_timeframe(text.as_str()) {
-                    self.e0219(name, "timeframe", message, expr.span);
-                    return false;
-                }
+        if let Some(text) = self.const_timeframe(expr) {
+            if let Err(message) = pinewasm_hir::check_script_timeframe(&text) {
+                self.e0219(name, "timeframe", message, expr.span);
+                return false;
             }
         }
         true
+    }
+
+    /// The text of a timeframe argument that is known when the script compiles.
+    pub(crate) fn const_timeframe(&self, expr: &HirExpr) -> Option<String> {
+        if expr.ty != Type::String
+            || expr.qualifier != Qualifier::Const
+            || self.temporal_dependencies(expr)
+        {
+            return None;
+        }
+        match self.fold_const(expr) {
+            Ok(ConstValue::String(text)) => Some(text.as_str().to_owned()),
+            _ => None,
+        }
     }
 
     pub(crate) fn analyze_time_string_arg(
@@ -3600,7 +3775,7 @@ impl<'r> Analyzer<'r> {
                     RequestParamKind::Numeric => Some(&Type::Float),
                 },
             );
-            if hir.ty.is_error() {
+            if hir.ty.is_error() || self.refuse_option_as_string(&callee, param, &hir, arg.span()) {
                 ok = false;
                 continue;
             }
