@@ -851,7 +851,7 @@ impl Heap {
                     if work_units > max_work {
                         return false;
                     }
-                    if let Value::Ref(child) = value {
+                    if let Value::Ref(child) | Value::HistoricalRef(child) = value {
                         contains_target |= *child == target;
                         pending.push(*child);
                     }
@@ -1891,6 +1891,22 @@ mod tests {
             Heap::restore_preserving_roots(&snapshot, &current, &[]).unwrap_err(),
             HeapRestoreError::MismatchedLimits
         );
+    }
+
+    #[test]
+    fn historical_collection_fields_keep_the_backing_object_alive() {
+        let mut heap = Heap::new();
+        let child = heap.alloc(float_array(vec![Value::Float(1.0)])).unwrap();
+        let root = heap
+            .alloc(HeapObj::Object {
+                table_identity: None,
+                type_id: 0,
+                fields: vec![Value::HistoricalRef(child)],
+            })
+            .unwrap();
+        assert_eq!(heap.collect(&[root]), 0);
+        assert!(heap.get(child).is_some());
+        assert_eq!(heap.collect(&[]), 2);
     }
 
     #[test]

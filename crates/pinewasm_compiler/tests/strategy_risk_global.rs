@@ -628,7 +628,7 @@ fn a_risk_limit_ignores_what_a_later_line_changes() {
         (9.0, 12.0, 8.0, 10.0),
     ];
     let helpers = "f(x) =>\n    y = x * 2\n    y\n\
-        keeps(bool z) =>\n    t = z\n    t\n\
+        keeps(simple bool z) =>\n    t = z\n    t\n\
         changes(x) =>\n    float y = x * 2\n    r = y > 1\n    y := close\n    r\n\
         loops(x) =>\n    int y = x\n    r = y > 2\n    for i = 0 to 2\n        y := bar_index\n    r\n";
     for small in [
@@ -679,7 +679,7 @@ fn a_risk_limit_ignores_what_a_later_line_changes() {
 fn a_risk_limit_read_before_a_later_change_follows_the_input() {
     let source = r#"//@version=6
 strategy("Input flag", initial_capital=100000)
-allow(bool z) =>
+allow(simple bool z) =>
     t = z
     t
 bool strict = input.bool(true)

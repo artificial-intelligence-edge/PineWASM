@@ -64,11 +64,11 @@ fn output_calls_count_without_needing_to_execute_or_display() {
             "f(float p) => label.new(bar_index, p)\nx=f(close)",
             "x = table.new(position.bottom_right, 1, 1)",
             "for i=0 to 1\n    x=line.new(bar_index, open, bar_index, close)",
+            "alertcondition(false, \"title\", \"message\")",
         ] {
             allowed(&format!("{decl}\n{body}"));
         }
     }
-    allowed("indicator(\"A\")\nalertcondition(false, \"title\", \"message\")");
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn a_strategy_can_place_orders_without_a_plot() {
         "strategy.cancel(\"L\")",
         "strategy.cancel_all()",
         "strategy.risk.max_position_size(1)",
-        "alertcondition(true, \"title\", \"message\")",
+        "if close < 0\n    runtime.error(\"stop\")",
     ] {
         missing(&format!("strategy(\"S\")\n{body}"));
     }
