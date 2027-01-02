@@ -2431,7 +2431,7 @@ impl<'r> Analyzer<'r> {
             self.note_sources(temp_id, names);
             self.names.note_parameter(temp_id, &param.name.name);
             self.assignment_declaration_depths
-                .insert(temp_id, self.assignment_controls.len());
+                .insert(temp_id, (self.assignment_controls.len(), self.branch_depth));
             self.arrow_inline_parameters.insert(temp_id);
             if value_parameter && param.qualifier.is_none() {
                 self.infer_parameter(&value, temp_id);

@@ -487,9 +487,48 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// `alert(message, freq?)`. `message` is a `string`; `freq` is one of
-    /// the `alert.freq_*` const-string tokens (defaulting to
-    /// `alert.freq_once_per_bar`). Produces a [`HirStmt::Alert`].
+    /// Report the value of an argument that can change more often than its
+    /// parameter allows. Returns whether the value is allowed.
+    pub(crate) fn check_argument_qualifier(
+        &mut self,
+        callee: &str,
+        param: &str,
+        max_qualifier: Qualifier,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        // The qualifier does not know yet what a later statement of a loop
+        // assigns. The next pass reads that value, as after a series write.
+        let found = if self.loop_changes_value(value) {
+            Qualifier::Series
+        } else {
+            self.limited_qualifier(value, max_qualifier)
+        };
+        if found <= max_qualifier {
+            self.defer_temporal_fixedness_at(value, callee, param, span);
+            return true;
+        }
+        let article = if max_qualifier == Qualifier::Input {
+            "an"
+        } else {
+            "a"
+        };
+        self.error(
+            codes::E0206,
+            format!(
+                "`{callee}` argument `{param}` must be {} or weaker, found {}",
+                max_qualifier.describe(),
+                found.describe()
+            ),
+            span,
+            format!("expected {article} {} value", max_qualifier.describe()),
+        );
+        false
+    }
+
+    /// `alert(message, freq?)`. `message` is a `string`; `freq` is an
+    /// `input string` that holds one of the `alert.freq_*` tokens (defaulting
+    /// to `alert.freq_once_per_bar`). Produces a [`HirStmt::Alert`].
     pub(crate) fn analyze_alert_call(
         &mut self,
         args: &[ast::CallArg],
@@ -540,6 +579,14 @@ impl<'r> Analyzer<'r> {
                         arg.span(),
                         "expected one of alert.freq_all/once_per_bar/once_per_bar_close",
                     );
+                } else if !f.ty.is_error() {
+                    self.check_argument_qualifier(
+                        "alert",
+                        "freq",
+                        Qualifier::Input,
+                        &f,
+                        arg.span(),
+                    );
                 }
                 f
             }
@@ -552,7 +599,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `alertcondition(condition, title?, message?)`. `condition` is a
-    /// `bool` series; `title`/`message` are strings. Produces a
+    /// `bool` series; `title`/`message` are const strings. Produces a
     /// [`HirStmt::AlertCondition`] that fires only on bars where the condition
     /// is true.
     pub(crate) fn analyze_alertcondition_call(
@@ -588,10 +635,10 @@ impl<'r> Analyzer<'r> {
                 "expected a bool condition",
             );
         }
-        let str_or_default = |this: &mut Self, arg: Option<&ast::Expr>, default: &str| -> HirExpr {
+        let text = |this: &mut Self, param: &str, arg: Option<&ast::Expr>| -> HirExpr {
             match arg {
                 None => HirExpr {
-                    kind: HirExprKind::ConstString(default.into()),
+                    kind: HirExprKind::ConstString("".into()),
                     ty: Type::String,
                     qualifier: Qualifier::Const,
                     span,
@@ -608,13 +655,21 @@ impl<'r> Analyzer<'r> {
                             a.span(),
                             "expected a string",
                         );
+                    } else if !h.ty.is_error() {
+                        this.check_argument_qualifier(
+                            "alertcondition",
+                            param,
+                            Qualifier::Const,
+                            &h,
+                            a.span(),
+                        );
                     }
                     h
                 }
             }
         };
-        let title = str_or_default(self, bound[1], "");
-        let message = str_or_default(self, bound[2], "");
+        let title = text(self, "title", bound[1]);
+        let message = text(self, "message", bound[2]);
         self.add_plot_counts(1, span);
         Some(HirStmt::AlertCondition {
             condition,

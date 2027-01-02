@@ -137,6 +137,13 @@ impl Analyzer<'_> {
         })
     }
 
+    /// Whether a loop around this code assigns to a variable from before it.
+    pub(crate) fn in_a_loop_with_changes(&self) -> bool {
+        self.loops_around
+            .iter()
+            .any(|around| !around.changed.is_empty())
+    }
+
     /// Where the names of the next value or expression start.
     pub(crate) fn names_found(&self) -> usize {
         self.names.found.borrow().len()

@@ -2741,8 +2741,8 @@ selector.
   keeps the default or is `E0244`, because this request cannot run as a program.
   Cross-script plot selections cannot be resampled and return an
   explicit runtime `Unsupported` error.
-- **Trailing parameters.** `ignore_invalid_symbol` is type-checked as a
-  boolean and has no other effect. In the Pine reference, `false`, the default,
+- **Trailing parameters.** `ignore_invalid_symbol` must be an `input bool` or
+  weaker (`E0206`) and has no other effect. In the Pine reference, `false`, the default,
   stops the run with an error if the symbol is not found. PineWASM cannot tell
   an unknown symbol from one that the host sent no data for. So `false` does not
   stop the run, and a missing host series evaluates to `na`. Because this

@@ -1401,7 +1401,12 @@ variable:
 - **Qualifier rule**: reassignment joins the current qualifier, the value's
   qualifier, and conditions controlling writes outside the variable's own
   declaration scope. Input/simple controls retain that strength; series
-  controls retain `series` and their intermittent-call warnings.
+  controls retain `series` and their intermittent-call warnings. A condition
+  around the block that declares the variable does not count, because the
+  variable starts again whenever that block runs. There are two exceptions. A
+  persistent variable takes that condition too. So does a variable in a loop
+  that assigns to a variable from before the loop: every `:=` there gives
+  `series`.
 - For inferred persistent value scalars (`var`/`varip`), active independent
   stable writes before every read have a minimum `simple` qualifier.
   Source-identified carried reads, history, series values and series controls
@@ -1842,7 +1847,10 @@ Other rules:
   so `ta.ema(close, pass(3))` is `E0219`. Use `pass(simple int n) => n` or
   `pass(n) => n` to forward an EMA length. A place that requires `const`
   accepts neither a `series` nor a `simple` value, so a typed parameter needs a
-  written `const` there. These rules also apply to value method receivers.
+  written `const` there. A place that requires `input`, such as the `freq` of
+  `alert()`, needs `const` or a parameter without a type. An exported parameter
+  has a type and cannot be `const`, so it cannot go to either place. These rules
+  also apply to value method receivers.
   See the [parameter tests](../crates/pinewasm_compiler/tests/inferred_parameter_qualifiers.rs).
 
   The rule limits where a value may go. It does not change the value or how it
@@ -3897,7 +3905,14 @@ compiler produces `const` (literals and `color.*`/`math.*` constants), `input`
 `syminfo.ticker`), and `series` (OHLCV, `ta.*`, user-defined-type field reads,
 and anything derived from them). Combining values takes the join — the
 weakest guarantee wins. Parameters declare a maximum accepted qualifier;
-passing a value above that maximum is `E0206`. The UDT producer is pinned by
+passing a value above that maximum is `E0206`. For example, the `title` and
+`message` of `alertcondition()` must be `const`, so they cannot hold a price or
+an input. The `freq` of `alert()` must be `input` or weaker, and so must
+`ignore_invalid_symbol` in every `request.*()` function that has it except
+`request.security_lower_tf()`, where it may be `series`. The `message` of
+`alert()` may be `series`. For these arguments, a variable that a later
+statement of the same loop assigns counts as `series` too, because the next
+pass reads the new value. The UDT producer is pinned by
 [`udt_field_reads_are_series_qualified`](../crates/pinewasm_semantics/src/tests.rs);
 the field-history rule by
 [`field_history_is_rejected_only_when_written_on_the_field`](../crates/pinewasm_semantics/src/tests.rs).

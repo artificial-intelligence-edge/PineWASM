@@ -2251,8 +2251,8 @@ fn the_string_budget_stops_a_linked_module_where_it_stops_the_interpreter() {
             false,
         ),
         (
-            "alert conditions with a literal, an omitted and a computed message",
-            "//@version=6\nindicator(\"Alerts\")\nnote = bar_index % 2 == 0 ? \"even bar\" : \"odd\"\nalertcondition(close > open, \"Up\", \"closed up\")\nalertcondition(close < open, \"Down\")\nalertcondition(close > open[1], \"Mixed\", note)\nplot(close)\n",
+            "alert conditions with a literal, an omitted and a stored message",
+            "//@version=6\nindicator(\"Alerts\")\nvar string note = \"a stored text\"\nalertcondition(close > open, \"Up\", \"closed up\")\nalertcondition(close < open, \"Down\")\nalertcondition(close > open[1], \"Mixed\", note)\nplot(close)\n",
             16,
             &["PushStr", "AlertCondition"],
             false,
@@ -3170,7 +3170,7 @@ fn a_carried_history_offset_rounds_down() {
 /// number left, and runs as under any budget it does not spend.
 #[test]
 fn the_largest_string_budget_is_no_budget() {
-    let source = "//@version=6\nindicator(\"Unlimited\")\nside = bar_index % 2 == 0 ? \"even\" : \"odd\"\nalertcondition(close > open, \"Up\", side)\nplot(side == \"even\" ? 1 : 0)\n";
+    let source = "//@version=6\nindicator(\"Unlimited\")\nside = bar_index % 2 == 0 ? \"even\" : \"odd\"\nalertcondition(close > open, \"Up\", \"closed up\")\nplot(side == \"even\" ? 1 : 0)\n";
     let program = compile_csil(source);
     let module = compile_chart_wasm_program(&program).expect("compiles");
     let data = synthetic_data(24);

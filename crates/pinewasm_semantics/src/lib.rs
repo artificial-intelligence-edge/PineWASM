@@ -662,7 +662,8 @@ struct Analyzer<'r> {
     /// Controls already enclosing each variable's declaration do not control
     /// its local writes. This also keeps pure inlined helper locals independent
     /// of the caller's branch while preserving control for captured writes.
-    assignment_declaration_depths: HashMap<SymbolId, usize>,
+    /// Holds the number of `assignment_controls` and the `branch_depth` there.
+    assignment_declaration_depths: HashMap<SymbolId, (usize, u32)>,
     /// Source/scope-resolved persistent mutation floors, computed before
     /// consumer checks so carried reads cannot retain an initializer's const.
     persistent_write_plan: persistent_writes::Summary,
