@@ -327,7 +327,7 @@ impl TimeframeBuckets {
             shape.last_date(zone, open, period)
         } else {
             // Use the same fallback as an observed bar.
-            let fallback = shape.chart_close(zone, open, width, None)?;
+            let fallback = shape.span_end(zone, open, width, None)?;
             let close = if data.time_close.is_empty() {
                 fallback
             } else if width == DAY_MS {

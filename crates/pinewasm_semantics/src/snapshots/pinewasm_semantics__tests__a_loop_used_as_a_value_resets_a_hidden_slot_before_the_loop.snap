@@ -1,0 +1,32 @@
+---
+source: crates/pinewasm_semantics/src/tests.rs
+expression: dump
+---
+HirProgram indicator="Loop result"
+  symbol 0 `%h0`: series int (slot 0, synthetic)
+  symbol 1 `%h1`: series int (slot 1, synthetic)
+  symbol 2 `value`: series int (slot 2)
+  symbol 3 `%h2`: series int (slot 3, synthetic)
+  symbol 4 `result`: series int (slot 4)
+  plot slot 0 title="<none>"
+  Reassign `%h2` (sym 3)
+    ConstNa : const int
+  For `value` (sym 2) int end_slot0 step_slot1 implicit
+    Start
+      ConstInt 1 : const int
+    End
+      ConstInt 2 : const int
+    Step
+      ConstInt 1 : const int
+    Body
+      Reassign `%h2` (sym 3)
+        Binary `*` : series int
+          ReadVar `value`[0] (sym 2) : series int
+          ConstInt 2 : const int
+  Assign `result` (sym 4)
+    ReadVar `%h2`[0] (sym 3) : series int
+  Plot slot 0
+    IntToFloat : series float
+      ReadVar `result`[0] (sym 4) : series int
+    Color Color
+      ConstColor #2196F3 : const color

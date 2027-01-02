@@ -311,12 +311,27 @@ fn the_sorting_family_agrees_with_a_sorted_copy() {
 }
 
 #[test]
-fn a_window_is_poisoned_by_one_na_and_recovers() {
+fn a_sum_keeps_the_last_present_observations_across_a_gap() {
     let out = run(TaFunc::MathSum, &[3], &[1.0, 2.0, f64::NAN, 4.0, 5.0, 6.0]);
-    assert!(out[0].is_nan() && out[1].is_nan(), "warm-up is na");
-    // Bars 2..4 each hold the na cell.
-    assert!(out[2].is_nan() && out[3].is_nan() && out[4].is_nan());
-    assert_eq!(out[5], 15.0, "the window recovers once the na scrolls out");
+    assert!(
+        out[..3].iter().all(|v| v.is_nan()),
+        "two observations do not fill the window"
+    );
+    assert_eq!(&out[3..], [7.0, 11.0, 15.0]);
+    // Once the window is full, a missing source leaves it as it was.
+    let out = run(TaFunc::MathSum, &[2], &[1.0, 2.0, f64::NAN, 4.0]);
+    assert_eq!(&out[1..], [3.0, 3.0, 6.0]);
+}
+
+#[test]
+fn a_window_is_poisoned_by_one_na_and_recovers() {
+    // The deviation of a window with a missing cell is na.
+    let out = run(TaFunc::Stdev, &[2], &[1.0, 3.0, f64::NAN, 4.0, 6.0]);
+    assert!(out[0].is_nan(), "warm-up is na");
+    assert_eq!(out[1], 1.0);
+    // Bars 2 and 3 each hold the na cell.
+    assert!(out[2].is_nan() && out[3].is_nan());
+    assert_eq!(out[4], 1.0, "the window recovers once the na scrolls out");
 }
 
 #[test]
