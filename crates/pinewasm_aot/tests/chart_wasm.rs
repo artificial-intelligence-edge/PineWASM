@@ -934,6 +934,58 @@ fn lower_tf_programs_match_the_interpreter() {
     }
 }
 
+/// The check of a symbol that the run works out is ordinary code, so a module gives the
+/// same values, stops on the same bar and spends the same.
+#[test]
+fn a_lower_tf_symbol_from_the_run_matches_the_interpreter() {
+    let mut data = data_with_rows(40);
+    data.syminfo.ticker = "AAPL".into();
+    data.syminfo.prefix = "NASDAQ".into();
+    data.syminfo.tickerid = "NASDAQ:AAPL".into();
+    let header = "//@version=6\nindicator(\"Symbols\")\ns = input.symbol(\"\")\nL(p, x) => request.security_lower_tf(p, \"60\", x)\n";
+    for request in [
+        "x = L(@, close)\n",
+        "x = L(@, ta.ema(high, 3))\n",
+        "[x, y] = request.security_lower_tf(@, \"60\", [close, high - close])\nplot(y.sum())\n",
+        "x = request.security_lower_tf(@, \"60\", close, calc_bars_count = 9)\n",
+        "x = request.security_lower_tf(@, \"15\", close, ignore_invalid_timeframe = true)\n",
+    ] {
+        for (symbol, changes) in [("s", false), ("bar_index == 25 ? \"NYSE:IBM\" : s", true)] {
+            let request = request.replace('@', symbol);
+            let program = compile_csil(&format!("{header}{request}plot(x.sum())\n"));
+            let module = compile_chart_wasm_program(&program)
+                .unwrap_or_else(|error| panic!("{error}\n{request}"));
+            for (input, stop) in [
+                ("", changes.then_some(25)),
+                ("AAPL", changes.then_some(25)),
+                ("NASDAQ:AAPL", changes.then_some(25)),
+                ("NYSE:IBM", Some(0)),
+            ] {
+                let mut options = RunOptions::default();
+                let value = InputValue::String(input.into());
+                options.inputs.insert(0, value);
+                let reference = run(&program, &data, &options);
+                let chart = run_chart(&module, &program, &data, &options);
+                let context = format!("{input:?} in {request}");
+                assert_eq!(
+                    reference.errors.first().map(|error| error.bar_index),
+                    stop.map(Some),
+                    "{context}: {:?}",
+                    reference.errors
+                );
+                if stop.is_some() {
+                    let message = &reference.errors[0].message;
+                    assert!(message.ends_with("not `NYSE:IBM`"), "{message}");
+                    let agreed = assert_agrees(&reference, &chart, &context);
+                    assert_eq!(agreed, Agreement::Stopped, "{context}");
+                } else {
+                    assert_run_matches(&reference, &chart, 40, &context);
+                }
+            }
+        }
+    }
+}
+
 /// Uneven rows, an error of the program and every limit stop the module where they stop
 /// the interpreter.
 #[test]
@@ -998,8 +1050,16 @@ fn a_standalone_module_refuses_lower_tf_programs_by_name() {
         compile_standalone_wasm_program_explained, StandaloneWasmBuildConfig,
         StandaloneWasmModuleType, StandaloneWasmOptions,
     };
-    for expression in ["close * 2", "bar_index", "close > open", "close"] {
-        let source = format!("//@version=6\nindicator(\"Rows\")\nx = request.security_lower_tf(syminfo.tickerid, \"1\", {expression})\nplot(x.size())\n");
+    for (symbol, expression) in [
+        ("syminfo.tickerid", "close * 2"),
+        ("syminfo.tickerid", "bar_index"),
+        ("syminfo.tickerid", "close > open"),
+        ("syminfo.tickerid", "close"),
+        ("input.symbol(\"\")", "close"),
+        ("input.symbol(\"\")", "close * 2"),
+        ("input.symbol(\"\")", "close, calc_bars_count = 9"),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Rows\")\nx = request.security_lower_tf({symbol}, \"1\", {expression})\nplot(x.size())\n");
         let failure = compile_standalone_wasm_program_explained(
             &compile_csil(&source),
             &StandaloneWasmOptions {

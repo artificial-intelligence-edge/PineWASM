@@ -38,6 +38,11 @@ pub(super) struct Summary {
     /// hide one before a possibly reachable write. Normal typed HIR must
     /// discharge unresolved guards before fixed capture.
     pub potential_carried_reads: HashSet<Span>,
+    /// Declarations of a `var` or `varip` that a statement can write. One in code that
+    /// never runs is not among them.
+    written: HashSet<Span>,
+    /// A scan stopped early, so `written` can lack some.
+    incomplete: bool,
     #[cfg(test)]
     pub(super) operation_counts: OperationCounts,
 }
@@ -174,7 +179,10 @@ pub(super) fn summarize(
     let mut initial = Scan::new(registry, library_call, &helpers, &empty, &empty);
     initial.program(program);
     if !initial.complete {
-        return Summary::default();
+        return Summary {
+            incomplete: true,
+            ..Summary::default()
+        };
     }
     let readonly = initial
         .bindings
@@ -196,7 +204,10 @@ pub(super) fn summarize(
     // summary cannot finish within that same bound, retain old behavior rather
     // than introducing a different limit or trusting an incomplete summary.
     if !scan.complete {
-        return Summary::default();
+        return Summary {
+            incomplete: true,
+            ..Summary::default()
+        };
     }
     let unknown_effect_epochs = scan
         .scopes
@@ -213,6 +224,7 @@ pub(super) fn summarize(
         })
         .filter_map(|b| b.declaration)
         .collect();
+    let written = written(&scan.bindings);
     let known_carried_reads = scan
         .bindings
         .iter()
@@ -265,29 +277,49 @@ pub(super) fn summarize(
         floors,
         known_carried_reads,
         potential_carried_reads,
+        written,
+        incomplete: false,
         #[cfg(test)]
         operation_counts,
     }
 }
 
 /// What a function body or a library's top level adds to a [`Summary`]: the
-/// declarations that may carry a read.
+/// declarations that may carry a read and those that a statement can write.
 #[derive(Default)]
 pub(super) struct BodyScan {
     carried: HashSet<Span>,
+    written: HashSet<Span>,
+    /// The scan stopped early, so `written` can lack some.
+    incomplete: bool,
 }
 
 impl Summary {
+    /// Whether a statement can write the persistent variable declared at `declaration`.
+    pub fn can_write(&self, declaration: Span) -> bool {
+        self.incomplete || self.written.contains(&declaration)
+    }
+
     /// Function bodies are instantiated by the normal analyzer. Retain only a
-    /// possible temporal dependency here; parameter/capture values and overloads
-    /// are resolved by that actual instantiation, never by this lexical pass.
-    /// No declaration floor or known-Series proof is imported from this scan.
+    /// possible temporal dependency and what can be written here; parameter/capture
+    /// values and overloads are resolved by that actual instantiation, never by this
+    /// lexical pass. No declaration floor or known-Series proof is imported from this
+    /// scan.
     pub(super) fn include(&mut self, scan: BodyScan) {
         self.potential_carried_reads.extend(scan.carried);
+        self.written.extend(scan.written);
+        self.incomplete |= scan.incomplete;
     }
 }
 
-/// The declarations of `body` that may carry a read.
+/// The persistent declarations among `bindings` that a statement can write.
+fn written(bindings: &[Binding]) -> HashSet<Span> {
+    let kept = bindings.iter().filter(|b| b.persistent && b.written);
+    kept.filter_map(|b| b.declaration).collect()
+}
+
+/// The declarations of `body` that may carry a read and those that a statement can
+/// write.
 pub(super) fn scan_body(
     body: &[ast::Stmt],
     registry: &BuiltinRegistry,
@@ -300,8 +332,12 @@ pub(super) fn scan_body(
         scan.stmt(statement);
     }
     if !scan.complete {
-        return BodyScan::default();
+        return BodyScan {
+            incomplete: true,
+            ..BodyScan::default()
+        };
     }
+    let written = written(&scan.bindings);
     let unknown_effect_epochs = scan
         .scopes
         .iter()
@@ -319,7 +355,11 @@ pub(super) fn scan_body(
         })
         .filter_map(|binding| binding.declaration)
         .collect();
-    BodyScan { carried }
+    BodyScan {
+        carried,
+        written,
+        incomplete: false,
+    }
 }
 
 fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {

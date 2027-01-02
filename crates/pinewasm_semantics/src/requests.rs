@@ -40,6 +40,44 @@ enum SecExpr {
     Either(HtfExpr, HtfExpr),
 }
 
+/// How many characters of another symbol the check of `request.security_lower_tf` shows.
+const SHOWN_OF_A_SYMBOL: i64 = 100;
+
+/// Whether `symbol` is a `ticker.*` call for another chart type, which is never the chart.
+fn is_other_chart_type(symbol: &HirExpr) -> bool {
+    use pinewasm_hir::TickerFunc as Ticker;
+    let HirExprKind::CallPure {
+        func: PureFunc::Ticker(ticker) | PureFunc::StructuredTicker(ticker),
+        ..
+    } = &symbol.kind
+    else {
+        return false;
+    };
+    matches!(
+        ticker,
+        Ticker::Heikinashi | Ticker::Kagi | Ticker::Linebreak | Ticker::Pointfigure | Ticker::Renko
+    )
+}
+
+/// An operation in the check of a `request.security_lower_tf` call.
+fn guard_binary(op: BinOp, lhs: HirExpr, rhs: HirExpr, ty: Type, span: Span) -> HirExpr {
+    HirExpr {
+        kind: HirExprKind::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        },
+        ty,
+        qualifier: Qualifier::Series,
+        span,
+    }
+}
+
+/// Stop the run with `message`.
+fn guard_stop(message: HirExpr, span: Span) -> HirStmt {
+    HirStmt::RuntimeError { message, span }
+}
+
 /// The price that a requested value is, if it is nothing else.
 fn plain_price(value: &HirExpr) -> Option<BuiltinSeries> {
     match value.kind {
@@ -3511,35 +3549,8 @@ impl<'r> Analyzer<'r> {
         let expression_arg = bound[2].expect("required argument checked above");
 
         let mut ok = true;
-        // --- symbol: must name the chart's own feed --------------------------
-        // Normalizing an empty selector erases the read of its source.
-        let symbol_hir = self.analyze_expr(symbol_arg);
-        self.defer_temporal_fixedness_at(
-            &symbol_hir,
-            "request.security_lower_tf",
-            "symbol",
-            symbol_arg.span(),
-        );
-        let symbol_hir = self
-            .chart_symbol_for_empty(&symbol_hir)
-            .unwrap_or(symbol_hir);
-        let symbol = match self.current_feed_symbol_for_expr(&symbol_hir) {
-            Some(series) => series.name().to_string(),
-            None => {
-                if !symbol_hir.ty.is_error() {
-                    self.error(
-                        codes::E0246,
-                        format!(
-                            "`request.{member}` symbol must be `syminfo.tickerid` (the chart's own feed)"
-                        ),
-                        symbol_arg.span(),
-                        "this interface reads the chart feed's intrabar values from an optional host table",
-                    );
-                }
-                ok = false;
-                String::new()
-            }
-        };
+        let symbol = self.lower_tf_symbol(symbol_arg);
+        ok &= symbol.is_ok();
         // The host key uses a literal or the original string input default.
         let tf_hir = self.analyze_expr(timeframe_arg);
         self.defer_temporal_fixedness_at(
@@ -3548,10 +3559,11 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe = match self
-            .known_request_text(&tf_hir)
-            .filter(|_| !tf_hir.ty.is_output_option() && !tf_hir.ty.is_ticker_option())
-        {
+        // An input has a check in the run. Nothing else sees a later pass of a loop.
+        let changes = tf_hir.qualifier == Qualifier::Const && self.a_pass_changes_value(&tf_hir);
+        let option = tf_hir.ty.is_output_option() || tf_hir.ty.is_ticker_option();
+        let known = self.known_request_text(&tf_hir);
+        let timeframe = match known.filter(|_| !changes && !option) {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3593,7 +3605,8 @@ impl<'r> Analyzer<'r> {
         // Only the expression has a value for each tuple element. Inputs, the guard
         // and its side effects belong to the call.
         let feed = IntrabarFeed {
-            symbol,
+            // The app supplies one entry, however the script names the chart.
+            symbol: BuiltinSeries::SyminfoTickerid.name().to_owned(),
             timeframe: timeframe.as_str().to_owned(),
         };
         let price_array = Type::Array(Box::new(Type::Float));
@@ -3710,6 +3723,9 @@ impl<'r> Analyzer<'r> {
             return None;
         }
         let limit = self.shared_bar_count(limit, reads.len());
+        if let Ok(Some(symbol)) = symbol {
+            self.lower_tf_symbol_guard(&symbol, span);
+        }
         let higher = self.lower_tf_guard(tf_hir, timeframe.as_str(), ignore, span);
         Some(IntrabarValues {
             tuple_result,
@@ -3746,6 +3762,130 @@ impl<'r> Analyzer<'r> {
         })
     }
 
+    /// The symbol of a `request.security_lower_tf` call. `None` is the chart's own, known
+    /// now. Any other value that can name the chart is kept in a slot, before a later
+    /// argument can change what it reads, for [`Self::lower_tf_symbol_guard`]. `Err` is
+    /// reported.
+    fn lower_tf_symbol(&mut self, arg: &ast::Expr) -> Result<Option<HirExpr>, ()> {
+        let callee = "request.security_lower_tf";
+        let value = self.with_arg_order_captures(|this| this.analyze_expr(arg));
+        if value.ty.is_error() {
+            return Err(());
+        }
+        if value.ty != Type::String {
+            self.error(
+                codes::E0205,
+                format!(
+                    "`{callee}` argument `symbol` must be string, found {}",
+                    value.ty.describe()
+                ),
+                arg.span(),
+                "expected string",
+            );
+            return Err(());
+        }
+        let changes = self.known_value_changes(&value);
+        if !changes {
+            if self.chart_symbol_for_empty(&value).is_some()
+                || self.current_feed_symbol_for_expr(&value).is_some()
+            {
+                return Ok(None);
+            }
+            if self.report_long_const_string(&value, arg.span()) {
+                return Err(());
+            }
+            if self.constant_request_text(&value).is_some() || is_other_chart_type(&value) {
+                self.error(
+                    codes::E0246,
+                    format!("`{callee}` can only read the chart's own symbol"),
+                    arg.span(),
+                    "use `syminfo.tickerid` or an empty string; other symbols are not supported here",
+                );
+                return Err(());
+            }
+        }
+        if !self.dynamic_requests_enabled() {
+            // Below, a value that is not `series` gets the proof that no later bar changes
+            // it. Of the `series` ones, only an input is known to stay the same.
+            let fixed = if value.qualifier == Qualifier::Series {
+                !changes && self.input_origin_for_expr(&value).is_some()
+            } else {
+                !self.a_pass_changes_value(&value)
+            };
+            if !fixed {
+                self.error(
+                    codes::E0242,
+                    format!(
+                        "`{callee}` symbol must be known to stay the same when the declaration sets `dynamic_requests = false`"
+                    ),
+                    arg.span(),
+                    "use a string that is the same on every bar, or enable `dynamic_requests`",
+                );
+                return Err(());
+            }
+            self.defer_temporal_fixedness_at(&value, callee, "symbol", arg.span());
+        }
+        Ok(Some(self.capture_into_slot(value)))
+    }
+
+    /// Stop the run at the call if `symbol` is not one of the chart's own names. They are
+    /// those of `Vm::is_chart_symbol`, for `request.security`.
+    fn lower_tf_symbol_guard(&mut self, symbol: &HirExpr, span: Span) {
+        let read = |series| HirExpr {
+            kind: HirExprKind::ReadBuiltin { series, offset: 0 },
+            ty: Type::String,
+            qualifier: Qualifier::Simple,
+            span,
+        };
+        let text = |s: &str| Self::const_string_expr(s, span);
+        let join = |lhs, rhs| guard_binary(BinOp::Add, lhs, rhs, Type::String, span);
+        let ticker = read(BuiltinSeries::SyminfoTicker);
+        let full = join(
+            join(read(BuiltinSeries::SyminfoPrefix), text(":")),
+            ticker.clone(),
+        );
+        let names = [text(""), read(BuiltinSeries::SyminfoTickerid), ticker, full];
+        let named = names
+            .into_iter()
+            .map(|name| guard_binary(BinOp::Eq, symbol.clone(), name, Type::Bool, span))
+            .reduce(|lhs, rhs| guard_binary(BinOp::Or, lhs, rhs, Type::Bool, span))
+            .expect("the chart has names");
+        let call = |func, args, ty| HirExpr {
+            kind: HirExprKind::CallPure { func, args },
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        // `na("")` is true, so only a symbol that is none of the names can be missing.
+        let missing = call(PureFunc::Na, vec![symbol.clone()], Type::Bool);
+        // A message with a very long symbol would itself be too long, and then `na`.
+        let number = |value| HirExpr {
+            kind: HirExprKind::ConstInt(value),
+            ty: Type::Int,
+            qualifier: Qualifier::Const,
+            span,
+        };
+        let shown = vec![symbol.clone(), number(0), number(SHOWN_OF_A_SYMBOL)];
+        let shown = call(PureFunc::StrSubstring, shown, Type::String);
+        let start = "request.security_lower_tf can only read the chart's own symbol, not `";
+        let other = join(join(text(start), shown), text("`"));
+        let refuse = HirStmt::If {
+            cond: missing,
+            then_branch: vec![guard_stop(
+                text("request.security_lower_tf: the symbol is na"),
+                span,
+            )],
+            else_branch: vec![guard_stop(other, span)],
+            span,
+        };
+        self.pending_stmts.push(HirStmt::If {
+            cond: named,
+            then_branch: Vec::new(),
+            else_branch: vec![refuse],
+            span,
+        });
+    }
+
     /// Lower the timeframe policy to ordinary control flow. The host read
     /// keeps its published selector, stack effect and wire representation.
     fn lower_tf_guard(
@@ -3765,20 +3905,8 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Simple,
             span,
         };
-        let compare = |op, lhs, rhs| HirExpr {
-            kind: HirExprKind::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            },
-            ty: Type::Bool,
-            qualifier: Qualifier::Series,
-            span,
-        };
-        let stop = |message| HirStmt::RuntimeError {
-            message: string(message),
-            span,
-        };
+        let compare = |op, lhs, rhs| guard_binary(op, lhs, rhs, Type::Bool, span);
+        let stop = |message| guard_stop(string(message), span);
         let chart = HirExpr {
             kind: HirExprKind::ReadBuiltin {
                 series: BuiltinSeries::TimeframePeriod,

@@ -10181,12 +10181,17 @@ fn security_lower_tf_rejects_bad_selectors_and_flags_even_when_ignored() {
 }
 
 #[test]
-fn security_lower_tf_runtime_symbol_expression_is_e0246() {
-    let (_, diags) = check(
-        "//@version=6\nindicator(\"L\")\ns = str.tostring(close)\n\
-         plot(array.size(request.security_lower_tf(s, \"1\", close)))\n",
-    );
-    assert!(error_codes(&diags).contains(&"E0246"), "got {diags:?}");
+fn security_lower_tf_symbol_can_come_from_the_run() {
+    let source = "//@version=6\nindicator(\"L\")\ns = str.tostring(close)\n\
+                  plot(array.size(request.security_lower_tf(s, \"1\", close)))\n";
+    let (_, diags) = check(source);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    let (_, diags) = check(&source.replace("\"L\")", "\"L\", dynamic_requests = false)"));
+    assert_eq!(error_codes(&diags), ["E0242"], "got {diags:?}");
+    for (symbol, code) in [("\"NYSE:IBM\"", "E0246"), ("7", "E0205"), ("na", "E0220")] {
+        let (_, diags) = check(&source.replace("(s,", &format!("({symbol},")));
+        assert_eq!(error_codes(&diags), [code], "{symbol}: {diags:?}");
+    }
 }
 
 #[test]

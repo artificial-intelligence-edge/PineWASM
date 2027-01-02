@@ -1114,7 +1114,8 @@ fn a_plain_price_reads_its_entry_without_a_program() {
 
 /// The compiled form of requests of plain prices, as it was before a request could hold a
 /// calculation. What the function around a price does, and the requests in its arguments,
-/// stay the chart's own code, in a loop too.
+/// stay the chart's own code, in a loop too. Only the third source has another form since:
+/// it names the chart `syminfo.ticker`, and its entries are now those of `syminfo.tickerid`.
 #[test]
 fn plain_requests_keep_their_compiled_form() {
     let pushes = "var b = array.new_float()\nf(float v) =>\n    b.push(v)\n    close\n";
@@ -1144,7 +1145,7 @@ fn plain_requests_keep_their_compiled_form() {
     let digests: [u64; 14] = [
         0x7f64_e499_4ef8_2cb7,
         0x6976_3a0b_ef21_2c89,
-        0x28f3_bb31_4316_a011,
+        0x5314_33b7_3f5c_ebcf,
         0x46ed_081d_dbff_05cb,
         0x18dd_fb13_6365_ef65,
         0xfea7_11a3_dad9_c1e4,

@@ -294,11 +294,15 @@ fn series_ticker_ids_require_dynamic_security() {
             "E0242",
         );
     }
+    // The run checks that the text names the chart.
+    let source = format!("{prelude}plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))\n");
+    let result = compile(&source, CompileOptions::default());
+    assert!(result.success, "{source} {:?}", result.diagnostics);
+    rejected_with(
+        &source.replace("indicator(\"t\")", "indicator('t', dynamic_requests=false)"),
+        "E0242",
+    );
     for (body, code) in [
-        (
-            "plot(array.size(request.security_lower_tf(ticker.new(\"X\", s), \"1\", close)))",
-            "E0246",
-        ),
         ("plot(request.dividends(ticker.new(\"X\", s)))", "E0242"),
         (
             "plot(request.financial(ticker.new(\"X\", s), \"TOTAL_REVENUE\", \"FQ\"))",

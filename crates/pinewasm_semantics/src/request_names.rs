@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, SymbolId, Type};
+use pinewasm_hir::{HirExpr, HirExprKind, HirStmt, Qualifier, SymbolId, Type};
 use pinewasm_span::Span;
 use pinewasm_syntax as ast;
 
@@ -159,6 +159,71 @@ impl Analyzer<'_> {
         self.loops_around
             .iter()
             .any(|around| !around.changed.is_empty())
+    }
+
+    /// Whether the end of a `for` around `value`, which is worked out before every
+    /// pass, can find another value in it on a later pass.
+    pub(crate) fn for_end_changes_value(&self, value: &HirExpr) -> bool {
+        let mut pending = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. } = expr.kind {
+                pending.push(symbol);
+            }
+        });
+        let mut seen = HashSet::new();
+        while let Some(symbol) = pending.pop() {
+            if self.changes_during_for_end(symbol) {
+                return true;
+            }
+            // Only a parameter of a function in the end gets its value again.
+            if seen.insert(symbol) && self.names.parameter(symbol).is_some() {
+                pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+            }
+        }
+        false
+    }
+
+    /// Whether `value` can be another one on a later pass of a loop around it.
+    pub(crate) fn a_pass_changes_value(&self, value: &HirExpr) -> bool {
+        self.loop_changes_value(value) || self.for_end_changes_value(value)
+    }
+
+    /// Whether what is known of `value` here can be wrong on a later pass of a loop or on
+    /// a later bar.
+    pub(crate) fn known_value_changes(&self, value: &HirExpr) -> bool {
+        self.a_pass_changes_value(value)
+            || if value.qualifier == Qualifier::Series {
+                self.reads_a_kept_value(value)
+            } else {
+                self.temporal_dependencies(value)
+            }
+    }
+
+    /// Whether `value` can come from a `var` or a `varip` that some statement writes. It
+    /// can hold what a later statement gave it on an earlier bar.
+    fn reads_a_kept_value(&self, value: &HirExpr) -> bool {
+        let mut pending = Vec::new();
+        visit_expr(value, &mut |expr| {
+            if let HirExprKind::ReadVar { symbol, .. }
+            | HirExprKind::ReadVarDynamic { symbol, .. } = expr.kind
+            {
+                pending.push(symbol);
+            }
+        });
+        let mut seen = HashSet::new();
+        while let Some(symbol) = pending.pop() {
+            let declared = &self.symbols[symbol.0 as usize];
+            // One that nothing writes keeps its first value.
+            if (declared.persistent || declared.varip)
+                && self.persistent_write_plan.can_write(declared.decl_span)
+            {
+                return true;
+            }
+            if seen.insert(symbol) {
+                pending.extend(self.names.sources.get(&symbol).into_iter().flatten());
+            }
+        }
+        false
     }
 
     /// Where the names of the next value or expression start.

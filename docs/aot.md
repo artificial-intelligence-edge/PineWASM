@@ -1198,9 +1198,10 @@ Display code can still refuse the script in these cases
 - `runtime.error`, `math.random`, and a request whose program holds a
   `runtime.error`. They always stay, and a module can run none of them. That includes
   the errors that the compiler adds: for a step in `for ... by` that is not a positive
-  literal, for a map that changes while a `for ... in` walks it, and for a
+  literal, for a map that changes while a `for ... in` walks it, for a
   `request.security_lower_tf` timeframe above the chart's, unless
-  `ignore_invalid_timeframe` is a constant `true`.
+  `ignore_invalid_timeframe` is a constant `true`, and for a symbol of that function that
+  only the run knows, such as an input.
 - A request with a [`calc_bars_count`](runtime.md#limiting-the-history-of-a-request) that
   can stop the run or decide the count of another request. That is one whose count is not
   a constant, such as an input, or one whose expression another request reads with

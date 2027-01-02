@@ -3687,6 +3687,12 @@ fn display_code_that_a_module_cannot_leave_out() {
             host,
             "m = map.new<int, float>()\nm.put(1, close)\nfor v in m.values()\n    log.info(str.tostring(v))\n",
         ),
+        // And one for a lower-timeframe symbol that only the run knows.
+        (
+            "plot(request.security_lower_tf(input.symbol(\"\"), \"60\", close, ignore_invalid_timeframe = true).size())\n",
+            host,
+            "plot(request.security_lower_tf(syminfo.tickerid, \"60\", close, ignore_invalid_timeframe = true).size())\n",
+        ),
         // What comes straight out of a collection that the signal reads, also a number.
         (
             "label.new(bar_index, levels.get(0))\n",
