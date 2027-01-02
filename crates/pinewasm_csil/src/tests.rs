@@ -592,6 +592,7 @@ fn validator_rejects_malformed_request_programs() {
             p.request_programs[0].program.ta_states.push(TaStateDecl {
                 func: pinewasm_hir::TaFunc::Ema,
                 params: vec![],
+                runtime_params: 0,
             });
         }),
         ("declares more than plots", |p| {

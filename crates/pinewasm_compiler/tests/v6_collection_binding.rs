@@ -106,3 +106,23 @@ fn array_join_accepts_reference_element_types_and_rejects_other_arrays() {
     }
     assert!(!errors("a = array.from(1, 2)\nx = array.join(a, 3)").is_empty());
 }
+
+#[test]
+fn matrix_vector_multiplication_preserves_matching_numeric_types() {
+    for body in [
+        "m = matrix.new<int>(1,1,2)\narray<int> v = matrix.mult(id2=array.from(3), id1=m)",
+        "m = matrix.new<float>(1,1,2.0)\narray<float> v = m.mult(array.from(3.0))",
+    ] {
+        assert!(errors(body).is_empty(), "{body}: {:?}", errors(body));
+    }
+    for body in [
+        "m = matrix.new<int>(1,1,2)\narray<int> v = m.mult(array.from(3.0))",
+        "m = matrix.new<float>(1,1,2.0)\narray<int> v = matrix.mult(m,array.from(3))",
+        "m = matrix.new<bool>(1,1,true)\nv = m.mult(array.from(false))",
+        "m = matrix.new<int>(1,1,2)\narray<float> v = m.mult(array.from(3))",
+        "m = matrix.new<int>(1,1,2)\nv = m.sum(array.from(3))",
+        "m = matrix.new<int>(1,1,2)\nv = m.diff(array.from(3))",
+    ] {
+        assert!(!errors(body).is_empty(), "{body}");
+    }
+}

@@ -48,6 +48,7 @@ fn timeframe_flag(source: BuiltinSeries) -> Option<i64> {
         B::TimeframeIsmonthly => 1 << 4,
         B::TimeframeIsdwm => 1 << 5,
         B::TimeframeIsintraday => 1 << 6,
+        B::TimeframeIsticks => 1 << 7,
         _ => return None,
     })
 }
@@ -147,10 +148,6 @@ impl BodyEmitter<'_, '_> {
                 self.f.instruction(&I::I32WrapI64);
             }
             ChartSite::Builtin(B::TimeframeMultiplier) => self.timeframe_cell(MULTIPLIER),
-            // There are no tick timeframes in the interpreter either.
-            ChartSite::Builtin(B::TimeframeIsticks) => {
-                self.f.instruction(&I::I32Const(0));
-            }
             // The runtime filled one i64 lane of chart closes. Keep the
             // exactness guard on the f64 bar open used to compute each one.
             ChartSite::Builtin(B::TimeClose | B::Timenow) => {
@@ -338,6 +335,18 @@ impl BodyEmitter<'_, '_> {
                     .collect();
                 // The emitter supplies both zone operands.
                 match zone {
+                    TimestampZone::Exchange => {
+                        let (offset_or_address, tag) =
+                            self.ctx.globals.timestamp_zone.ok_or_else(|| {
+                                AotError::InvalidProgram(format!(
+                                    "missing exchange zone at pc {pc}"
+                                ))
+                            })?;
+                        self.f
+                            .instruction(&I::GlobalGet(offset_or_address))
+                            .instruction(&I::I64ExtendI32U)
+                            .instruction(&I::GlobalGet(tag));
+                    }
                     TimestampZone::Utc => {
                         self.f
                             .instruction(&I::I64Const(0))
@@ -373,7 +382,7 @@ impl BodyEmitter<'_, '_> {
                 for _ in 0..6 {
                     self.consumed();
                 }
-                if !matches!(zone, TimestampZone::Utc) {
+                if matches!(zone, TimestampZone::Fixed(_) | TimestampZone::Rules(_)) {
                     // The module has already used the literal under the six fields.
                     self.f.instruction(&I::LocalSet(l.ti0));
                     self.discard_top();

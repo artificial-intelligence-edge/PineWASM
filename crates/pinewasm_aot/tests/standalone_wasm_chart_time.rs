@@ -714,6 +714,72 @@ if time >= stop
 }
 
 #[test]
+fn numeric_timestamps_share_the_exchange_clock_with_chart_closes() {
+    let source = r#"strategy("Exchange")
+plot(timestamp(2024, 1, 1))
+plot(timestamp(2024, 7, 1))
+plot(timestamp(year=2024, day=10, month=3, hour=2, minute=30))
+plot(timestamp(2024, 11, 3, 1, 30))
+plot(timestamp(2024, 1, bar_index == 0 ? int(na) : 1, bar_index))
+plot(timestamp("UTC", 2024, 1, 1))
+plot(time_close)
+"#;
+    let bars = walk(6, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(source, kind).expect("exchange clock");
+        for zone in ["America/New_York", "US/Eastern", "UTC-05:30", "Asia/Tokyo"] {
+            assert_matches_interpreter_on(source, &wasm, &bars, "60", zone, "");
+        }
+    }
+}
+
+#[test]
+fn numeric_timestamp_zone_is_optional_isolated_and_checked_on_each_request() {
+    let source = "strategy(\"Exchange\")\nplot(timestamp(2024, 1, 1))\n";
+    let bars = walk(3, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(source, kind).expect("timestamp with no chart fields");
+        let capabilities = custom_section(&wasm, "pinewasm_capabilities").unwrap();
+        assert!(capabilities.get("required_fields").is_none());
+        let mut instance = Instance::new(&wasm);
+        let mut read = |fields: &str| {
+            let request = request_raw(&bars, &format!("{fields}\"include_results\":true,"));
+            let bytes = instance.evaluate(request.as_bytes())?;
+            let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            Ok::<_, String>(document["plots"][0][0].as_f64().unwrap())
+        };
+        let midnight = 1_704_067_200_000.0;
+        assert_eq!(read("").unwrap(), midnight);
+        assert_eq!(
+            read("\"timezone\":\"America/New_York\",").unwrap(),
+            midnight + 18_000_000.0
+        );
+        for invalid in [
+            "\"timezone\":\"Invalid/Zone\",",
+            "\"timezone\":123,",
+            "\"timezone\":\"UTC\",\"timezone\":\"UTC\",",
+        ] {
+            let error = read(invalid).unwrap_err();
+            assert!(
+                error.contains("timezone") || error.contains("time zone"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            read("\"timezone\":\"UTC+5:30\",").unwrap(),
+            midnight - 19_800_000.0
+        );
+        assert_eq!(read("").unwrap(), midnight);
+    }
+}
+
+#[test]
 fn a_timestamp_without_a_known_literal_timezone_still_needs_a_host() {
     // An unknown zone or a timezone chosen at run time keeps the host.
     for call in [
@@ -1195,8 +1261,7 @@ fn binary_and_resident_requests_carry_the_timeframe() {
 
 #[test]
 fn timeframe_isticks_alone_needs_no_timeframe() {
-    // There are no tick charts, so the predicate is false whatever the
-    // timeframe; the module answers it without one.
+    // Older callers can omit the field. Supplying it must change the answer.
     let source = "strategy(\"Ticks\")\nplot(timeframe.isticks ? 1 : 0)\n";
     let wasm = build(source).expect("compiles");
     let capabilities = custom_section(&wasm, "pinewasm_capabilities").expect("capabilities");
@@ -1208,6 +1273,60 @@ fn timeframe_isticks_alone_needs_no_timeframe() {
     .expect("no timeframe needed");
     let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
     assert_eq!(out["plots"], serde_json::json!([[0.0, 0.0, 0.0]]));
+}
+
+#[test]
+fn tick_timeframes_match_the_interpreter_on_both_routes() {
+    let source = concat!(
+        "strategy(\"Ticks\")\n",
+        "plot(timeframe.isticks ? timeframe.multiplier : 0)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\nplot(timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isseconds or timeframe.isminutes ? 1 : 0)\n",
+        "plot(timeframe.isdaily or timeframe.isweekly or timeframe.ismonthly ? 1 : 0)\n",
+        "plot(timeframe.period == \"10T\" ? 1 : 0)\nplot(time)\nplot(year(time, \"UTC\"))\n",
+    );
+    let bars = walk(3, JAN_2024, 17);
+    for kind in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, kind).expect("chart timeframe");
+        for tf in [
+            "T", "1T", "10T", "100T", "1000T", " 10t ", "", "0T", "2T", "11T", "01T", "+1T", "1 T",
+            "1TT", "badT", "1001T", "60", "30S", "1D",
+        ] {
+            assert_matches_interpreter(source, &wasm, &bars, tf);
+        }
+        let alone =
+            build_as("strategy(\"T\")\nplot(timeframe.isticks ? 1 : 0)\n", kind).expect("optional");
+        let capabilities = custom_section(&alone, "pinewasm_capabilities").expect("capabilities");
+        assert!(capabilities.get("required_fields").is_none());
+        for (field, expected) in [
+            ("", 0.0),
+            ("\"timeframe\":\"10T\",", 1.0),
+            ("\"timeframe\":\"10\",", 0.0),
+        ] {
+            let fields = format!("{field}\"include_results\":true,");
+            let bytes = evaluate(&alone, request(&bars, &fields).as_bytes()).expect("tick query");
+            let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                actual["plots"],
+                serde_json::json!([[expected, expected, expected]])
+            );
+        }
+        for invalid in [
+            "\"timeframe\":1,",
+            "\"timeframe\":\"10T\",\"timeframe\":\"60\",",
+            "\"timeframe\":\"1\\u0054\",",
+        ] {
+            assert!(evaluate(&alone, request(&bars, invalid).as_bytes()).is_err());
+        }
+        let metadata = br#"{"version":1,"params":{},"timeframe":"1000T","include_results":true}"#;
+        let bytes = evaluate(&alone, &binary_packet(&bars, metadata)).expect("binary tick query");
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(actual["plots"], serde_json::json!([[1.0, 1.0, 1.0]]));
+    }
 }
 
 #[test]
