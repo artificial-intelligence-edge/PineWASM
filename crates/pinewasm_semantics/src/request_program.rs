@@ -1016,7 +1016,7 @@ impl<'a> Statements<'a> {
     /// The text of the program of `block` does not fit any more.
     fn copies_too_much(&self, block: usize) -> Refusal {
         let uses = format!(
-            "more text than the {} bytes that the compiler can join and copy for one script",
+            "more text than the {} bytes that the compiler can make and copy for one script",
             crate::MAX_CONST_TEXT_PER_SCRIPT
         );
         Refusal::new(uses, self.nodes[block].statement.span())

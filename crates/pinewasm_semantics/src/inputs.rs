@@ -2,6 +2,7 @@
 //! constraint validation, and input-kind inference.
 
 use crate::*;
+use pinewasm_hir::{exceeds_string_limit, text_functions, MAX_STRING_CHARS};
 
 /// A value that is known at compile time.
 ///
@@ -166,9 +167,9 @@ pub(crate) struct DescribedValue {
     pub(crate) expression: InputActiveExpr,
     pub(crate) nodes: usize,
     /// A part of it is the value of an `if`, or of a `switch` whose blocks have
-    /// statements of their own. Only `active =` reads such a description. A
-    /// style takes the value from the run instead, and a request does not
-    /// accept it.
+    /// statements of their own, or the result of a text function. Only `active =`
+    /// reads such a description. A style takes the value from the run instead, and
+    /// a request does not accept it.
     pub(crate) active_only: bool,
     /// A part of it is a `?:` with statements in an arm. Only a request reads
     /// such a description (see [`Analyzer::keep_choice_for_requests`]).
@@ -979,6 +980,12 @@ impl<'r> Analyzer<'r> {
                 (expression.is_some() || direct.is_some() || dependencies.is_empty())
                     .then(|| self.eval_active_scalar(&hir))
                     .flatten()
+            })
+            .or_else(|| {
+                // A text function may read a text that is too long to describe.
+                let constant = dependencies.is_empty();
+                let value = constant.then(|| self.source_constant_condition(&hir));
+                value.flatten().map(ActiveScalar::Bool)
             }) {
             Some(ActiveScalar::Bool(value)) => value,
             // A computed `na` bool is false when used as a condition.
@@ -1094,6 +1101,13 @@ impl<'r> Analyzer<'r> {
         let fits = fits_binding_protocol_limits(expression)
             && self.make_const_text(outputs * description_size(expression));
         fits.then(|| expression.clone())
+    }
+
+    /// Whether `expr` is known to be `na`, as a value of its own or by a name or a
+    /// choice, and not only a calculation that `na` takes part in.
+    pub(crate) fn is_known_missing(&self, expr: &HirExpr) -> bool {
+        self.host_description(expr)
+            .is_some_and(|described| matches!(described.expression, InputActiveExpr::Na))
     }
 
     pub(crate) fn describe_for_host(&self, expr: &HirExpr) -> HostDescription {
@@ -1336,8 +1350,93 @@ impl<'r> Analyzer<'r> {
                         .collect::<Option<Vec<_>>>()?,
                 })
             }
+            // The host cannot call a text function, but it can hold the result of one
+            // whose arguments are constants. Only `active =` needs it: a style takes
+            // the value from the run, and a request reads it each time it runs.
+            HirExprKind::CallPure { func, .. } if Self::folds_text_call(*func) => {
+                size.active_only = true;
+                match self.fold_small_text(expr)? {
+                    ConstValue::Int(number) => value(InputValue::Int(number)),
+                    ConstValue::Float(number) => value(InputValue::Float(number)),
+                    ConstValue::Bool(boolean) => value(InputValue::Bool(boolean)),
+                    ConstValue::String(text) => {
+                        size.add(text.as_str().len() / DESCRIBED_TEXT_BYTES_PER_NODE);
+                        value(InputValue::String(text.to_string()))
+                    }
+                    ConstValue::Color { .. } | ConstValue::Enum { .. } => None,
+                }
+            }
             _ => None,
         }
+    }
+
+    /// [`Self::fold_const`] where nothing reads or makes a text of more than
+    /// [`SMALL_CONST_TEXT`] bytes. One value is described several times, and the
+    /// limits for the script must not count its texts each time.
+    fn fold_small_text(&self, expr: &HirExpr) -> Option<ConstValue> {
+        let before = self.small_text_only.replace(true);
+        let value = self.fold_const(expr);
+        self.small_text_only.set(before);
+        value.ok()
+    }
+
+    /// Warn about a constant title without a known text. The output keeps the name
+    /// that it has without a title, and only the name is lost.
+    pub(crate) fn report_unknown_title(&mut self, callee: &str, parameter: &str, span: Span) {
+        self.warning(
+            codes::W0015,
+            format!("`{callee}` {parameter} cannot be worked out before the run"),
+            span,
+            format!("PineWASM does not know this text, so the {parameter} is left out"),
+        );
+    }
+
+    /// Whether the value of `expr` depends on a call of a text function, by itself or
+    /// by a name. The arm that a constant condition does not choose has no part in it.
+    pub(crate) fn reads_text_call(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::ReadVar { symbol, .. } => self.values_from_text_calls.contains(symbol),
+            HirExprKind::CallPure { func, args }
+                if Self::folds_text_call(*func)
+                    && (*func != PureFunc::StrTostring
+                        || matches!(args.as_slice(), [arg] if arg.ty == Type::String)) =>
+            {
+                true
+            }
+            HirExprKind::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => self.selection_reads_text_call([(&**cond, &**then_e)], else_e),
+            _ => {
+                let mut found = false;
+                temporal_fixedness::expr_children(expr, &mut |child| {
+                    found = found || self.reads_text_call(child);
+                });
+                found
+            }
+        }
+    }
+
+    /// [`Self::reads_text_call`] for a selection (see
+    /// [`Self::active_origin_of_selection`]).
+    pub(crate) fn selection_reads_text_call<'e>(
+        &self,
+        selected: impl IntoIterator<Item = (&'e HirExpr, &'e HirExpr)>,
+        otherwise: &HirExpr,
+    ) -> bool {
+        for (condition, value) in selected {
+            if self.reads_text_call(condition) {
+                return true;
+            }
+            match self.source_constant_condition(condition) {
+                Some(true) => return self.reads_text_call(value),
+                Some(false) => {}
+                None if self.reads_text_call(value) => return true,
+                None => {}
+            }
+        }
+        self.reads_text_call(otherwise)
     }
 
     /// Prove source closure independently of the host binding representation:
@@ -1358,7 +1457,11 @@ impl<'r> Analyzer<'r> {
             self.source_closed_active_leaves_are_proven(condition)
                 && self.source_closed_active_leaves_are_proven(value)
         }) && self.source_closed_active_leaves_are_proven(otherwise)
-            && self.describe_selection(selected, otherwise) != HostDescription::Unsupported
+            && match self.describe_selection(selected, otherwise) {
+                HostDescription::Complete(described) => !described.active_only,
+                HostDescription::TooLarge => true,
+                HostDescription::Unsupported => false,
+            }
     }
 
     fn source_closed_active_leaves_are_proven(&self, expr: &HirExpr) -> bool {
@@ -1531,12 +1634,6 @@ impl<'r> Analyzer<'r> {
             ActiveScalar::Int(value) => Some(*value),
             _ => None,
         };
-        fn string(value: &ActiveScalar) -> Option<&str> {
-            match value {
-                ActiveScalar::String(value) => Some(value.as_str()),
-                _ => None,
-            }
-        }
         let bounded_string = |value: String| {
             (value.len() <= MAX_INPUT_ACTIVE_STRING_BYTES).then_some(ActiveScalar::String(value))
         };
@@ -1629,57 +1726,6 @@ impl<'r> Analyzer<'r> {
                     _ => values.iter().sum::<f64>() / values.len() as f64,
                 };
                 Some(ActiveScalar::Float(value))
-            }
-            "str.tonumber" => string(args.first()?)?
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite())
-                .map(ActiveScalar::Float),
-            "str.length" => Some(ActiveScalar::Int(
-                string(args.first()?)?.chars().count() as i64
-            )),
-            "str.contains" => Some(ActiveScalar::Bool(
-                string(args.first()?)?.contains(string(args.get(1)?)?),
-            )),
-            "str.startswith" => Some(ActiveScalar::Bool(
-                string(args.first()?)?.starts_with(string(args.get(1)?)?),
-            )),
-            "str.endswith" => Some(ActiveScalar::Bool(
-                string(args.first()?)?.ends_with(string(args.get(1)?)?),
-            )),
-            "str.pos" => Some(ActiveScalar::Int(
-                string(args.first()?)?
-                    .find(string(args.get(1)?)?)
-                    .map_or(-1, |index| index as i64),
-            )),
-            "str.upper" => bounded_string(string(args.first()?)?.to_ascii_uppercase()),
-            "str.lower" => bounded_string(string(args.first()?)?.to_ascii_lowercase()),
-            "str.trim" => bounded_string(string(args.first()?)?.trim().to_string()),
-            "str.repeat" => {
-                let source = string(args.first()?)?;
-                let repeat = usize::try_from(integer(args.get(1)?)?).ok()?;
-                if repeat > MAX_INPUT_ACTIVE_STRING_BYTES {
-                    return None;
-                }
-                let separator = match args.get(2) {
-                    Some(value) => string(value)?,
-                    None => "",
-                };
-                let projected = source
-                    .len()
-                    .checked_mul(repeat)?
-                    .checked_add(separator.len().checked_mul(repeat.saturating_sub(1))?)?;
-                if projected > MAX_INPUT_ACTIVE_STRING_BYTES {
-                    return None;
-                }
-                let mut result = String::with_capacity(projected);
-                for index in 0..repeat {
-                    if index > 0 {
-                        result.push_str(separator);
-                    }
-                    result.push_str(source);
-                }
-                Some(ActiveScalar::String(result))
             }
             "color.r" | "color.g" | "color.b" | "color.t" => {
                 let ActiveScalar::Color(r, g, b, t) = args.first()? else {
@@ -2126,6 +2172,9 @@ impl<'r> Analyzer<'r> {
     /// Remember the compile-time value of `value` for later reads of
     /// `symbol`, or that only a long constant string keeps it from having one.
     pub(crate) fn keep_const_input_value(&mut self, symbol: SymbolId, value: &HirExpr) {
+        if self.reads_text_call(value) {
+            self.values_from_text_calls.insert(symbol);
+        }
         let value = self.fold_const(value);
         self.keep_folded(symbol, value);
     }
@@ -2153,7 +2202,7 @@ impl<'r> Analyzer<'r> {
                 self.const_text_is_spent() && self.text_to_copy(expr, &value) > SMALL_CONST_TEXT
             }
         };
-        if long && self.const_text_is_spent() {
+        if long && (self.const_text_is_spent() || self.call_text_is_spent()) {
             self.error_for_spent_const_text(
                 span,
                 "this value must be known at compile time; use fewer or shorter strings",
@@ -2161,7 +2210,7 @@ impl<'r> Analyzer<'r> {
         } else if long {
             self.error(
                 codes::E0205,
-                format!("constant string is longer than the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can join"),
+                format!("constant string is longer than the {MAX_STRING_CHARS} characters of a string or the {MAX_INPUT_ACTIVE_STRING_BYTES} bytes the compiler can make"),
                 span,
                 "this value must be known at compile time; use a shorter string",
             );
@@ -2172,7 +2221,7 @@ impl<'r> Analyzer<'r> {
     fn error_for_spent_const_text(&mut self, span: Span, label: &str) {
         self.error(
             codes::E0205,
-            format!("the script needs more than the {MAX_CONST_TEXT_PER_SCRIPT} bytes of text that the compiler can join and copy"),
+            format!("the script needs more than the {MAX_CONST_TEXT_PER_SCRIPT} bytes of text that the compiler can make and copy"),
             span,
             label,
         );
@@ -2182,8 +2231,8 @@ impl<'r> Analyzer<'r> {
     /// ([`MAX_CONST_TEXT_PER_SCRIPT`]). Returns whether it may: after the first
     /// text that does not fit, it makes only small ones.
     pub(crate) fn make_const_text(&self, bytes: usize) -> bool {
-        if bytes <= SMALL_CONST_TEXT {
-            return true;
+        if bytes <= SMALL_CONST_TEXT || self.small_text_only.get() {
+            return bytes <= SMALL_CONST_TEXT;
         }
         self.const_text
             .set(self.const_text.get().saturating_add(bytes));
@@ -2223,6 +2272,21 @@ impl<'r> Analyzer<'r> {
 
     fn const_text_is_spent(&self) -> bool {
         self.const_text.get() > MAX_CONST_TEXT_PER_SCRIPT
+    }
+
+    /// [`Self::make_const_text`] for the text that a call of a text function reads
+    /// and makes.
+    fn take_call_text(&self, bytes: usize) -> bool {
+        if bytes <= SMALL_CONST_TEXT || self.small_text_only.get() {
+            return bytes <= SMALL_CONST_TEXT;
+        }
+        self.call_text
+            .set(self.call_text.get().saturating_add(bytes));
+        !self.call_text_is_spent()
+    }
+
+    fn call_text_is_spent(&self) -> bool {
+        self.call_text.get() > MAX_CONST_TEXT_PER_SCRIPT
     }
 
     /// The bytes of text that a copy of `value`, the value of `expr`, takes in
@@ -2413,7 +2477,8 @@ impl<'r> Analyzer<'r> {
             let transparency = self.const_color_transparency(color);
             return transparency.and_then(finite_float).ok_or(Unfolded::Other);
         }
-        if !Self::folds_pure_call(func) {
+        let is_text_call = Self::folds_text_call(func);
+        if !is_text_call && !Self::folds_pure_call(func) {
             return Err(Unfolded::Other);
         }
         let mut values = Vec::with_capacity(args.len());
@@ -2422,13 +2487,108 @@ impl<'r> Analyzer<'r> {
             match self.fold_const(arg) {
                 Ok(value) => values.push(value),
                 Err(Unfolded::LongString) => long = true,
-                Err(Unfolded::Other) => return Err(Unfolded::Other),
+                // The two arguments that may be `na` where the call gives a text.
+                Err(Unfolded::Other) => values.push(match (func, values.len()) {
+                    (PureFunc::StrTrim, 0) if self.is_known_missing(arg) => {
+                        ConstValue::String(String::new().into())
+                    }
+                    (PureFunc::StrSubstring, 1) if self.is_known_missing(arg) => ConstValue::Int(0),
+                    _ => return Err(Unfolded::Other),
+                }),
             }
         }
         if long {
             return Err(Unfolded::LongString);
         }
+        if is_text_call {
+            return self.fold_const_text_call(func, &values);
+        }
         Self::fold_const_pure_call(func, &values).ok_or(Unfolded::Other)
+    }
+
+    /// Fold a call of a text function over its folded arguments, with the code that
+    /// the run uses. A call that gives `na` or an error in the run has no value here.
+    #[inline(never)]
+    fn fold_const_text_call(
+        &self,
+        func: PureFunc,
+        values: &[ConstValue],
+    ) -> Result<ConstValue, Unfolded> {
+        use Unfolded::{LongString, Other};
+        let text = |index: usize| match values.get(index) {
+            Some(ConstValue::String(text)) => Ok(text.as_str()),
+            _ => Err(Other),
+        };
+        let number = |index: usize| values.get(index).and_then(numeric).ok_or(Other);
+        if func == PureFunc::StrTostring {
+            // `string(x)` of a string is that string. Any other is not a const string.
+            return match values {
+                [value @ ConstValue::String(_)] => Ok(value.clone()),
+                _ => Err(Other),
+            };
+        }
+        // Count the work before anything is read or made.
+        let read: usize = values
+            .iter()
+            .map(|value| match value {
+                ConstValue::String(text) => text.as_str().len(),
+                _ => 0,
+            })
+            .sum();
+        let bytes = if func == PureFunc::StrRepeat {
+            let separator = if values.len() > 2 { text(2)? } else { "" };
+            let made = text_functions::repeated_len(text(0)?, number(1)?, separator);
+            if made > MAX_INPUT_ACTIVE_STRING_BYTES {
+                return Err(LongString);
+            }
+            made.max(read)
+        } else {
+            read
+        };
+        // The run stops where a text has more characters than a string can hold.
+        let too_long = |value: &ConstValue| match value {
+            ConstValue::String(text) => exceeds_string_limit(text.as_str()),
+            _ => false,
+        };
+        if !self.take_call_text(bytes) || values.iter().any(too_long) {
+            return Err(LongString);
+        }
+        let made = match func {
+            PureFunc::StrUpper => text_functions::upper(text(0)?),
+            PureFunc::StrLower => text_functions::lower(text(0)?),
+            PureFunc::StrTrim => text_functions::trim(text(0)?).to_owned(),
+            PureFunc::StrRepeat => {
+                let separator = if values.len() > 2 { text(2)? } else { "" };
+                text_functions::repeat(text(0)?, number(1)?, separator).ok_or(Other)?
+            }
+            PureFunc::StrReplace => {
+                text_functions::replace_nth(text(0)?, text(1)?, text(2)?, number(3)?)
+                    .ok_or(Other)?
+            }
+            PureFunc::StrSubstring => {
+                let end = (values.len() > 2).then(|| number(2)).transpose()?;
+                text_functions::substring(text(0)?, number(1)?, end).map_err(|_| Other)?
+            }
+            PureFunc::StrLength => return Ok(ConstValue::Int(text_functions::length(text(0)?))),
+            PureFunc::StrPos => {
+                let position = text_functions::position(text(0)?, text(1)?);
+                return position.map(ConstValue::Int).ok_or(Other);
+            }
+            PureFunc::StrContains => return Ok(ConstValue::Bool(text(0)?.contains(text(1)?))),
+            PureFunc::StrStartswith => {
+                return Ok(ConstValue::Bool(text(0)?.starts_with(text(1)?)));
+            }
+            PureFunc::StrEndswith => return Ok(ConstValue::Bool(text(0)?.ends_with(text(1)?))),
+            PureFunc::StrTonumber => {
+                let number = text_functions::parse_number(text(0)?);
+                return number.and_then(finite_float).ok_or(Other);
+            }
+            _ => return Err(Other),
+        };
+        if made.len() > MAX_INPUT_ACTIVE_STRING_BYTES || exceeds_string_limit(&made) {
+            return Err(LongString);
+        }
+        Ok(ConstValue::String(made.into()))
     }
 
     /// Fold a binary operation over two folded operands.
@@ -2530,23 +2690,30 @@ impl<'r> Analyzer<'r> {
                 ConstValue::Int(value) => value.checked_abs().map(ConstValue::Int),
                 value => finite_float(numeric(value)?.abs()),
             },
-            PureFunc::MathMax
+            PureFunc::MathMin | PureFunc::MathMax
                 if values
                     .iter()
                     .all(|value| matches!(value, ConstValue::Int(_))) =>
             {
-                values
-                    .iter()
-                    .filter_map(|value| match value {
-                        ConstValue::Int(value) => Some(*value),
-                        _ => None,
-                    })
-                    .max()
-                    .map(ConstValue::Int)
+                let numbers = values.iter().filter_map(|value| match value {
+                    ConstValue::Int(value) => Some(*value),
+                    _ => None,
+                });
+                let number = if func == PureFunc::MathMin {
+                    numbers.min()
+                } else {
+                    numbers.max()
+                };
+                number.map(ConstValue::Int)
             }
-            PureFunc::MathMax => {
+            PureFunc::MathMin | PureFunc::MathMax => {
                 let numbers = values.iter().map(numeric).collect::<Option<Vec<_>>>()?;
-                finite_float(numbers.into_iter().reduce(f64::max)?)
+                let pick = if func == PureFunc::MathMin {
+                    f64::min
+                } else {
+                    f64::max
+                };
+                finite_float(numbers.into_iter().reduce(pick)?)
             }
             PureFunc::MathSqrt => finite_float(numeric(values.first()?)?.sqrt()),
             PureFunc::MathSin => finite_float(pinewasm_num::raw::sin(numeric(values.first()?)?)),
@@ -2650,13 +2817,35 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Whether [`Self::fold_const_pure_call`] folds calls of `func`. Other pure
-    /// functions remain ordinary runtime calls. They are not part of any
-    /// required input-argument surface.
+    /// Whether [`Self::fold_const_text_call`] folds calls of `func`: the text
+    /// functions that give a const value for const arguments.
+    fn folds_text_call(func: PureFunc) -> bool {
+        matches!(
+            func,
+            PureFunc::StrUpper
+                | PureFunc::StrLower
+                | PureFunc::StrTrim
+                | PureFunc::StrRepeat
+                | PureFunc::StrReplace
+                | PureFunc::StrSubstring
+                | PureFunc::StrLength
+                | PureFunc::StrPos
+                | PureFunc::StrContains
+                | PureFunc::StrStartswith
+                | PureFunc::StrEndswith
+                | PureFunc::StrTonumber
+                | PureFunc::StrTostring
+        )
+    }
+
+    /// Whether [`Self::fold_const_pure_call`] folds calls of `func`. Text functions
+    /// have a fold of their own ([`Self::folds_text_call`]). Every other pure
+    /// function is left to the run, also where all its arguments are constants.
     fn folds_pure_call(func: PureFunc) -> bool {
         matches!(
             func,
             PureFunc::MathAbs
+                | PureFunc::MathMin
                 | PureFunc::MathMax
                 | PureFunc::MathSqrt
                 | PureFunc::MathSin
@@ -2874,7 +3063,7 @@ impl<'r> Analyzer<'r> {
                 None => ok = false,
             }
             // Each of the others would lack its text too, with an error of its own.
-            if !ok && self.const_text_is_spent() {
+            if !ok && (self.const_text_is_spent() || self.call_text_is_spent()) {
                 break;
             }
         }

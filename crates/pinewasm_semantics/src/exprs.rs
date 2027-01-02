@@ -2748,6 +2748,10 @@ impl<'r> Analyzer<'r> {
         otherwise: &HirExpr,
         active_only: bool,
     ) {
+        let choices = selected.iter().map(|(condition, value)| (condition, value));
+        if self.selection_reads_text_call(choices, otherwise) {
+            self.values_from_text_calls.insert(slot);
+        }
         let source_closed =
             !active_only && self.source_closed_selection_is_proven(selected, otherwise);
         if qualifier > Qualifier::Input && !(qualifier == Qualifier::Simple && source_closed) {

@@ -378,6 +378,15 @@ struct Analyzer<'r> {
     long_const_strings: HashSet<SymbolId>,
     /// The bytes of constant text handled so far ([`MAX_CONST_TEXT_PER_SCRIPT`]).
     const_text: std::cell::Cell<usize>,
+    /// The bytes of text that calls of text functions took so far, under a limit
+    /// of the same size. Many such calls are only for the run, so they must not
+    /// use up what the program needs for its copies.
+    call_text: std::cell::Cell<usize>,
+    /// Set while only small texts may be read and made ([`Analyzer::fold_small_text`]).
+    small_text_only: std::cell::Cell<bool>,
+    /// Symbols whose value depends on a call of a text function
+    /// ([`Analyzer::reads_text_call`]).
+    values_from_text_calls: HashSet<SymbolId>,
     /// The nodes of the large descriptions built so far
     /// ([`inputs::MAX_DESCRIBED_NODES_PER_SCRIPT`]).
     described_nodes: std::cell::Cell<usize>,
@@ -1466,6 +1475,9 @@ impl<'r> Analyzer<'r> {
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
             const_text: std::cell::Cell::new(0),
+            call_text: std::cell::Cell::new(0),
+            small_text_only: std::cell::Cell::new(false),
+            values_from_text_calls: HashSet::new(),
             described_nodes: std::cell::Cell::new(0),
             long_const_string_reported: false,
             ints_from_input_defaults: HashSet::new(),

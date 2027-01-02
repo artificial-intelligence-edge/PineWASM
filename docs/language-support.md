@@ -301,7 +301,7 @@ Notes on the grammar:
   semantics. Rewrite older source with [`pinewasm migrate`](migration.md). A version above `6`
   compiles with warning `W0003` and version-6 semantics.
 - `indicator(...)` is a top-level declaration item. Its required title is a
-  constant string (`E0204`/`E0205`/`E0206`), and the supported optional
+  constant string expression (`E0204`/`E0205`/`E0206`), and the supported optional
   parameters are accepted by name and type-checked. Some are presentation metadata, while
   `max_bars_back` and the `max_*_count` limits affect runtime storage; the
   coverage matrix records the status of each parameter. A script has at most
@@ -461,7 +461,8 @@ Notes on the grammar:
   `str.format_time`'s `format`, a single `log.*` argument may be named
   `message` or `formatString`, and the `footprint.*`/`volume_row.*`
   accessors bind `id` (and `price`). Called as a method (`fp.poc()`), an
-  accessor takes its object as `id`.
+  accessor takes its object as `id`. Functions that repeat their last parameter
+  take the repeated values by position.
   `request.footprint` binds `ticks_per_row`, `va_percent` and
   `imbalance_percent`; a few bespoke host interfaces remain explicitly
   positional. The generic
@@ -480,7 +481,15 @@ Notes on the grammar:
   name. A named argument that leaves an earlier required parameter
   unbound is `E0204`. Named binding is a purely front-end rewrite to the
   positional form, so a named call and the equivalent positional call produce
-  identical HIR/MIR/CSIL and identical runtime output.
+  identical HIR/MIR/CSIL and identical runtime output. The exception is a value
+  that the compiler calculates itself. It reads `math.min(5, 3)` there, but not
+  `math.min(number0 = 5, number1 = 3)`, and the same goes for `nz`, `int` and the
+  other built-ins under
+  [Calculated fixed arguments](#calculated-fixed-arguments). So
+  `max_bars_back(close, math.min(number0 = 5, number1 = 3))` is `E0219`. A
+  function that can read the argument at run time, such as `ta.rsi` its length or
+  `ta.sar` its steps, does so for the named form, with the same results
+  ([`fixed_arguments_need_calls_without_names`](../crates/pinewasm_compiler/tests/v6_named_binding_completion.rs)).
 - `var` always declares with `=`; `var x := 1` is a parse error (`E0110`,
   "`var` declares with `=`, not `:=`"). Conversely, `x := 1` always
   *parses* — whether `x` exists is a semantic question (`E0217`), not a
@@ -740,7 +749,7 @@ is `E0207`). The compiler joins constant strings itself only up to 65,536
 bytes, and only within the text limit below. Any other is joined when the
 script runs, so a value that depends on
 it is an error where it must be known at compile time, such as `E0205` for a
-title or an input default. Equality (`==`/`!=`) works on strings, but strings have **no**
+title or an input default. The calls below follow the same rule. Equality (`==`/`!=`) works on strings, but strings have **no**
 lexicographic ordering, so `<`/`<=`/`>`/`>=` on strings are rejected
 (`E0207`). The `str.*` namespace is implemented on the pure-builtin engine:
 `str.tostring`, `str.tonumber`, `str.format`, `str.length`, `str.substring`,
@@ -817,11 +826,47 @@ The `format.mintick`,
 `format.percent`, `format.volume`, and `format.inherit` display constants are
 usable as `str.tostring`'s format argument.
 
+**Text functions on constants.** The compiler works out `str.upper`,
+`str.lower`, `str.trim`, `str.repeat`, `str.replace`, `str.substring`,
+`str.length`, `str.pos`, `str.contains`, `str.startswith`, `str.endswith`,
+`str.tonumber` and `string(x)` of a string itself when all arguments are
+constants. The result is the one that the run gives. It can be a title, an
+input text, default, limit or option, a part of an `active` condition, or the
+timeframe of `request.security_lower_tf`:
+`input.int(1, group=str.repeat("=", 5) + " G")`. The checks of a constant apply
+to it as they do to a literal, so `linewidth=str.length("")` is `E0219`. A
+result of more than 65,536 bytes is left to the run. So is one over the 40,960
+characters of a string, where the run stops, and a call that gives
+`na` or an error in the run, such as `str.pos("abc", "z")` or
+`str.substring("abc", 5)`, and `str.trim` or the `begin` of `str.substring` with
+an `na` that another call gives, as in `str.trim(str.upper(na))`. Where the value
+must be known at compile time, each of these is an error, but for
+[some titles](#pinewasm-specific-semantic-rules). `str.format`,
+`str.replace_all`, `str.match` and `str.tostring` of a number give a `simple`
+string, which is not a constant.
+
+These places do not use the results:
+
+- The symbol and the timeframe of `request.security`. A string that a text
+  function has a part in is
+  [read each time the call runs](runtime.md#prices-selected-on-each-execution). A
+  timeframe that can never be valid, such as `str.upper("bad")`, is still `E0242`.
+  Other `request.*` calls that need a literal refuse such a call.
+- The fixed numbers of `ta.*` calls and of `max_bars_back()`. They take the
+  [calculations listed for them](#calculated-fixed-arguments) only, so
+  `ta.rma(close, str.length("abc"))` is `E0219`. A length that the run can work out,
+  as in `ta.sma(close, str.length("abc"))`, is checked there.
+- An `active` condition that also reads an input, when the function reads or makes
+  more than 64 bytes of text. The input then stays enabled (`W0011`).
+
 **Text limit.** The compiler handles at most 16,777,216 bytes of constant text
 for one script (`MAX_CONST_TEXT_PER_SCRIPT`), apart from the text of its source.
 Strings of up to 64 bytes do not count, and a name for a string needs no text of
 its own. These do:
 
+- The texts that the text functions above read and make. They have a limit of
+  their own of the same size, because many of them are only for the run. What is
+  over the limit is left to the run.
 - The strings that the compiler joins, and two of one length that it compares.
   What is over the limit is left to the run.
 - The copies that a program needs: a literal in a function for each call, the
@@ -863,7 +908,9 @@ g, b, t }`, transparency `t` in `0..=100`; see `docs/runtime.md`):
   `value`'s position in `[bottom_value, top_value]`, **clamped** to the
   endpoints outside that range (no extrapolation). The midpoint blends 50/50.
 - `color.r/g/b(color) → float` (channel `0..=255`) and `color.t(color) → float`
-  (transparency `0..=100`).
+  (transparency `0..=100`). For a constant color `color.t` is a whole number:
+  `color.t(color.new(color.red, 50.7))` is 50, also where a call that the
+  compiler works out gives the 50.7.
 
 All are na-propagating (an `na` color or numeric argument yields `na`). The
 argument types are checked (`E0205` on a non-color where a color is required,
@@ -2720,7 +2767,9 @@ indicator(title: const string, ...) → declaration
 ```
 
 Top-level script metadata declaration. The title must be a constant string
-(`E0205`, or `E0206` for a string that is not constant, such as an input);
+expression (`E0205`, or `E0206` for a string that is not constant, such as an
+input), and so must `shorttitle` when given (see [rule 13](#pinewasm-specific-semantic-rules)
+for a constant that the compiler does not know);
 the supported optional parameters are accepted and type-checked,
 with runtime/display effects tracked individually in the coverage matrix. At
 most one script-kind declaration is allowed (`E0213`/`E0240`), and it must be
@@ -2736,8 +2785,9 @@ Records one output sample per bar into a plot slot and returns a compile-time
 `series` qualifier; an `int` is widened to float. The full supported style,
 color, display, offset, and format parameters are preserved as host metadata;
 the matrix is authoritative for each parameter's rendering effect. `title`,
-when given, must be a constant string: a literal, a variable that holds one and
-is not reassigned before the call, or a calculation from constants such as `"a" + "b"`.
+when given, must be a constant string expression: a literal, a variable that holds
+one and is not reassigned before the call, or a calculation from constants such as
+`"a" + "b"` or a text function on constants.
 Plot-family calls are global-scope-only and produce
 `E0254` in a local block. Plot slots are numbered in declaration order.
 
@@ -2889,7 +2939,8 @@ Shared rules:
 - **Lengths with `math.max`, `math.min` and `nz`.** An int length written
   with these calls (`math.max(n, 2)`, `math.min(n, 50)`, `nz(n)`), in the call
   itself or through a name or a helper parameter, follows the selected inputs
-  as well. An int input always has a value, so `nz(n)` is `n`.
+  as well. An int input always has a value, so `nz(n)` is `n`. This is about calls
+  without argument names.
 
   Most functions, such as `ta.rsi` and `ta.atr`, carry the calculation like any
   other, and so does a request for the chart's own symbol that does not run as a
@@ -3022,9 +3073,10 @@ built only from:
 - variables that hold an `input.int`, `input.float` or `input.price` value;
 - `+ - * / %` and unary `-`;
 - the built-ins `int`, `float`, `math.floor`, `math.ceil`, `math.round`
-  (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`;
+  (one argument), `math.min`, `math.max`, `math.abs` and `math.sqrt`, called
+  without argument names;
 - in an int length, `nz` together with `+ - * %`, signs, `math.min` and
-  `math.max` only.
+  `math.max` only, also without argument names.
 
 The compiler computes the value as the program would at run time and uses
 the result as if it were written as a literal: `int / int` keeps its
@@ -3978,7 +4030,7 @@ assignment.
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |
 | E0204 | error | Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
-| E0205 | error | Argument type mismatch, including a script or `plot` title that is not a string, or a constant title that the compiler does not work out (`str.upper("a")`), a value that is needed at compile time and depends on constant strings that join to more than 65,536 bytes or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
+| E0205 | error | Argument type mismatch, including a script or output title that is not a string, a script or `plot` title without a value known at compile time, a value that is needed at compile time and depends on constant strings that are joined or made to more than 65,536 bytes, or made to more than 40,960 characters, or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
@@ -4040,6 +4092,7 @@ assignment.
 | W0010 | warning | An int argument of a stateful call, such as a window length, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Calculated lengths follow the selected inputs on the chart and in requests on the chart's own symbol, so this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there a length that the program can carry, such as `n + 1`, keeps the default only when it is another symbol than the chart's, and one such as `n / 2` always does), for a direct `ta.atr` input inside a request for another symbol, for a length such as `n / 2` or a negated `ta.atr` length (`ta.atr(-n)`) in a request that cannot run as a [program](runtime.md#requested-expressions-that-run-as-programs) because of the loop around it, and for a [pivot width](#pivot-widths) such as `n / 2`. Reported once for each argument and value, and for a request only when the script has no error. |
 | W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |
 | W0013 | warning | The script has no version line, and is treated as version 6. A script for an earlier version can give other results then. Add `//@version=6`, or state the earlier version and [migrate](migration.md) the script. Not reported for an imported library, nor when the script does not parse |
+| W0015 | warning | A constant title of an output other than `plot`, or the `shorttitle` of `indicator`, whose text the compiler does not know, such as `string(5)`, `"a" + na`, the result of an `if` or `switch`, or a variable that `:=` changes. The output has the name that it has without a title |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,
@@ -4208,13 +4261,19 @@ status.
     that mix tabs and spaces get deterministic block structure.
 12. **`not` binds looser than comparisons and equality** (`not a > b` is
     `not (a > b)`). Use explicit parentheses where precedence matters.
-13. **Script-declaration and `plot` titles must be constant strings.** A
-    literal, a variable that holds a constant string and a constant expression
-    such as `"a" + "b"` are accepted. A value of another type is `E0205`, and
-    so is a constant string that the compiler does not work out, such as
-    `str.upper("a")`. An `input`, `simple` or `series` string is `E0206`.
-    `str.tostring` and `str.format` give at least a `simple` string, even for
-    constants.
+13. **Script-declaration and output titles are constant string expressions.**
+    A literal, a name for one, a join, a choice with a constant condition and a
+    text function on constants are accepted. A value of another type is `E0205`.
+    An `input`, `simple` or `series` string is `E0206`. `str.tostring` and
+    `str.format` give at least a `simple` string, even for constants. A
+    script or `plot` title that the compiler does not know is `E0205`. Any
+    other title without a known text, and such a `shorttitle` of `indicator`,
+    is left out with warning `W0015`, and the output has its default name.
+    Examples are the result of an `if` or `switch` block, a variable that `:=`
+    changes, a `varip` variable, a part of a tuple, `string(5)` and `"a" + na`. A title that is itself `na` means no title in
+    `plotshape`, `plotchar`, `plotarrow`, `plotcandle`, `plotbar`, `hline`,
+    `bgcolor`, `barcolor` and `fill` (assumed). `plot(title=na)` is `E0205`.
+    A name for `na` of `string s = na` holds an empty text.
 14. **TA length rules depend on the builtin and execution route.**
     `input.int` declarations, aliases, and simple-int helper parameters retain
     their input dependency. Host overrides resize slot-based `ta.sma` /

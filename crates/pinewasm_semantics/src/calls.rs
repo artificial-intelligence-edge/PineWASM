@@ -3156,9 +3156,10 @@ impl<'r> Analyzer<'r> {
         // The literal missing operand has the constant string-cast value "".
         if name == "string" {
             let h = self.analyze_expr_expecting(arg, Some(&Type::Float));
-            if !h.ty.is_error()
-                && !matches!(h.ty, Type::Int | Type::Float | Type::Bool | Type::String)
-            {
+            if h.ty.is_error() {
+                return self.error_expr(span);
+            }
+            if !matches!(h.ty, Type::Int | Type::Float | Type::Bool | Type::String) {
                 self.error(
                     codes::E0205,
                     format!("`string` expects a scalar value, found {}", h.ty.describe()),

@@ -27,14 +27,14 @@ const TIME_LIMIT: Duration = Duration::from_secs(300);
 /// compiler joins at compile time.
 const LONGEST_DOUBLING: usize = 15;
 
-const TOO_LONG: &str = "constant string is longer than the 65536 bytes the compiler can join";
+const TOO_LONG: &str = "constant string is longer than the 40960 characters of a string or the 65536 bytes the compiler can make";
 
 const TOO_MANY_NODES: &str = "the script's `request.security` expressions are too large together: more than 1048576 nodes once expanded";
 
 const TOO_MANY_STEPS: &str = "the script's `request.security` expressions take too much work together: more than 8388608 steps to replace their variables by their values";
 
 const TOO_MUCH_TEXT: &str =
-    "the script needs more than the 16777216 bytes of text that the compiler can join and copy";
+    "the script needs more than the 16777216 bytes of text that the compiler can make and copy";
 
 fn script(body: &str) -> String {
     format!("//@version=6\nindicator(\"Limits\")\n{body}\n")
@@ -350,6 +350,119 @@ fn all_constant_strings_of_a_script_share_one_limit() {
     }
     let result = compile_script(&format!("{compared}plot(input.int(same599 ? 1 : 2))"));
     assert_eq!(errors(&result), [("E0205", TOO_MUCH_TEXT)]);
+}
+
+/// A text function gives a constant of up to the 40,960 characters of a string and
+/// the 65,536 bytes that a join may have.
+#[test]
+fn a_text_function_makes_a_constant_up_to_the_limit() {
+    let title = |call: &str| {
+        let result = compile_script(&format!("plot(close, title={call})"));
+        assert_eq!(errors(&result), [], "{call}");
+        let program = result.program.expect("a program");
+        program.plots[0].title.clone().expect("a title").len()
+    };
+    let longest = "str.repeat(\"a\", 40960)";
+    assert_eq!(title(longest), 40_960);
+    // 20,480 letters and 20,479 separators.
+    assert_eq!(title("str.repeat(\"a\", 20480, \"b\")"), 40_959);
+    assert_eq!(
+        title(&format!("str.replace({longest}, \"a\", \"b\")")),
+        40_960
+    );
+    // 32,768 characters of two bytes.
+    assert_eq!(title("str.repeat(\"é\", 32768)"), 65_536);
+    assert_eq!(title("str.repeat(\"\", 9000000000000000000)"), 0);
+
+    for call in [
+        "str.repeat(\"a\", 40961)",
+        "str.repeat(\"a\", 20481, \"b\")",
+        "str.repeat(\"é\", 32769)",
+        "str.repeat(\"a\", 9000000000000000000)",
+        "str.upper(str.repeat(\"a\", 40961))",
+        "str.replace(str.repeat(\"a\", 40960), \"a\", \"bb\")",
+        "(str.length(str.repeat(\"a\", 40961)) > 5 ? \"a\" : \"b\")",
+    ] {
+        for use_ in [
+            "plot(close, title=CALL)",
+            "plot(close)\nhline(1, title=CALL)",
+            "plot(str.length(input.string(CALL)))",
+        ] {
+            let body = use_.replace("CALL", call);
+            assert_eq!(
+                errors(&compile_script(&body)),
+                [("E0205", TOO_LONG)],
+                "{body}"
+            );
+        }
+        let source = format!("//@version=6\nindicator(\"t\", shorttitle={call})\nplot(close)\n");
+        assert_eq!(
+            errors(&compile_source(source)),
+            [("E0205", TOO_LONG)],
+            "{call}"
+        );
+    }
+    // The run would give a transparency that is not rounded, as it would where a
+    // join is too long.
+    for call in ["str.repeat(\"a\", 70000)", "v0 + v0"] {
+        let body = format!(
+            "v0 = str.repeat(\"a\", 40000)\nplot(color.t(color.new(color.red, str.length({call}) > 5 ? 50 : 20)))"
+        );
+        assert_eq!(
+            errors(&compile_script(&body)),
+            [("E0205", TOO_LONG)],
+            "{body}"
+        );
+    }
+
+    // The run has no limit on the bytes.
+    let plots = values_over_two_bars("plot(str.length(str.repeat(\"é\", 32769)))");
+    for value in &plots[0] {
+        assert!(is_number(value, 32_769), "{value:?}");
+    }
+}
+
+/// What text functions read and make has a limit of its own for the script. The run
+/// works out the calls over it, and joins and copies keep all of their limit.
+#[test]
+fn all_text_functions_of_a_script_share_one_limit() {
+    let many = |call: &str| {
+        let lines = (0..600).map(|n| format!("s{n} = {}\n", call.replace('#', &n.to_string())));
+        lines.collect::<String>()
+    };
+    let made = many("str.repeat(\"a\", 40960)");
+    let read = format!("t = str.repeat(\"a\", 40960)\n{}", many("str.length(t)"));
+    for (body, length) in [
+        (format!("{made}plot(str.length(s599))"), 40_960),
+        (format!("{read}plot(s599)"), 40_960),
+    ] {
+        for value in &values_over_two_bars(&body)[0] {
+            assert!(is_number(value, length), "{value:?}");
+        }
+    }
+    for body in [
+        format!("{made}plot(close, title=s599)"),
+        format!("{read}plot(input.int(s599))"),
+        format!("{made}plot(str.length(input.string(\"a\", options=[\"a\", s599, s598])))"),
+    ] {
+        let result = compile_script(&body);
+        assert_eq!(
+            errors(&result),
+            [("E0205", TOO_MUCH_TEXT)],
+            "{}",
+            &body[body.len() - 60..]
+        );
+    }
+
+    let half = "h".repeat(60);
+    let uses = format!(
+        "enum E\n    a = \"first\"\n    b\ne = close > open ? E.a : E.b\nplot(str.length(str.tostring(e)), title=str.upper(\"ab\"))\nplotshape(true, title=\"{half}\" + \"{half}\")\nplot(request.security(\"{half}\" + \"{half}\", \"D\", close))"
+    );
+    let result = compile_script(&format!("{made}{uses}"));
+    assert_eq!(errors(&result), []);
+    let plots = result.program.expect("a program").plots;
+    assert_eq!(plots[0].title.as_deref(), Some("AB"));
+    assert_eq!(plots[1].title, Some("h".repeat(120)));
 }
 
 /// The first copy of a text over the limit is an error. What reads that text or a

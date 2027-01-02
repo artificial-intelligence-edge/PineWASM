@@ -415,6 +415,12 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     "expected a const value",
                 );
+            } else if pname == "shorttitle"
+                && self.fold_const(&hir) == Err(Unfolded::Other)
+                && !self.is_known_missing(&hir)
+            {
+                // A text that is too long is reported where the value is read below.
+                self.report_unknown_title("indicator", "shorttitle", arg.span());
             }
         }
         if let Some(limit) = max_bars_back {
@@ -2259,6 +2265,9 @@ impl<'r> Analyzer<'r> {
         }
         if !plot_handle_roots.is_empty() {
             self.plot_handle_roots.insert(id, plot_handle_roots);
+        }
+        if self.reads_text_call(&value_hir) {
+            self.values_from_text_calls.insert(id);
         }
         self.keep_folded(id, const_value);
         if let Some(mask) = default_display_mask {

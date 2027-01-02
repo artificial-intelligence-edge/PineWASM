@@ -954,11 +954,13 @@ impl<'r> Analyzer<'r> {
                     let length = Self::signed_length(hir, negated, arg.span());
                     return Some(TaLengthArg::Dynamic(length, None));
                 }
-                e0219(
-                    self,
-                    "must be an int literal".to_string(),
-                    "the window size is fixed at compile time",
+                let diag = Diagnostic::error(
+                    codes::E0219,
+                    format!("invalid `{}` length: must be an int literal", func.name),
                 )
+                .with_label(arg.span(), "the window size is fixed at compile time");
+                self.diagnostics.push(Self::with_names_note(diag, arg));
+                None
             }
         }
     }
@@ -2447,6 +2449,58 @@ impl<'r> Analyzer<'r> {
         );
     }
 
+    /// [`Self::e0219`] for an argument that needs a value at compile time and has
+    /// none.
+    fn e0219_not_known(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        reason: &str,
+        arg: &ast::Expr,
+    ) {
+        let diag = Diagnostic::error(
+            codes::E0219,
+            format!("invalid `{func_name}` argument `{param_name}`: {reason}"),
+        )
+        .with_label(arg.span(), "this argument is fixed at compile time");
+        self.diagnostics.push(Self::with_names_note(diag, arg));
+    }
+
+    /// Add a note to the error for `arg`, which has no value at compile time, when
+    /// it calls a built-in with argument names. They are easy to miss as the reason.
+    fn with_names_note(diag: Diagnostic, arg: &ast::Expr) -> Diagnostic {
+        match Self::folding_call_with_names(arg) {
+            Some(callee) => diag.with_note(format!(
+                "`{callee}` is calculated at compile time only when its arguments have no names"
+            )),
+            None => diag,
+        }
+    }
+
+    /// The first call in a calculation that [`Self::ast_known_int`] or
+    /// [`Self::ast_foldable_number`] does not read because of an argument name.
+    fn folding_call_with_names(expr: &ast::Expr) -> Option<&str> {
+        match expr {
+            ast::Expr::Group { inner, .. } => Self::folding_call_with_names(inner),
+            ast::Expr::Unary { operand, .. } => Self::folding_call_with_names(operand),
+            ast::Expr::Binary { lhs, rhs, .. } => {
+                Self::folding_call_with_names(lhs).or_else(|| Self::folding_call_with_names(rhs))
+            }
+            ast::Expr::Call { callee, args, .. } => match callee.name.as_str() {
+                name @ ("int" | "float" | "nz" | "math.abs" | "math.ceil" | "math.floor"
+                | "math.max" | "math.min" | "math.round" | "math.sqrt") => {
+                    if args.iter().any(|arg| arg.name.is_some()) {
+                        return Some(name);
+                    }
+                    args.iter()
+                        .find_map(|arg| Self::folding_call_with_names(&arg.value))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Unwrap grouping parentheses and one leading unary minus around a
     /// const-literal argument; returns `(negated, literal_expr)`.
     pub(crate) fn unwrap_const_literal(arg: &ast::Expr) -> (bool, &ast::Expr) {
@@ -3095,7 +3149,14 @@ impl<'r> Analyzer<'r> {
         if let Some(hir) = &deferred {
             self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
         }
-        self.e0219(func_name, param_name, error, arg.span());
+        // A call reads every other int when it runs, also from a call with
+        // argument names.
+        let read_by_the_call = allow_runtime || mode.pivot_width || mode.simple_runtime;
+        if value.is_none() && !read_by_the_call {
+            self.e0219_not_known(func_name, param_name, &error, arg);
+        } else {
+            self.e0219(func_name, param_name, error, arg.span());
+        }
         IntArgument::Rejected
     }
 

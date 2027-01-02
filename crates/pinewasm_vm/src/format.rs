@@ -1,6 +1,8 @@
 //! str.* helpers: pure string formatting and parsing for
 //! `str.tostring`/`str.format`/`str.*` builtins — no `Vm` state.
 
+use pinewasm_hir::text_functions;
+pub(crate) use pinewasm_hir::text_functions::MAX_STRING_LEN;
 use pinewasm_mir::Value;
 
 /// Default numeric format `str.tostring` uses when no format is
@@ -955,64 +957,15 @@ pub(crate) fn utf8_len(b: u8) -> usize {
     }
 }
 
-/// `str.tonumber` grammar: an optional sign, decimal digits with a single
-/// optional `.`. Returns `Value::Float` or `na` (never `Int`, so the result
-/// is always a float). Only an explicit `str.trim` removes padding.
-pub(crate) fn parse_pine_number(t: &str) -> Value {
-    if t.is_empty() {
-        return Value::Na;
-    }
-    // Reject exponents and other forms the Rust parser accepts but this
-    // grammar does not: only
-    // [+-]?digits(.digits)? with at most one dot.
-    let mut chars = t.chars().peekable();
-    if matches!(chars.peek(), Some('+' | '-')) {
-        chars.next();
-    }
-    let mut saw_digit = false;
-    let mut saw_dot = false;
-    for c in chars {
-        match c {
-            '0'..='9' => saw_digit = true,
-            '.' if !saw_dot => saw_dot = true,
-            _ => return Value::Na,
-        }
-    }
-    if !saw_digit {
-        return Value::Na;
-    }
-    match t.parse::<f64>() {
-        Ok(v) => Value::from_f64(v),
-        Err(_) => Value::Na,
-    }
+/// [`text_functions::parse_number`] as a value: a float or `na`, never an int.
+pub(crate) fn parse_pine_number(s: &str) -> Value {
+    text_functions::parse_number(s).map_or(Value::Na, Value::from_f64)
 }
 
-/// `str.substring(source, begin[, end])` over Unicode code points. `begin`
-/// is inclusive and `end` exclusive. `str.substring` rejects
-/// invalid starts and reversed ranges; an omitted or oversized end uses len.
+/// [`text_functions::substring`] as a value.
 pub(crate) fn str_substring(source: &str, begin: f64, end: Option<f64>) -> Result<Value, String> {
-    let chars: Vec<char> = source.chars().collect();
-    let len = chars.len() as i64;
-    let b = begin as i64;
-    if b < 0 || b > len {
-        return Err(format!("str.substring begin_pos {b} is outside [0, {len}]"));
-    }
-    let e = end.map_or(len, |value| value as i64);
-    if e < b {
-        return Err(format!(
-            "str.substring end_pos {e} is smaller than begin_pos {b}"
-        ));
-    }
-    Ok(Value::String(
-        chars[b as usize..e.min(len) as usize].iter().collect(),
-    ))
+    text_functions::substring(source, begin, end).map(Value::String)
 }
-
-/// Defensive upper bound (in bytes) on what a single VM operation will build
-/// before the character limit of a string ([`MAX_STRING_CHARS`]) is checked.
-/// A helper here returns `na` past it. The VM turns that into
-/// `StringLimitExceeded`, as for any string over the character limit.
-pub(crate) const MAX_STRING_LEN: usize = 1_000_000;
 
 pub(crate) use pinewasm_hir::{exceeds_string_limit, MAX_STRING_CHARS};
 
@@ -1031,65 +984,20 @@ pub(crate) fn str_replace_all(source: &str, target: &str, replacement: &str) -> 
     Value::String(source.replace(target, replacement))
 }
 
-/// Replace a single non-overlapping match. The iterator advances even
-/// for a zero-width target and only produces valid UTF-8 boundaries.
+/// [`text_functions::replace_nth`] as a value.
 pub(crate) fn str_replace_nth(
     source: &str,
     target: &str,
     replacement: &str,
     occurrence: f64,
 ) -> Value {
-    if occurrence < 0.0 {
-        return Value::String(source.to_owned());
-    }
-    let Some((at, _)) = source.match_indices(target).nth(occurrence as usize) else {
-        return Value::String(source.to_owned());
-    };
-    let bytes = (source.len() - target.len()).saturating_add(replacement.len());
-    if bytes > MAX_STRING_LEN && bytes > source.len() {
-        return Value::Na;
-    }
-    let mut out = String::with_capacity(bytes);
-    out.push_str(&source[..at]);
-    out.push_str(replacement);
-    out.push_str(&source[at + target.len()..]);
-    Value::String(out)
+    text_functions::replace_nth(source, target, replacement, occurrence)
+        .map_or(Value::Na, Value::String)
 }
 
-/// `str.repeat(source, count[, separator])`. `count = 0` → empty string;
-/// negative counts are treated as 0. A count that would exceed the
-/// defensive size cap yields `na` rather than allocating unboundedly. The VM
-/// stops such a call with `StringLimitExceeded` before it gets here.
-///
-/// The loop below runs `count` times, so `count` must be bounded by the size
-/// cap before it starts. The cap bounds it only when a repeat contributes at
-/// least one byte: with an empty source and separator the projection is zero
-/// for every count, so that case returns the (empty) result directly.
+/// [`text_functions::repeat`] as a value.
 pub(crate) fn str_repeat(source: &str, count: f64, separator: &str) -> Value {
-    if count < 0.0 || (source.is_empty() && separator.is_empty()) {
-        return Value::String(String::new());
-    }
-    let n = count as usize;
-    if n == 0 {
-        return Value::String(String::new());
-    }
-    // Defensive cap: strings are bounded at MAX_STRING_LEN bytes; refuse
-    // to build anything wildly larger.
-    let approx = source
-        .len()
-        .saturating_mul(n)
-        .saturating_add(separator.len().saturating_mul(n));
-    if approx > MAX_STRING_LEN {
-        return Value::Na;
-    }
-    let mut out = String::with_capacity(approx);
-    for i in 0..n {
-        if i > 0 {
-            out.push_str(separator);
-        }
-        out.push_str(source);
-    }
-    Value::String(out)
+    text_functions::repeat(source, count, separator).map_or(Value::Na, Value::String)
 }
 
 #[cfg(test)]

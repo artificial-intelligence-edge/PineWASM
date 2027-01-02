@@ -3086,6 +3086,21 @@ fn host_vm_full_u64_budget_matches_interpreter() {
     }
 }
 
+/// The compiler knows these texts, and the module still works them out itself.
+#[test]
+fn constant_text_functions_match_the_interpreter() {
+    let source = "//@version=6\nindicator(\"S\")\n\
+                  s = str.upper(str.repeat(\"ab\", 3, \"-\"))\n\
+                  t = str.replace(str.trim(\" \" + s + \" \"), \"B\", \"é\", 1)\n\
+                  n = str.length(t) * 100 + str.pos(t, \"é\") * 10 + math.min(3, 2)\n\
+                  plot(t == \"AB-Aé-AB\" ? n : str.tonumber(\"-1\"), title=str.lower(s))\n\
+                  plot(str.length(str.substring(t, 1, 4)), title=str.substring(t, 1, 4))\n";
+    let program = compile_csil(source);
+    assert_eq!(program.plots[0].title.as_deref(), Some("ab-ab-ab"));
+    assert_eq!(program.plots[1].title.as_deref(), Some("B-A"));
+    differential(source, &synthetic_data(4));
+}
+
 /// `str.repeat` has no native lowering: a compiled module reaches it only
 /// through `host.vm`, which runs the VM's own implementation. A
 /// repeat of nothing must therefore answer at once there too, whatever the
