@@ -25,7 +25,7 @@ use crate::{BlockId, MirBlock, MirInstr, Terminator, Value, ValueId};
 use pinewasm_hir::{
     BinOp, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, FillSlot, HtfExpr, LogLevel,
     OrderKind, PivotSystem, PlotColorRole, PlotSlot, PureFunc, RequestFunc, SeriesSlot, SymbolId,
-    UnOp, VisualSlot,
+    TaFunc, UnOp, VisualSlot,
 };
 use pinewasm_span::Span;
 
@@ -35,6 +35,56 @@ pub(crate) struct LoopTargets {
     pub(crate) continue_target: BlockId,
     /// Where `break` jumps: the loop's exit block.
     pub(crate) break_target: BlockId,
+}
+
+/// The three source and result types of a slot-based `ta.change` call.
+pub(crate) enum ChangeKind {
+    Float,
+    Int,
+    Bool,
+}
+
+/// `ta.change` of a stored int or bool source whose length is read at run
+/// time. The cell `length` bars back keeps its type until the subtraction or
+/// comparison.
+pub(crate) fn lower_change_dynamic(
+    st: &mut LowerState,
+    slot: SeriesSlot,
+    now: ValueId,
+    length: ValueId,
+    kind: &ChangeKind,
+    span: Span,
+) -> ValueId {
+    let past = new_value(st);
+    emit(
+        st,
+        MirInstr::WindowStatisticDynamic {
+            dst: past,
+            slot,
+            length,
+            func: match kind {
+                ChangeKind::Float => TaFunc::ValueWhen,
+                ChangeKind::Int => TaFunc::ValueWhenInt,
+                ChangeKind::Bool => TaFunc::ValueWhenBool,
+            },
+            span,
+        },
+    );
+    combine_change(st, now, past, kind, span)
+}
+
+fn combine_change(
+    st: &mut LowerState,
+    now: ValueId,
+    past: ValueId,
+    kind: &ChangeKind,
+    span: Span,
+) -> ValueId {
+    match kind {
+        ChangeKind::Float => binary_flags(st, BinOp::Sub, now, past, false, span),
+        ChangeKind::Int => binary_flags(st, BinOp::Sub, now, past, true, span),
+        ChangeKind::Bool => binary_flags(st, BinOp::Ne, now, past, false, span),
+    }
 }
 
 /// The mutable lowering state: the blocks built so far, the block receiving
@@ -113,6 +163,8 @@ pub(crate) enum CallKind {
         selector: String,
     },
     BuildFootprint(String),
+    /// Arguments 0, 1, 2: the ticks per row, the value area and the imbalance.
+    BuildFootprintRequest,
     ReadSecurityLowerTf(String),
     ReadLowerTfProgram {
         program: u32,
@@ -186,6 +238,7 @@ pub(crate) enum ExprShape {
     TaChange {
         slot: SeriesSlot,
         length: u32,
+        kind: ChangeKind,
     },
     /// `ta.sma` (slot-based): child 0 is the source.
     TaSma {
@@ -203,7 +256,8 @@ pub(crate) enum ExprShape {
         field_idx: u32,
     },
     /// Several field writes on one receiver: child 0 is the receiver,
-    /// argument `i` the value written to `field_idxs[i]`.
+    /// argument `i` the value written to `field_idxs[i]`. All arguments are
+    /// evaluated before the first write.
     SetFields {
         recv_slot: SeriesSlot,
         field_idxs: Vec<u32>,
@@ -583,6 +637,13 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
             selector,
             span,
         },
+        CallKind::BuildFootprintRequest => MirInstr::BuildFootprintRequest {
+            dst,
+            ticks_per_row: args[0],
+            va_percent: args[1],
+            imbalance_percent: args[2],
+            span,
+        },
         CallKind::ReadSecurityLowerTf(selector) => MirInstr::ReadSecurityLowerTf {
             dst,
             selector,
@@ -738,9 +799,12 @@ fn capture_receiver<E, S, H: LowerHost<E, S>>(
     );
 }
 
-/// The field writes of a `SetFields` node: re-read the captured receiver for
+/// The field writes of a `SetFields` node. Every value is evaluated, left to
+/// right, before the first write, so a value that reads the object sees its
+/// fields as they were before the call. The captured receiver is re-read for
 /// each write (so a side-effecting `<ns>.new(...)` receiver is not
-/// re-evaluated).
+/// re-evaluated). The last handle and value are on top of the operand stack,
+/// so the last field is written first.
 fn lower_field_writes<E, S, H: LowerHost<E, S>>(
     host: &H,
     st: &mut LowerState,
@@ -749,24 +813,68 @@ fn lower_field_writes<E, S, H: LowerHost<E, S>>(
     field_idxs: &[u32],
     span: Span,
 ) {
+    let mut writes = Vec::new();
     let mut i = 0;
     while i < field_idxs.len() {
         let obj_read = read_slot(st, recv_slot, span);
         let value_v = lower_expr(host, st, host.expr_arg(expr, i));
+        writes.push((obj_read, value_v));
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        let (obj, value) = writes[i];
         emit(
             st,
             MirInstr::SetField {
-                obj: obj_read,
+                obj,
                 field_idx: field_idxs[i],
-                value: value_v,
+                value,
                 span,
             },
         );
-        i += 1;
     }
 }
 
-/// `line.get_price`: evaluate the line handle once into a hidden slot;
+/// Stop the run when the line in `recv_slot` has times as x-coordinates.
+/// The error block falls through to the block that reads the price. The
+/// ahead-of-time compiler relies on that order.
+fn lower_line_price_guard(st: &mut LowerState, recv_slot: SeriesSlot, span: Span) {
+    let obj_read = read_slot(st, recv_slot, span);
+    let xloc = get_field(st, obj_read, super::line_xloc_field(), span);
+    let name = emit_const(st, super::bar_time_value(), span);
+    let is_name = binary_flags(st, BinOp::Eq, xloc, name, false, span);
+    let obj_read = read_slot(st, recv_slot, span);
+    let xloc = get_field(st, obj_read, super::line_xloc_field(), span);
+    let short = emit_const(st, super::bar_time_short_value(), span);
+    let is_short = binary_flags(st, BinOp::Eq, xloc, short, false, span);
+    let has_times = binary_flags(st, BinOp::Or, is_name, is_short, false, span);
+    let invalid = new_block(st);
+    let valid = new_block(st);
+    terminate(
+        st,
+        Terminator::Branch {
+            cond: has_times,
+            then_block: invalid,
+            else_block: valid,
+            span,
+        },
+    );
+    st.current = invalid;
+    let message = emit_const(st, super::line_price_anchor_error_value(), span);
+    emit(st, MirInstr::RuntimeError { message, span });
+    terminate(
+        st,
+        Terminator::Jump {
+            target: valid,
+            span,
+        },
+    );
+    st.current = valid;
+}
+
+/// `line.get_price`: evaluate the line handle once into a hidden slot, check
+/// that its x-coordinates are bar indices, then
 /// re-read it for each of the four endpoint field reads (x1,y1,x2,y2),
 /// coerce the int bar indices to float, and compute
 /// `y1 + (x - x1) * (y2 - y1) / (x2 - x1)`. Emitted in strict stack order so
@@ -779,6 +887,7 @@ fn lower_line_get_price<E, S, H: LowerHost<E, S>>(
     span: Span,
 ) -> ValueId {
     capture_receiver(host, st, expr, recv_slot, span);
+    lower_line_price_guard(st, recv_slot, span);
     // 1) y1 (kept at the bottom for the final Add).
     let obj_read = read_slot(st, recv_slot, span);
     let y1 = get_field(st, obj_read, 1, span);
@@ -1109,12 +1218,10 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
             );
             dst
         }
-        ExprShape::TaChange { slot, length } => {
-            // Every slot-based ta call site first materializes its (float)
-            // source into its own hidden slot for the current bar, then
-            // computes the function's value from the slot's history.
-            // ta.change: source now minus source `length` bars ago; the
-            // float subtraction propagates na from either side.
+        ExprShape::TaChange { slot, length, kind } => {
+            // Store the source once. The positive history read carries any
+            // selected input length. Compare raw bool endpoints so a missing
+            // previous observation does not count as a transition.
             let value = lower_expr(host, st, host.expr_child(expr, 0));
             emit(st, MirInstr::StoreUserSeriesCurrent { slot, value, span });
             let now = read_slot(st, slot, span);
@@ -1128,7 +1235,7 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
                     span,
                 },
             );
-            binary_flags(st, BinOp::Sub, now, past, false, span)
+            combine_change(st, now, past, &kind, span)
         }
         ExprShape::TaSma { slot, length } => {
             // ta.sma: the dedicated windowed-mean instruction.
@@ -1173,9 +1280,9 @@ pub(crate) fn lower_expr<E, S, H: LowerHost<E, S>>(
             recv_slot,
             field_idxs,
         } => {
-            // Evaluate the receiver ONCE and capture it in a hidden slot;
-            // re-read the handle for each field write. Void: push a
-            // placeholder `na`.
+            // Evaluate the receiver ONCE and capture it in a hidden slot,
+            // then all the values; re-read the handle for each field write.
+            // Void: push a placeholder `na`.
             capture_receiver(host, st, expr, recv_slot, span);
             lower_field_writes(host, st, expr, recv_slot, &field_idxs, span);
             emit_const(st, super::na_value(), span)
@@ -1605,8 +1712,7 @@ fn lower_for<E, S, H: LowerHost<E, S>>(
     // Header: evaluate the stopping boundary on every iteration, then run
     // while the counter has not passed it, with the direction taken from the step's sign
     // (`step >= 0 ? counter <= end : counter >= end`). An `na` bound makes
-    // the comparison `na`, which `Branch` treats as false → the loop
-    // exits, matching `if`.
+    // the comparison false, so the loop exits.
     st.current = header;
     let end_now = lower_expr(host, st, host.stmt_expr(stmt, 1));
     emit(

@@ -113,6 +113,17 @@ impl PriceSet {
                         });
                     }
                 }
+                // A period of pivot levels takes the four prices of each of its bars.
+                CsilInstr::CallPivotPointLevels { .. } => {
+                    for price in [
+                        BuiltinSeries::Open,
+                        BuiltinSeries::High,
+                        BuiltinSeries::Low,
+                        BuiltinSeries::Close,
+                    ] {
+                        read.add(price);
+                    }
+                }
                 _ => {}
             }
         }

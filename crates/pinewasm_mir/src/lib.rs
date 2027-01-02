@@ -188,10 +188,21 @@ pub enum MirInstr {
     },
     /// Build the current bar's order-flow `footprint` object from the optional
     /// host table. Lowers 1:1 to
-    /// `pinewasm_csil::CsilInstr::BuildFootprint`.
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRows`.
     BuildFootprint {
         dst: ValueId,
         selector: String,
+        span: Span,
+    },
+    /// Build the same object for the host-table key that the three numeric
+    /// arguments of `request.footprint` name. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::BuildFootprintRequest`. The last argument is
+    /// on top of the stack.
+    BuildFootprintRequest {
+        dst: ValueId,
+        ticks_per_row: ValueId,
+        va_percent: ValueId,
+        imbalance_percent: ValueId,
         span: Span,
     },
     /// Build the current bar's `array<float>` of intrabar values from the
@@ -342,7 +353,7 @@ pub enum MirInstr {
         highest: bool,
         span: Span,
     },
-    /// Runtime-sized median, mode, or range over a user series slot.
+    /// Runtime-sized window statistic or lag over a user series slot.
     WindowStatisticDynamic {
         dst: ValueId,
         slot: SeriesSlot,
@@ -580,6 +591,7 @@ impl MirInstr {
             | MirInstr::ReadRequestProgram { span, .. }
             | MirInstr::ReadRequest { span, .. }
             | MirInstr::BuildFootprint { span, .. }
+            | MirInstr::BuildFootprintRequest { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
             | MirInstr::ReadLowerTfProgram { span, .. }
             | MirInstr::LimitRequest { span, .. }
@@ -661,7 +673,7 @@ pub struct MirBlock {
 }
 
 /// One user series slot: its source name plus its persistence mode.
-/// Persistent slots (`var` declarations) carry the previous bar's final
+/// Persistent slots (`var` and history that can skip bars) carry the previous bar's final
 /// value forward at the start of each bar; non-persistent slots start each
 /// bar as `na`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,8 +716,7 @@ pub struct MirMetadata {
     /// eviction limits. Defaults to all-`None`.
     #[serde(default)]
     pub drawing_caps: DrawingCaps,
-    /// Effective historical-buffer ceiling used by dynamic history-offset
-    /// runtime checks.
+    /// The history buffer that slots read at a dynamic offset start with.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// Definition of each user series slot, indexed by slot.
@@ -970,6 +981,19 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 }
                 MirInstr::BuildFootprint { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = build_footprint [{selector}]", dst.0);
+                }
+                MirInstr::BuildFootprintRequest {
+                    dst,
+                    ticks_per_row,
+                    va_percent,
+                    imbalance_percent,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = build_footprint_request v{}, v{}, v{}",
+                        dst.0, ticks_per_row.0, va_percent.0, imbalance_percent.0
+                    );
                 }
                 MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = read_security_lower_tf [{selector}]", dst.0);

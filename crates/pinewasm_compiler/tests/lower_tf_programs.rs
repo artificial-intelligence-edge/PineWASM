@@ -253,7 +253,7 @@ fn every_expression_has_the_values_of_the_lower_chart() {
         "barstate.isnew and barstate.ishistory and not barstate.isrealtime ? 1 : 0",
         "str.length(str.tostring(bar_index))",
         "ta.kc(close, 5, 1.5, false)",
-        "ta.vwap",
+        "ta.vwap(hlc3, close > open)",
         "ta.tr",
     ] {
         if expression.starts_with("ta.kc(") {
@@ -291,7 +291,12 @@ fn code_that_the_expression_needs_runs_on_the_lower_bars() {
 
 #[test]
 fn every_indicator_has_the_values_of_the_lower_chart() {
-    for (_, expression) in INDICATORS {
+    for (name, expression) in INDICATORS {
+        // Without an anchor it needs the day, which these bars do not have.
+        if *name == "ta.vwap" {
+            matches("", "ta.vwap(close, bar_index % 7 == 0)");
+            continue;
+        }
         match expression.split_once('|') {
             // A tuple of the script, and the same tuple inside a function.
             Some((tuple, value)) => {
@@ -533,7 +538,7 @@ fn a_missing_entry_gives_empty_arrays() {
             "ta.atr(3)",
             "high",
             "ta.obv",
-            "ta.vwap",
+            "ta.vwap(hlc3, bar_index % 2 == 0)",
         ] {
             let empty: [Vec<Option<f64>>; 4] = Default::default();
             assert_eq!(requested(stops, expression, chart), empty, "{expression}");
@@ -574,6 +579,10 @@ fn an_indicator_needs_only_the_entries_that_it_reads() {
         ("ta.lowest(1)", "Low"),
         ("ta.lowestbars(1)", "Low"),
         ("ta.pivotlow(1, 0)", "Low"),
+        (
+            "ta.pivot_point_levels(\"Traditional\", bar_index == 1).get(0)",
+            "Open High Low Close",
+        ),
     ] {
         let needed: Vec<&str> = needed.split(' ').collect();
         let entries = |without: Option<&str>| -> Vec<(&str, &[&[f64]])> {
@@ -775,6 +784,8 @@ fn refusal(code: &str) -> String {
         .to_owned()
 }
 
+const TIME_OPEN: &str = "`time(...)`, `timeframe.change(...)` or a `ta.vwap` without an anchor";
+
 #[test]
 fn a_refusal_names_what_needs_the_time_of_a_bar() {
     let no_time = "and the lower-timeframe bars that the app supplies have no time";
@@ -820,15 +831,11 @@ fn a_refusal_names_what_needs_the_time_of_a_bar() {
         }
     }
     for (expression, name) in [
-        ("time(\"60\")", "`time(...)` or `timeframe.change(...)`"),
-        (
-            "time(\"60\", \"0930-1600\")",
-            "`time(...)` or `timeframe.change(...)`",
-        ),
-        (
-            "timeframe.change(\"1D\")",
-            "`time(...)` or `timeframe.change(...)`",
-        ),
+        ("time(\"60\")", TIME_OPEN),
+        ("time(\"60\", \"0930-1600\")", TIME_OPEN),
+        ("timeframe.change(\"1D\")", TIME_OPEN),
+        ("ta.vwap", TIME_OPEN),
+        ("ta.vwap(close)", TIME_OPEN),
         ("time_close(\"60\")", "`time_close(...)`"),
         ("hour(time)", "`time`"),
         ("str.length(str.format_time(time_close))", "`time_close`"),
@@ -950,7 +957,7 @@ fn a_call_that_skips_bars_sees_every_row() {
         (format!("f() => {request}\nx = bar_index % 5 == 0 ? f() : array.new_float(0)"), |bar| bar % 5 == 0),
     ];
     for (code, runs) in cases {
-        let source = source(&code);
+        let source = source(&format!("{code}\nplot(x.size())"));
         let result = compile(&source, CompileOptions::default());
         assert!(
             result.diagnostics.is_empty(),
@@ -1139,7 +1146,7 @@ fn plain_requests_keep_their_compiled_form() {
         0x7f64_e499_4ef8_2cb7,
         0x6976_3a0b_ef21_2c89,
         0x5314_33b7_3f5c_ebcf,
-        0x85e5_2205_22d9_0dcb,
+        0x46ed_081d_dbff_05cb,
         0x18dd_fb13_6365_ef65,
         0xfea7_11a3_dad9_c1e4,
         0xa4f5_2e5c_85a5_ab51,
@@ -1373,6 +1380,7 @@ fn a_live_session_matches_a_fresh_run() {
                 time: data.time[bar],
                 trading_day: None,
                 is_bar_close,
+                time_now: None,
             };
             let live = session.advance(&[tick]);
             assert!(live.runtime_errors.is_empty(), "{:?}", live.runtime_errors);
@@ -1403,6 +1411,7 @@ fn a_live_bar_without_rows_gives_empty_arrays() {
             time: bar as i64 * 3_600_000,
             trading_day: None,
             is_bar_close: true,
+            time_now: None,
         };
         let live = session.advance(&[tick]);
         assert!(live.runtime_errors.is_empty(), "{:?}", live.runtime_errors);
@@ -1444,4 +1453,23 @@ fn a_strategy_that_runs_a_bar_again_keeps_the_values() {
     let once = values("");
     assert_eq!(values(", calc_on_every_history_tick = true"), once);
     assert_eq!(values(", calc_on_order_fills = true"), once);
+}
+
+/// A read past the history buffer starts the program again with a larger one.
+#[test]
+fn a_history_buffer_of_the_rows_grows() {
+    let bars = 1_300_usize;
+    let close: Vec<f64> = (0..bars).map(|bar| (bar * 7 % 101) as f64).collect();
+    let mut chart = hourly(4);
+    let rows = rows(&close, &[400, 400, 480, 20]);
+    chart.security_lower_tf_data.insert(entry("Close"), rows);
+    let code = "x = close * 2\nxs = L(x[int(bar_index * 0.9)])\nplot(xs.size())\nplot(xs.last())";
+    for code in [code.to_owned(), code.replace("x[", "(close * 2)[")] {
+        let outcome = run(&code, &chart, &RunOptions::default());
+        let values = &plots(&outcome)[1];
+        for (at, last) in values.iter().zip([399_usize, 799, 1279, 1299]) {
+            let offset = (last as f64 * 0.9) as usize;
+            assert_eq!(*at, Some(close[last - offset] * 2.0), "{code}");
+        }
+    }
 }

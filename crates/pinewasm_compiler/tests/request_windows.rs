@@ -975,6 +975,7 @@ fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
         time: data.time[bar],
         trading_day: None,
         is_bar_close,
+        time_now: None,
     }
 }
 
@@ -1032,6 +1033,8 @@ fn live_windows_equal_a_session_on_a_shortened_chart() {
         "ta.sma(close, 2) + nz(close[1]) + f()",
         "(barstate.isnew ? 1 : 0) + (barstate.isrealtime ? 2 : 0) + (barstate.isfirst ? 4 : 0)",
         "time",
+        "timenow - time + nz(timenow[1]) % 1000003",
+        "ta.cum(timenow % 1000003 + nz(timenow[2]) % 1009)",
     ];
     for history in [28, 31, 35] {
         for (timeframe, count) in [("1W", 2), ("1D", 5), ("", 5), ("1M", 1)] {
@@ -1050,6 +1053,10 @@ fn live_windows_equal_a_session_on_a_shortened_chart() {
                             tick(&data, bar, close - 4.0, false),
                             tick(&data, bar, close, true),
                         ]);
+                    }
+                    // A requested bar keeps its own clock: the host's, where it sends one.
+                    for (at, tick) in ticks.iter_mut().enumerate().filter(|_| history != 31) {
+                        tick.time_now = Some(tick.time + 1_000 + 7_919 * at as i64);
                     }
                     let code = |count: &str, first: usize| {
                         let mut code = FORMS.to_owned();

@@ -523,8 +523,8 @@ fn a_loop_cannot_change_the_timeframe() {
 #[test]
 fn the_message_shows_the_start_of_a_long_symbol() {
     let code = "plot(L(input.symbol(\"\"), \"5\", close).size())";
-    for length in [100, 101, 999_990] {
-        let options = text_input(&"é".repeat(length.min(499_990)));
+    for length in [100, 101, 40_960] {
+        let options = text_input(&"é".repeat(length));
         stops_with(code, &chart(), &options, 0, &other(&"é".repeat(100)));
         let options = text_input(&"x".repeat(length));
         stops_with(code, &chart(), &options, 0, &other(&"x".repeat(100)));
@@ -536,12 +536,15 @@ fn a_missing_symbol_stops_the_run() {
     let options = RunOptions::default();
     let missing = "request.security_lower_tf: the symbol is na";
     for code in [
-        "string s = na\nplot(L(s, \"5\", close).size())",
+        "string s = str.replace(na, \"a\", \"b\")\nplot(L(s, \"5\", close).size())",
         "plot(L(close[10] > 0 ? \"\" : na, \"5\", close * 2).size())",
-        "string s = na\nplot(L(s, \"5\", close, ignore_invalid_symbol = true).size())",
+        "string s = str.replace(na, \"a\", \"b\")\nplot(L(s, \"5\", close, ignore_invalid_symbol = true).size())",
     ] {
         stops_with(code, &chart(), &options, 0, missing);
     }
+    // A string that is declared with `na` is empty, and that is the chart.
+    let declared = values("string s = na\nplot(L(s, \"5\", close).size())");
+    assert_eq!(declared, some([2, 1, 0, 3]));
     // A bare `na` has no type.
     let found = errors(&source("plot(L(na, \"5\", close).size())"));
     assert_eq!(found.len(), 1, "{found:?}");
@@ -686,15 +689,23 @@ fn the_ignore_flags_do_not_hide_another_symbol() {
     }
 }
 
-/// These build a text that is not a name of the chart.
+/// An ID without other settings is the plain name of its symbol. Any other one is not a
+/// name of the chart.
 #[test]
-fn a_built_ticker_never_gives_the_rows_of_the_chart() {
+fn only_a_built_ticker_that_is_the_charts_name_gives_its_rows() {
+    for symbol in [
+        "ticker.new(syminfo.prefix, syminfo.ticker)",
+        "ticker.standard(syminfo.tickerid)",
+        "ticker.standard(ticker.modify(syminfo.tickerid, session.extended))",
+    ] {
+        let code = format!("plot(L({symbol}, \"5\", close).size())");
+        assert_eq!(values(&code), some([2, 1, 0, 3]), "{symbol}");
+    }
     for symbol in [
         "ticker.modify(syminfo.tickerid, session.extended)",
         "ticker.new(\"NYSE\", \"IBM\")",
         "ticker.inherit(syminfo.tickerid, \"NYSE:IBM\")",
-        "ticker.new(syminfo.prefix, syminfo.ticker)",
-        "ticker.standard(syminfo.tickerid)",
+        "ticker.new(syminfo.prefix, syminfo.ticker, session.extended)",
     ] {
         let source = source(&format!("plot(L({symbol}, \"5\", close).size())"));
         let outcome = run_program(&program(&source), &chart(), &RunOptions::default());
