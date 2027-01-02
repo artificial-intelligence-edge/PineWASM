@@ -2,10 +2,12 @@
 //!
 //! Pure, side-effect-free computation of the `strategy.*` summary metrics from
 //! a list of closed [`StrategyTrade`]s, the account `initial_capital`, and the
-//! per-bar unrealized open profit. This is the exact arithmetic every `strategy.*`
-//! state getter returns; the getter builtins that expose these values to a
-//! script (`strategy.netprofit`, `strategy.wintrades`, …) read the broker's
-//! per-bar snapshot, which is built from [`StrategyMetrics`].
+//! per-bar unrealized open profit. The getter builtins that expose these values
+//! to a script (`strategy.netprofit`, `strategy.wintrades`, …) read the broker's
+//! per-bar snapshot, which is built from [`StrategyMetrics`]. The broker fills
+//! that struct with its own running totals. They follow the definitions below,
+//! except for `max_drawdown` and `max_runup`: [`compute`] sees closed trades
+//! only, while the broker also marks the open trades at each bar's prices.
 //!
 //! These are PineWASM's implemented strategy metric semantics. Each definition
 //! below is pinned by a value-asserting unit test in this module; details not
@@ -23,11 +25,11 @@
 //! * `avg_trade` — `netprofit / closedtrades`, or `0.0` when there are no closed
 //!   trades (the getter surfaces `na` in that case; the raw metric stays `0.0`).
 //! * `equity` — `initial_capital + netprofit + openprofit`. The final-bar value.
-//! * `max_drawdown` — the largest peak-to-trough drop of the running realized
-//!   equity curve (`initial_capital + cumulative realized profit`), as a
-//!   non-negative number. `openprofit` does not enter the realized curve.
-//! * `max_runup` — the largest trough-to-peak rise of that same realized equity
-//!   curve, as a non-negative number.
+//! * `max_drawdown` from [`compute`] — the largest peak-to-trough drop of the
+//!   running realized equity curve (`initial_capital + cumulative realized
+//!   profit`), as a non-negative number. `openprofit` does not enter that curve.
+//! * `max_runup` from [`compute`] — the largest trough-to-peak rise of that same
+//!   realized equity curve, as a non-negative number.
 
 use crate::StrategyTrade;
 
@@ -55,11 +57,11 @@ pub struct StrategyMetrics {
     pub even_trades: u32,
     /// `strategy.avg_trade` — `net_profit / closed_trades` (0.0 when none).
     pub avg_trade: f64,
-    /// `strategy.max_drawdown` — largest peak-to-trough drop of the realized
-    /// equity curve (>= 0).
+    /// `strategy.max_drawdown` (>= 0). The broker counts open trades at each
+    /// bar's worst price. [`compute`] uses the realized equity curve only.
     pub max_drawdown: f64,
-    /// `strategy.max_runup` — largest trough-to-peak rise of the realized
-    /// equity curve (>= 0).
+    /// `strategy.max_runup` (>= 0). The broker counts each open trade at its
+    /// best price. [`compute`] uses the realized equity curve only.
     pub max_runup: f64,
 }
 

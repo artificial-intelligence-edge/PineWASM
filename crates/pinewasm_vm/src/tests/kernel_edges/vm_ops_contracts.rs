@@ -109,11 +109,13 @@ fn a_float_history_offset_stops_below_two_to_the_64() {
         vm_ops::history_offset(&Value::Float(1e19)),
         Some(10_000_000_000_000_000_000)
     );
-    // Below the edge a float truncates toward zero; a negative truncation,
-    // a non-finite float, a negative int and a non-number are `na`.
+    // Below the edge a float rounds down; a negative result, a
+    // non-finite float, a negative int and a non-number are `na`.
     for (v, expected) in [
         (Value::Float(0.0), Some(0)),
-        (Value::Float(-0.5), Some(0)),
+        (Value::Float(-0.0), Some(0)),
+        (Value::Float(-0.5), None),
+        (Value::Float(-f64::MIN_POSITIVE), None),
         (Value::Float(2.9), Some(2)),
         (Value::Float(-1.0), None),
         (Value::Float(f64::NAN), None),
@@ -284,17 +286,19 @@ fn a_string_budget_failure_gives_the_cell_back() {
         vm_heap_ops::array_unshift(&mut heap, &mut allocated, max_string, &recv, &two),
         over
     );
-    assert_eq!(
-        vm_heap_ops::array_insert(
-            &mut heap,
-            &mut allocated,
-            max_string,
-            &recv,
-            &Value::Int(1),
-            &two
-        ),
-        over
-    );
+    for index in [1, -1] {
+        assert_eq!(
+            vm_heap_ops::array_insert(
+                &mut heap,
+                &mut allocated,
+                max_string,
+                &recv,
+                &Value::Int(index),
+                &two
+            ),
+            over
+        );
+    }
     assert_eq!(
         vm_heap_ops::array_set(
             &mut heap,
@@ -372,7 +376,7 @@ fn insert_at_len_appends_and_set_at_minus_len_writes_the_first_element() {
     assert_eq!(allocated, 0);
 }
 
-/// `insert` accepts `[0, len]` and `set` accepts `[-len, len)`; an index
+/// `insert` accepts `[-len, len]` and `set` accepts `[-len, len)`; an index
 /// outside, or an `na` index, fails before any charge or write.
 #[test]
 fn bad_insert_and_set_indices_fail_without_side_effects() {
@@ -387,28 +391,21 @@ fn bad_insert_and_set_indices_fail_without_side_effects() {
     let before = heap.clone();
     let mut allocated = 4;
     let value = Value::Int(9);
-    assert_eq!(
-        vm_heap_ops::array_insert(
-            &mut heap,
-            &mut allocated,
-            100,
-            &recv,
-            &Value::Int(3),
-            &value
-        ),
-        Err(HeapOpError::OutOfBounds { index: 3, len: 2 })
-    );
-    assert_eq!(
-        vm_heap_ops::array_insert(
-            &mut heap,
-            &mut allocated,
-            100,
-            &recv,
-            &Value::Int(-1),
-            &value
-        ),
-        Err(HeapOpError::OutOfBounds { index: -1, len: 2 })
-    );
+    for index in [3, -3, i64::MIN, -(1_i64 << 32) - 1, i64::MAX] {
+        assert_eq!(
+            vm_heap_ops::array_insert(
+                &mut heap,
+                &mut allocated,
+                100,
+                &recv,
+                &Value::Int(index),
+                &value
+            ),
+            Err(HeapOpError::OutOfBounds { index, len: 2 })
+        );
+        assert_eq!(heap, before);
+        assert_eq!(allocated, 4);
+    }
     assert_eq!(
         vm_heap_ops::array_insert(&mut heap, &mut allocated, 100, &recv, &Value::Na, &value),
         Err(HeapOpError::IndexNa)

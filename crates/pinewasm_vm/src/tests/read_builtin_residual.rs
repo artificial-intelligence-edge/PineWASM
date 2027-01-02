@@ -156,7 +156,8 @@ fn is_strategy_getter(s: BuiltinSeries) -> bool {
         | BuiltinSeries::EarningsFutureRevenue
         | BuiltinSeries::EarningsFutureTime
         | BuiltinSeries::SyminfoIsin
-        | BuiltinSeries::SyminfoCurrentContract => false,
+        | BuiltinSeries::SyminfoCurrentContract
+        | BuiltinSeries::SyminfoCftcCode => false,
     }
 }
 
@@ -225,10 +226,10 @@ fn full_snapshot() -> broker::StrategySnapshot {
 }
 
 /// The registry and `is_strategy()` agree with the enumeration above: 35
-/// `strategy.*` getters among 135 series.
+/// `strategy.*` getters among 136 series.
 #[test]
 fn strategy_classification_matches_the_registry() {
-    assert_eq!(BuiltinSeries::ALL.len(), 135);
+    assert_eq!(BuiltinSeries::ALL.len(), 136);
     let mut strategy = 0usize;
     for s in BuiltinSeries::ALL {
         assert_eq!(s.is_strategy(), is_strategy_getter(s), "{s:?}");
@@ -254,7 +255,7 @@ fn strategy_value_is_na_for_every_non_strategy_series() {
         );
         non_strategy += 1;
     }
-    assert_eq!(non_strategy, 100);
+    assert_eq!(non_strategy, 101);
     assert!(matches!(
         Vm::strategy_value(BuiltinSeries::StrategyAccountCurrency, &snap),
         Value::String(ref c) if c.as_str() == "USD"
@@ -292,7 +293,7 @@ fn short_lane_panics_before_any_series_logic() {
         .into_iter()
         .filter(|s| !EARLY.contains(s) && !is_strategy_getter(*s))
         .collect();
-    assert_eq!(residual.len(), 135 - 35 - EARLY.len());
+    assert_eq!(residual.len(), 136 - 35 - EARLY.len());
     let mut vm = three_bar_vm();
     vm.bar = 2;
     for &s in &residual {

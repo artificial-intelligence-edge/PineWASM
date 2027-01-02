@@ -299,9 +299,11 @@ fn ta_param_entry((position, param): (usize, &TaParam)) -> Value {
         TaParamKind::ConstBool { default } => {
             record([("kind", json("const bool")), ("default", json(default))])
         }
-        TaParamKind::ConstTimeframe { default } => record([
+        // Without the argument it is the chart's timeframe, which has no fixed
+        // length.
+        TaParamKind::ConstTimeframe => record([
             ("kind", json("const timeframe")),
-            ("defaultSeconds", json(default)),
+            ("defaultSeconds", Value::Null),
         ]),
     };
     record([
