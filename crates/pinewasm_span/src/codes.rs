@@ -146,7 +146,8 @@ pub const E0236: &str = "E0236";
 /// User-defined type field/method resolution error.
 pub const E0237: &str = "E0237";
 /// Drawing-API error: unknown drawing member, unknown field,
-/// wrong-arity or wrong-receiver drawing call.
+/// wrong-arity or wrong-receiver drawing call. Constructors, `copy`, and some
+/// setters report a wrong argument count as `E0204` or `E0237`.
 pub const E0238: &str = "E0238";
 /// Enum error: duplicate enum/member, a built-in type or namespace name, or
 /// unknown member reference.

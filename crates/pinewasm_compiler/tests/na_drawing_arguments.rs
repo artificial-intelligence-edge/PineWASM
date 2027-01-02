@@ -167,6 +167,27 @@ plot(close)
     assert_eq!(drawings.tables.len(), 1);
 }
 
+/// A setter that leaves out its optional value checks its object the same way.
+#[test]
+fn setters_without_a_value_take_a_bare_na_object() {
+    for call in [
+        "label.set_size(na)",
+        "label.set_text_formatting(id=na)",
+        "box.set_text_formatting(na)",
+        "table.set_frame_width(na)",
+        "table.set_border_color(table_id=na)",
+        "table.cell_set_text_size(na, 0, 0)",
+        "table.cell_set_text_formatting(na, 0, 0)",
+    ] {
+        let body = format!("{call}\nplot(close)\n");
+        assert_stopped(&body, &run_body(&body));
+    }
+    for call in ["label.set_size(line(na))", "box.set_text_formatting(1)"] {
+        let run = run_body(&format!("{call}\nplot(close)\n"));
+        assert_eq!(error_codes(&run), ["E0238"], "{call}");
+    }
+}
+
 #[test]
 fn a_setter_on_na_that_never_runs_does_not_stop_the_script() {
     let body = "if close < 0\n    line.set_x1(na, 1)\n    table.clear(na, 0, 0)\nplot(close)\n";

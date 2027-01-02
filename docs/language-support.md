@@ -2407,7 +2407,12 @@ creations/mutations/deletions.
 
 - **Errors (`E0238`).** A call to an unknown drawing member, a getter/setter for
   an unknown field, or a wrong-arity or wrong-receiver-type drawing call, is
-  `E0238`. Getters, setters, `delete`, `line.get_price`, `table.clear`, and
+  `E0238`. Some calls report a wrong argument count with another code. It is
+  `E0204` for the setters that take a point, for the setters whose value is
+  optional (see **Setter defaults** below) and for every `table.cell_set_*` call.
+  It is `E0204` or `E0237` for the `new` constructors other than
+  `chart.point.new`, and `E0237` for `copy`
+  ([test](../crates/pinewasm_compiler/tests/v6_drawing_calls.rs)). Getters, setters, `delete`, `line.get_price`, `table.clear`, and
   `table.merge_cells` bind named arguments by their parameter names
   (`table_id` on table members, `id` elsewhere). With the right number of
   arguments, an unknown or repeated name is `E0228`, and a named `table.clear`
@@ -2441,6 +2446,14 @@ handle, so a `<ns>.new(...)` receiver is never re-registered):
   `text_font_family`/`text_wrap`/`text_formatting`, and `label` carries
   `tooltip`/`text_font_family`/`text_formatting`; their single-field setters (`box.set_text`,
   `label.set_tooltip`, …) surface in the corresponding `drawings.*` DTO.
+- **Setter defaults** — a setter called without a value that Pine documents as
+  optional writes the documented default: `label.set_text_formatting(id)`,
+  `box.set_text_formatting(id)` and `table.cell_set_text_formatting(table, column,
+  row)` write `text.format_none`, `label.set_size(id)` and
+  `table.cell_set_text_size(table, column, row)` write `size.normal`,
+  `table.set_frame_width(table)` and `table.set_border_width(table)` write 0, and
+  the three table colors become `na` (no color). See the
+  [focused test](../crates/pinewasm_compiler/tests/v6_drawing_default_contracts.rs).
 
 A setter on an id that holds no drawing (or, for the point setters, with an `na`
 point) is a structured runtime error, never a panic. Otherwise a setter on a
@@ -3201,8 +3214,13 @@ have no history):
 The three `text.format_*` constants have the `const text_format` type,
 not `string`. Addition unions the bold and italic flags; `format_none` is the
 identity, and union is commutative and idempotent. Label, box, and table-cell
-constructors/setters consume these values. Ordinary strings, nullable values,
-string conversions, and history are rejected for this domain. `text_format` is
+constructors/setters consume these values. Ordinary strings, `na`,
+string conversions, and history are rejected for this domain. A choice of a
+format needs every branch: an `if` without `else` and a `switch` without a
+default arm are `E0220`, as the
+[migration guide](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/)
+says of unique types. Inside a tuple a missing branch is still accepted and
+gives `na`, which a host receives as `null`. `text_format` is
 not an explicit type-annotation keyword. See the [focused contract tests](../crates/pinewasm_compiler/tests/v6_text_format_contracts.rs)
 and local regression tests.
 
@@ -3758,7 +3776,7 @@ assignment.
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
 | E0237 | error | User-defined type field or method resolution error |
-| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. (A getter on an `na` drawing object returns `na`, a setter on one is a structured **runtime** error, `NaFieldAccess`, not this compile code, and a delete on one is a no-op.) |
+| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. Constructors, `copy`, and some setters report a wrong argument count as `E0204` or `E0237` (see **Drawing objects**). (A getter on an `na` drawing object returns `na`, a setter on one is a structured **runtime** error, `NaFieldAccess`, not this compile code, and a delete on one is a no-op.) |
 | E0239 | error | Enum error. A duplicate enum name, a duplicate member within one enum, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |

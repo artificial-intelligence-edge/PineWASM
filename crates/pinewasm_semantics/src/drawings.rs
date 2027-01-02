@@ -1271,7 +1271,8 @@ impl<'r> Analyzer<'r> {
         obj
     }
 
-    /// `<ns>.set_<field>(id, value)` — a field write producing void.
+    /// `<ns>.set_<field>(id, value)` — a field write producing void. A value that
+    /// Pine documents as optional takes the field's default when it is omitted.
     pub(crate) fn analyze_drawing_setter(
         &mut self,
         kind: DrawKind,
@@ -1291,56 +1292,19 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         };
-        let table_value_optional = kind == DrawKind::Table
-            && matches!(
-                field,
-                "bgcolor" | "frame_color" | "frame_width" | "border_color" | "border_width"
-            );
-        if table_value_optional {
-            let callee = format!("{}.set_{field}", kind.namespace());
-            let Some(bound) = self.bind_optional_args(&callee, &["table_id", field], 1, args, span)
-            else {
-                return self.error_expr(span);
-            };
-            let Some(receiver) = bound[0].as_ref() else {
-                return self.error_expr(span);
-            };
-            let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), receiver);
-            let value = if let Some(value) = bound[1].as_ref() {
-                let value_hir = self.analyze_expr_expecting(value, Some(&field_ty));
-                let Some(value) = self.coerce_drawing_field(
-                    value_hir,
-                    &field_ty,
-                    value.span(),
-                    Span::dummy(),
-                    false,
-                ) else {
-                    return self.error_expr(span);
-                };
-                value
-            } else {
-                HirExpr {
-                    kind: HirExprKind::ConstNa,
-                    ty: field_ty,
-                    qualifier: Qualifier::Const,
-                    span,
-                }
-            };
-            return HirExpr {
-                kind: HirExprKind::SetFieldExpr {
-                    obj: Box::new(obj),
-                    field_idx: idx,
-                    value: Box::new(value),
-                },
-                ty: Type::Void,
-                qualifier: Qualifier::Simple,
-                span,
-            };
-        }
-        if args.len() != 2 {
+        // The public setter argument can differ from its storage field
+        // (`box.set_bgcolor(id, color)`). Bind against the public signature,
+        // then write the value into the canonical object slot.
+        let callee = format!("{}.set_{field}", kind.namespace());
+        let spec = pinewasm_hir::drawing::drawing_function_spec(&callee)
+            .expect("caller checked membership");
+        let params = &spec.overloads[0];
+        let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+        let value_required = params[1].required;
+        if value_required && args.len() != 2 {
             self.error(
                 codes::E0238,
-                format!("`{}.set_{field}` takes (object, value)", kind.namespace()),
+                format!("`{callee}` takes (object, value)"),
                 span,
                 "pass the object then the new value",
             );
@@ -1349,29 +1313,35 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        // The public setter argument can differ from its storage field
-        // (`box.set_bgcolor(id, color)`). Bind against the public signature,
-        // then write the value into the canonical object slot.
-        let callee = format!("{}.set_{field}", kind.namespace());
-        let Some(args) = self.bind_drawing_args(&callee, args, span) else {
+        let required = if value_required { 2 } else { 1 };
+        let Some(bound) = self.bind_optional_args(&callee, &names, required, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), &args[0].value);
-        let text_size_union = (kind == DrawKind::Label && field == "size")
-            || (kind == DrawKind::Box && field == "text_size");
-        let value_hir = if text_size_union {
-            self.analyze_expr(&args[1].value)
+        let receiver = bound[0].expect("the receiver is required");
+        let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), receiver);
+        let value = if let Some(value) = bound[1] {
+            let text_size_union = (kind == DrawKind::Label && field == "size")
+                || (kind == DrawKind::Box && field == "text_size");
+            let value_hir = if text_size_union {
+                self.analyze_expr(value)
+            } else {
+                self.analyze_expr_expecting(value, Some(&field_ty))
+            };
+            let Some(value) = self.coerce_drawing_field(
+                value_hir,
+                &field_ty,
+                value.span(),
+                Span::dummy(),
+                text_size_union,
+            ) else {
+                return self.error_expr(span);
+            };
+            value
         } else {
-            self.analyze_expr_expecting(&args[1].value, Some(&field_ty))
-        };
-        let Some(value) = self.coerce_drawing_field(
-            value_hir,
-            &field_ty,
-            args[1].value.span(),
-            Span::dummy(),
-            text_size_union,
-        ) else {
-            return self.error_expr(span);
+            HirExpr {
+                span,
+                ..self.drawing_field_default(&kind.fields()[idx as usize].default, &field_ty)
+            }
         };
         HirExpr {
             kind: HirExprKind::SetFieldExpr {
@@ -1985,7 +1955,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         let callee = format!("table.cell_set_{}", attr.setter_suffix());
-        let value_required = matches!(attr, CellAttr::TextFontFamily | CellAttr::TextFormatting);
+        let value_required = attr == CellAttr::TextFontFamily;
         let value_parameter = attr.name();
         let Some(bound) = self.bind_optional_args(
             &callee,
@@ -2022,11 +1992,15 @@ impl<'r> Analyzer<'r> {
                 self.analyze_expr_expecting(&value.value, Some(&ty))
             }
         } else {
+            // Pine documents a default for these two values only. Without one,
+            // an omitted value stays `na`.
+            let default = match attr {
+                CellAttr::TextSize | CellAttr::TextFormatting => attr.default(),
+                _ => DrawDefault::Na,
+            };
             HirExpr {
-                kind: HirExprKind::ConstNa,
-                ty: ty.clone(),
-                qualifier: Qualifier::Const,
                 span,
+                ..self.drawing_field_default(&default, &ty)
             }
         };
         let value = if text_size_union {
