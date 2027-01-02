@@ -2,6 +2,7 @@
 //! getter/setter analysis for the drawing namespaces, object field
 //! reads/writes, and `Type.new`/`copy` handling.
 
+use crate::inputs::ConstValue;
 use crate::*;
 
 impl<'r> Analyzer<'r> {
@@ -596,8 +597,8 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             };
-            let point = self.analyze_expr(arg);
             let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
+            let point = self.analyze_expr_expecting(arg, Some(&point_ty));
             if point.ty.is_error() {
                 ok = false;
                 continue;
@@ -1030,20 +1031,8 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let id = self.analyze_expr(&args[0].value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !id.ty.is_error() && id.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.delete` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    id.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
+        let id = self.analyze_drawing_receiver(kind, "delete", &args[0].value);
+        if id.ty.is_error() {
             return self.error_expr(span);
         }
         HirExpr {
@@ -1156,7 +1145,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_receiver(kind, member, &args[0], span);
+        let obj = self.analyze_drawing_receiver(kind, member, &args[0].value);
         let mut writes = Vec::with_capacity(fields.len());
         let mut any_error = obj.ty.is_error();
         for ((field_idx, field_ty), arg) in fields.iter().zip(&args[1..]) {
@@ -1200,15 +1189,10 @@ impl<'r> Analyzer<'r> {
         let Some(bound) = self.bind_optional_args(&callee, &["id", "point"], 2, args, span) else {
             return self.error_expr(span);
         };
-        let receiver_arg = ast::CallArg {
-            name: None,
-            value: bound[0].expect("required id").clone(),
-            span,
-        };
-        let obj = self.analyze_drawing_receiver(kind, member, &receiver_arg, span);
+        let obj = self.analyze_drawing_receiver(kind, member, bound[0].expect("required id"));
         let point_arg = bound[1].expect("required point");
-        let point = self.analyze_expr(point_arg);
         let point_ty = Type::Object("chart.point".to_string());
+        let point = self.analyze_expr_expecting(point_arg, Some(&point_ty));
         if !point.ty.is_error() && point.ty != point_ty {
             self.error(
                 codes::E0238,
@@ -1276,7 +1260,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args("line.get_price", args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_getter_receiver(DrawKind::Line, "get_price", &args[0]);
+        let obj = self.analyze_drawing_receiver(DrawKind::Line, "get_price", &args[0].value);
         // The `x` argument is an integer bar index. Widen it only after the
         // signature check because interpolation arithmetic uses float values.
         let x_hir = self.analyze_expr_expecting(&args[1].value, Some(&Type::Int));
@@ -1313,17 +1297,18 @@ impl<'r> Analyzer<'r> {
         Self::drawing_eval_sequence(bindings, Self::na_drawing_reads_na(&obj, read))
     }
 
-    /// [`Self::analyze_drawing_receiver`] for a getter, whose `id` parameter
-    /// also types a bare `na` argument: a getter on an `na` id returns `na`
-    /// ([`Self::na_drawing_reads_na`]).
-    fn analyze_drawing_getter_receiver(
+    /// Analyze and type-check the receiver argument (the object handle) of a
+    /// drawing getter, setter, `delete` or table-cell call. The parameter's
+    /// type also types a bare `na`, so `line.delete(na)` means the same as
+    /// `line.delete(l)` with an `na` line `l`. Reports a wrong receiver type.
+    fn analyze_drawing_receiver(
         &mut self,
         kind: DrawKind,
         member: &str,
-        arg: &ast::CallArg,
+        receiver: &ast::Expr,
     ) -> HirExpr {
         let expected = Type::Object(kind.type_name().to_string());
-        let obj = self.analyze_expr_expecting(&arg.value, Some(&expected));
+        let obj = self.analyze_expr_expecting(receiver, Some(&expected));
         if !obj.ty.is_error() && obj.ty != expected {
             self.error(
                 codes::E0238,
@@ -1333,38 +1318,10 @@ impl<'r> Analyzer<'r> {
                     kind.namespace(),
                     obj.ty.describe()
                 ),
-                arg.value.span(),
+                receiver.span(),
                 "wrong receiver type",
             );
-            return self.error_expr(arg.value.span());
-        }
-        obj
-    }
-
-    /// Analyze and type-check a drawing setter's receiver argument (the object
-    /// handle), emitting a wrong-receiver diagnostic on a type mismatch.
-    pub(crate) fn analyze_drawing_receiver(
-        &mut self,
-        kind: DrawKind,
-        member: &str,
-        arg: &ast::CallArg,
-        _span: Span,
-    ) -> HirExpr {
-        let obj = self.analyze_expr(&arg.value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.{member}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                arg.value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(arg.value.span());
+            return self.error_expr(receiver.span());
         }
         obj
     }
@@ -1403,21 +1360,7 @@ impl<'r> Analyzer<'r> {
             let Some(receiver) = bound[0].as_ref() else {
                 return self.error_expr(span);
             };
-            let obj = self.analyze_expr(receiver);
-            let expected = Type::Object(kind.type_name().to_string());
-            if !obj.ty.is_error() && obj.ty != expected {
-                self.error(
-                    codes::E0238,
-                    format!(
-                        "`{}.set_{field}` expects a {} object, found {}",
-                        kind.namespace(),
-                        kind.namespace(),
-                        obj.ty.describe()
-                    ),
-                    receiver.span(),
-                    "wrong receiver type",
-                );
-            }
+            let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), receiver);
             let value = if let Some(value) = bound[1].as_ref() {
                 let value_hir = self.analyze_expr_expecting(value, Some(&field_ty));
                 let Some(value) = self.coerce_drawing_field(
@@ -1468,21 +1411,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_expr(&args[0].value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.set_{field}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
-        }
+        let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), &args[0].value);
         let text_size_union = (kind == DrawKind::Label && field == "size")
             || (kind == DrawKind::Box && field == "text_size");
         let value_hir = if text_size_union {
@@ -1550,24 +1479,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        // The `id` parameter types a bare `na` argument, as for any other
-        // function argument.
-        let expected = Type::Object(kind.type_name().to_string());
-        let obj = self.analyze_expr_expecting(&args[0].value, Some(&expected));
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.get_{field}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(span);
-        }
+        let obj = self.analyze_drawing_receiver(kind, &format!("get_{field}"), &args[0].value);
         if obj.ty.is_error() {
             return self.error_expr(span);
         }
@@ -1624,9 +1536,7 @@ impl<'r> Analyzer<'r> {
     /// Dispatch the order-flow footprint namespaces. Returns `None`
     /// when `callee` is not a footprint member (so normal dispatch continues):
     /// - `request.footprint(...)` builds a `footprint` object from the optional
-    ///   host table (mirrors `analyze_request_call`: identifying args must be
-    ///   constant strings, joined into the selector; trailing optionals are
-    ///   analyzed and ignored);
+    ///   host table ([`Self::analyze_footprint_ctor`]);
     /// - `footprint.<accessor>(fp)` / `volume_row.<accessor>(vr)` are field reads
     ///   over the seeded object types (an `na` receiver is a structured runtime
     ///   error, reusing the UDT [`HirExprKind::GetField`] handling);
@@ -1639,7 +1549,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> Option<HirExpr> {
         use pinewasm_hir::footprint::{
-            footprint_field, volume_row_field, FpFieldTy, FOOTPRINT_TYPE, VOLUME_ROW_TYPE,
+            footprint_field, volume_row_field, FOOTPRINT_TYPE, VOLUME_ROW_TYPE,
         };
 
         if callee.name == "request.footprint" {
@@ -1660,7 +1570,12 @@ impl<'r> Analyzer<'r> {
         };
         // Every accessor is a unary field read `<ns>.<member>(id)`, with the
         // receiver passed positionally or by its name `id`.
-        let Some(bound) = self.bind_positional(&callee.name, &["id"], args, span) else {
+        let Some(bound) = self.bind_positional(
+            &callee.name,
+            &pinewasm_hir::footprint::ACCESSOR_PARAMS,
+            args,
+            span,
+        ) else {
             for a in args {
                 let _ = self.analyze_expr(&a.value);
             }
@@ -1693,17 +1608,9 @@ impl<'r> Analyzer<'r> {
             );
             return Some(self.error_expr(span));
         }
-        let field_ty = match field.ty {
-            FpFieldTy::Float => Type::Float,
-            FpFieldTy::Bool => Type::Bool,
-            FpFieldTy::RowsArray => {
-                Type::Array(Box::new(Type::Object(VOLUME_ROW_TYPE.to_string())))
-            }
-        };
-        // Every numeric and bool `footprint.*` and `volume_row.*` accessor
-        // result is `series`: the footprint changes on every bar, so a value
-        // derived from it is per-bar, cannot fill a `simple` parameter, and
-        // `[]` on the call reads its history.
+        // Level accessors read the same handles as footprint.rows().
+        // Scalar values and object references both have series history.
+        let field_ty = field.ty.to_type();
         Some(HirExpr {
             kind: HirExprKind::GetField {
                 obj: Box::new(obj),
@@ -1715,49 +1622,59 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// Analyze `request.footprint(...)`. Identifying string arguments (all
-    /// present arguments that are constant strings, in order) are joined into
-    /// the selector; a non-constant-string identifying argument is `E0245`.
-    /// Named arguments are rejected. Produces a `footprint` object expression.
+    /// Analyze `request.footprint(...)`. Two forms exist, told apart by the
+    /// first positional argument:
+    /// - the documented `(ticks_per_row, va_percent = 70, imbalance_percent =
+    ///   300)`, whose values choose the host entry;
+    /// - the host form, which has no argument at all or starts with a string.
+    ///   Its leading constant strings are the selector.
     pub(crate) fn analyze_footprint_ctor(&mut self, args: &[ast::CallArg], span: Span) -> HirExpr {
-        for arg in args {
-            if arg.name.is_some() {
-                self.error(
-                    codes::E0245,
-                    "`request.footprint` does not take named arguments in this interface",
-                    arg.value.span(),
-                    "pass the identifying arguments positionally",
-                );
-                for a in args {
-                    let _ = self.analyze_expr(&a.value);
-                }
-                return self.error_expr(span);
-            }
+        let first = args
+            .first()
+            .filter(|arg| arg.name.is_none())
+            .map(|arg| self.analyze_expr_expecting(&arg.value, Some(&Type::Int)));
+        let host_form =
+            args.is_empty() || first.as_ref().is_some_and(|first| first.ty == Type::String);
+        if host_form {
+            self.analyze_footprint_selector(first, args, span)
+        } else {
+            self.analyze_footprint_request(first, args, span)
         }
-        // Build the selector from the leading constant-string arguments; the
-        // remaining arguments are analyzed for well-formedness and otherwise
-        // ignored.
-        let mut selector = String::from("footprint");
-        let mut ok = true;
-        let mut in_prefix = true;
-        for arg in args {
-            let hir = self.analyze_expr(&arg.value);
-            if hir.ty.is_error() {
-                ok = false;
-                continue;
-            }
-            if in_prefix {
-                match &hir.kind {
-                    HirExprKind::ConstString(s) => {
-                        selector.push('/');
-                        selector.push_str(s.as_str());
-                    }
-                    _ => in_prefix = false,
-                }
-            }
+    }
+
+    /// The form of `request.footprint` that starts with a string. The leading
+    /// constant strings are joined into the selector; the other arguments are
+    /// analyzed for well-formedness and otherwise ignored.
+    fn analyze_footprint_selector(
+        &mut self,
+        first: Option<HirExpr>,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let mut values: Vec<HirExpr> = first.into_iter().collect();
+        for arg in args.iter().skip(1) {
+            let value = self.analyze_expr(&arg.value);
+            values.push(value);
         }
-        if !ok {
+        if let Some(arg) = args.iter().find(|arg| arg.name.is_some()) {
+            self.error(
+                codes::E0245,
+                "`request.footprint` does not take named arguments after a string",
+                arg.value.span(),
+                "name the arguments of `request.footprint(ticks_per_row, va_percent, imbalance_percent)` only",
+            );
             return self.error_expr(span);
+        }
+        if values.iter().any(|value| value.ty.is_error()) {
+            return self.error_expr(span);
+        }
+        let mut selector = String::from(pinewasm_hir::footprint::FOOTPRINT_TYPE);
+        for value in &values {
+            let HirExprKind::ConstString(text) = &value.kind else {
+                break;
+            };
+            selector.push('/');
+            selector.push_str(text.as_str());
         }
         HirExpr {
             kind: HirExprKind::BuildFootprint { selector },
@@ -1765,6 +1682,156 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         }
+    }
+
+    /// The documented form of `request.footprint`. `first` is the first
+    /// argument when it is positional, already analyzed. Every argument is
+    /// `simple`, so one call site names one host entry for the whole run.
+    fn analyze_footprint_request(
+        &mut self,
+        mut first: Option<HirExpr>,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        use pinewasm_hir::footprint::{
+            DEFAULT_IMBALANCE_PERCENT, DEFAULT_VA_PERCENT, FOOTPRINT_TYPE, REQUEST_PARAMS,
+        };
+        const CALL: &str = "request.footprint";
+
+        let analyzed = usize::from(first.is_some());
+        let Some((bound, overflow)) = self.bind_call_args(CALL, &REQUEST_PARAMS, args) else {
+            for arg in &args[analyzed..] {
+                let _ = self.analyze_expr(&arg.value);
+            }
+            return self.error_expr(span);
+        };
+        let mut ok = true;
+        if bound[0].is_none() || !overflow.is_empty() {
+            self.error(
+                codes::E0204,
+                format!(
+                    "`{CALL}` expects 1 to 3 argument(s) with `ticks_per_row`, found {}",
+                    args.len()
+                ),
+                span,
+                "expected (ticks_per_row, va_percent?, imbalance_percent?)",
+            );
+            ok = false;
+        }
+        let mut operands = Vec::with_capacity(REQUEST_PARAMS.len());
+        for (index, (name, arg)) in REQUEST_PARAMS.into_iter().zip(bound).enumerate() {
+            let expected = if index == 0 { Type::Int } else { Type::Float };
+            let Some(arg) = arg else {
+                let default = if index == 1 {
+                    DEFAULT_VA_PERCENT
+                } else {
+                    DEFAULT_IMBALANCE_PERCENT
+                };
+                operands.push(HirExpr {
+                    kind: HirExprKind::ConstFloat(default),
+                    ty: Type::Float,
+                    qualifier: Qualifier::Const,
+                    span,
+                });
+                continue;
+            };
+            let value = match first.take() {
+                Some(value) => value,
+                None => self.analyze_expr_expecting(arg, Some(&expected)),
+            };
+            self.defer_temporal_fixedness_at(&value, CALL, name, arg.span());
+            if value.ty.is_error() {
+                ok = false;
+                continue;
+            }
+            if value.ty != expected && !(expected == Type::Float && value.ty == Type::Int) {
+                self.error(
+                    codes::E0205,
+                    format!(
+                        "`{CALL}` argument `{name}` must be {}, found {}",
+                        expected.describe(),
+                        value.ty.describe()
+                    ),
+                    arg.span(),
+                    format!("expected {}", expected.describe()),
+                );
+                ok = false;
+                continue;
+            }
+            if value.qualifier > Qualifier::Simple {
+                self.error(
+                    codes::E0206,
+                    format!(
+                        "`{CALL}` argument `{name}` must be {} or weaker, found {}",
+                        Qualifier::Simple.describe(),
+                        value.qualifier.describe()
+                    ),
+                    arg.span(),
+                    format!("expected a {} value", Qualifier::Simple.describe()),
+                );
+                ok = false;
+                continue;
+            }
+            if !self.check_footprint_range(index, name, &value, arg.span()) {
+                ok = false;
+                continue;
+            }
+            operands.push(if expected == Type::Float && value.ty == Type::Int {
+                Self::coerce_int_to_float(value)
+            } else {
+                value
+            });
+        }
+        for arg in overflow {
+            let _ = self.analyze_expr(arg);
+        }
+        if !ok {
+            return self.error_expr(span);
+        }
+        HirExpr {
+            kind: HirExprKind::BuildFootprintRequest { args: operands },
+            ty: Type::Object(FOOTPRINT_TYPE.to_string()),
+            qualifier: Qualifier::Series,
+            span,
+        }
+    }
+
+    /// Whether argument `index` of the documented `request.footprint` form is
+    /// in its range, as far as the compiler knows its value. The VM checks the
+    /// values that only the run knows.
+    fn check_footprint_range(
+        &mut self,
+        index: usize,
+        name: &str,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        use pinewasm_hir::footprint::{
+            imbalance_percent_in_range, va_percent_in_range, IMBALANCE_PERCENT_RANGE,
+            TICKS_PER_ROW_RANGE, VA_PERCENT_RANGE,
+        };
+        let known = match self.fold_const(value) {
+            Ok(ConstValue::Int(value)) => Some(value as f64),
+            Ok(ConstValue::Float(value)) => Some(value),
+            _ => None,
+        };
+        let missing = matches!(value.kind, HirExprKind::ConstNa);
+        let (in_range, range): (fn(f64) -> bool, _) = match index {
+            0 => (|value| value >= 1.0, TICKS_PER_ROW_RANGE),
+            1 => (va_percent_in_range, VA_PERCENT_RANGE),
+            _ => (imbalance_percent_in_range, IMBALANCE_PERCENT_RANGE),
+        };
+        if !missing && known.is_none_or(in_range) {
+            return true;
+        }
+        let found = known.map_or_else(|| "na".to_owned(), |value| value.to_string());
+        self.error(
+            codes::E0248,
+            format!("`request.footprint` argument `{name}` must be {range}, found {found}"),
+            span,
+            format!("expected {range}"),
+        );
+        false
     }
 
     /// Analyze `footprint.get_row_by_price(fp, price)` — the row whose price
@@ -1776,9 +1843,12 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         use pinewasm_hir::footprint::{FOOTPRINT_TYPE, VOLUME_ROW_TYPE};
-        let Some(bound) =
-            self.bind_positional("footprint.get_row_by_price", &["id", "price"], args, span)
-        else {
+        let Some(bound) = self.bind_positional(
+            "footprint.get_row_by_price",
+            &pinewasm_hir::footprint::ROW_BY_PRICE_PARAMS,
+            args,
+            span,
+        ) else {
             for a in args {
                 let _ = self.analyze_expr(&a.value);
             }
@@ -1855,25 +1925,6 @@ impl<'r> Analyzer<'r> {
         self.coerce_to_field(hir, &Type::Int, arg.value.span(), Span::dummy())
     }
 
-    /// Analyze the receiver of a table-cell call: it must be a `table` object.
-    pub(crate) fn analyze_table_receiver(&mut self, member: &str, arg: &ast::CallArg) -> HirExpr {
-        let obj = self.analyze_expr(&arg.value);
-        let expected = Type::Object(DrawKind::Table.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`table.{member}` expects a table object, found {}",
-                    obj.ty.describe()
-                ),
-                arg.value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(arg.value.span());
-        }
-        obj
-    }
-
     /// `table.cell(t, column, row, text?, width?, height?, text_color?,
     /// text_halign?, text_valign?, text_size?, bgcolor?, tooltip?,
     /// text_font_family?)` — replace one cell, including omitted defaults.
@@ -1946,7 +1997,7 @@ impl<'r> Analyzer<'r> {
         // Analyze table.cell arguments in parameter order, even when the caller
         // names them in a different order. Inlined helpers emit effects during
         // analysis, so changing this order can change the effects seen at runtime.
-        let obj = self.analyze_table_receiver("cell", bound[0].unwrap());
+        let obj = self.analyze_drawing_receiver(DrawKind::Table, "cell", &bound[0].unwrap().value);
         let column = self.analyze_cell_coord(bound[1].unwrap());
         let row = self.analyze_cell_coord(bound[2].unwrap());
         let mut writes: Vec<(CellAttr, HirExpr)> = Vec::new();
@@ -2010,9 +2061,10 @@ impl<'r> Analyzer<'r> {
                 })
             })
             .collect();
-        let obj = self.analyze_table_receiver(
+        let obj = self.analyze_drawing_receiver(
+            DrawKind::Table,
             &format!("cell_set_{}", attr.setter_suffix()),
-            bound_args[0].as_ref().expect("table_id required"),
+            bound[0].expect("table_id required"),
         );
         let column = self.analyze_cell_coord(bound_args[1].as_ref().expect("column required"));
         let row = self.analyze_cell_coord(bound_args[2].as_ref().expect("row required"));
@@ -2106,8 +2158,11 @@ impl<'r> Analyzer<'r> {
                 })
             })
             .collect();
-        let obj =
-            self.analyze_table_receiver("clear", args[0].as_ref().expect("table_id required"));
+        let obj = self.analyze_drawing_receiver(
+            DrawKind::Table,
+            "clear",
+            &args[0].as_ref().expect("table_id required").value,
+        );
         let sc = self.analyze_cell_coord(args[1].as_ref().expect("start_column required"));
         let sr = self.analyze_cell_coord(args[2].as_ref().expect("start_row required"));
         // The end coordinates default to the start (a single-cell clear).
@@ -2161,7 +2216,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args("table.merge_cells", args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_table_receiver("merge_cells", &args[0]);
+        let obj = self.analyze_drawing_receiver(DrawKind::Table, "merge_cells", &args[0].value);
         let sc = self.analyze_cell_coord(&args[1]);
         let sr = self.analyze_cell_coord(&args[2]);
         let ec = self.analyze_cell_coord(&args[3]);
@@ -2347,6 +2402,16 @@ impl<'r> Analyzer<'r> {
                     Some(default) => {
                         if let HirExprKind::ConstString(text) = &default.kind {
                             self.copy_const_text(text.as_str().len(), span);
+                        }
+                        if let Some(variable) = self.undeclared_strategy_read(default) {
+                            self.error(
+                                codes::E0241,
+                                format!("`{variable}` requires a `strategy(...)` declaration"),
+                                span,
+                                format!("field `{}` has this default", field_names[i]),
+                            );
+                            any_error = true;
+                            continue;
                         }
                         default.clone()
                     }

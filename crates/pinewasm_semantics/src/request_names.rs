@@ -294,8 +294,9 @@ impl Analyzer<'_> {
         None
     }
 
-    /// Whether the code of a library's own variables declares `variable`. That code runs
-    /// ahead of the script, wherever the script is the first to use the library.
+    /// Whether the code of a library's own variables declares `variable`, or whether it
+    /// holds a field default. That code runs ahead of the script, wherever the script is
+    /// the first to use the library.
     pub(crate) fn is_library_variable(&self, variable: SymbolId) -> bool {
         let mut libraries = self.library_variables.iter();
         libraries.any(|variables| variables.contains(&variable.0))

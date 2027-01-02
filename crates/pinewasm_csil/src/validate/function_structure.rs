@@ -323,6 +323,14 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
             }
         }
         CsilInstr::CallCollection { func, argc } => {
+            if let pinewasm_hir::CollectionFunc::ArrayFromTyped(
+                pinewasm_hir::ArrayFromType::Object(type_id),
+            ) = *func
+            {
+                if type_id as usize >= program.object_types.len() {
+                    issues.push(StructureIssue::ObjectType { type_id });
+                }
+            }
             if matches!(
                 func,
                 pinewasm_hir::CollectionFunc::InternalDistanceScan
@@ -333,6 +341,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::REQUEST_PROGRAM_ABI_VERSION
                 && program.header.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_SECURITY_ABI_VERSION
+                && program.header.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -566,6 +575,14 @@ fn baseline_instruction_issues(
             }
         }
         CsilInstr::CallCollection { func, argc } => {
+            if let pinewasm_hir::CollectionFunc::ArrayFromTyped(
+                pinewasm_hir::ArrayFromType::Object(type_id),
+            ) = *func
+            {
+                if type_id as usize >= program.object_types.len() {
+                    issues.push(StructureIssue::ObjectType { type_id });
+                }
+            }
             let (min, max) = func.argc_bounds();
             if !(min..=max).contains(argc) {
                 issues.push(StructureIssue::CollectionArity {
@@ -982,6 +999,8 @@ mod tests {
             pinewasm_hir::PureFunc::Ticker(pinewasm_hir::TickerFunc::Inherit),
             pinewasm_hir::PureFunc::SyminfoPrefix,
             pinewasm_hir::PureFunc::SyminfoTicker,
+            pinewasm_hir::PureFunc::TimestampExchange,
+            pinewasm_hir::PureFunc::TimestampString,
         ];
         let collections = [
             pinewasm_hir::CollectionFunc::ArrayNewFloat,
@@ -991,6 +1010,7 @@ mod tests {
             pinewasm_hir::CollectionFunc::ArrayNewColor,
             pinewasm_hir::CollectionFunc::ArrayNewObject,
             pinewasm_hir::CollectionFunc::ArrayFrom,
+            pinewasm_hir::CollectionFunc::ArrayFromTyped(pinewasm_hir::ArrayFromType::Int),
             pinewasm_hir::CollectionFunc::StrSplit,
             pinewasm_hir::CollectionFunc::ArrayPush,
             pinewasm_hir::CollectionFunc::ArrayPop,
@@ -1068,6 +1088,8 @@ mod tests {
             pinewasm_hir::CollectionFunc::MatrixSum,
             pinewasm_hir::CollectionFunc::MatrixDiff,
             pinewasm_hir::CollectionFunc::MatrixMult,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorInt,
+            pinewasm_hir::CollectionFunc::MatrixMultVectorFloat,
             pinewasm_hir::CollectionFunc::MatrixDet,
             pinewasm_hir::CollectionFunc::MatrixInv,
             pinewasm_hir::CollectionFunc::MatrixTrace,
@@ -1578,6 +1600,7 @@ mod tests {
                 anchor_seconds: 0,
             },
             CsilInstr::CallPivotPointLevels { argc: 0 },
+            CsilInstr::BuildFootprintRequest,
             CsilInstr::ReadTimeTf {
                 close: false,
                 tf_seconds: 0,
@@ -1698,7 +1721,7 @@ mod tests {
         empty.inputs.clear();
         empty.object_types.clear();
         let cases = every_opcode();
-        assert_eq!(cases.len(), 81);
+        assert_eq!(cases.len(), 82);
         for program in [&p, &empty] {
             for len in [0, 1, 3] {
                 for instr in &cases {
@@ -1814,7 +1837,7 @@ mod tests {
         empty_tables.inputs.clear();
         empty_tables.object_types.clear();
         let opcodes = every_opcode();
-        assert_eq!(opcodes.len(), 81);
+        assert_eq!(opcodes.len(), 82);
         for base in [&p, &empty_tables] {
             let mut bodies: Vec<Vec<CsilInstr>> =
                 opcodes.iter().cloned().map(|i| vec![i]).collect();
