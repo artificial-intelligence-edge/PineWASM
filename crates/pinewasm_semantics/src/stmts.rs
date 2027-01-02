@@ -2319,6 +2319,23 @@ impl<'r> Analyzer<'r> {
             }
         }
 
+        if is_varip && !value_hir.ty.is_error() {
+            if let Some(drawing) = self.varip_drawing(&declared_ty) {
+                let kind = drawing.type_name();
+                let message = if declared_ty.is_collection() {
+                    format!("a `varip` collection cannot contain `{kind}` IDs")
+                } else {
+                    format!("a `varip` variable cannot hold a `{kind}` ID")
+                };
+                self.error(
+                    codes::E0226,
+                    message,
+                    annotation.map_or(name.span, |a| a.span),
+                    "use `var` to preserve this value across bars",
+                );
+            }
+        }
+
         // Persistent reads can observe a value carried from a later write in
         // source order. A lexical summary establishes that floor before any
         // consumers or aliases see the symbol. Explicit qualifier ceilings

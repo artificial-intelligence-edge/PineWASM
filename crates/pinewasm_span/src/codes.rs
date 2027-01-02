@@ -114,8 +114,8 @@ pub const E0224: &str = "E0224";
 /// `switch` structural error, or a tuple/destructuring error (arity
 /// mismatch, tuple in an illegal position, tuple call used as a scalar).
 pub const E0225: &str = "E0225";
-/// Type-annotated declaration mismatch (initializer incompatible with the
-/// annotation; only `float x = <int>` coerces).
+/// Incompatible declaration type. An initializer conflicts with its
+/// annotation, or `varip` would retain a drawing or table ID.
 pub const E0226: &str = "E0226";
 /// A value-producing `if`/`switch` branch is empty or does not end in a
 /// value expression.
