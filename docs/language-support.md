@@ -107,8 +107,9 @@ statement        ::= assignment
                    | break-statement
                    | continue-statement
                    | expression-statement
-                     (* assignment, reassignment, destructuring and
-                        expression-statement end at NEWLINE, or at a ","
+                     (* assignment, reassignment, destructuring,
+                        expression-statement and the indicator, strategy and
+                        library declarations end at NEWLINE, or at a ","
                         followed by another statement on the same line
                         (`a = 1, b = 2`); a "," right before NEWLINE just
                         ends the statement. An inline body (after `=>` in a

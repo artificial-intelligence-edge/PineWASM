@@ -38,6 +38,22 @@ fn flat_data() -> MarketData {
 }
 
 #[test]
+fn statements_may_follow_the_library_declaration_on_its_line() {
+    let library =
+        "//@version=6\nlibrary(\"L\"), FACTOR = 3, export triple(float x) => x * FACTOR\n";
+    let main = "//@version=6\nindicator(\"Importer\"), import me/L/1 as l\nplot(l.triple(14))\n";
+    let run = compile_and_run_with_libraries(
+        main,
+        &[("me/L/1".to_string(), library.to_string())],
+        &flat_data(),
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
+    assert_eq!(run.plots[0].values, vec![Value::Float(42.0); 4]);
+}
+
+#[test]
 fn exported_function_is_inlined_and_plots_42() {
     let main = r#"//@version=6
 indicator("Importer")
