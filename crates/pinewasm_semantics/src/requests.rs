@@ -4,7 +4,9 @@
 
 use crate::registry::{request_param_signature, RequestParamKind};
 use crate::request_prefix::ReplacedOrigins;
-use crate::request_program::{program_after_steps, Asked, Newer, Refusal, LIMITED, MERGED};
+use crate::request_program::{
+    program_after_steps, Asked, Newer, Refusal, LIMITED, MERGED, ONE_TEXT,
+};
 use crate::request_selector::{RequestSymbol, Unworkable};
 use crate::temporal_fixedness::visit_expr;
 use crate::*;
@@ -1340,7 +1342,13 @@ impl<'r> Analyzer<'r> {
             ok = false;
         }
 
-        if dynamic {
+        // The CFTC code of a symbol is no series of the host. It is read from the
+        // present symbol wherever the call runs.
+        let cftc_code = (shape != RequestShape::Tuple)
+            .then(|| self.requested_cftc_code(expression_arg))
+            .flatten();
+        let each_time = dynamic || cftc_code.is_some();
+        if each_time {
             // Both strings are read again on every pass of a loop, so one that
             // could also be worked out before the run may change there.
             self.looped_arguments.truncate(looped);
@@ -1353,13 +1361,14 @@ impl<'r> Analyzer<'r> {
         // Its initializer may have looked like an explicit chart alias, an
         // empty string or a literal symbol. Keep the read of its current value
         // and leave the established fixed-request rules alone.
-        let symbol_hir = if dynamic && self.loop_changes_value(&symbol_hir) {
+        let symbol_changes = each_time && self.loop_changes_value(&symbol_hir);
+        let symbol_hir = if symbol_changes {
             evaluator = Evaluator::Either;
             symbol_hir
         } else {
             chart_alias.unwrap_or(symbol_hir)
         };
-        if dynamic && self.loop_changes_value(&tf_hir) {
+        if each_time && self.loop_changes_value(&tf_hir) {
             chart_tf = false;
         }
 
@@ -1381,9 +1390,29 @@ impl<'r> Analyzer<'r> {
             older: !dynamic && self.newer_calls.len() == newer,
             in_for_end,
         };
-        let requested =
-            self.analyze_requested(expression_arg, span, shape, evaluator, published, limited);
-        if evaluator == Evaluator::Either {
+        let requested = if cftc_code.is_some() {
+            if ok && !chart_tf {
+                self.error(
+                    codes::E0244,
+                    "`request.security` can only read `syminfo.cftc_code` on the chart's timeframe",
+                    timeframe_arg.span(),
+                    "pass `\"\"` or `timeframe.period`: the code of a symbol is the same on every timeframe",
+                );
+                ok = false;
+            }
+            Some(RequestedExpression {
+                tuple_result: false,
+                ok: true,
+                needs_program: false,
+                types: Vec::new(),
+                trees: Vec::new(),
+                program: None,
+                changed: None,
+            })
+        } else {
+            self.analyze_requested(expression_arg, span, shape, evaluator, published, limited)
+        };
+        if evaluator == Evaluator::Either && cftc_code.is_none() {
             for diagnostic in self.diagnostics.kept_since_mut(before) {
                 if diagnostic.code.as_deref() == Some(codes::E0244) {
                     diagnostic.notes.push(
@@ -1529,6 +1558,18 @@ impl<'r> Analyzer<'r> {
 
         if !ok {
             return self.error_expr(span);
+        }
+        if let Some(code) = cftc_code {
+            // Published versions take no request of a text, so the end of a `for` holds
+            // none. That is the one reason, also where the run works the symbol out.
+            self.newer_calls.truncate(newer);
+            self.newer_calls.push(Newer::Expression {
+                asked: Asked::Security,
+                span: expression_arg.span(),
+                after_steps: false,
+            });
+            let fixed = !dynamic && !symbol_changes;
+            return self.cftc_code_of_symbol(code, symbol_hir, evaluator, fixed, span);
         }
         let site = price_feed(&sec_exprs, tuple_result).map(|feed| request_limit::Site {
             identity: request_limit::Identity {
@@ -1875,6 +1916,103 @@ impl<'r> Analyzer<'r> {
                 read: Box::new(read),
             },
         }
+    }
+
+    /// The read of `syminfo.cftc_code`, when `expression` is exactly that
+    /// variable. A request has no other text result.
+    fn requested_cftc_code(&mut self, expression: &ast::Expr) -> Option<HirExpr> {
+        let mut inner = expression;
+        while let ast::Expr::Group { inner: grouped, .. } = inner {
+            inner = grouped;
+        }
+        let code = BuiltinSeries::SyminfoCftcCode;
+        let named = matches!(inner, ast::Expr::Ident(name) if name.name == code.name());
+        // A variable of the script can have the same name.
+        named
+            .then(|| self.analyze_expr(inner))
+            .filter(|value| matches!(&value.kind, HirExprKind::ReadBuiltin { series, offset: 0 } if *series == code))
+    }
+
+    /// `code`, the chart's `syminfo.cftc_code`, for a request of `symbol`. The host
+    /// supplies the code of the chart's symbol alone, so any other symbol gives
+    /// `na`. The names of the chart's symbol are those that `request.security`
+    /// knows in the run: `""`, `syminfo.tickerid`, `syminfo.ticker` and
+    /// `syminfo.prefix + ":" + syminfo.ticker`. A name that the script writes out is
+    /// compared too, because there is no host series to prefer.
+    ///
+    /// A `fixed` symbol, one that is the same for the whole run, can also be `na`, as
+    /// for a price. One that is read each time and is `na` gives `na`: a price stops
+    /// the run there.
+    fn cftc_code_of_symbol(
+        &mut self,
+        code: HirExpr,
+        symbol: HirExpr,
+        evaluator: Evaluator,
+        fixed: bool,
+        span: Span,
+    ) -> HirExpr {
+        let value = |kind, ty| HirExpr {
+            kind,
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        if evaluator == Evaluator::Chart {
+            return value(code.kind, Type::String);
+        }
+        let text = |kind| value(kind, Type::String);
+        let info = |series| text(HirExprKind::ReadBuiltin { series, offset: 0 });
+        let binary = |op, lhs, rhs, ty| {
+            let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+            value(HirExprKind::Binary { op, lhs, rhs }, ty)
+        };
+        // The symbol is worked out once, where the request stands.
+        let slot = self.allocate_synthetic_slot(Type::String, span);
+        let name = || {
+            text(HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset: 0,
+            })
+        };
+        // `na("")` is true as well.
+        let unnamed = if fixed {
+            let (func, args) = (PureFunc::Na, vec![name()]);
+            value(HirExprKind::CallPure { func, args }, Type::Bool)
+        } else {
+            let empty = text(HirExprKind::ConstString("".into()));
+            binary(BinOp::Eq, name(), empty, Type::Bool)
+        };
+        let prefix = binary(
+            BinOp::Add,
+            info(BuiltinSeries::SyminfoPrefix),
+            text(HirExprKind::ConstString(":".into())),
+            Type::String,
+        );
+        let qualified = binary(
+            BinOp::Add,
+            prefix,
+            info(BuiltinSeries::SyminfoTicker),
+            Type::String,
+        );
+        let charts = [
+            info(BuiltinSeries::SyminfoTickerid),
+            info(BuiltinSeries::SyminfoTicker),
+            qualified,
+        ]
+        .into_iter()
+        .fold(unnamed, |found, own| {
+            let same = binary(BinOp::Eq, name(), own, Type::Bool);
+            binary(BinOp::Or, found, same, Type::Bool)
+        });
+        let result = text(HirExprKind::Ternary {
+            cond: Box::new(charts),
+            then_e: Box::new(code),
+            else_e: Box::new(Self::missing_value(&Type::String, span)),
+        });
+        text(HirExprKind::EvalSequence {
+            bindings: vec![(slot, symbol)],
+            result: Box::new(result),
+        })
     }
 
     /// The value of type `ty` that `read` gives. A tree and the host work with floats, so
@@ -2633,7 +2771,13 @@ impl<'r> Analyzer<'r> {
                                          `ta.wma`, `ta.hma` or `ta.vwma`",
                                     )
                                 };
+                                let before = self.diagnostics.mark();
                                 self.error(codes::E0244, message, expression_arg.span(), note);
+                                if result_ty == Type::String {
+                                    for error in self.diagnostics.kept_since_mut(before) {
+                                        error.notes.push(ONE_TEXT.into());
+                                    }
+                                }
                                 ok = false;
                             }
                         }

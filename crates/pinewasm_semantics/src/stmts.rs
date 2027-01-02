@@ -212,10 +212,11 @@ impl<'r> Analyzer<'r> {
         // skip an interior optional parameter — every parameter except `title`
         // is optional, unlike a typical builtin whose optionals are strictly
         // trailing (mirrors `analyze_strategy_decl`).
-        let (bound, overflow) = match self.bind_call_args("indicator", &param_names, &decl.args) {
-            Some(b) => b,
-            None => return,
-        };
+        let (bound, overflow) =
+            match self.bind_declaration_args("indicator", &param_names, &decl.args) {
+                Some(b) => b,
+                None => return,
+            };
         if !overflow.is_empty() {
             let span = overflow[0].span().to(overflow.last().unwrap().span());
             self.error(
@@ -284,10 +285,16 @@ impl<'r> Analyzer<'r> {
             .filter(|&bars| bars > 0);
         // Lines, labels, and boxes may disable retention with a zero cap.
         // Polylines have their own range of 1..=100.
-        let max_lines_count = const_int_at(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);
-        let max_labels_count = const_int_at(self, "max_labels_count", 0, DRAWING_COUNT_LIMIT);
-        let max_boxes_count = const_int_at(self, "max_boxes_count", 0, DRAWING_COUNT_LIMIT);
-        let max_polylines_count = const_int_at(self, "max_polylines_count", 1, 100);
+        // A count above the limit is held there.
+        let count = |analyzer: &mut Self, name: &str, lo: i64, hi: i64| {
+            idx(name)
+                .and_then(|i| bound.get(i).copied().flatten())
+                .and_then(|arg| analyzer.declaration_drawing_count("indicator", name, arg, lo, hi))
+        };
+        let max_lines_count = count(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);
+        let max_labels_count = count(self, "max_labels_count", 0, DRAWING_COUNT_LIMIT);
+        let max_boxes_count = count(self, "max_boxes_count", 0, DRAWING_COUNT_LIMIT);
+        let max_polylines_count = count(self, "max_polylines_count", 1, POLYLINE_COUNT_LIMIT);
         // The int-valued display params carry their own bounds.
         let precision = const_int_at(self, "precision", 0, 16).map(|value| value as u8);
         let _ = const_int_at(self, "calc_bars_count", 0, MAX_BARS_BACK_LIMIT as i64);
@@ -513,7 +520,7 @@ impl<'r> Analyzer<'r> {
         // Bind sparsely so a named argument may skip an interior optional
         // parameter (every parameter except `title` is optional here, unlike a
         // typical builtin whose optionals are strictly trailing).
-        let (bound, overflow) = match self.bind_call_args("strategy", params, &decl.args) {
+        let (bound, overflow) = match self.bind_declaration_args("strategy", params, &decl.args) {
             Some(b) => b,
             None => return,
         };
@@ -710,19 +717,16 @@ impl<'r> Analyzer<'r> {
         let explicit_plot_zorder = arg("explicit_plot_zorder")
             .and_then(|e| self.strategy_const_bool("explicit_plot_zorder", e))
             .unwrap_or(false);
-        let count = |analyzer: &mut Self, name: &str| {
+        // A count above the limit is held there.
+        let count = |analyzer: &mut Self, name: &str, lo: i64, hi: i64| {
             arg(name)
-                .and_then(|e| analyzer.strategy_const_int(name, e, 0, DRAWING_COUNT_LIMIT))
-                .map(|v| v as u32)
+                .and_then(|e| analyzer.declaration_drawing_count("strategy", name, e, lo, hi))
                 .or(Some(50))
         };
-        let max_lines_count = count(self, "max_lines_count");
-        let max_labels_count = count(self, "max_labels_count");
-        let max_boxes_count = count(self, "max_boxes_count");
-        let max_polylines_count = arg("max_polylines_count")
-            .and_then(|e| self.strategy_const_int("max_polylines_count", e, 1, 100))
-            .map(|v| v as u32)
-            .or(Some(50));
+        let max_lines_count = count(self, "max_lines_count", 0, DRAWING_COUNT_LIMIT);
+        let max_labels_count = count(self, "max_labels_count", 0, DRAWING_COUNT_LIMIT);
+        let max_boxes_count = count(self, "max_boxes_count", 0, DRAWING_COUNT_LIMIT);
+        let max_polylines_count = count(self, "max_polylines_count", 1, POLYLINE_COUNT_LIMIT);
         let calc_bars_count = arg("calc_bars_count")
             .and_then(|e| self.strategy_const_int("calc_bars_count", e, 0, i64::from(u32::MAX)))
             .map_or(0, |v| v as u32);
@@ -906,6 +910,69 @@ impl<'r> Analyzer<'r> {
         max: i64,
     ) -> Option<i64> {
         self.declaration_const_int("strategy", param, arg, min, max)
+    }
+
+    /// Bind the arguments of `indicator` or `strategy` to `params`. Published
+    /// scripts also pass `linktoseries`, a bool that the Pine reference does not
+    /// list. It is accepted by name only, type-checked, and reported as having no
+    /// effect (`W0019`).
+    fn bind_declaration_args<'a>(
+        &mut self,
+        func: &str,
+        params: &[&str],
+        args: &'a [ast::CallArg],
+    ) -> Option<(Vec<Option<&'a ast::Expr>>, Vec<&'a ast::Expr>)> {
+        const LINK_TO_SERIES: &str = "linktoseries";
+        // No name in a script is close enough to this for a suggestion.
+        const TOO_MANY: &str = "(one positional argument too many)";
+        // The parameter has no position, so it stands behind every positional
+        // argument, also behind those that are too many.
+        let positional = args.iter().filter(|arg| arg.name.is_none()).count();
+        let mut names = params.to_vec();
+        names.resize(params.len().max(positional), TOO_MANY);
+        names.push(LINK_TO_SERIES);
+        let (mut bound, _) = self.bind_call_args(func, &names, args)?;
+        let link = bound.pop().flatten();
+        let overflow = bound.drain(params.len()..).flatten().collect();
+        let Some(link) = link else {
+            return Some((bound, overflow));
+        };
+        // A constant without a known value, such as `bool(na)`, has no effect either.
+        let before = self.diagnostics.mark();
+        self.const_declaration_argument(func, LINK_TO_SERIES, ConstArgType::Bool, link);
+        if !self.diagnostics.errors_since(before) {
+            self.warning(
+                codes::W0019,
+                format!("`{func}` argument `{LINK_TO_SERIES}` has no effect"),
+                link.span(),
+                "PineWASM accepts this undocumented argument and ignores it",
+            );
+        }
+        Some((bound, overflow))
+    }
+
+    /// A `max_*_count` argument of `indicator` or `strategy`. A count above
+    /// `max` is held there with a warning (`W0019`): no more drawings of that
+    /// kind can stay on the chart. Everything else is checked as in
+    /// [`Self::declaration_const_int`].
+    fn declaration_drawing_count(
+        &mut self,
+        func: &str,
+        param: &str,
+        arg: &ast::Expr,
+        min: i64,
+        max: i64,
+    ) -> Option<u32> {
+        let count = self.declaration_const_int(func, param, arg, min, i64::MAX)?;
+        if count > max {
+            self.warning(
+                codes::W0019,
+                format!("`{func}` argument `{param}` is {count}, but the limit is {max}"),
+                arg.span(),
+                format!("the script keeps at most {max}, as with `{param} = {max}`"),
+            );
+        }
+        Some(count.min(max) as u32)
     }
 
     /// A const int declaration argument (`indicator`/`strategy`) within an

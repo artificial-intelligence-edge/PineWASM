@@ -5987,9 +5987,15 @@ fn indicator_overlay_value_is_recorded() {
 }
 
 #[test]
-fn indicator_max_lines_count_out_of_range_is_e0219() {
-    let result = analyze_ok("indicator(\"I\", max_lines_count=9000)\nplot(close)\n");
+fn indicator_max_lines_count_out_of_range_is_e0219_or_held() {
+    let result = analyze_ok("indicator(\"I\", max_lines_count=-1)\nplot(close)\n");
     assert!(error_codes(&result.diagnostics).contains(&"E0219"));
+    let result = analyze_ok("indicator(\"I\", max_lines_count=9000)\nplot(close)\n");
+    assert!(error_codes(&result.diagnostics).is_empty());
+    assert_eq!(
+        result.hir.indicator.expect("indicator").max_lines_count,
+        Some(500)
+    );
 }
 
 /// Analyze `source`, asserting it is free of diagnostics, and return the
@@ -11992,6 +11998,7 @@ fn na_return_qualifiers_follow_argument_type() {
         ("na(\"\")", Series),
         ("na(color.red)", Series),
         ("na(syminfo.isin)", Series),
+        ("na(syminfo.cftc_code)", Series),
         ("na(array.new<float>())", Series),
     ] {
         let result = analyze_src(&format!(

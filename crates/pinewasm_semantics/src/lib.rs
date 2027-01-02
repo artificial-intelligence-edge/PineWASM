@@ -1350,8 +1350,13 @@ const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of it
 const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
-/// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
+/// (the per-kind ceiling). A greater count is held here with `W0019`, and a
+/// negative one is `E0219`.
 const DRAWING_COUNT_LIMIT: i64 = 500;
+
+/// The largest `max_polylines_count`. A greater count is held here with `W0019`,
+/// and one below 1 is `E0219`.
+const POLYLINE_COUNT_LIMIT: i64 = 100;
 
 /// What a call written as a statement returned, where the branches of a helper
 /// are compared.

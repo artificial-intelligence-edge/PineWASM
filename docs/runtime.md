@@ -510,6 +510,8 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
   `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
   `session` (default `"regular"`); and numerics `minmove` (default `1`),
   `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  The strings `current_contract` and `cftc_code` are empty by default, which
+  their accessors read as `na`.
   `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
@@ -1050,6 +1052,11 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   reads the optional `SymInfo::expiration_date` — `na` by default for a
   non-expiring symbol. — **verified**:
   `syminfo_expiration_date_default_na_and_host_supplied`.
+  `syminfo.cftc_code` (`simple string`) is the code of the Commodity Futures Trading
+  Commission for a futures symbol, such as `"002602"`, or `na` when the host supplies
+  none. The Pine reference does not list this variable, but published scripts read
+  it, also [for another symbol](#the-cftc-code-of-a-symbol). — **verified**:
+  `cftc_code_is_the_hosts_code_or_na`.
 - **`syminfo.*` fundamentals** are company fundamental / analyst
   data the headless VM reads from optional `SymInfo` fields — **`na` by default**
   (there is no live fundamentals feed), host value when supplied. Names are listed in the
@@ -1673,13 +1680,23 @@ Indicators re-execute when the host supplies realtime updates
 (`varip_counts_ticks_var_counts_bars` covers the VM tick path).
 The four **drawing count caps** are _honored_:
 `max_lines_count`/`max_labels_count`/
-`max_boxes_count` (const int `0..=500`; `0` keeps no drawing of that kind) and
-`max_polylines_count` (const int `1..=100`), with `E0219` outside the range,
+`max_boxes_count` (const int, up to 500; `0` keeps no drawing of that kind) and
+`max_polylines_count` (const int, up to 100). A negative value, and zero for
+polylines, is `E0219`. They
 thread HIR → MIR → CSIL (`ProgramMetadata.drawing_caps`) to the VM's
 `DrawingRegistry`, where each **overrides** the default oldest-first live-object
 GC cap (default ~50) for its kind. `linefill` has no count parameter and keeps
 the default. **Verified**: `indicator_max_lines_count_overrides_the_gc_cap`
 (`max_lines_count=100` + 120 lines keeps the newest 100).
+A count above the limit is held at the limit, with warning `W0019`, here and in
+`strategy(...)`: `max_boxes_count = 1000` keeps the newest 500 boxes
+(`a_drawing_count_above_its_limit_is_held_there_with_a_warning`). *Assumed*: the
+Pine reference gives the limits and does not say what a greater number does.
+
+Published scripts also pass `linktoseries`, a bool that the Pine reference does not
+list. `indicator(...)` and `strategy(...)` accept it by name as a const bool and
+ignore it, with warning `W0019`
+(`linktoseries_has_no_effect_and_gives_a_warning`).
 
 ### Table cells
 
@@ -3147,6 +3164,36 @@ selector.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
 
+### The CFTC code of a symbol
+
+`request.security(symbol, "", syminfo.cftc_code)` is the one request with a text
+result. Scripts use it to look up the code of a futures symbol. The host supplies
+the code of the chart's symbol only, so the request gives that code when `symbol` is
+the chart's own, and `na` for every other symbol
+(`a_request_reads_the_cftc_code_of_the_charts_symbol_alone`).
+
+- The symbol is the chart's own when it is `""`, or exactly `syminfo.tickerid`,
+  `syminfo.ticker` or `syminfo.prefix + ":" + syminfo.ticker`. A name that the script
+  writes out counts as well. It can be another symbol on each call
+  (`the_symbol_of_a_cftc_code_request_can_change_in_the_run`).
+- A symbol that is `na` for the whole run is the chart's own, as for a price. One that
+  is read on each call and is `na` there, such as `names[1]` on the first bar, gives `na`.
+  A price stops the run at that point
+  (`a_symbol_without_a_value_gives_no_cftc_code`).
+- In a loop the request always reads the present symbol, also where the loop changes it
+  below the call. A price with a fixed symbol [keeps the one from before the
+  loop](#requests-in-loops)
+  (`a_loop_can_change_the_symbol_of_a_cftc_code_request`).
+- The expression must be exactly `syminfo.cftc_code`, outside of a tuple, and the
+  timeframe the chart's own: `""` or `timeframe.period`, which no loop around the call
+  changes. Anything else is `E0244`
+  (`a_cftc_code_request_keeps_the_other_rules_of_requests`).
+- The end of a `for` does not hold it (`E0244`), as [any other newer
+  request](#requests-in-loops). Work it out ahead of the loop
+  (`the_end_of_a_for_holds_no_cftc_code_request`).
+- It can stand in the expression of another request for the chart's own symbol, where it
+  gives the same code (`a_request_can_hold_a_cftc_code_request`).
+
 ### Counting distinct requests
 
 The [documented request limit](https://www.tradingview.com/pine-script-docs/writing/limitations/#request-calls)
@@ -3841,7 +3888,8 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`,
+  `for`, a `varip` variable, an object with a `varip` field, another request (except one of
+  [`syminfo.cftc_code`](#the-cftc-code-of-a-symbol)), a drawing, `log.*`,
   `alert`, `math.random`, `strategy.*`, a value that the host supplies for the chart's
   bars alone (`bid`, `ask`, `dividends.future_*`, `earnings.future_*`,
   `chart.*_visible_bar_time`), or a result of another type.
@@ -3992,7 +4040,7 @@ for i = 1 to 3
 - **The end of a `for`.** It holds only requests that published versions accept there: those
   of a float or a bool that the [tree](#compound-sub-expressions) holds. Any other request is
   refused (`E0244`), written in the end or in a function that the end calls: one that runs as
-  a program, one of an int, one that stands in a second loop and holds a stateful
+  a program, one of an int, one of `syminfo.cftc_code`, one that stands in a second loop and holds a stateful
   call, such as a `ta.*` call or the history of a calculation
   (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
   whose symbol the run works out. So is one with [a symbol or a timeframe that
@@ -4024,7 +4072,8 @@ for i = 1 to 3
 - **The timeframe and the symbol of a fixed request.** In the body of a loop
   and in the end of a `for`, one that
   the loop changes below the call has its value from before the loop on every pass, whatever
-  the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
+  the expression is (`older_requests_keep_the_values_from_before_the_loop`). Only a request of
+  [`syminfo.cftc_code`](#the-cftc-code-of-a-symbol) reads the present symbol. [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
 
