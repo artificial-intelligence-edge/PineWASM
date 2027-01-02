@@ -2834,27 +2834,22 @@ impl<'r> Analyzer<'r> {
             return Some(self.analyze_security_tuple_call(args, span));
         }
         if callee.name == "request.security_lower_tf" {
-            if let Some((position, values)) = args.iter().enumerate().find_map(|(position, arg)| {
+            if let Some(values) = args.iter().enumerate().find_map(|(position, arg)| {
                 let expression = arg
                     .name
                     .as_ref()
                     .map_or(position == 2, |name| name.name == "expression");
                 if expression {
                     if let ast::Expr::Tuple { elements, .. } = &arg.value {
-                        return Some((position, elements));
+                        return Some(elements);
                     }
                 }
                 None
             }) {
-                let elements = values
-                    .iter()
-                    .map(|value| {
-                        let mut scalar = args.to_vec();
-                        scalar[position].value = value.clone();
-                        self.analyze_security_lower_tf_call(&scalar, span)
-                    })
-                    .collect();
-                return Some(TupleRhs::Elements(elements));
+                return Some(
+                    self.security_lower_tf_elements(args, Some(values), span)
+                        .map_or(TupleRhs::Error, TupleRhs::Elements),
+                );
             }
         }
         if callee.name == "ta.vwap" && Self::ta_vwap_bands(args) {

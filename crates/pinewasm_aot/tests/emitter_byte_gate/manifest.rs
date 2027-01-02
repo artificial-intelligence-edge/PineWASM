@@ -5,7 +5,7 @@
 pub const INVENTORY: &str = r"# Programs with at least one natively lowered module (a `native` chart module or a
 # standalone module): 60 of 62 fixtures, 7929 of 8241 matrix cells.
 # Columns: <variant><TAB><fixtures containing it><TAB><matrix cells containing it>.
-[CsilInstr] 85 variants, 68 exercised, 17 never exercised
+[CsilInstr] 85 variants, 69 exercised, 16 never exercised
 PushNa	21	955
 PushBool	9	177
 PushI64	35	7929
@@ -73,7 +73,7 @@ PlotF64	2	0
 PlotStyledF64	58	7929
 VisualColor	0	0
 FillColor	0	0
-RuntimeError	0	0
+RuntimeError	2	0
 NewObject	7	1657
 CopyObject	1	0
 GetField	6	1657
@@ -91,7 +91,7 @@ Order	4	0
 Return	60	7929
 ReadDynamicSecurity	0	0
 BuildFootprintRows	2	0
-[CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor RuntimeError ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity
+[CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity
 [PureFunc] 78 variants, 48 exercised, 30 never exercised
 Na	7	78
 Nz	3	516
@@ -151,7 +151,7 @@ StrategyOpenTrade	2	0
 StrategyConvertToAccount	2	0
 StrategyConvertToSymbol	2	0
 StrategyDefaultEntryQty	0	0
-TimeframeInSeconds	1	0
+TimeframeInSeconds	3	0
 TimeframeFromSeconds	1	0
 TimeOpen	1	0
 TimeClose	0	0
@@ -402,10 +402,10 @@ chart	native	4aafca57da4d8829eafbc682b1b49f5d9929b96bca6d76665d4c9a132e42f1a6	6	
 strategy	refused:StandaloneWasmNoDesignatedPlot
 indicator	ok	19ff5a5efd50b8248893241d926467f0a262211b00a2adf6eb62208393c61bdb	284	23dec5f3c860da0d76b01c4a458433ecf764330c40e5c926bd68338e5db9afe3
 P	fixture:fixed-color-control/regression/language-strategy.pine
-chart	native	7e1e3de991ca95ed92677a610e726d3f4bdfffa994c943d2b3bd62514e1f36b4	120	0e528ec1cced363bfe178cd446748a5489eeac5314a8c98217be3f49dc0ce789
+chart	native	1ca0cee5fc5f6e54a828f2f1da189eac97f30354936bb9dae446f2e182c8a470	120	c8632b07ed88cf240b5321d4944322cdebad5511f9d4b8db913acbaaabab5714
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/language-strategy.pine
-chart	native	b12a6dcae6edc5f618a251c29d0bcce5af1e181f458255bb504e442a75c341f7	120	1563c28b660c65596061e357f169c9da6a9aa51fd886377ae8e366c33f95aa45
+chart	native	38e661f0410a9540a98e6bb013fdaf0f4f9554ba2e40b955bdbd6626008ca7fd	120	d01d571d319a6707e105a0f746e6cf82e67faadd68560b6cd81805d0c234ac18
 strategy	refused:StrategyFeatureUnsupported
 P	fixture:regression/migration-parity-loop-bound-v6.pine
 chart	native	e903f641103c491b316946373db11eb15bdb4bb3221ccf07421184e42d4fe7e8	22	198b3fd38a1a5670ed0f244cccdcb156848e788e26a84c95f9ed8dfd41f77198
@@ -48791,14 +48791,14 @@ F	fixture:fixed-color-control/regression/language-strategy.pine	chart
 109	3	d406912bebabc06f
 110	3	d406912bebabc06f
 111	3	d406912bebabc06f
-112	1960	9d68f718a1d87772
-113	294	7493d7d90a8c90fc
-114	65326	956ae469d65c743d
-115	75886	819ef0ae44401f26
+112	1969	0a087cdcc0385101
+113	294	ee7ffbd2c169a8f4
+114	66206	a1ccbe62747a2efe
+115	75900	92fe463cc489909f
 116	25	dc0e4a2bbcf119bf
 117	18	ea29c7402695deba
-118	53	413aabfd7b2e611b
-119	4888	b2011add752ed345
+118	53	df23973ae4449841
+119	4918	f49ac5640adf9fa8
 F	fixture:regression/language-strategy.pine	chart
 0	489	abc764646d21651b
 1	204	ffe25b072db0aa89
@@ -48912,14 +48912,14 @@ F	fixture:regression/language-strategy.pine	chart
 109	3	d406912bebabc06f
 110	3	d406912bebabc06f
 111	3	d406912bebabc06f
-112	1960	9d68f718a1d87772
-113	294	7493d7d90a8c90fc
-114	65742	dc2e2ca1b53ccbfd
-115	75886	586e7e1062d6bcbf
+112	1969	0a087cdcc0385101
+113	294	ee7ffbd2c169a8f4
+114	66622	f940a88a37fe8a34
+115	75900	9ccc91482555517b
 116	25	dc0e4a2bbcf119bf
 117	18	ea29c7402695deba
-118	53	413aabfd7b2e611b
-119	4881	5437bf99a4b3e9b0
+118	53	df23973ae4449841
+119	4911	62900acb8c8b9101
 F	fixture:regression/migration-parity-loop-bound-v6.pine	chart
 0	380	c476c38d313ab87d
 1	186	5aba05aad460e0a5

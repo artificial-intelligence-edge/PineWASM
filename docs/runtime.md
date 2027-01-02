@@ -3782,18 +3782,30 @@ second-`CsilFunction` execution — data sourcing is a host concern).
 
 **`request.security_lower_tf` (MISC).** `request.security_lower_tf(symbol,
 timeframe, expression, ignore_invalid_symbol?, currency?,
-ignore_invalid_timeframe?, calc_bars_count?)` returns an `array<float>` of the intrabar values within
-each chart bar via the `READ_SECURITY_LOWER_TF` opcode. The `symbol` must be the
-chart's own feed and the `timeframe` a constant string (else `E0246`);
-`expression` must be a plain OHLCV/derived builtin series read (mirroring
-`request.security`'s plain-expression form). All three fold into a
-`security_lower_tf/<symbol>/<timeframe>/<expression>` selector, so two calls on
-the same symbol/timeframe with different expressions (e.g. `close` vs `volume`)
-address distinct host-table entries instead of colliding on one selector. At
-the call boundary, all seven parameters bind positionally or by name and
-the four optional host controls are type-checked. They do not alter this
-network-free host-table interface. At
-runtime the VM builds a fresh float array from the optional table
+ignore_invalid_timeframe?, calc_bars_count?)` accepts all seven arguments by
+position or name. The symbol must select the chart feed, the timeframe must
+have a fixed host key, and each expression must be a plain OHLCV or derived
+price series (`E0246`). Each source has its own
+`security_lower_tf/<symbol>/<timeframe>/<expression>` selector. The remaining
+host controls (`ignore_invalid_symbol`, `currency` and `calc_bars_count`) are
+type-checked and leave the supplied rows unchanged.
+
+The compiler checks literal timeframe syntax (`E0219`) and emits a guard
+before `READ_SECURITY_LOWER_TF`. A blank interval means the chart interval.
+The guard compares durations using `timeframe.in_seconds` and evaluates
+`ignore_invalid_timeframe` once per executed call, including tuple requests.
+A higher interval stops execution unless the flag is true on that bar.
+In that case each result is an `na` array handle and the host table is
+never read. Test `na(xs)` before using array methods on a suppressed result.
+Recompile older programs to get this guard.
+
+The selector uses a fixed string or a string input's default value. A
+changed input that selects a higher interval follows the same rule above.
+A changed input that selects an eligible interval stops with an explicit
+error because the instruction cannot select a different host key at run time.
+
+For an equal or lower interval, the VM builds a fresh `array<float>` from
+the optional table
 `MarketData::security_lower_tf_data: HashMap<String, Vec<Vec<f64>>>` — a **missing**
 key or uncovered bar (the default) yields an **empty** array, a **present** entry
 its per-bar intrabar values (non-finite → `na`). This VM only aggregates _up_, so

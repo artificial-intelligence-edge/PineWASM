@@ -10165,6 +10165,22 @@ fn security_lower_tf_enforces_max_arity_and_tail_types() {
 }
 
 #[test]
+fn security_lower_tf_rejects_bad_selectors_and_flags_even_when_ignored() {
+    for (timeframe, flag, code) in [
+        ("1H", "true", "E0219"),
+        ("1/5", "true", "E0219"),
+        ("0", "true", "E0219"),
+        ("9999999999999999999999999", "true", "E0219"),
+        ("1", "1", "E0205"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"L\")\nxs=request.security_lower_tf(\"\",\"{timeframe}\",close,ignore_invalid_timeframe={flag})\nplot(xs.size())\n",
+        ));
+        assert!(error_codes(&diagnostics).contains(&code), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn security_lower_tf_runtime_symbol_expression_is_e0246() {
     let (_, diags) = check(
         "//@version=6\nindicator(\"L\")\ns = str.tostring(close)\n\

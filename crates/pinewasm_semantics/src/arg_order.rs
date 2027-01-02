@@ -588,13 +588,15 @@ impl<'r> Analyzer<'r> {
             return true;
         }
         if let Some(func) = self.builtin_function(name, generic) {
-            // Plot values emit a statement. `request.quandl` evaluates its
-            // index, then stops the run.
+            // Plot values emit a statement. A lower-timeframe request
+            // evaluates its guard before reading the host. `request.quandl`
+            // evaluates its index, then stops the run.
             return matches!(
                 func.kind,
                 BuiltinFunctionKind::Plot
                     | BuiltinFunctionKind::Display(DisplayKind::Hline)
                     | BuiltinFunctionKind::Request(RequestFunc::Quandl)
+                    | BuiltinFunctionKind::SecurityLowerTf
             );
         }
         if self.split_drawing_callee(name).is_some()

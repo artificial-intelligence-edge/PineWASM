@@ -131,6 +131,14 @@ fn assert_compiles_within(limit: usize, name: &str, body: &str, expected: &[&str
 #[test]
 fn a_short_script_does_not_take_hundreds_of_megabytes() {
     let long = long_string("v", "ab");
+    // Build a valid minute interval in the same 65,536 bytes. Joining
+    // 1 + 2 + ... + 32,768 spaces and "1" keeps the source small and
+    // reaches the request text budget instead of the syntax diagnostic.
+    let interval = format!(
+        "{}tf = {}\"1\"\n",
+        long_string("v", " "),
+        repeat(16, |n| format!("v{n} + "))
+    );
     let described = described_string();
     let literal = format!("v = \"{}\"\n", "x".repeat(60_000));
     let title = format!("enum E\n    a = \"{}\"\n    b\n", "x".repeat(60_000));
@@ -288,8 +296,8 @@ fn a_short_script_does_not_take_hundreds_of_megabytes() {
         ),
         (
             "timeframes of requests for lower ones",
-            called_times(25, &long, |n| {
-                format!("x{n} = request.security_lower_tf(syminfo.tickerid, v15, close)")
+            called_times(25, &interval, |n| {
+                format!("x{n} = request.security_lower_tf(syminfo.tickerid, tf, close)")
             }),
             &["E0205"],
         ),

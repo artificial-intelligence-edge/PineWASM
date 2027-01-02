@@ -3183,55 +3183,34 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Check a scalar `request.*` external-data interface call.
-    /// Each function uses fixed parameter names, arity and scalar types and
-    /// produces a `series float`.
-    ///
-    /// This network-free VM cannot fetch fundamentals, corporate actions, macro
-    /// series, or fx rates, so each is modeled as an INTERFACE: the language
-    /// surface (signature, typing) is real and the runtime reads the value from
-    /// an optional per-run host table (default `na`; see docs/runtime.md). The
-    /// analyzer therefore:
-    ///  - requires the leading *identifying* arguments (ticker/symbol/field/
-    ///    `financial_id/period/country/currency`) to be constant string literals —
-    ///    they are folded into a stable selector key that the VM looks up in the
-    ///    host table (a non-constant identifier is `E0242`, `request.*`);
-    ///  - binds positional and named arguments against the complete per-function
-    ///    signature and type-checks optional arguments (`gaps`, `lookahead`,
-    ///    invalid-symbol flags, currency, and history caps); these parameters
-    ///    remain host concerns because the interface returns a supplied value or
-    ///    `na` without fetching or transforming data itself.
-    ///
-    /// Check a `request.security_lower_tf(symbol, timeframe, expression,
-    /// ignore_invalid_symbol?, currency?, ignore_invalid_timeframe?,
-    /// calc_bars_count?)` call. Returns an `array<float>` of the intrabar values within
-    /// each chart bar, read from the optional host table (default empty). Like
-    /// `request.security` the `symbol` must be the chart's own feed
-    /// (`syminfo.ticker`/`tickerid`) and the `timeframe` a constant string;
-    /// both, together with the `expression`, are folded into a stable selector
-    /// key so distinct calls on the same symbol/timeframe but different
-    /// expressions (e.g. `close` vs `volume`) address distinct host-table
-    /// entries rather than silently colliding. `expression` must therefore be
-    /// a plain OHLCV/derived builtin series read (mirroring `request.security`'s
-    /// plain-expression form); its value still comes from the host table (this
-    /// VM only aggregates UP, so lower-timeframe intrabar decomposition is a
-    /// host concern). Diagnostics use `E0246`.
+    /// Read the intrabars of one plain price source on the chart symbol.
+    /// The host supplies the arrays. The symbol, timeframe and source
+    /// identify a table entry, so `close` and `volume` use distinct rows.
     pub(crate) fn analyze_security_lower_tf_call(
         &mut self,
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        self.security_lower_tf_elements(args, None, span)
+            .and_then(|mut elements| elements.pop())
+            .unwrap_or_else(|| self.error_expr(span))
+    }
+
+    /// Bind one call, including the shared arguments of a tuple request.
+    pub(crate) fn security_lower_tf_elements(
+        &mut self,
+        args: &[ast::CallArg],
+        tuple: Option<&[ast::Expr]>,
+        span: Span,
+    ) -> Option<Vec<HirExpr>> {
         let member = "security_lower_tf";
-        let (bound, overflow) = match self.bind_call_args(
+        let (bound, overflow) = self.bind_call_args(
             "request.security_lower_tf",
             &SECURITY_LOWER_TF_PARAM_NAMES,
             args,
-        ) {
-            Some(bound) => bound,
-            None => return self.error_expr(span),
-        };
+        )?;
         // symbol, timeframe, expression are required; the remaining
-        // parameters are type-checked host controls.
+        // parameters include the runtime guard and three host controls.
         if bound[..3].iter().any(Option::is_none) || !overflow.is_empty() {
             self.error(
                 codes::E0204,
@@ -3240,12 +3219,12 @@ impl<'r> Analyzer<'r> {
                     args.len()
                 ),
                 span,
-                "expected symbol, timeframe, expression, and at most four optional host controls",
+                "expected symbol, timeframe, expression, and at most four optional arguments",
             );
             for arg in bound.iter().flatten().chain(overflow.iter()) {
                 let _ = self.analyze_expr(arg);
             }
-            return self.error_expr(span);
+            return None;
         }
         let symbol_arg = bound[0].expect("required argument checked above");
         let timeframe_arg = bound[1].expect("required argument checked above");
@@ -3281,7 +3260,7 @@ impl<'r> Analyzer<'r> {
                 String::new()
             }
         };
-        // --- timeframe: a constant string ------------------------------------
+        // The host key uses a literal or the original string input default.
         let tf_hir = self.analyze_expr(timeframe_arg);
         self.defer_temporal_fixedness_at(
             &tf_hir,
@@ -3312,7 +3291,7 @@ impl<'r> Analyzer<'r> {
                 {
                     self.error(
                         codes::E0246,
-                        format!("`request.{member}` timeframe must be a constant string literal"),
+                        format!("`request.{member}` timeframe must be a fixed string or timeframe input"),
                         timeframe_arg.span(),
                         "pass a lower-timeframe string literal (e.g. \"1\", \"5\")",
                     );
@@ -3321,31 +3300,39 @@ impl<'r> Analyzer<'r> {
                 Text::from("")
             }
         };
-        // --- expression: a plain price series, folded into the selector so a
-        // second call on the same symbol/timeframe with a different
-        // expression addresses a distinct host-table entry instead of
-        // silently colliding with this one.
-        let expr_hir = self.analyze_expr(expression_arg);
-        let mut source = BuiltinSeries::Close;
-        match &expr_hir.kind {
-            HirExprKind::ReadBuiltin { series, offset: 0 } if series.is_price_source() => {
-                source = *series;
-            }
-            _ => {
-                if !expr_hir.ty.is_error() {
-                    self.error(
-                        codes::E0246,
-                        format!("`request.{member}` expression must be a plain price series"),
-                        expression_arg.span(),
-                        "pass a plain OHLCV/derived series like `close`, `hl2`, or `volume`",
-                    );
-                }
-                ok = false;
-            }
+        if let Err(message) = pinewasm_hir::check_script_timeframe(timeframe.as_str()) {
+            self.e0219(
+                "request.security_lower_tf",
+                "timeframe",
+                message,
+                timeframe_arg.span(),
+            );
+            ok = false;
         }
-        // Optional host controls bind by their canonical names and are
-        // type-checked even though this network-free interface cannot apply
-        // symbol/timeframe suppression, currency conversion, or feed truncation.
+
+        // Destructuring expands only the price sources. Inputs, the guard
+        // and its side effects belong to the call, not to each tuple element.
+        let expressions = tuple.unwrap_or_else(|| std::slice::from_ref(expression_arg));
+        let mut sources = Vec::with_capacity(expressions.len());
+        for expression in expressions {
+            let hir = self.analyze_expr(expression);
+            if let HirExprKind::ReadBuiltin { series, offset: 0 } = hir.kind {
+                if series.is_price_source() {
+                    sources.push(series);
+                    continue;
+                }
+            }
+            if !hir.ty.is_error() {
+                self.error(
+                    codes::E0246,
+                    format!("`request.{member}` expression must be a plain price series"),
+                    expression.span(),
+                    "pass a plain OHLCV/derived series like `close`, `hl2`, or `volume`",
+                );
+            }
+            ok = false;
+        }
+        let mut ignore = None;
         for (index, expected) in [
             (3usize, Type::Bool),
             (4usize, Type::String),
@@ -3353,7 +3340,15 @@ impl<'r> Analyzer<'r> {
             (6usize, Type::Int),
         ] {
             let Some(arg) = bound[index] else { continue };
-            let hir = self.analyze_expr_expecting(arg, Some(&expected));
+            let hir = if index == 5 {
+                // This argument executes in the caller. Preserve the order
+                // of reads and mutations inside a compound flag expression.
+                self.with_arg_order_captures(|this| {
+                    this.analyze_expr_expecting(arg, Some(&expected))
+                })
+            } else {
+                self.analyze_expr_expecting(arg, Some(&expected))
+            };
             if !hir.ty.is_error() && hir.ty != expected {
                 self.error(
                     codes::E0205,
@@ -3369,19 +3364,163 @@ impl<'r> Analyzer<'r> {
                 ok = false;
             } else if hir.ty.is_error() {
                 ok = false;
+            } else if index == 5 {
+                ignore = Some(hir);
             }
         }
 
-        if !ok || !self.copy_request_text(timeframe.as_str().len(), span) {
-            return self.error_expr(span);
+        // Charge every copy of the host key, including each tuple element.
+        if !ok
+            || !sources
+                .iter()
+                .all(|_| self.copy_request_text(timeframe.as_str().len(), span))
+        {
+            return None;
         }
-        let selector = format!("security_lower_tf/{symbol}/{timeframe}/{source:?}");
-        HirExpr {
-            kind: HirExprKind::ReadSecurityLowerTf { selector },
-            ty: Type::Array(Box::new(Type::Float)),
+        let higher = self.lower_tf_guard(tf_hir, timeframe.as_str(), ignore, span);
+        let ty = Type::Array(Box::new(Type::Float));
+        Some(
+            sources
+                .into_iter()
+                .map(|source| {
+                    let selector = format!("security_lower_tf/{symbol}/{timeframe}/{source:?}");
+                    let read = HirExpr {
+                        kind: HirExprKind::ReadSecurityLowerTf { selector },
+                        ty: ty.clone(),
+                        qualifier: Qualifier::Series,
+                        span,
+                    };
+                    // Only a suppressed request can reach the higher branch. It
+                    // returns a missing handle without reading or allocating an array.
+                    let Some(higher) = &higher else { return read };
+                    HirExpr {
+                        kind: HirExprKind::Ternary {
+                            cond: Box::new(higher.clone()),
+                            then_e: Box::new(HirExpr {
+                                kind: HirExprKind::ConstNa,
+                                ty: ty.clone(),
+                                qualifier: Qualifier::Series,
+                                span,
+                            }),
+                            else_e: Box::new(read),
+                        },
+                        ty: ty.clone(),
+                        qualifier: Qualifier::Series,
+                        span,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Lower the timeframe policy to ordinary control flow. The host read
+    /// keeps its published selector, stack effect and wire representation.
+    fn lower_tf_guard(
+        &mut self,
+        timeframe: HirExpr,
+        key: &str,
+        ignore: Option<HirExpr>,
+        span: Span,
+    ) -> Option<HirExpr> {
+        let string = |s: &str| Self::const_string_expr(s, span);
+        let seconds = |tf: HirExpr| HirExpr {
+            kind: HirExprKind::CallPure {
+                func: PureFunc::TimeframeInSeconds,
+                args: vec![tf],
+            },
+            ty: Type::Int,
+            qualifier: Qualifier::Simple,
+            span,
+        };
+        let compare = |op, lhs, rhs| HirExpr {
+            kind: HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            ty: Type::Bool,
             qualifier: Qualifier::Series,
             span,
+        };
+        let stop = |message| HirStmt::RuntimeError {
+            message: string(message),
+            span,
+        };
+        let chart = HirExpr {
+            kind: HirExprKind::ReadBuiltin {
+                series: BuiltinSeries::TimeframePeriod,
+                offset: 0,
+            },
+            ty: Type::String,
+            qualifier: Qualifier::Simple,
+            span,
+        };
+        // An empty timeframe means the chart interval, including on an
+        // intraday chart. Let the regular conversion check nonempty inputs.
+        let higher = compare(BinOp::Gt, seconds(timeframe.clone()), seconds(chart));
+        let higher = if timeframe.qualifier != Qualifier::Const {
+            let trimmed = HirExpr {
+                kind: HirExprKind::CallPure {
+                    func: PureFunc::StrTrim,
+                    args: vec![timeframe.clone()],
+                },
+                ty: Type::String,
+                qualifier: timeframe.qualifier,
+                span,
+            };
+            compare(BinOp::And, compare(BinOp::Ne, trimmed, string("")), higher)
+        } else if key.trim().is_empty() {
+            Self::const_bool_expr(false, span)
+        } else {
+            higher
+        };
+        let higher = self.capture_into_slot(higher);
+        let mut otherwise = Vec::new();
+        if timeframe.qualifier != Qualifier::Const {
+            // The current host instruction has no input operand. A different
+            // selection must never silently return the default key's rows.
+            otherwise.push(HirStmt::If {
+                cond: compare(BinOp::Ne, timeframe, string(key)),
+                then_branch: vec![stop("request.security_lower_tf cannot use a changed timeframe input with a fixed host selector")],
+                else_branch: Vec::new(),
+                span,
+            });
         }
+        let error = stop("request.security_lower_tf timeframe is higher than the chart timeframe");
+        let (reject, ignored) = match ignore {
+            None
+            | Some(HirExpr {
+                kind: HirExprKind::ConstBool(false),
+                ..
+            }) => (vec![error], false),
+            Some(HirExpr {
+                kind: HirExprKind::ConstBool(true),
+                ..
+            }) => (Vec::new(), true),
+            Some(flag) => {
+                // Evaluate even on eligible calls. A guard can consume a
+                // collection element or depend on per-bar state.
+                let flag = self.capture_into_slot(flag);
+                (
+                    vec![HirStmt::If {
+                        cond: flag,
+                        then_branch: Vec::new(),
+                        else_branch: vec![error],
+                        span,
+                    }],
+                    true,
+                )
+            }
+        };
+        if !reject.is_empty() || !otherwise.is_empty() {
+            self.pending_stmts.push(HirStmt::If {
+                cond: higher.clone(),
+                then_branch: reject,
+                else_branch: otherwise,
+                span,
+            });
+        }
+        ignored.then_some(higher)
     }
 
     /// Check the operands of `ta.pivot_point_levels`.
