@@ -7592,6 +7592,21 @@ fn pushing_owned_string_constants_is_charged_before_each_clone() {
 }
 
 #[test]
+fn pine_strings_consume_one_escape_before_the_regex_parser_runs() {
+    // A regex escape must reach the engine as a backslash and a token.
+    // A single backslash before d in Pine source instead gives plain d.
+    for (expr, expected) in [
+        (r#"str.match("123ddd", "\\d+")"#, "123"),
+        (r#"str.match("123ddd", "\d+")"#, "ddd"),
+        (r#"str.match("123...", "\\.+")"#, "..."),
+        (r#"str.match("C:\\Users\\logs", "\\\\Users")"#, r"\\Users"),
+        (r#""a\qb""#, "aqb"),
+    ] {
+        assert_eq!(str_eq_check(expr, expected), Some(1.0), "{expr}");
+    }
+}
+
+#[test]
 fn str_match_returns_first_regex_match() {
     assert_eq!(
         str_eq_check("str.match(\"abc 123 def 456\", \"\\\\d+\")", "123"),

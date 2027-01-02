@@ -40,7 +40,7 @@ pub const E0102: &str = "E0102";
 // -- parser ------------------------------------------------------------------
 
 /// Parse error: unexpected token, malformed version directive,
-/// unknown escape, trailing tokens, over-deep nesting, out-of-range integer
+/// trailing tokens, over-deep nesting, out-of-range integer
 /// literal, bad assignment target, stray `:`/`?`, and similar.
 pub const E0110: &str = "E0110";
 

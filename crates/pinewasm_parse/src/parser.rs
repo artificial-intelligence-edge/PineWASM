@@ -3931,23 +3931,18 @@ impl<'s> Parser<'s> {
                 value.push(' ');
                 continue;
             }
-            if c != '\\' {
+            // Physical line breaks in triple-quoted strings stay on the
+            // newline path above, including the CRLF normalization.
+            if c != '\\' || (triple.is_some() && matches!(chars.peek(), Some('\n' | '\r'))) {
                 value.push(c);
                 continue;
             }
             match chars.next() {
                 Some('n') => value.push('\n'),
                 Some('t') => value.push('\t'),
-                Some('"') => value.push('"'),
-                Some('\'') => value.push('\''),
-                Some('\\') => value.push('\\'),
-                // Only the escapes matched above have special meaning.
-                // Other backslash-prefixed characters retain both characters
-                // literally (e.g. `"\\s"` contains a backslash and `s`).
-                Some(other) => {
-                    value.push('\\');
-                    value.push(other);
-                }
+                // Quotes and a doubled backslash become literal. An
+                // unsupported escape likewise keeps just the next character.
+                Some(other) => value.push(other),
                 None => {
                     self.error(span, "string ends with a lone backslash".to_string());
                     return None;

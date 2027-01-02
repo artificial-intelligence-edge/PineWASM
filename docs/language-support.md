@@ -714,8 +714,10 @@ escape ::= "\n" | "\t" | "\"" | "\'" | "\\"
   delimiter is `E0102`.
 
 - `\n`, `\t`, `\"`, `\'`, and `\\` have special meanings. A backslash before
-  any other character preserves both characters literally (e.g. `"\s"`
-  contains a backslash followed by `s`).
+  an unsupported character leaves that character alone, so `"a\qb"`
+  produces `"aqb"`. Write `"\\s"` to keep a backslash before `s`. This
+  applies to regex patterns and paths, for example `"\\d+"` and
+  `"C:\\Users\\logs"`. Each backslash pair contributes one backslash.
   The closing quote must match the opening quote; the other quote kind may
   appear unescaped. A source-wrapped single-line string may continue over a
   physical newline at any indentation inside parentheses or square brackets.
@@ -4327,8 +4329,7 @@ status.
    and
    [`varip_counts_ticks_var_counts_bars`](../crates/pinewasm_vm/src/tests.rs).
 10. **Strings support the `\n` `\t` `\"` `\'` `\\` escapes.** A backslash
-    before any other character stays in the text together with that
-    character.
+    before any other character is dropped and the character stays.
 11. **Tabs count as 4 columns** in indentation measurement — a fixed,
     documented rule; scripts
     that mix tabs and spaces get deterministic block structure.
