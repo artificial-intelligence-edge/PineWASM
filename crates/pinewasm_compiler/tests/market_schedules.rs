@@ -258,6 +258,7 @@ fn realtime_repeats_keep_the_first_and_last_flags() {
                 volume: 10.,
                 time: MONDAY + minute * MINUTE,
                 trading_day: None,
+                time_now: None,
                 is_bar_close,
             };
             check(&session.advance(&[tick]), &expected);

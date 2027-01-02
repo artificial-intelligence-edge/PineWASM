@@ -339,6 +339,9 @@ pub fn pure_row(func: PureFunc, argc: u8) -> PureRow {
         | PureFunc::StrFormatTime
         | PureFunc::TimeframeFromSeconds
         | PureFunc::Ticker(_)
+        | PureFunc::StructuredTicker(_)
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker => Fixed(Lane::Str),
         PureFunc::StrContains
@@ -504,6 +507,7 @@ pub fn lane_pushes(
             }]
         }
         CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::ReadSecurity { .. }
         | CsilInstr::ReadRequest { .. } => vec![Tag::Is(Lane::F64)],
         CsilInstr::ReadSecurityExpr { expr, .. } => vec![if expr.result_is_bool() {
@@ -521,6 +525,7 @@ pub fn lane_pushes(
         CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::BuildFootprintRequest
         | CsilInstr::CallPivotPointLevels { .. }
