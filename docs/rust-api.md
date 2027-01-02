@@ -454,6 +454,7 @@ field RunOptions::max_stack_depth
 field RunOptions::max_string_bytes_per_run
 field RunOptions::max_vm_bytes_per_run
 field RunOptions::profile
+field RunOptions::random_seed
 field RunOptions::realtime
 field RunOptions::realtime_trace
 field RunOptions::strategy
@@ -629,6 +630,7 @@ field SymInfo::recommendations_hold
 field SymInfo::recommendations_sell
 field SymInfo::recommendations_sell_strong
 field SymInfo::recommendations_total
+field SymInfo::regular_session_hours
 field SymInfo::root
 field SymInfo::sector
 field SymInfo::session
@@ -712,6 +714,8 @@ field VmProfile::span_start
 field VmProfile::units
 method BuiltinSeries::chart_bars_only
 method BuiltinSeries::current_read_qualifier
+method BuiltinSeries::has_extended_history
+method BuiltinSeries::history_limit
 method BuiltinSeries::is_bool
 method BuiltinSeries::is_input
 method BuiltinSeries::is_input_source

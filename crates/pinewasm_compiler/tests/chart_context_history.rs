@@ -570,18 +570,18 @@ fn themed_chart_colors_keep_their_current_values_and_direct_history_rejection() 
 }
 
 #[test]
-fn positive_and_dynamic_context_history_keep_the_loop_guard() {
+fn positive_and_dynamic_context_history_warn_in_a_loop() {
     for offset in ["1", "lag"] {
         let text = source(&format!(
             "lag = input.int(1)\nfor i = 0 to 1\n    value = chart.is_standard[{offset}]\nplot(1)"
         ));
         let result = compile(&text, CompileOptions::default());
-        assert!(!result.success);
+        assert!(result.success, "{:?}", result.diagnostics);
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code.as_deref() == Some("E0222")),
+                .any(|d| d.code.as_deref() == Some("W0004")),
             "{:?}",
             result.diagnostics
         );
