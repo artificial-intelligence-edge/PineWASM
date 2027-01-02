@@ -294,11 +294,9 @@ fn destructured_ta_tuple_source_pop_runs_before_a_user_function_argument() {
 }
 
 #[test]
-fn destructured_ta_bb_keeps_its_fixed_multiplier_guard() {
-    // Negative case: `ta.bb`'s `mult` must be a number literal or an
-    // unchanged numeric input (E0219), so `ta.bb(src, 1, f())` is refused
-    // rather than ordered; the argument ordering does not weaken that guard. A
-    // literal multiplier still compiles and runs.
+fn destructured_ta_bb_source_pop_runs_before_a_user_function_multiplier() {
+    // The multiplier may come from a user function, which runs after the
+    // source, as in the other calls here.
     let market = MarketData {
         open: vec![10.0; BARS],
         high: vec![12.0; BARS],
@@ -321,19 +319,9 @@ fn destructured_ta_bb_keeps_its_fixed_multiplier_guard() {
             &RunOptions::default(),
         )
     };
-    let refused = bb("f_num()");
-    let codes: Vec<_> = refused
-        .diagnostics
-        .iter()
-        .filter(|d| d.is_error())
-        .map(|d| d.code.clone())
-        .collect();
-    assert_eq!(
-        codes,
-        vec![Some("E0219".to_string())],
-        "{:?}",
-        refused.diagnostics
-    );
+    let called = bb("f_num()");
+    assert!(called.diagnostics.iter().all(|d| !d.is_error()));
+    assert_eq!(slot_values(&called, 0), POPPED);
     let literal = bb("2.0");
     assert!(
         literal.diagnostics.iter().all(|d| !d.is_error()),
@@ -455,7 +443,9 @@ fn realtime_ticks_capture_in_parameter_order_with_var_rollback_and_varip() {
             volume: 1000.0,
             time: 1_700_000_060_000,
             trading_day: None,
+            time_now: None,
             is_bar_close: ordinal == 2,
+            standard_ohlc: None,
         })
         .collect();
     let r = compile_and_run(

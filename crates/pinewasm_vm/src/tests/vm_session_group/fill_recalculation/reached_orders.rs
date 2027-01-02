@@ -441,13 +441,16 @@ if bar_index == 1 and {condition}
 fn a_reached_order_waits_when_the_next_price_is_missing() {
     let mut bars = DOWN_LAST;
     bars[1].2 = f64::NAN;
-    // The path is now 100, missing, 110, 104.
+    // The path is now 100, missing, 110, 104. Stops of 105 are reached at 100
+    // but not at 110, and still fill there: the move starts at 100.
     for order in [
         "strategy.order(\"S\", strategy.short, limit=1)",
         "strategy.order(\"S\", strategy.short, stop=1000)",
+        "strategy.order(\"S\", strategy.short, stop=105)",
         "strategy.order(\"S\", strategy.short, stop=1000, limit=1)",
         "strategy.exit(\"S\", limit=1)",
         "strategy.exit(\"S\", stop=1000)",
+        "strategy.exit(\"S\", stop=105)",
         "strategy.exit(\"S\", trail_price=1, trail_offset=0)",
     ] {
         let body = format!(
@@ -531,6 +534,26 @@ if bar_index == 0 or {again}
             };
             assert_eq!(trades(&outcome), [(100., 1, exit)], "{settings}{again}");
         }
+    }
+}
+
+/// A call in the run at the entries' fill is a new order for the entry it names
+/// only, also when another entry has an exit with the same id.
+#[test]
+fn a_call_for_another_entry_does_not_make_a_shared_exit_new() {
+    for (named, stop, exit) in [("L", 1, 100.), ("M", 105, 110.)] {
+        let body = format!(
+            "if bar_index == 0
+    strategy.entry(\"L\", strategy.long)
+    strategy.entry(\"M\", strategy.long)
+    strategy.exit(\"X\", \"M\", stop=105)
+if strategy.opentrades == 2
+    strategy.exit(\"X\", \"{named}\", stop={stop})
+"
+        );
+        let settings = format!("{FILLS}, close_entries_rule=\"ANY\"");
+        let outcome = run_strategy_full(&counting(&settings, &body), &DOWN_LAST);
+        assert_eq!(trades(&outcome), [(100., 1, exit)], "{named}");
     }
 }
 

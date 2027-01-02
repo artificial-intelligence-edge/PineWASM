@@ -45,7 +45,9 @@ fn ordinary_log_sites_keep_exact_levels_messages_and_bars_in_both_public_paths()
         volume: 1.0,
         time: 1_700_000_000_000 + i64::try_from(bar_index).unwrap() * 60_000,
         trading_day: None,
+        time_now: None,
         is_bar_close,
+        standard_ohlc: None,
     })
     .collect::<Vec<_>>();
     // These are independent expectations from the declared source sites and

@@ -49,6 +49,38 @@ pub fn check_script_timeframe(text: &str) -> Result<(), String> {
     Err(format!("invalid timeframe \"{shown}\". {advice}"))
 }
 
+/// Normalize the nonempty calculation period of an indicator. A period
+/// written without its multiplier has multiplier one. Validate before
+/// interpreting it as a duration so no malformed input defaults to daily.
+pub fn indicator_period(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > 32 {
+        return None;
+    }
+    let unit = text.chars().last().filter(char::is_ascii_alphabetic);
+    let digits = if unit.is_some() {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = if digits.is_empty() {
+        1
+    } else {
+        digits.parse::<u32>().ok()?
+    };
+    match (unit, n) {
+        (None, 1..=1440) => Some(n.to_string()),
+        (Some('T'), 1 | 10 | 100 | 1000)
+        | (Some('S'), 1 | 5 | 10 | 15 | 30 | 45)
+        | (Some('D'), 1..=365)
+        | (Some('W'), 1..=52)
+        | (Some('M'), 1..=12) => Some(format!("{n}{}", unit?)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

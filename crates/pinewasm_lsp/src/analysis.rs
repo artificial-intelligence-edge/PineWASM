@@ -3,18 +3,23 @@
 use pinewasm_compiler::{
     compile_with_libraries, CompileOptions, CompileResult, PhaseTimings, MAX_SOURCE_LEN,
 };
-use pinewasm_hir::{BuiltinSeries, Type};
+use pinewasm_hir::{BuiltinSeries, TaFunc, Type};
 use pinewasm_parse::{lex, parse};
 use pinewasm_semantics::{
-    cast_result_type, BuiltinFunction, BuiltinRegistry, ParamTypeRule, TaParam, TaParamKind,
+    cast_result_type, BuiltinFunction, BuiltinFunctionKind, BuiltinRegistry, ParamTypeRule,
+    TaParam, TaParamKind,
 };
-use pinewasm_span::{Diagnostic, Severity, SourceId, Span};
+use pinewasm_span::{codes, Diagnostic, Severity, SourceId, Span};
 use pinewasm_syntax::{self as ast, Item, Stmt, Token, TokenKind};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use crate::text::LineIndex;
+
+mod accessors;
+mod annotations;
+pub(crate) use accessors::overloads;
 
 pub const LANGUAGE_ID: &str = "pine";
 pub const SERVER_NAME: &str = "pinewasm";
@@ -196,7 +201,114 @@ pub struct DocumentAnalysis {
     tokens: Vec<Token>,
     once_keyword_starts: HashSet<u32>,
     symbols: Vec<LocalSymbol>,
+    documentation: annotations::Documentation,
+    library_functions: HashMap<String, Vec<LibraryFunction>>,
     compile: CompileResult,
+}
+
+/// Add one error at each import line of the script that leads to a library with
+/// an error, so that a view of the script alone shows why it does not compile.
+/// The line is the script's own import of that library, else the import with the
+/// shortest chain to it. A line that already has an error gets no second one.
+fn mark_failed_imports(
+    source: &str,
+    libraries: &[LibrarySource],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let library_error = |diagnostic: &Diagnostic| {
+        let span = diagnostic.primary_span()?;
+        let index = (span.source.0 as usize).checked_sub(1)?;
+        (diagnostic.severity == Severity::Error).then_some((index, span))
+    };
+    if !diagnostics.iter().any(|d| library_error(d).is_some()) {
+        return;
+    }
+
+    let indexes: HashMap<&str, usize> = libraries
+        .iter()
+        .enumerate()
+        .map(|(index, library)| (library.import_path.as_str(), index))
+        .collect();
+    let imports = |program: &ast::Program| -> Vec<(usize, Span)> {
+        let declarations = program.items.iter().filter_map(|item| match item {
+            Item::Import(decl) => Some(decl),
+            _ => None,
+        });
+        declarations
+            .filter_map(|decl| {
+                let (publisher, library) = (&decl.publisher.name, &decl.library.name);
+                let path = format!("{publisher}/{library}/{}", decl.version);
+                Some((*indexes.get(path.as_str())?, decl.span))
+            })
+            .collect()
+    };
+    // For each library, the script's import line that leads to it, and whether
+    // that line names the library itself.
+    let mut lines: Vec<Option<(Span, bool)>> = vec![None; libraries.len()];
+    let mut queue = VecDeque::new();
+    for (index, span) in imports(&parse(source).program) {
+        if lines[index].is_none() {
+            lines[index] = Some((span, true));
+            queue.push_back((index, span));
+        }
+    }
+    while let Some((index, line)) = queue.pop_front() {
+        // The compiler does not follow the imports of these libraries either.
+        if libraries[index].source.len() > MAX_SOURCE_LEN {
+            continue;
+        }
+        let parsed = parse(&libraries[index].source);
+        if pinewasm_span::has_errors(&parsed.diagnostics) {
+            continue;
+        }
+        for (imported, _) in imports(&parsed.program) {
+            if lines[imported].is_none() {
+                lines[imported] = Some((line, false));
+                queue.push_back((imported, line));
+            }
+        }
+    }
+
+    let mut marked: HashSet<Span> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .filter_map(Diagnostic::primary_span)
+        .collect();
+    let mut added = Vec::new();
+    for diagnostic in diagnostics.iter() {
+        let Some((index, span)) = library_error(diagnostic) else {
+            continue;
+        };
+        let Some((line, direct)) = lines.get(index).copied().flatten() else {
+            continue;
+        };
+        if marked.insert(line) {
+            let (path, message) = (&libraries[index].import_path, &diagnostic.message);
+            let label = if direct {
+                "imported here"
+            } else {
+                "imported through this library"
+            };
+            // The notes stay with the library's own error: a suggested name in
+            // them would be offered as a replacement for the import statement.
+            added.push(
+                Diagnostic::error(
+                    codes::E0243,
+                    format!("error in library `{path}`: {message}"),
+                )
+                .with_label(line, label)
+                .with_label(span, message.clone()),
+            );
+        }
+    }
+    diagnostics.splice(0..0, added);
+}
+
+/// A function or method of an imported library.
+#[derive(Debug)]
+pub(crate) struct LibraryFunction {
+    pub(crate) import_path: String,
+    pub(crate) symbol: LocalSymbol,
 }
 
 impl DocumentAnalysis {
@@ -210,35 +322,53 @@ impl DocumentAnalysis {
         // Navigation must honor the same source boundary as compilation. An
         // oversized open buffer still carries its E0001 diagnostic, but must
         // not build a second token stream or a parse-only symbol tree first.
-        let (symbols, tokens, once_keyword_starts) = if source.len() <= MAX_SOURCE_LEN {
-            let parsed = parse(&source);
-            (
-                collect_symbols(&parsed.program),
-                lex(&source).tokens,
-                parsed
-                    .once_keyword_spans
-                    .iter()
-                    .map(|span| span.start)
-                    .collect(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), HashSet::new())
-        };
+        let line_index = LineIndex::new(source.clone());
+        let (symbols, tokens, once_keyword_starts, documentation) =
+            if source.len() <= MAX_SOURCE_LEN {
+                let parsed = parse(&source);
+                let mut collector = collect_symbols(&parsed.program);
+                let tokens = lex(&source).tokens;
+                collector.documentation.attach(
+                    &line_index,
+                    &tokens,
+                    &parsed.program,
+                    &collector.symbols,
+                );
+                (
+                    collector.symbols,
+                    tokens,
+                    parsed
+                        .once_keyword_spans
+                        .iter()
+                        .map(|span| span.start)
+                        .collect(),
+                    collector.documentation,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    HashSet::new(),
+                    annotations::Documentation::default(),
+                )
+            };
         let compiler_libraries: Vec<_> = libraries
             .iter()
             .map(|library| (library.import_path.clone(), library.source.clone()))
             .collect();
-        let compile =
+        let mut compile =
             compile_with_libraries(&source, &compiler_libraries, CompileOptions::default());
-        let line_index = LineIndex::new(source.clone());
+        mark_failed_imports(&source, &libraries, &mut compile.diagnostics);
         Self {
             source,
             file_name,
+            library_functions: functions_in_place_of_built_ins(&symbols, &libraries),
             libraries,
             line_index,
             tokens,
             once_keyword_starts,
             symbols,
+            documentation,
             compile,
         }
     }
@@ -391,9 +521,11 @@ impl DocumentAnalysis {
         rename: Option<(&LocalSymbol, &str)>,
     ) -> Option<&'a LocalSymbol> {
         let current_container = self.enclosing_callable(byte_offset);
-        let member_access = self
-            .identifier_at(byte_offset)
-            .is_some_and(|(_, span)| self.preceded_by_dot(span.start));
+        let span = self.identifier_at(byte_offset).map(|(_, span)| span);
+        let member_access = span.is_some_and(|span| self.preceded_by_dot(span.start));
+        // `high` is the built-in variable and `high()` the user's function.
+        let over_builtin = is_builtin_series_name(name);
+        let called = over_builtin && span.is_some_and(|span| self.is_called(span));
         self.symbols
             .iter()
             .filter(|symbol| match rename {
@@ -411,6 +543,9 @@ impl DocumentAnalysis {
                     return false;
                 }
                 if member_symbol && !member_access && !at_declaration {
+                    return false;
+                }
+                if over_builtin && symbol.kind == LocalSymbolKind::Function && !called {
                     return false;
                 }
                 let always_visible = matches!(
@@ -435,6 +570,7 @@ impl DocumentAnalysis {
             })
             .max_by_key(|symbol| {
                 (
+                    called && symbol.kind == LocalSymbolKind::Function,
                     u8::from(symbol.container.as_deref() == current_container),
                     symbol.scope.depth,
                     symbol.span.start,
@@ -517,21 +653,85 @@ impl DocumentAnalysis {
     /// as `time` in both value and function forms.
     pub fn language_item_at(&self, byte_offset: u32) -> Option<(&'static LanguageItem, Span)> {
         let (name, span) = self.dotted_name_at(byte_offset)?;
-        let called = self
-            .source
-            .get(span.end as usize..)?
-            .trim_start()
-            .starts_with('(');
-        let item = if called {
-            language_function(name).or_else(|| language_item(name))
+        let item = if self.is_called(span) {
+            // In `ln.get_y1()`, the receiver `ln` is a variable of the script.
+            // Only the member is the builtin.
+            let on_receiver = language_function(name).is_none()
+                && self
+                    .identifier_at(byte_offset)
+                    .is_some_and(|(_, part)| part.start == span.start);
+            self.callable_at(name, span.start)
+                .filter(|_| !on_receiver)
+                .or_else(|| language_item(name))
         } else {
             language_item(name)
         }?;
         Some((item, span))
     }
 
+    /// Whether the name at `name` is that of a call or of a function definition. A
+    /// `(` on the next line starts another statement.
+    fn is_called(&self, name: Span) -> bool {
+        let next = self.tokens.partition_point(|t| t.span.start < name.end);
+        (self.tokens.get(next)).is_some_and(|token| token.kind == TokenKind::LParen)
+    }
+
+    /// The overloads that a call of the built-in `name` means in this script, where a
+    /// library is imported under the name of the built-in's namespace and exports the
+    /// function. Empty where the call means the built-in.
+    pub(crate) fn library_functions(&self, name: &str) -> &[LibraryFunction] {
+        self.library_functions.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// [`Self::library_functions`] for the call at a source position.
+    pub(crate) fn library_call_at(&self, byte_offset: u32) -> Option<(&[LibraryFunction], Span)> {
+        let (name, span) = self.dotted_name_at(byte_offset)?;
+        let functions = self.library_functions(name);
+        (!functions.is_empty() && self.is_called(span)).then_some((functions, span))
+    }
+
+    fn drawing_methods(&self, receiver: &str, start: u32) -> &'static [LanguageItem] {
+        // In `line.`, a drawing namespace wins over a variable of that name.
+        if !accessors::methods(receiver).is_empty() {
+            return &[];
+        }
+        let Some(symbol) = self.resolve_local(receiver, start) else {
+            return &[];
+        };
+        if matches!(
+            symbol.kind,
+            LocalSymbolKind::Variable | LocalSymbolKind::Parameter
+        ) {
+            accessors::methods(&symbol.detail)
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn callable_at(&self, name: &str, start: u32) -> Option<&'static LanguageItem> {
+        language_function(name).or_else(|| {
+            let (receiver, member) = name.split_once('.')?;
+            let method = self
+                .drawing_methods(receiver, start)
+                .iter()
+                .find(|item| item.name == member)?;
+            // A method of the script wins over the builtin of the same name.
+            let own = self.resolve_local(receiver, start).is_some_and(|owner| {
+                self.documentation
+                    .has_method(&self.symbols, &owner.detail, member)
+            });
+            (!own).then_some(method)
+        })
+    }
+
     pub fn completion_items(&self, byte_offset: u32) -> Vec<CompletionCandidate<'_>> {
         let namespace = completion_namespace(&self.source, byte_offset as usize);
+        if let (Some(ns), Some((_, span))) = (&namespace, self.dotted_name_at(byte_offset)) {
+            let methods = self.drawing_methods(ns, span.start);
+            if !methods.is_empty() {
+                return methods.iter().map(CompletionCandidate::Builtin).collect();
+            }
+        }
         let mut output = Vec::new();
         let mut seen = HashSet::new();
 
@@ -547,7 +747,15 @@ impl DocumentAnalysis {
                 .chain(remaining)
                 .filter(|symbol| self.visible_for_completion(symbol, byte_offset))
             {
-                if seen.insert(symbol.name.clone()) {
+                // Such a function does not hide the variable of its name.
+                let beside_builtin = symbol.kind == LocalSymbolKind::Function
+                    && is_builtin_series_name(&symbol.name);
+                let key = if beside_builtin {
+                    format!("{}(", symbol.name)
+                } else {
+                    symbol.name.clone()
+                };
+                if seen.insert(key) {
                     output.push(CompletionCandidate::Local(symbol));
                 }
             }
@@ -670,11 +878,11 @@ pub fn is_builtin_series_name(name: &str) -> bool {
 }
 
 /// Match the semantic analyzer's `collect_functions` reservation rule exactly:
-/// user functions cannot replace a registered callable/value or a cast.
+/// user functions cannot replace a registered function, a constant or a cast. They
+/// may have the name of a variable that is not also a function (`high`).
 pub fn is_reserved_user_function_name(name: &str) -> bool {
     let registry = BuiltinRegistry::standard_ref();
     registry.lookup_function(name).is_some()
-        || registry.lookup_series(name).is_some()
         || registry.lookup_constant(name).is_some()
         || cast_result_type(name).is_some()
 }
@@ -724,6 +932,17 @@ fn build_language_items() -> Vec<LanguageItem> {
     for function in registry.functions() {
         items.push(function_item(function));
     }
+    // The registry holds a variable that has a function form as a function.
+    items.push(LanguageItem {
+        name: "ta.vwap".to_string(),
+        kind: LanguageItemKind::Series,
+        detail: "series float: the volume-weighted average of `hlc3` since the start of the day"
+            .to_string(),
+        signature: Some("ta.vwap: series float".to_string()),
+        parameters: Vec::new(),
+        insert_text: "ta.vwap".to_string(),
+    });
+    accessors::extend(&mut items);
     for constant in registry.constants() {
         items.push(LanguageItem {
             name: constant.name.to_string(),
@@ -741,8 +960,10 @@ fn build_language_items() -> Vec<LanguageItem> {
 
     let mut namespaces = HashSet::new();
     for item in &items {
-        if let Some((namespace, _)) = item.name.split_once('.') {
+        let mut name = item.name.as_str();
+        while let Some((namespace, _)) = name.rsplit_once('.') {
             namespaces.insert(namespace.to_string());
+            name = namespace;
         }
     }
     for namespace in namespaces {
@@ -778,7 +999,7 @@ fn language_item_priority(kind: LanguageItemKind) -> u8 {
 }
 
 fn function_item(function: &BuiltinFunction) -> LanguageItem {
-    let parameters: Vec<ParameterInfo> = if let Some(engine) = &function.ta_engine {
+    let mut parameters: Vec<ParameterInfo> = if let Some(engine) = &function.ta_engine {
         engine.iter().map(ta_parameter).collect()
     } else {
         function
@@ -800,6 +1021,25 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
             })
             .collect()
     };
+    // The source determines the result type for these families.
+    let source_types = match function.kind {
+        BuiltinFunctionKind::Ta(TaFunc::Change) => Some(ParamTypeRule::NumericOrBool.describe()),
+        BuiltinFunctionKind::Ta(TaFunc::Fixnan) => Some(ParamTypeRule::NumericOrColor.describe()),
+        BuiltinFunctionKind::Ta(TaFunc::ValueWhen) => Some("int, float, bool, or color"),
+        _ => None,
+    };
+    let result = if let Some(types) = source_types {
+        if let Some(source) = parameters.iter_mut().find(|p| p.label == "source") {
+            source.detail = format!("series {types}");
+        }
+        "series of the source type".to_owned()
+    } else {
+        function.ret.describe()
+    };
+    callable(function.name, parameters, &result)
+}
+
+fn callable(name: &str, parameters: Vec<ParameterInfo>, result: &str) -> LanguageItem {
     let rendered = parameters
         .iter()
         .map(|parameter| {
@@ -811,18 +1051,14 @@ fn function_item(function: &BuiltinFunction) -> LanguageItem {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let signature = format!(
-        "{}({rendered}) -> {}",
-        function.name,
-        function.ret.describe()
-    );
+    let signature = format!("{name}({rendered}) -> {result}");
     let insert_text = if parameters.is_empty() {
-        format!("{}()", function.name)
+        format!("{name}()")
     } else {
-        format!("{}(", function.name)
+        format!("{name}(")
     };
     LanguageItem {
-        name: function.name.to_string(),
+        name: name.to_string(),
         kind: LanguageItemKind::Function,
         detail: signature.clone(),
         signature: Some(signature),
@@ -868,15 +1104,7 @@ fn ta_parameter(parameter: &TaParam) -> ParameterInfo {
             ),
             default.is_none(),
         ),
-        TaParamKind::ConstTimeframe { default } => (
-            format!(
-                "{qualifier} string{}",
-                default
-                    .map(|value| format!(" = {value}s"))
-                    .unwrap_or_default()
-            ),
-            default.is_none(),
-        ),
+        TaParamKind::ConstTimeframe => (format!("{qualifier} string"), false),
     };
     ParameterInfo {
         label: parameter.name.to_string(),
@@ -897,6 +1125,7 @@ fn builtin_series_type(series: BuiltinSeries) -> Type {
 }
 
 struct SymbolCollector {
+    documentation: annotations::Documentation,
     symbols: Vec<LocalSymbol>,
     next_scope_id: u32,
 }
@@ -906,6 +1135,7 @@ impl SymbolCollector {
         Self {
             symbols: Vec::new(),
             next_scope_id: 1,
+            documentation: annotations::Documentation::default(),
         }
     }
 
@@ -929,7 +1159,7 @@ fn block_span(statements: &[Stmt]) -> Option<Span> {
     Some(statements.first()?.span().to(statements.last()?.span()))
 }
 
-fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
+fn collect_symbols(program: &ast::Program) -> SymbolCollector {
     let mut collector = SymbolCollector::new();
     for item in &program.items {
         match item {
@@ -947,7 +1177,18 @@ fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
                 scope: LexicalScope::GLOBAL,
             }),
             Item::FuncDef(function) => {
-                let kind = if function.receiver.is_some() {
+                let kind = if let Some(receiver) = &function.receiver {
+                    let owner = receiver.describe();
+                    collector
+                        .documentation
+                        .receivers
+                        .insert(function.name.span.start, owner.clone());
+                    if let Some(parameter) = function.params.first() {
+                        collector
+                            .documentation
+                            .receivers
+                            .insert(parameter.name.span.start, owner);
+                    }
                     LocalSymbolKind::Method
                 } else {
                     LocalSymbolKind::Function
@@ -1059,7 +1300,7 @@ fn collect_symbols(program: &ast::Program) -> Vec<LocalSymbol> {
     collector
         .symbols
         .sort_by_key(|symbol| (symbol.span.start, symbol.span.end));
-    collector.symbols
+    collector
 }
 
 /// Parse-only symbol collection for cheap workspace-wide symbol search.
@@ -1068,7 +1309,57 @@ pub fn symbols_from_source(source: &str) -> Vec<LocalSymbol> {
     if source.len() > MAX_SOURCE_LEN {
         return Vec::new();
     }
-    collect_symbols(&parse(source).program)
+    collect_symbols(&parse(source).program).symbols
+}
+
+/// The exported functions and methods that calls use in place of a built-in, because
+/// their library is imported under the name of a built-in namespace, by dotted name.
+fn functions_in_place_of_built_ins(
+    symbols: &[LocalSymbol],
+    libraries: &[LibrarySource],
+) -> HashMap<String, Vec<LibraryFunction>> {
+    let mut functions: HashMap<String, Vec<LibraryFunction>> = HashMap::new();
+    let mut aliases = HashSet::new();
+    for module in symbols
+        .iter()
+        .filter(|symbol| symbol.kind == LocalSymbolKind::Module)
+    {
+        let prefix = format!("{}.", module.name);
+        if !language_items().iter().any(|item| item.name.starts_with(&prefix))
+            // The first import of an alias counts. Another one is an error.
+            || !aliases.insert(&module.name)
+        {
+            continue;
+        }
+        let Some(library) = module
+            .detail
+            .strip_prefix("import ")
+            .and_then(|path| libraries.iter().find(|library| library.import_path == path))
+        else {
+            continue;
+        };
+        for symbol in exported_functions(&library.source) {
+            let name = format!("{prefix}{}", symbol.name);
+            if language_function(&name).is_some() {
+                functions.entry(name).or_default().push(LibraryFunction {
+                    import_path: library.import_path.clone(),
+                    symbol,
+                });
+            }
+        }
+    }
+    functions
+}
+
+/// The exported functions and methods of a library, in source order.
+pub(crate) fn exported_functions(source: &str) -> impl Iterator<Item = LocalSymbol> {
+    symbols_from_source(source).into_iter().filter(|symbol| {
+        symbol.detail.starts_with("exported ")
+            && matches!(
+                symbol.kind,
+                LocalSymbolKind::Function | LocalSymbolKind::Method
+            )
+    })
 }
 
 /// Resolve only exported top-level library declarations by their source name.
@@ -1091,9 +1382,14 @@ pub(crate) fn exported_symbol_from_source(source: &str, name: &str) -> Option<Lo
             _ => None,
         })
         .collect::<HashSet<_>>();
-    collect_symbols(&program).into_iter().find(|symbol| {
-        symbol.name == name && symbol.container.is_none() && exported_spans.contains(&symbol.span)
-    })
+    collect_symbols(&program)
+        .symbols
+        .into_iter()
+        .find(|symbol| {
+            symbol.name == name
+                && symbol.container.is_none()
+                && exported_spans.contains(&symbol.span)
+        })
 }
 
 fn collect_stmt_symbols(
@@ -1110,28 +1406,45 @@ fn collect_stmt_symbols(
                 span,
                 is_var,
                 is_varip,
-                ..
-            } => collector.symbols.push(LocalSymbol {
-                name: name.name.clone(),
-                kind: LocalSymbolKind::Variable,
-                detail: annotation.as_ref().map_or_else(
-                    || {
-                        if *is_varip {
-                            "varip series".to_string()
-                        } else if *is_var {
-                            "persistent series".to_string()
-                        } else {
-                            "series variable".to_string()
-                        }
-                    },
-                    |annotation| annotation.kind.describe(),
-                ),
-                span: name.span,
-                full_span: *span,
-                container: container.map(str::to_string),
-                signature: None,
-                scope,
-            }),
+                value,
+            } => {
+                collector
+                    .documentation
+                    .single_declarations
+                    .insert(name.span.start);
+                collector.symbols.push(LocalSymbol {
+                    name: name.name.clone(),
+                    kind: LocalSymbolKind::Variable,
+                    detail: annotation.as_ref().map_or_else(
+                        || {
+                            if let ast::Expr::Call { callee, .. } = value {
+                                if let Some(owner) = callee.name.strip_suffix(".new") {
+                                    collector
+                                        .documentation
+                                        .receivers
+                                        .insert(name.span.start, owner.to_owned());
+                                }
+                                if let Some(ty) = accessors::object_return(&callee.name) {
+                                    return ty.to_string();
+                                }
+                            }
+                            if *is_varip {
+                                "varip series".to_string()
+                            } else if *is_var {
+                                "persistent series".to_string()
+                            } else {
+                                "series variable".to_string()
+                            }
+                        },
+                        |annotation| annotation.kind.describe(),
+                    ),
+                    span: name.span,
+                    full_span: *span,
+                    container: container.map(str::to_string),
+                    signature: None,
+                    scope,
+                });
+            }
             Stmt::Destructure { targets, span, .. } => {
                 for target in targets {
                     collector.symbols.push(LocalSymbol {
@@ -1288,12 +1601,41 @@ fn is_name_byte(byte: u8) -> bool {
 
 /// Locate the innermost open call while ignoring strings and comments.
 pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
-    #[derive(Clone, Copy)]
-    struct Frame {
+    call_hint(source).map(|(call, ..)| call)
+}
+
+/// The call, start of its callee, named arguments and current name.
+type CallHint<'a> = (CallSite, u32, Vec<&'a str>, Option<&'a str>);
+
+/// A comment can precede a named argument on a continuation line.
+/// Only look at this argument's prefix, once, at its first assignment.
+fn argument_label(mut prefix: &str) -> Option<&str> {
+    loop {
+        prefix = prefix.trim();
+        if let Some(comment) = prefix.strip_prefix("//") {
+            prefix = comment.split_once(['\n', '\r'])?.1;
+        } else if let Some(comment) = prefix.strip_prefix("/*") {
+            prefix = comment.split_once("*/")?.1;
+        } else {
+            break;
+        }
+    }
+    (prefix.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    .then_some(prefix)
+}
+
+pub(crate) fn call_hint(source: &str) -> Option<CallHint<'_>> {
+    struct Frame<'a> {
         delimiter: u8,
         callee_start: Option<usize>,
         callee_end: Option<usize>,
         argument: usize,
+        argument_start: Option<usize>,
+        names: Vec<&'a str>,
+        active_name: Option<&'a str>,
     }
 
     let bytes = source.as_bytes();
@@ -1363,6 +1705,9 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
                     callee_start: (start < end).then_some(start),
                     callee_end: (start < end).then_some(end),
                     argument: 0,
+                    argument_start: Some(index + 1),
+                    names: Vec::new(),
+                    active_name: None,
                 });
             }
             b'[' | b'{' => stack.push(Frame {
@@ -1370,6 +1715,9 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
                 callee_start: None,
                 callee_end: None,
                 argument: 0,
+                argument_start: Some(index + 1),
+                names: Vec::new(),
+                active_name: None,
             }),
             b')' | b']' | b'}' => {
                 let expected = match byte {
@@ -1383,10 +1731,24 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
                     }
                 }
             }
+            b'=' if !matches!(next, Some(b'=' | b'>')) => {
+                if let Some(frame) = stack.last_mut().filter(|f| f.delimiter == b'(') {
+                    if let Some(label) = frame
+                        .argument_start
+                        .take()
+                        .and_then(|start| argument_label(&source[start..index]))
+                    {
+                        frame.active_name = Some(label);
+                        frame.names.push(label);
+                    }
+                }
+            }
             b',' => {
                 if let Some(frame) = stack.last_mut() {
                     if frame.delimiter == b'(' {
                         frame.argument += 1;
+                        frame.argument_start = Some(index + 1);
+                        frame.active_name = None;
                     }
                 }
             }
@@ -1395,13 +1757,18 @@ pub fn find_enclosing_call(source: &str) -> Option<CallSite> {
         index += 1;
     }
 
-    stack.iter().rev().find_map(|frame| {
-        Some(CallSite {
-            callee: source
-                .get(frame.callee_start?..frame.callee_end?)?
-                .to_string(),
-            argument: frame.argument,
-        })
+    stack.into_iter().rev().find_map(|frame| {
+        Some((
+            CallSite {
+                callee: source
+                    .get(frame.callee_start?..frame.callee_end?)?
+                    .to_string(),
+                argument: frame.argument,
+            },
+            u32::try_from(frame.callee_start?).ok()?,
+            frame.names,
+            frame.active_name,
+        ))
     })
 }
 
@@ -1491,6 +1858,29 @@ mod tests {
     }
 
     #[test]
+    fn type_preserving_ta_signatures_describe_the_source_overloads() {
+        for (name, types) in [
+            ("ta.change", "int, float, or bool"),
+            ("fixnan", "int, float, or color"),
+            ("ta.valuewhen", "int, float, bool, or color"),
+        ] {
+            let detail = &language_function(name).unwrap().detail;
+            assert!(
+                detail.contains(&format!("source: series {types}")),
+                "{detail}"
+            );
+            assert!(
+                detail.ends_with(" -> series of the source type"),
+                "{detail}"
+            );
+        }
+        assert!(language_function("ta.sma")
+            .unwrap()
+            .detail
+            .ends_with(" -> float"));
+    }
+
+    #[test]
     fn compiler_registry_drives_builtin_intelligence() {
         let sma = language_item("ta.sma").expect("ta.sma registered");
         assert_eq!(sma.kind, LanguageItemKind::Function);
@@ -1507,10 +1897,11 @@ mod tests {
                 .clone()
         };
         assert_eq!(length("ta.sma"), "series int");
-        assert_eq!(length("ta.change"), "input int = 1");
+        assert_eq!(length("ta.change"), "series int = 1");
+        assert_eq!(length("ta.mom"), "series int (1..=100000)");
         assert_eq!(length("ta.ema"), "simple int (1..=100000)");
         assert_eq!(length("ta.wma"), "series int (1..=100000)");
-        assert_eq!(length("ta.rsi"), "input int (1..=100000)");
+        assert_eq!(length("ta.rsi"), "simple int (1..=100000)");
         assert_eq!(language_item("close").unwrap().detail, "series float");
         assert_eq!(
             language_item("time").unwrap().kind,
@@ -1532,6 +1923,62 @@ mod tests {
             dual.language_item_at(call_offset).unwrap().0.kind,
             LanguageItemKind::Function
         );
+    }
+
+    #[test]
+    fn ta_vwap_is_shown_as_a_value_unless_it_is_called() {
+        let source = "x = ta.vwap\ny = ta.vwap(close)\nz = ta.\n";
+        let analysis = DocumentAnalysis::new("vwap.pine", source, Vec::new());
+        let value = analysis
+            .language_item_at(source.find("vwap").unwrap() as u32)
+            .unwrap()
+            .0;
+        assert_eq!(value.kind, LanguageItemKind::Series);
+        assert_eq!(value.signature.as_deref(), Some("ta.vwap: series float"));
+        assert!(value.detail.contains("`hlc3` since the start of the day"));
+        let call = source.rfind("vwap").unwrap() as u32;
+        assert_eq!(
+            analysis.language_item_at(call).unwrap().0.kind,
+            LanguageItemKind::Function
+        );
+        // The completion list keeps one entry per name, as for `time`.
+        let offered = analysis
+            .completion_items(source.len() as u32 - 1)
+            .into_iter()
+            .filter(|candidate| {
+                matches!(candidate, CompletionCandidate::Builtin(item) if item.name == "ta.vwap")
+            })
+            .count();
+        assert_eq!(offered, 1);
+    }
+
+    #[test]
+    fn a_function_named_like_a_built_in_variable_is_referenced_only_by_its_calls() {
+        let edited = |source: &str, from: &str, to: &str| {
+            let analysis = DocumentAnalysis::new("names.pine", source, Vec::new());
+            let offset = source.find(from).unwrap() as u32;
+            let mut spans = crate::query::checked_rename(&analysis, offset, to).unwrap();
+            spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+            let mut text = source.to_string();
+            for span in spans {
+                text.replace_range(span.start as usize..span.end as usize, to);
+            }
+            text
+        };
+        let named =
+            "high() => high + 1\nf(high) => high() + high\nx = high\n(high())\nplot(high (  ))\n";
+        let plain = "hh() => high + 1\nf(high) => hh() + high\nx = high\n(hh())\nplot(hh (  ))\n";
+        assert_eq!(edited(named, "high", "hh"), plain);
+        // A function may take such a name, also where the script reads the built-in.
+        assert_eq!(edited(plain, "hh", "high"), named);
+        // The parameter keeps its own references.
+        assert_eq!(
+            edited(named, "high) =>", "p"),
+            named.replace("f(high) => high() + high", "f(p) => high() + p")
+        );
+        let analysis = DocumentAnalysis::new("names.pine", named, Vec::new());
+        let read = named.find("high + 1").unwrap() as u32;
+        assert!(analysis.local_symbol_at(read).is_none());
     }
 
     #[test]
@@ -1692,5 +2139,258 @@ mod tests {
         assert!(inspection.mir.is_some());
         assert!(inspection.csil.as_deref().unwrap().contains("CSIL"));
         assert!(inspection.timings.is_some());
+    }
+
+    const IMPORTS_L: &str = "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n";
+
+    fn with_libraries(source: &str, libraries: &[(&str, &str)]) -> DocumentAnalysis {
+        let libraries = libraries
+            .iter()
+            .map(|(path, body)| LibrarySource {
+                import_path: path.to_string(),
+                source: format!("//@version=6\nlibrary(\"X\")\n{body}"),
+                file_name: None,
+            })
+            .collect();
+        DocumentAnalysis::new("main.pine", source, libraries)
+    }
+
+    /// The message and the marked text of each error in the script.
+    fn script_errors(analysis: &DocumentAnalysis) -> Vec<(&str, &str)> {
+        analysis
+            .diagnostics_for_source(SourceId::MAIN)
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| {
+                let text = diagnostic.primary_span().map_or("", |span| {
+                    &analysis.source()[span.start as usize..span.end as usize]
+                });
+                (diagnostic.message.as_str(), text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_error_in_a_library_marks_its_import_line() {
+        let analysis = with_libraries(IMPORTS_L, &[("me/L/1", "export g() => nosuch(1)\n")]);
+        let message = "unknown function `nosuch`";
+        // `nosuch` follows 13 + 13 bytes of header and `export g() => `.
+        let expected = Diagnostic::error(
+            codes::E0243,
+            "error in library `me/L/1`: unknown function `nosuch`",
+        )
+        .with_label(Span::new(SourceId::MAIN, 28, 46), "imported here")
+        .with_label(Span::new(SourceId(1), 40, 46), message);
+        assert_eq!(analysis.diagnostics()[0], expected);
+        assert_eq!(analysis.diagnostics().len(), 2);
+        assert_eq!(analysis.diagnostics()[1].message, message);
+        assert_eq!(
+            analysis.diagnostics()[1].primary_span(),
+            Some(Span::new(SourceId(1), 40, 46))
+        );
+        assert!(!analysis.success());
+    }
+
+    #[test]
+    fn an_error_behind_another_library_marks_the_line_that_leads_there() {
+        let uses_k = "import me/K/1 as k\nexport g() => k.kf()\n";
+        for (k, message) in [
+            (
+                None,
+                "error in library `me/L/1`: unresolved import `me/K/1`",
+            ),
+            (
+                Some("export kf() => nosuch(1)\n"),
+                "error in library `me/K/1`: unknown function `nosuch`",
+            ),
+            (
+                Some("export kf() =>\n    1 +\n"),
+                "error in library `me/L/1`: library `me/K/1` failed to parse",
+            ),
+        ] {
+            let mut libraries = vec![("me/L/1", uses_k)];
+            libraries.extend(k.map(|k| ("me/K/1", k)));
+            let analysis = with_libraries(IMPORTS_L, &libraries);
+            assert_eq!(script_errors(&analysis), [(message, "import me/L/1 as l")]);
+            let label = &analysis.diagnostics()[0].labels[0].message;
+            let direct = message.contains("library `me/L/1`:");
+            assert_eq!(label == "imported here", direct, "{label}");
+        }
+    }
+
+    #[test]
+    fn an_alias_used_twice_inside_a_library_marks_the_script_import() {
+        let twice = "import me/K/1 as k\nimport me/M/1 as k\nexport g() => k.f()\n";
+        let f = "export f() => 1\n";
+        let analysis = with_libraries(
+            IMPORTS_L,
+            &[("me/L/1", twice), ("me/K/1", f), ("me/M/1", f)],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: import alias `k` is already used",
+                "import me/L/1 as l"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_direct_import_of_a_library_is_marked_before_an_indirect_one() {
+        let script = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nimport me/L/1 as l\nplot(a.g() + l.g())\n";
+        let a = "import me/L/1 as l\nexport g() => l.g()\n";
+        let analysis = with_libraries(
+            script,
+            &[("me/A/1", a), ("me/L/1", "export g() => nosuch(1)\n")],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: unknown function `nosuch`",
+                "import me/L/1 as l"
+            )]
+        );
+
+        // The missing import itself names the first import that led to it.
+        let l = "import me/K/1 as k\nexport g() => k.kf()\n";
+        let analysis = with_libraries(script, &[("me/A/1", a), ("me/L/1", l)]);
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: unresolved import `me/K/1`",
+                "import me/L/1 as l"
+            )]
+        );
+        let missing = &analysis.diagnostics()[1];
+        assert_eq!(missing.message, "unresolved import `me/K/1`");
+        assert_eq!(missing.labels[1].span, Span::new(SourceId::MAIN, 28, 46));
+        assert_eq!(&script[28..46], "import me/A/1 as a");
+    }
+
+    #[test]
+    fn every_import_line_with_a_failed_library_gets_one_error() {
+        let script = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nimport me/B/1 as b\nplot(a.g())\nplot(b.g())\n";
+        let both = |a, b| [(a, "import me/A/1 as a"), (b, "import me/B/1 as b")];
+        let analysis = with_libraries(
+            script,
+            &[
+                ("me/A/1", "export g() =>\n    x = first(1)\n    again(1)\n"),
+                ("me/B/1", "export g() => other(1)\n"),
+            ],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            both(
+                "error in library `me/A/1`: unknown function `first`",
+                "error in library `me/B/1`: unknown function `other`"
+            )
+        );
+
+        // The compiler does not follow the imports of a library that does not
+        // parse, so only B leads to C.
+        let analysis = with_libraries(
+            script,
+            &[
+                ("me/A/1", "import me/C/1 as c\nexport g() =>\n    1 +\n"),
+                ("me/B/1", "import me/C/1 as c\nexport g() => c.h(1)\n"),
+                ("me/C/1", "export h(a) => 1\n"),
+            ],
+        );
+        let errors = script_errors(&analysis);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].0.starts_with("error in library `me/C/1`: ")
+                && errors[0].1 == "import me/B/1 as b",
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors[1],
+            ("library `me/A/1` failed to parse", "import me/A/1 as a")
+        );
+
+        // One line that leads to two failed libraries has one error.
+        let analysis = with_libraries(
+            IMPORTS_L,
+            &[
+                (
+                    "me/L/1",
+                    "import me/C/1 as c\nimport me/D/1 as d\nexport g() =>\n    x = c.h()\n    d.h()\n",
+                ),
+                ("me/C/1", "export h() => first(1)\n"),
+                ("me/D/1", "export h() => other(1)\n"),
+            ],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/C/1`: unknown function `first`",
+                "import me/L/1 as l"
+            )]
+        );
+        assert!(analysis
+            .diagnostics()
+            .iter()
+            .any(|d| d.message == "unknown function `other`"));
+    }
+
+    #[test]
+    fn an_argument_of_the_script_is_not_reported_as_a_fault_of_the_library() {
+        let analysis = with_libraries(
+            &IMPORTS_L.replace("l.g()", "l.g(bar_index)"),
+            &[("me/L/1", "export g(int n) => ta.ema(close, n)\n")],
+        );
+        let errors = script_errors(&analysis);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0],
+            (
+                "error in library `me/L/1`: invalid `ta.ema` argument `length`: must be a simple int, found series int",
+                "import me/L/1 as l"
+            )
+        );
+    }
+
+    #[test]
+    fn only_an_error_in_a_used_library_marks_an_import_line() {
+        let count = |script: &str, libraries: &[(&str, &str)]| {
+            let analysis = with_libraries(script, libraries);
+            let marks = analysis
+                .diagnostics()
+                .iter()
+                .filter(|d| d.message.starts_with("error in library"))
+                .count();
+            (marks, script_errors(&analysis).len())
+        };
+        let good = ("me/L/1", "export g() => 1\n");
+        assert_eq!(count(IMPORTS_L, &[good]), (0, 0));
+        // A library that nothing imports.
+        let unused = ("me/K/1", "export g() =>\n    1 +\n");
+        assert_eq!(count(IMPORTS_L, &[good, unused]), (0, 0));
+        // An error of the script, and imports that are missing or do not parse.
+        assert_eq!(
+            count(&IMPORTS_L.replace("l.g()", "nosuch(1)"), &[good]),
+            (0, 1)
+        );
+        assert_eq!(count(IMPORTS_L, &[]), (0, 2));
+        assert_eq!(count(IMPORTS_L, &[("me/L/1", unused.1)]), (0, 1));
+        // An object of the library is refused at the call in the script.
+        let object = "a = array.from(1)\nexport g() => a.size()\n";
+        assert_eq!(count(IMPORTS_L, &[("me/L/1", object)]), (0, 1));
+    }
+
+    #[test]
+    fn a_marked_import_line_comes_before_a_full_list_of_errors() {
+        let body = "export g() => 1\n".repeat(1002);
+        let analysis = with_libraries(IMPORTS_L, &[("me/L/1", &body)]);
+        let found = analysis.diagnostics();
+        assert_eq!(found.len(), 1002);
+        assert_eq!(
+            script_errors(&analysis)[0],
+            (
+                "error in library `me/L/1`: function `g` is already defined",
+                "import me/L/1 as l"
+            )
+        );
+        assert_eq!(found[0].code.as_deref(), Some("E0243"));
+        assert_eq!(found[1001].code.as_deref(), Some("E0002"));
     }
 }

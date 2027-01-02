@@ -58,7 +58,14 @@ impl Vm {
         let (field, target) = match value {
             Value::Ref(handle) => match program.main().code.get(pc + 1) {
                 Some(CsilInstr::GetField { field_idx }) => {
-                    (Some(evaluate(&self.heap, *handle, *field_idx)?), pc + 2)
+                    let field = evaluate(&self.heap, *handle, *field_idx)?;
+                    if matches!(field, Value::Ref(_))
+                        && self.is_polyline_points(*handle, *field_idx)
+                    {
+                        // This read allocates and meters a vertex snapshot.
+                        return None;
+                    }
+                    (Some(field), pc + 2)
                 }
                 _ => return None,
             },
