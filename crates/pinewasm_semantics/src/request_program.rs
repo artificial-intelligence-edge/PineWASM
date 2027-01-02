@@ -139,6 +139,8 @@ pub(crate) enum Newer {
         span: Span,
         after_steps: bool,
     },
+    /// A requested expression with a `calc_bars_count`.
+    Limited { asked: Asked, span: Span },
     /// A requested price with a merge mode.
     Merged(Span),
     /// The symbol or timeframe of a request, which the run works out: the name of the
@@ -164,6 +166,10 @@ pub(crate) struct Refusal {
 /// Why a loop refuses a price with a merge mode where it takes the price without one.
 pub(crate) const MERGED: &str = "the reason is `gaps` or `lookahead`, which published versions \
     do not take for a price of a symbol that the run works out";
+
+/// Why a loop refuses a request that it can take without a count.
+pub(crate) const LIMITED: &str = "`calc_bars_count` makes the request run as a program of its \
+    own, which is refused in more places than a request without it";
 
 /// The note where an expression is refused that could only be a program because the
 /// script had no steps left for it.
@@ -296,6 +302,7 @@ impl Analyzer<'_> {
             Newer::Expression { asked, span, .. } => {
                 expression(asked, span).with_note(program_after_steps())
             }
+            Newer::Limited { asked, span } => expression(asked, span).with_note(LIMITED),
             Newer::Merged(span) => expression(Asked::Security, span).with_note(MERGED),
             Newer::WorkedOut(name, span) => {
                 let error = Diagnostic::error(
@@ -1392,6 +1399,7 @@ fn held_reads(expr: &HirExpr, references: &References<'_>, found: &mut Vec<Symbo
             held_reads(else_e, references, found);
         }
         HirExprKind::EvalSequence { result, .. } => held_reads(result, references, found),
+        HirExprKind::LimitRequest { read, .. } => held_reads(read, references, found),
         // A new collection holds what its arguments give only when its elements
         // are collections or objects.
         HirExprKind::CallCollection { func, args } if makes_new(*func) => {
@@ -2055,6 +2063,7 @@ fn expression_effect(expr: &HirExpr) -> Option<String> {
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::ReadSecurityLowerTf { .. }
         | HirExprKind::ReadLowerTfProgram { .. }
+        | HirExprKind::LimitRequest { .. }
         | HirExprKind::BuildFootprint { .. }
         | HirExprKind::BuildFootprintRequest { .. } => "another request",
         HirExprKind::FootprintRowByPrice { .. } => "a footprint",
@@ -2335,6 +2344,7 @@ impl Renumbered {
             | HirExprKind::BuildFootprintRequest { .. }
             | HirExprKind::ReadSecurityLowerTf { .. }
             | HirExprKind::ReadLowerTfProgram { .. }
+            | HirExprKind::LimitRequest { .. }
             | HirExprKind::ReadPivotLevels { .. }
             | HirExprKind::FootprintRowByPrice { .. }
             | HirExprKind::RegisterDrawing { .. }

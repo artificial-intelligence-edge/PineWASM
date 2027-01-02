@@ -3194,6 +3194,67 @@ fn a_display_array_of_requested_values_does_not_refuse_the_module() {
     }
 }
 
+/// A request with a count needs a host, and the refusal names the count.
+#[test]
+fn a_request_with_a_count_needs_a_host() {
+    let request = |count: &str| format!("request.security(syminfo.tickerid, \"1W\", close{count})");
+    let read = |count: &str| {
+        format!(
+            "indicator(\"COUNT\")\nplot(close > {} ? 1 : -1, \"Signal\")\n",
+            request(count)
+        )
+    };
+    assert!(compile_standalone_wasm_sliced(&read(""), 0, true).is_ok());
+    let error = compile_standalone_wasm_sliced(&read(", calc_bars_count = 5"), 0, true)
+        .expect_err("the count needs a host");
+    let AotError::StandaloneWasmNotStandalone(_) = error else {
+        panic!("got {error:?}");
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("request.security: its `calc_bars_count` makes it run as a program"),
+        "{text}"
+    );
+}
+
+/// The slice leaves out a request with a count that only display code reads, unless the
+/// count can stop the run or decide the count of another request.
+#[test]
+fn a_counted_request_of_display_code_is_erased() {
+    let header = "indicator(\"COUNT\")\nn = input.int(5)\n";
+    let signal = "plot(close > open ? 1 : -1, \"Signal\")\n";
+    let request = |count: &str| {
+        format!("request.security(syminfo.tickerid, \"1W\", close, calc_bars_count = {count})")
+    };
+    let rows = "request.security_lower_tf(syminfo.tickerid, \"60\", close, ignore_invalid_timeframe = true, calc_bars_count = 100)";
+    let erased = [
+        format!("plot({}, \"Shown\")\n", request("5")),
+        // The same count in every call: any of them can go.
+        format!("plot({0}, \"Shown\")\nplotshape({0} > 1)\n", request("5")),
+        "[c, o] = request.security(syminfo.tickerid, \"1W\", [close, open], calc_bars_count = 5)\nplot(c + o, \"Shown\")\n".into(),
+        format!("plot({rows}.size(), \"Shown\")\n"),
+    ];
+    for shown in &erased {
+        let source = format!("{header}{signal}{shown}");
+        let built = compile_standalone_wasm_sliced(&source, 0, true);
+        assert!(built.is_ok(), "{source}\n{:?}", built.err());
+    }
+    // An input can be negative, and different counts depend on which call runs first.
+    let kept = [
+        format!("plot({}, \"Shown\")\n", request("n")),
+        format!(
+            "plot({}, \"Shown\")\nplot({})\n",
+            request("5"),
+            request("6")
+        ),
+    ];
+    for shown in &kept {
+        let source = format!("{header}{signal}{shown}");
+        let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err(&source);
+        assert!(error.to_string().contains("calc_bars_count"), "{error}");
+    }
+}
+
 #[test]
 fn a_scalar_read_from_an_object_does_not_tie_it_to_a_drawing() {
     // The label takes a float out of the settings object the signal also

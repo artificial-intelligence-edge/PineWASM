@@ -6227,6 +6227,11 @@ impl<'p> TypeInference<'p> {
                 demand_pop!(VTy::Str);
                 ops.push(VTy::Str);
             }
+            I::LimitRequest { .. } => {
+                self.host_site[pc] = true;
+                demand_pop!(VTy::I64);
+                ops.push(VTy::I64);
+            }
             // The host restores the tree's result type after merging the
             // requested bars. A gap is false.
             I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {

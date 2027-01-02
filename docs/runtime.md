@@ -244,7 +244,8 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `compile_program_to_wasm` emits the hosted wrapper. They accept them in a
   requested expression because the module's host
   [runs that expression](#requested-expressions-that-run-as-programs). Standalone
-  modules refuse both, unless their signal slice erases the pivot or the request.
+  modules refuse both, unless their [signal slice](aot.md) erases the pivot or the
+  request.
   Two textually identical calls keep independent state — **verified by test**
   `ta_call_sites_keep_independent_state`. **Conditional-execution rule:**
   a call site inside an `if` branch stores nothing on bars where the branch
@@ -2931,11 +2932,12 @@ selector.
   weaker (`E0206`) and has no other effect. In the Pine reference, `false`, the default,
   stops the run with an error if the symbol is not found. PineWASM cannot tell
   an unknown symbol from one that the host sent no data for. So `false` does not
-  stop the run, and a missing host series evaluates to `na`. Because this
-  network-free runtime has neither an FX conversion stage nor partial-feed
-  evaluation, `currency` accepts only `currency.NONE` and `calc_bars_count`
-  accepts only `0`. Other values are rejected with `E0242` instead of being
-  silently ignored.
+  stop the run, and a missing host series evaluates to `na`. This network-free
+  runtime has no FX conversion stage, so `currency` accepts only
+  `currency.NONE`. Any other value is rejected with `E0242` instead of being
+  silently ignored. `calc_bars_count` [limits the
+  history](#limiting-the-history-of-a-request) that a request of the chart's own
+  symbol reads.
 
 **Assumed simplifications** (this VM's own choices):
 
@@ -3389,7 +3391,8 @@ The same holds for a symbol that the run works out, because it can be another on
 ### Requested expressions that run as programs
 
 On the chart's own symbol, an expression that the tree above cannot hold is
-compiled into a program of its own (`READ_REQUEST_PROGRAM`). That covers
+compiled into a program of its own (`READ_REQUEST_PROGRAM`), and so is every request with
+a [`calc_bars_count`](#limiting-the-history-of-a-request). The first group covers
 conditional expressions, `and`/`or`, `math.*`, `nz` and the other pure functions,
 every `ta.*` function, and functions with statements: `if`, `switch`, loops,
 reassigned and `var` variables, collections and objects.
@@ -3639,7 +3642,91 @@ A linked chart module asks its host for these values and gives the same ones. A 
 that writes a requested `int / int` into text has no such module, as with a quotient of
 the chart's own. A standalone module refuses the script. Its [signal slice](aot.md)
 leaves out a request that only display code reads, unless the expression can raise a
-`runtime.error`.
+`runtime.error` or its `calc_bars_count` matters beyond that code
+([The count and the slice](#limiting-the-history-of-a-request)).
+
+### Limiting the history of a request
+
+`calc_bars_count` is the greatest number of recent historical bars that a request reads.
+The expression runs from that many requested bars before the end of the history, as if the
+earlier bars did not exist:
+
+```pine
+// The last 100 weeks, on every chart.
+average = request.security(syminfo.tickerid, "1W", ta.sma(close, 20), calc_bars_count = 100)
+```
+
+- **What it counts.** Requested bars, and not chart bars: weeks for `"1W"`, the host's
+  bars where it supplies `requestBars`, and single lower-timeframe bars for
+  `request.security_lower_tf`. The last requested bar of the history is one of them, also
+  while it is still in progress (*assumed*)
+  (`a_count_limits_the_requested_bars_not_the_chart_bars`, `a_count_works_with_host_bars`,
+  `an_intrabar_count_cuts_inside_a_row`).
+- **Inside the request.** The first bar of the window is bar 0. History before it is `na`,
+  indicators and `var` variables start there, and `barstate.isfirst`, `bar_index` and
+  `last_bar_index` count from it (`the_first_bar_of_the_window_is_bar_zero`). A run-time
+  error names the bar by this number. The values are those of a request without a count on a
+  chart that starts with the window
+  (`a_counted_request_equals_the_request_on_a_shortened_chart`).
+- **On the chart.** Chart bars before the window read `na`, or an empty array for
+  `request.security_lower_tf`. `gaps` and `lookahead` place the values as always. So with
+  `lookahead_off` the first value appears when the first bar of the window closes, or on
+  the last chart bar of the history if that requested bar is still in progress there
+  (`every_gap_and_lookahead_mode_keeps_its_mapping`).
+- **The count.** A `simple int`: a constant, an input with the choice of the host, or
+  another value that is fixed for the run
+  (`a_count_follows_inputs_and_simple_values`). A `series` value, a negative constant and
+  `na` are `E0219`, and another type is `E0205` (`a_bad_count_is_refused`). A count that
+  turns out to be negative or `na` in the run stops the script on the bar that reads the
+  request (`a_negative_count_from_an_input_stops_the_run`). *Assumed:* where an
+  `int / int` leaves a fraction, the whole part counts. 0 asks for all bars, as does a count
+  above the number of bars (`zero_and_a_large_count_mean_all_bars`). The reference does not
+  say what 0 means here. For `indicator()` and `strategy()` it means all bars.
+- **The first call decides** (*assumed*). Calls that request the same expression on the same
+  timeframe all use the count of the first one that runs. `gaps` and `lookahead` do not matter, nor
+  do the names of variables, and `""` is the same timeframe as the chart's own written out
+  (`the_first_call_decides_the_count`, `the_charts_timeframe_is_one_context`). A request
+  in an argument of another one runs before it
+  (`a_request_in_an_argument_decides_the_count`). A variable or a parameter that only
+  passes on a price, an input or the whole expression makes no difference, so after
+  `x = close` a request of `x` and one of `close` share the count
+  (`a_value_in_a_variable_is_the_same_expression`). *Assumed:* two expressions are the
+  same when they then compile to the same code with the same inputs. Another way to write
+  a calculation is another expression, and so it can be when a variable keeps a part of
+  it: after `y = close * 2`, `1 + y` and `1 + close * 2` are two. A tuple is one
+  expression, so `[close, high]` and `close` are two. A call without a count, or with 0,
+  has all bars and has no effect on the others
+  (`other_expressions_and_timeframes_keep_their_own_count`). A request that runs first on
+  a live bar is the first one only if the bar's last tick still reads it
+  (`a_rolled_back_tick_decides_no_count`).
+- **When the window starts.** The history at the start of the run fixes it. Live bars make
+  the window longer and do not move its start
+  (`live_windows_equal_a_session_on_a_shortened_chart`). So when the same bars are
+  loaded again as history, the window starts later, and the values can differ. `maxBars`
+  cuts the history first (`max_bars_cuts_before_the_count`). A strategy that runs a history
+  bar once for each of its ticks has the same window on every bar
+  (`replayed_history_ticks_do_not_move_the_window`).
+- **It runs as a program.** A request with a count, or with an input or a calculation for it,
+  [runs as a program](#requested-expressions-that-run-as-programs), also for a plain
+  price. So it is refused where a program is: in the end of a `for`, and with an expression
+  that a loop around the call changes. There the message names `calc_bars_count`
+  (`a_counted_request_in_a_loop_follows_the_rule_for_programs`). On live bars it treats
+  earlier live bars as a program does
+  ([The state of its bar](#requested-expressions-that-run-as-programs)). A constant 0
+  compiles as if the argument were not there.
+- **The count and the slice.** A standalone module cannot run a request with a count. Its
+  [signal slice](aot.md) leaves the request out if only display code reads it, the count is
+  a constant, and every request of the same expression has the same count. Otherwise the
+  request stays and the module is refused, because the count can be a bad one or decide
+  what another request reads.
+- **Clocks.** A requested bar before the window needs no trading day
+  (`a_bar_before_the_window_needs_no_trading_day`). `time_close` still needs a clock that is
+  known for the whole chart.
+- **Other symbols.** The host has already placed their series on the chart's bars, so a
+  count cannot apply to them. It is refused (`E0242`) for another symbol, for one that the
+  run works out, and for a symbol or timeframe that is read each time the call runs
+  (`a_count_for_another_symbol_is_refused`). `request.seed` accepts the argument and
+  ignores it.
 
 ### Requests in loops
 
@@ -3788,8 +3875,12 @@ have a fixed host key (`E0246`). The expression is a price, or a
 [calculation on the lower-timeframe bars](#expressions-on-lower-timeframe-bars).
 The host supplies the values of each price in its own entry,
 `security_lower_tf/<symbol>/<timeframe>/<Price>`. The remaining host controls
-(`ignore_invalid_symbol`, `currency` and `calc_bars_count`) are type-checked and leave
-the supplied rows unchanged.
+(`ignore_invalid_symbol` and `currency`) are type-checked and leave the supplied rows
+unchanged. `calc_bars_count` [limits](#limiting-the-history-of-a-request) how many of the
+last lower-timeframe bars the call sees. A price then runs as a program too
+(`READ_LOWER_TF_PROGRAM`), with the rules below. A tuple of prices has one window for all
+of them, so with a count their rows must have the same length, and one missing entry
+leaves every array empty.
 
 The compiler checks literal timeframe syntax (`E0219`) and emits a guard
 before the read. A blank interval means the chart interval.
@@ -3830,13 +3921,15 @@ code before the call, on what the code may change, on lengths, on loops and on t
 of the code hold here too. The differences are these.
 
 - **The bars.** The rows of all chart bars, one after the other, are the bars of one
-  calculation. So `close[1]` on the first bar in a chart bar is the last bar before it,
-  also across chart bars without rows. `ta.*` functions and `var` variables keep their
-  state from one chart bar to the next, and `bar_index` counts from 0 at the first
-  supplied row. The values are the ones that the same code plots on a chart of these bars
+  calculation. With a `calc_bars_count` they are the [last ones
+  only](#limiting-the-history-of-a-request), and the first of those is bar 0. So `close[1]`
+  on the first bar in a chart bar is the last bar before it, also across chart bars without
+  rows. `ta.*` functions and `var` variables keep their state from one chart bar to the
+  next, and without a count `bar_index` is 0 at the first supplied value. The values are the
+  ones that the same code plots on a chart of these bars
   (`every_expression_has_the_values_of_the_lower_chart`,
-  `every_indicator_has_the_values_of_the_lower_chart`, `hand_calculated_rows`). A call
-  in a branch that skips chart bars still sees every row
+  `every_indicator_has_the_values_of_the_lower_chart`, `hand_calculated_rows`). A call in a
+  branch that skips chart bars still sees every one of these rows
   (`a_call_that_skips_bars_sees_every_row`).
 - **The result.** An array with one element for each lower-timeframe bar in the chart
   bar, or one array for each value of a tuple. The elements are floats, ints or bools.
@@ -3862,9 +3955,10 @@ of the code hold here too. The differences are these.
   they do not, the script stops with `MalformedMarketData`, and the message names two
   entries, their lengths and the chart bar (`unequal_rows_name_both_entries`). An entry
   that ends early has 0 values on the later bars. A tuple is one expression: if one of
-  its values is not a plain price, all of them come from one program, and their arrays
-  have the same size. A tuple of plain prices, also one that a function returns, reads
-  each entry as it is.
+  its values is not a plain price, or if the call has a `calc_bars_count`, all of them come
+  from one program, and their arrays have the same size. Any other tuple of plain prices,
+  also one that a function returns, reads each entry as it is. All rows are checked, also
+  those before the window of a `calc_bars_count`.
 - **What it knows about its bar.** The prices, the volume, `bar_index`,
   `last_bar_index`, `timeframe.*` and `barstate.isfirst`, `islast`, `isnew`,
   `ishistory` and `isrealtime`. `timeframe.*` describes the requested timeframe, and
@@ -3881,7 +3975,7 @@ of the code hold here too. The differences are these.
 - **Loops.** Published versions of `request.security` take some calculations that a loop
   changes, and some in the end of a `for`, and keep them. No published version took these
   expressions, so here a calculation that uses what the loop changes is always refused,
-  and the end of a `for` holds only a plain price (`E0246`,
+  and the end of a `for` holds only a plain price without a `calc_bars_count` (`E0246`,
   `a_loop_cannot_request_what_it_changes`).
 - **Code around a plain price.** A function that returns a plain price runs on the chart,
   with every change that it makes. With a calculation in its place, the function runs in

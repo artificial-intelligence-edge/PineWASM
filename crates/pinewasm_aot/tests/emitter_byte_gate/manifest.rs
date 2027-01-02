@@ -5,7 +5,7 @@
 pub const INVENTORY: &str = r"# Programs with at least one natively lowered module (a `native` chart module or a
 # standalone module): 60 of 62 fixtures, 7929 of 8241 matrix cells.
 # Columns: <variant><TAB><fixtures containing it><TAB><matrix cells containing it>.
-[CsilInstr] 86 variants, 69 exercised, 17 never exercised
+[CsilInstr] 87 variants, 69 exercised, 18 never exercised
 PushNa	21	955
 PushBool	9	177
 PushI64	35	7929
@@ -92,7 +92,8 @@ Return	60	7929
 ReadDynamicSecurity	0	0
 BuildFootprintRows	2	0
 ReadLowerTfProgram	0	0
-[CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity ReadLowerTfProgram
+LimitRequest	0	0
+[CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity ReadLowerTfProgram LimitRequest
 [PureFunc] 78 variants, 48 exercised, 30 never exercised
 Na	7	78
 Nz	3	516

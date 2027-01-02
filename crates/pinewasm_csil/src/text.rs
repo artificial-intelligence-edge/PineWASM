@@ -201,6 +201,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadLowerTfProgram { program, output } => {
             format!("READ_LOWER_TF_PROGRAM {program}.{output}")
         }
+        CsilInstr::LimitRequest { expression } => format!("LIMIT_REQUEST {expression}"),
         CsilInstr::ReadPivotLevels {
             system,
             anchor_seconds,

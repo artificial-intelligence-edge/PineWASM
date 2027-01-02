@@ -15,6 +15,7 @@
 //! bar has become live, a new engine runs all rows again. The program is
 //! deterministic, so this gives what going back to the start of the chart bar would.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use pinewasm_csil::{CsilInstr, InputDecl, InputKind, InputValue, Lane};
@@ -143,15 +144,27 @@ struct Rows<'t> {
     chart_bars: usize,
     /// The first chart bar that has run on a live tick.
     live_from: Option<usize>,
+    /// Where the bars that the program sees start: the chart bar, and how many bars of
+    /// its row come before them. The rows before are as good as empty.
+    window: (usize, usize),
 }
 
 impl<'t> Rows<'t> {
+    /// The part of the row of `entry` for `chart_bar` that is in the window.
+    fn cut(&self, entry: &'t [Vec<f64>], chart_bar: usize) -> &'t [f64] {
+        let (first, before) = self.window;
+        let row = entry.get(chart_bar).map_or(&[][..], Vec::as_slice);
+        match chart_bar.cmp(&first) {
+            Ordering::Less => &[],
+            Ordering::Equal => row.get(before..).unwrap_or_default(),
+            Ordering::Greater => row,
+        }
+    }
+
     /// Each price with its row for `chart_bar`.
     fn row(&self, chart_bar: usize) -> impl Iterator<Item = (usize, &'t [f64])> + '_ {
-        self.entries.iter().map(move |&(place, entry)| {
-            let row = entry.get(chart_bar).map_or(&[][..], Vec::as_slice);
-            (place, row)
-        })
+        let entries = self.entries.iter();
+        entries.map(move |&(place, entry)| (place, self.cut(entry, chart_bar)))
     }
 
     /// How many bars the row for `chart_bar` has.
@@ -203,12 +216,13 @@ struct IntrabarSeries {
     outputs: Vec<Vec<f64>>,
 }
 
-/// The values of each program that runs on lower-timeframe bars, by its number. On a live
+/// The values of each program that runs on lower-timeframe bars, by its number and how
+/// many of the last bars it sees ([`RequestProgramRead::limit`]). On a live
 /// tick they are those in the tick's bar alone. The rows do not change while the ticks
 /// of a history bar are replayed, so only a live tick clears them.
 #[derive(Default)]
 pub(crate) struct IntrabarMemo {
-    series: HashMap<u32, IntrabarSeries>,
+    series: HashMap<(u32, u32), IntrabarSeries>,
     /// The memory of `series`, and what is reserved for it. The next tick uses that again.
     used: usize,
     reserved: usize,
@@ -220,8 +234,8 @@ impl IntrabarMemo {
         self.used = 0;
     }
 
-    pub(crate) fn holds(&self, program: u32) -> bool {
-        self.series.contains_key(&program)
+    pub(crate) fn holds(&self, program: u32, limit: u32) -> bool {
+        self.series.contains_key(&(program, limit))
     }
 }
 
@@ -293,14 +307,21 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        if !self.intrabar_memo.holds(program) {
+        let request = self.program.request_programs.get(program as usize);
+        let feed = request.and_then(|request| request.intrabars.as_ref());
+        let limit = match feed.filter(|_| self.request_limits.applies()) {
+            Some(feed) => self.request_limit(self.intrabar_timeframe(&feed.timeframe), pc)?,
+            None => 0,
+        };
+        let key = (program, limit);
+        if !self.intrabar_memo.holds(program, limit) {
             // The table lies beside the script while its programs run on it.
             let table = std::mem::take(&mut self.data.security_lower_tf_data);
-            let series = self.intrabar_series(program, &table, pc, budget);
+            let series = self.intrabar_series(program, limit, &table, pc, budget);
             self.data.security_lower_tf_data = table;
-            self.intrabar_memo.series.insert(program, series?);
+            self.intrabar_memo.series.insert(key, series?);
         }
-        let row = self.intrabar_memo.series.get(&program).and_then(|series| {
+        let row = self.intrabar_memo.series.get(&key).and_then(|series| {
             let at = self.bar.checked_sub(series.first)?;
             let end = *series.ends.get(at)?;
             let start = at.checked_sub(1).map_or(0, |before| series.ends[before]);
@@ -316,7 +337,7 @@ impl Vm {
             Some(Lane::Bool) => ElemType::Bool,
             _ => ElemType::Float,
         };
-        let series = self.intrabar_memo.series.get(&program);
+        let series = self.intrabar_memo.series.get(&key);
         let values = series.and_then(|series| series.outputs.get(output as usize));
         let values = values.map_or(&[][..], |values| &values[row]);
         if elem_ty == ElemType::Int && values.iter().any(|value| value.abs() >= INEXACT_INTS) {
@@ -343,10 +364,12 @@ impl Vm {
         self.push(Value::Ref(array), pc)
     }
 
-    /// Run program `index` over the rows of `table` and keep its values.
+    /// Run program `index` over the rows of `table` and keep its values. It sees the last
+    /// `limit` bars of the history, or all if that is zero.
     fn intrabar_series(
         &mut self,
         index: u32,
+        limit: u32,
         table: &Table,
         pc: usize,
         budget: &mut u64,
@@ -379,17 +402,19 @@ impl Vm {
                 outputs: Vec::new(),
             });
         };
-        let rows = Rows {
+        let mut rows = Rows {
             entries,
             history: live.map_or(self.bars, |live| live.history),
             chart_bars: self.bars,
             live_from: live.map(|live| live.first),
+            window: (0, 0),
         };
         let read = RequestProgramRead {
             program: index,
             timeframe: self.intrabar_timeframe(&feed.timeframe),
             gaps_on: false,
             lookahead_on: false,
+            limit,
         };
         let key = |place: usize| feed.key(PRICES[place]);
 
@@ -401,6 +426,8 @@ impl Vm {
             .and_then(|run| run.rows)
             .map(|ran| ran.chart_bar);
         self.check_rows(&rows, seen.unwrap_or(0), &key, pc, budget)?;
+        let bars_in = |chart_bar: usize| rows.bars_in(chart_bar);
+        rows.window = self.intrabar_window(index, limit, rows.history, &bars_in, pc, budget)?;
         let compared = seen.map_or(0, |ran| rows.bars_in(ran));
         self.charge_intrabars(budget, product([compared, rows.entries.len()]), pc)?;
         let kept = kept.filter(|run| run.goes_on_with(&rows));
@@ -476,7 +503,7 @@ impl Vm {
 
     /// Charge `work` of a program on lower-timeframe bars. The bars of the whole history
     /// count on one chart bar, so the error says what used the limit.
-    pub(super) fn charge_intrabars(
+    pub(crate) fn charge_intrabars(
         &mut self,
         budget: &mut u64,
         work: u64,
@@ -563,8 +590,8 @@ impl Vm {
                 return vec![f64::NAN; bars];
             };
             let mut lane = Vec::with_capacity(bars);
-            for row in entry.iter().take(rows.history) {
-                lane.extend_from_slice(row);
+            for chart_bar in rows.window.0..rows.history {
+                lane.extend_from_slice(rows.cut(entry, chart_bar));
             }
             lane
         };

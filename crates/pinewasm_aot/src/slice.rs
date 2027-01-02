@@ -45,9 +45,10 @@
 //!   does not tie the two together;
 //! * instructions with an effect the output can observe indirectly
 //!   (`runtime.error`, `math.random`, strategy orders) are always live, as
-//!   are a request whose program holds a `runtime.error` and any opcode this
-//!   pass does not know. The error that the compiler adds to `line.get_price`
-//!   is live only together with the price that it protects.
+//!   are a request whose program holds a `runtime.error`, one whose
+//!   `calc_bars_count` is not settled (see `settled_counts`) and any opcode
+//!   this pass does not know. The error that the compiler adds to
+//!   `line.get_price` is live only together with the price that it protects.
 //!
 //! What only erased code read goes with it: a request, the table row of a
 //! length, and the runtime ABI that they needed
@@ -1139,6 +1140,27 @@ fn object_types(code: &[CsilInstr], flow: &Flow, producers: &Producers) -> Optio
     Some(types)
 }
 
+/// The requested expressions for which every request states the same constant count of
+/// bars. Leaving one of those requests out changes no other and hides no bad count. Any
+/// other `LIMIT_REQUEST` stays: it can stop the run, or decide the count of a request
+/// that runs after it.
+fn settled_counts(code: &[CsilInstr], flow: &Flow) -> BTreeSet<u32> {
+    let mut counts: BTreeMap<u32, BTreeSet<Option<i64>>> = BTreeMap::new();
+    for (pc, instr) in code.iter().enumerate() {
+        if let CsilInstr::LimitRequest { expression } = instr {
+            let bars = flow.operands[pc].iter().flatten();
+            let constant = bars.map(|&producer| match code[producer] {
+                CsilInstr::PushI64(bars) if bars >= 0 => Some(bars),
+                _ => None,
+            });
+            counts.entry(*expression).or_default().extend(constant);
+        }
+    }
+    let settled = |bars: &BTreeSet<Option<i64>>| bars.len() == 1 && !bars.contains(&None);
+    counts.retain(|_, bars| settled(bars));
+    counts.into_keys().collect()
+}
+
 /// Per-instruction liveness with respect to `anchor`. A conditional jump
 /// listed in `control.join` is live when what it decides can reach the
 /// output.
@@ -1221,6 +1243,7 @@ fn liveness(
         }
     }
 
+    let settled = settled_counts(code, flow);
     let mut live = vec![false; n];
     let mut observed = vec![false; n];
     let mut work: Vec<usize> = Vec::new();
@@ -1249,6 +1272,7 @@ fn liveness(
             CsilInstr::RuntimeError if crate::is_line_price_error(program, pc) => {
                 price_errors.push((pc, flow.block_of(price_block(code, pc))));
             }
+            CsilInstr::LimitRequest { expression } if settled.contains(expression) => {}
             _ if is_node(instr) && !erasable(program, instr) => work.push(pc),
             _ => {}
         }
@@ -1294,6 +1318,12 @@ fn liveness(
             continue;
         }
         let instr = &code[pc];
+        // The read of a request takes the count before it, so neither goes alone.
+        if matches!(instr, CsilInstr::LimitRequest { .. }) {
+            work.push(pc + 1);
+        } else if pc > 0 && matches!(code[pc - 1], CsilInstr::LimitRequest { .. }) {
+            work.push(pc - 1);
+        }
         // Whatever decides that this instruction runs is live with it.
         keep_block(
             control,

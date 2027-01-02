@@ -1052,6 +1052,52 @@ fn request_programs_match_the_interpreter() {
     }
 }
 
+/// A module hands the count of a request to its host, which keeps the first one for an
+/// expression from one bar to the next.
+#[test]
+fn counted_requests_match_the_interpreter() {
+    let header = "//@version=6\nindicator(\"Counts\")\nn = input.int(3)\nf(x) =>\n    var float total = 0.0\n    total += x\n    total\nr(x, bars) => request.security(syminfo.tickerid, \"W\", x, calc_bars_count = bars)\nl(x, bars) => request.security_lower_tf(syminfo.tickerid, \"60\", x, calc_bars_count = bars)\n";
+    let mut chosen = RunOptions::default();
+    chosen.inputs.insert(0, InputValue::Int(2));
+    let mut all = RunOptions::default();
+    all.inputs.insert(0, InputValue::Int(0));
+    for body in [
+        "plot(r(close, n))\nplot(r(close, 1))\nplot(r(close, 0))\nplot(r(f(high), n * 2))\nplot(r(bar_index, 7 / 2))\n",
+        "[c, i, up] = request.security(syminfo.tickerid, \"W\", [close, bar_index, close > open], barmerge.gaps_off, barmerge.lookahead_on, calc_bars_count = n + 1)\nplot(c)\nplot(i)\nplot(up ? 1 : 0)\n",
+        "x = l(close, n * 5)\ny = l(f(close), 20)\nz = l(bar_index, n)\nplot(x.sum())\nplot(x.size())\nplot(y.sum())\nplot(z.size() > 0 ? z.last() : -1)\n",
+        "float x = 0\nif bar_index % 3 == 1\n    x := nz(r(close, 2))\nplot(x)\nplot(r(close, 5))\nfor i = 0 to 2\n    x += nz(r(high, n))\nplot(x)\n",
+        "int bars = timeframe.isdaily ? n / 2 : 9\nplot(r(bar_index / 2, bars))\n",
+    ] {
+        let program = compile_csil(&format!("{header}{body}"));
+        let module = compile_chart_wasm_program(&program)
+            .unwrap_or_else(|error| panic!("{error}\n{body}"));
+        for options in [&RunOptions::default(), &chosen, &all] {
+            for bars in [1, 2, 40, 133] {
+                let data = data_with_rows(bars);
+                let reference = run(&program, &data, options);
+                assert!(reference.errors.is_empty(), "{:?}\n{body}", reference.errors);
+                let chart = run_chart(&module, &program, &data, options);
+                assert_run_matches(&reference, &chart, bars, body);
+            }
+        }
+    }
+    // A negative count stops both on the bar that reads the request.
+    let program = compile_csil(&format!(
+        "{header}float x = 0\nif bar_index > 6\n    x := r(close, n)\nplot(x)\n"
+    ));
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let mut negative = RunOptions::default();
+    negative.inputs.insert(0, InputValue::Int(-4));
+    let data = synthetic_data(30);
+    let reference = run(&program, &data, &negative);
+    assert_eq!(reference.errors[0].bar_index, Some(7));
+    let chart = run_chart(&module, &program, &data, &negative);
+    assert_eq!(
+        assert_agrees(&reference, &chart, "a negative count"),
+        Agreement::Stopped
+    );
+}
+
 /// An error of a request program, and every limit it spends, stop a linked
 /// module on the same bar and with the same report as the interpreter, or hand
 /// the run back to it.

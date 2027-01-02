@@ -198,6 +198,7 @@ impl Vm {
             CsilInstr::ReadLowerTfProgram { program, output } => {
                 self.read_lower_tf_program(*program, *output, pc, budget)
             }
+            CsilInstr::LimitRequest { expression } => self.exec_limit_request(*expression, pc),
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,
@@ -1624,11 +1625,13 @@ impl Vm {
             self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(timeframe.0, pc)?;
         let (program, output) = read;
+        let limit = self.request_limit(timeframe, pc)?;
         let read = crate::request_program::RequestProgramRead {
             program,
             timeframe,
             gaps_on,
             lookahead_on,
+            limit,
         };
         self.read_request_program(read, output, pc, budget)
     }

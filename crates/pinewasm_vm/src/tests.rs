@@ -11144,6 +11144,8 @@ mod lower_tf_runs;
 mod pivots_runtime;
 #[path = "tests/random_seed.rs"]
 mod random_seed;
+#[path = "tests/request_limits.rs"]
+mod request_limits;
 #[path = "tests/request_runs.rs"]
 mod request_runs;
 #[path = "tests/request_selectors.rs"]

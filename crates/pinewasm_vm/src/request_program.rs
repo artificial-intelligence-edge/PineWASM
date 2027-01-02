@@ -104,6 +104,8 @@ pub(crate) struct RequestProgramRead {
     pub(crate) timeframe: SecurityTimeframe,
     pub(crate) gaps_on: bool,
     pub(crate) lookahead_on: bool,
+    /// How many of the last bars of the history it sees. Zero is all of them.
+    pub(crate) limit: u32,
 }
 
 /// The values of one [`RequestProgramRead`], by output, on the chart bars from
@@ -356,9 +358,13 @@ impl KeptRuns {
 
     /// A tick runs chart bar `bar`, perhaps again. A first read there is undone, unless its
     /// program is `kept`.
-    pub(crate) fn forget_first_reads(&mut self, bar: usize, kept: impl Fn(u32) -> bool) {
+    pub(crate) fn forget_first_reads(
+        &mut self,
+        bar: usize,
+        kept: impl Fn(&RequestProgramRead) -> bool,
+    ) {
         let first_reads = &mut self.first_reads;
-        first_reads.retain(|read, (first, _)| *first != bar || kept(read.program));
+        first_reads.retain(|read, (first, _)| *first != bar || kept(read));
     }
 }
 
@@ -433,9 +439,13 @@ fn price_bits(bar: &HtfBar) -> [u64; 5] {
     [bar.open, bar.high, bar.low, bar.close, bar.volume].map(f64::to_bits)
 }
 
-/// The requested bars of one read, and how each of them runs.
+/// The requested bars of one read, and how each of them runs. Bar 0 is the first bar of
+/// the read's window, and everything but `buckets` counts from there.
 struct Requested {
+    /// All requested bars, which place the values on the chart's bars.
     buckets: Resampled,
+    /// How many of them come before the window.
+    start: usize,
     /// Each bar's closing time, if its clock is known.
     closes: Vec<i64>,
     /// The trading day of each bar, if the host supplies them for the chart's bars
@@ -517,13 +527,17 @@ fn continuous_closes(
 
 impl Requested {
     /// Group the bars of `feed` for `timeframe`. `chart` is the chart that
-    /// reads them now.
+    /// reads them now. The window has the last `limit` bars of the history, or all bars
+    /// if that is zero. `history` is how many the history has, where `feed` ends before it.
+    #[allow(clippy::too_many_arguments)] // What the read, the program and the chart say.
     fn new(
         feed: &MarketData,
         timeframe: SecurityTimeframe,
         chart: &ChartState<'_>,
         reads_timenow: bool,
         reads_close: bool,
+        limit: u32,
+        history: Option<usize>,
     ) -> Self {
         let (seconds, calendar, chart_relative) = timeframe;
         let mut buckets = Vm::security_buckets(feed, seconds, calendar, chart_relative);
@@ -544,14 +558,24 @@ impl Requested {
             closes = continuous_closes(feed, seconds, calendar, &buckets).unwrap_or_default();
         }
         let of = &buckets.bucket_of;
-        let (trading_day, undated) = match trading_days(feed, &buckets, seconds) {
+        let live = chart.live;
+        let live_from = live.map(|live| of[live.first]);
+        let chart_history = live.map_or(feed.bars(), |live| live.history);
+        let history_end = chart_history.saturating_sub(1);
+        let known = if chart_history == 0 {
+            0
+        } else {
+            of[history_end] + 1
+        };
+        let start = match limit {
+            0 => 0,
+            _ => history.unwrap_or(known).saturating_sub(limit as usize),
+        };
+        closes.drain(..start.min(closes.len()));
+        let (trading_day, undated) = match trading_days(feed, &buckets, seconds, start) {
             Ok(days) => (days, None),
             Err(open) => (Vec::new(), Some(open)),
         };
-        let live = chart.live;
-        let live_from = live.map(|live| of[live.first]);
-        let history = live.map_or(feed.bars(), |live| live.history);
-        let history_end = history.saturating_sub(1);
         let timenow = |bucket: usize| {
             let last = buckets.bars[bucket].last_chart_bar;
             let is_live = live_from.is_some_and(|first| bucket >= first);
@@ -566,16 +590,27 @@ impl Requested {
             closes,
             trading_day,
             undated,
-            timenow: reads_timenow.then(|| Arc::new((0..bars).map(timenow).collect())),
-            known: if history == 0 { 0 } else { of[history_end] + 1 },
-            live_from,
+            timenow: reads_timenow.then(|| Arc::new((start..bars).map(timenow).collect())),
+            known: known.saturating_sub(start),
+            live_from: live_from.map(|first| first.saturating_sub(start)),
             last_is_new: live.is_none() || (chart.bar_is_new && opened),
             buckets,
+            start,
         }
     }
 
+    /// The bars that the program sees. There are none while a replay is before them.
+    fn window(&self) -> &[HtfBar] {
+        self.buckets.bars.get(self.start..).unwrap_or_default()
+    }
+
     fn bars(&self) -> usize {
-        self.buckets.bars.len()
+        self.window().len()
+    }
+
+    /// The place in the window of requested bar `bucket`.
+    fn in_window(&self, bucket: usize) -> Option<usize> {
+        bucket.checked_sub(self.start)
     }
 
     /// How requested bar `bar` runs: the last one as the chart's bar stands
@@ -587,10 +622,10 @@ impl Requested {
         } else {
             !is_live || self.ran_once(bar, live)
         };
-        let last = self.buckets.bars[bar].last_chart_bar;
+        let last = self.window()[bar].last_chart_bar;
         let clocked = is_live && live.is_some_and(|live| live.clock(last).is_some());
         BarRun {
-            prices: self.buckets.bars[bar].clone(),
+            prices: self.window()[bar].clone(),
             timenow: self.timenow.as_ref().map(|timenow| timenow[bar]),
             clocked: clocked && self.timenow.is_some(),
             is_live,
@@ -600,8 +635,8 @@ impl Requested {
 
     /// Whether live bar `bar`, which is over, had only one tick.
     fn ran_once(&self, bar: usize, live: Option<&LiveBars>) -> bool {
-        let last = self.buckets.bars[bar].last_chart_bar;
-        let alone = last == 0 || self.buckets.bucket_of[last - 1] != bar;
+        let last = self.window()[bar].last_chart_bar;
+        let alone = last == 0 || self.buckets.bucket_of[last - 1] != self.start + bar;
         alone
             && live.is_none_or(|live| {
                 let at = last.checked_sub(live.first);
@@ -611,8 +646,8 @@ impl Requested {
 }
 
 /// The trading day on which each requested bar of `seconds` opens, where the host
-/// supplies those of the chart's bars. `Err` with the open of the first bar whose day
-/// they do not tell.
+/// supplies those of the chart's bars, from bar `start` on. `Err` with the open of the
+/// first of them whose day they do not tell.
 ///
 /// The first chart bar that a requested bar holds tells it when it opens with the
 /// requested bar, or when that is a daily one. A bar that the host supplies can hold no
@@ -620,7 +655,12 @@ impl Requested {
 /// have the same one, and in a session of one period within one local day, where it is
 /// the date. In every other session an evening can belong to the next day, and a day
 /// can start at any hour.
-fn trading_days(feed: &MarketData, buckets: &Resampled, seconds: i64) -> Result<Vec<i64>, i64> {
+fn trading_days(
+    feed: &MarketData,
+    buckets: &Resampled,
+    seconds: i64,
+    start: usize,
+) -> Result<Vec<i64>, i64> {
     let mut days = Vec::new();
     if feed.trading_day.is_empty() {
         return Ok(days);
@@ -629,7 +669,7 @@ fn trading_days(feed: &MarketData, buckets: &Resampled, seconds: i64) -> Result<
     let session = feed.day_session();
     // The first chart bar in the requested bar or after it.
     let mut after = 0;
-    for (bucket, bar) in buckets.bars.iter().enumerate() {
+    for (bucket, bar) in buckets.bars.iter().enumerate().skip(start) {
         while of[after] < bucket {
             after += 1;
         }
@@ -707,7 +747,7 @@ impl RequestProgramRun {
             return false;
         };
         let data = &self.vm.data;
-        let bars = &requested.buckets.bars;
+        let bars = requested.window();
         data.time_close.is_empty() == requested.closes.is_empty()
             && requested.closes.starts_with(&data.time_close)
             && data.trading_day.is_empty() == requested.trading_day.is_empty()
@@ -868,6 +908,11 @@ impl Vm {
             RESAMPLE_CACHE_ENTRY_RESERVATION_BYTES,
             pc,
         )?;
+        let history = if read.limit > 0 && self.replaying_request_tick() {
+            Some(self.replayed_history(read.timeframe, pc, budget)?)
+        } else {
+            None
+        };
         let live = self.live_bars.take();
         let chart = ChartState {
             live: live.as_ref().filter(|_| self.realtime_active),
@@ -877,7 +922,15 @@ impl Vm {
         let shared = self.request_program(read.program);
         let (reads_timenow, reads_close) = (shared.reads_timenow, shared.reads_close);
         let requested = self.with_run_feed(read.timeframe, |feed| {
-            Requested::new(feed, read.timeframe, &chart, reads_timenow, reads_close)
+            Requested::new(
+                feed,
+                read.timeframe,
+                &chart,
+                reads_timenow,
+                reads_close,
+                read.limit,
+                history,
+            )
         });
         let run = self.run_request_program(read, &requested, live.as_ref(), pc, budget);
         self.live_bars = live;
@@ -894,7 +947,7 @@ impl Vm {
                 .map(|bar| {
                     let of = &buckets.bucket_of;
                     resample::chart_bar_bucket(of, &buckets.bars, bar, gaps, lookahead)
-                        .and_then(|bucket| run.value(output, bucket))
+                        .and_then(|bucket| run.value(output, requested.in_window(bucket)?))
                 })
                 .collect()
         };
@@ -1201,7 +1254,7 @@ impl Vm {
         requested: &Requested,
         timeframe: SecurityTimeframe,
     ) -> MarketData {
-        let bars = &requested.buckets.bars[..requested.known];
+        let bars = &requested.window()[..requested.known];
         let lane = |value: fn(&HtfBar) -> f64| bars.iter().map(value).collect();
         let known = |lane: &[i64]| lane[..requested.known.min(lane.len())].to_vec();
         MarketData {

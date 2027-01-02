@@ -1203,6 +1203,10 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             "request program {index}: a read of it is for the other kind of request"
         )));
     }
+    for function in &program.functions {
+        let problem = crate::request_limits::problem(&function.code, &program.request_programs);
+        errors.extend(problem.map(ValidationError::Header));
+    }
     // A read that hides a fraction would lose it in a compiled module.
     let code = program.functions.iter().flat_map(|function| &function.code);
     for index in misread_programs(code, &fractional) {
@@ -1373,6 +1377,7 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
                 | CsilInstr::BuildFootprintRows { .. }
                 | CsilInstr::ReadSecurityLowerTf { .. }
                 | CsilInstr::ReadLowerTfProgram { .. }
+                | CsilInstr::LimitRequest { .. }
                 | CsilInstr::ReadPivotLevels { .. }
                 | CsilInstr::BuildFootprintRequest
                 | CsilInstr::FootprintRowByPrice
@@ -2650,6 +2655,7 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
         CsilInstr::Alert => vec![Req::Exact(Str), Req::Exact(Str)],
         // RUNTIME_ERROR pops one string message (may be na).
         CsilInstr::RuntimeError => vec![Req::Exact(Str)],
+        CsilInstr::LimitRequest { .. } => vec![Req::Exact(Int)],
         // ALERT_CONDITION pops message (top), title, then a bool condition.
         CsilInstr::AlertCondition => vec![Req::Exact(Str), Req::Exact(Str), Req::Exact(Bool)],
         CsilInstr::CallTa { state } => tables.ta_reqs(*state),

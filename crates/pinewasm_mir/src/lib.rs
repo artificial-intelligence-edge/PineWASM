@@ -222,6 +222,9 @@ pub enum MirInstr {
         output: u32,
         span: Span,
     },
+    /// Let the read of a request program that follows see only the last `bars` requested
+    /// bars of the history. Lowers 1:1 to `pinewasm_csil::CsilInstr::LimitRequest`.
+    LimitRequest { bars: ValueId, span: Span },
     /// Build the current bar's `array<float>` of pivot levels for the pivot
     /// `system` from the prior completed `anchor_seconds`-period HLC
     /// (`ta.pivot_point_levels`). Lowers 1:1 to
@@ -591,6 +594,7 @@ impl MirInstr {
             | MirInstr::BuildFootprintRequest { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
             | MirInstr::ReadLowerTfProgram { span, .. }
+            | MirInstr::LimitRequest { span, .. }
             | MirInstr::ReadPivotLevels { span, .. }
             | MirInstr::CallPivotPointLevels { span, .. }
             | MirInstr::ReadTimeTf { span, .. }
@@ -1005,6 +1009,9 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                         "  v{} = read_lower_tf_program {program}.{output}",
                         dst.0
                     );
+                }
+                MirInstr::LimitRequest { bars, .. } => {
+                    let _ = writeln!(out, "  limit_request v{}", bars.0);
                 }
                 MirInstr::ReadPivotLevels {
                     dst,

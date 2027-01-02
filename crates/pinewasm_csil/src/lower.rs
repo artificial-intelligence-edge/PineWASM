@@ -375,6 +375,7 @@ fn lower_mir_with_outcome(
         });
     }
     crate::fraction::mark_requested_fractions(&mut ctx.code, &request_programs);
+    crate::request_limits::number_expressions(&mut ctx.code, &request_programs);
 
     // An int that may hold a fraction (Pine Script® `int / int`) reaches an
     // integer-only consumer as its whole part; see `fraction.rs`. This runs
@@ -1446,7 +1447,7 @@ fn rename_entry_aliases(code: &mut Vec<CsilInstr>, aliases: &Vec<u32>) {
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
 /// per jump opcode, fresh vectors instead of `Vec::retain` closures) so that the
 /// extracted code is exactly this code.
-fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
+pub(crate) fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
     let mut all_kept = true;
     let mut index = 0;
     while all_kept && index < keep.len() {
@@ -1813,6 +1814,7 @@ impl LowerCtx {
             | MirInstr::Alert { .. }
             | MirInstr::AlertCondition { .. }
             | MirInstr::Order { .. }
+            | MirInstr::LimitRequest { .. }
             | MirInstr::Discard { .. } => Ok(()),
         }
     }
@@ -2133,6 +2135,11 @@ impl LowerCtx {
                     span,
                 );
                 self.push_value(*dst);
+            }
+            MirInstr::LimitRequest { bars, .. } => {
+                self.pop_value(*bars, span)?;
+                // Set once the programs are lowered.
+                self.emit(CsilInstr::LimitRequest { expression: 0 }, span);
             }
             MirInstr::ReadPivotLevels {
                 dst,

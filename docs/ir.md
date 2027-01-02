@@ -1027,6 +1027,17 @@ An `CsilProgram` contains:
   of `timeframe.change`. The field changes execution only through the new
   opcode, which an older reader cannot decode, so it needs no ABI number of its
   own.
+
+  A request with a `calc_bars_count` has `LIMIT_REQUEST` directly before each of
+  its reads, which the validator checks. Its operand `expression` tells which
+  requests are for the same expression: it is the lowest-numbered program read
+  behind a `LIMIT_REQUEST` that has the same code, states, inputs and outputs.
+  For that comparison the compiler ignores positions, variable names and unused
+  variables, and reads a price through a variable that only holds it. The
+  validator requires a program of the same kind that is not after the one that
+  is read. A request without a count has no such instruction and serializes as
+  before. An older reader cannot decode the opcode, so it needs no ABI number
+  either.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the
@@ -1079,7 +1090,8 @@ secondary-context ring and supports direct source history plus history of a
 stateful expression. This is functionally the multi-function-execution model
 the resample layer was built for, expressed as a self-contained tree the VM
 interprets rather than a second bytecode function. On the chart's own symbol,
-constructs outside the documented tree subset use `READ_REQUEST_PROGRAM`; for
+constructs outside the documented tree subset, and requests with a `calc_bars_count`, use
+`READ_REQUEST_PROGRAM`; for
 another symbol they stay `E0244`, and the trees
 lower to a canonical `READ_REQUEST SecurityExpression` host selector. For a
 symbol that the run works out, the same selector is a field of
@@ -1262,7 +1274,8 @@ Semantics are as implemented by `pinewasm_vm`.
 | `BUILD_FOOTPRINT selector` | selector string | 0→1 | Earlier programs use numeric prices in fields 4–6. This opcode retains those fields and costs 1 unit. |
 | `READ_SECURITY_LOWER_TF selector` | canonical host selector | 0→1 | Allocate and push the current bar's `array<float>` from `MarketData::security_lower_tf_data`. A missing selector or bar yields an empty array; the VM does not fabricate intrabar data. Allocation charges the collection budget. **Metering:** costs 1 unit. |
 | `CALL_PIVOT_POINT_LEVELS argc` | operand count, always 3 | 3→1 | Pop the developing flag (bool), the anchor (bool) and the type (string), advance the site's period, and push a fresh float array of 11 levels in `P,R1,S1,…` order (unsupported levels are `na`). The levels come from the last completed period, or from the current one when developing is true. **Metering:** costs 1 unit plus the charged allocation. |
-| `READ_LOWER_TF_PROGRAM program.output` | request program and its output | 0→1 | Allocate and push an array of the output's values on the lower-timeframe bars in the current chart bar. The first read runs `request_programs[program]` over the host's rows for its `intrabars`, of all chart bars, and keeps every output for the run. A live tick runs only new rows, or all of them again when the row of the last chart bar is another one. The elements have the output's type; an int element is the whole part, and one of 2^53 or more stops the run (`Unsupported`). A missing entry of a price that the program reads yields an empty array. Rows of different lengths stop the run (`MalformedMarketData`). Allocation charges the collection budget. **Metering:** costs 1 unit and one for each element after that first read, which costs what the program spent plus the rows that it reads and the values that it keeps. |
+| `READ_LOWER_TF_PROGRAM program.output` | request program and its output | 0→1 | Allocate and push an array of the output's values on the lower-timeframe bars in the current chart bar. The first read runs `request_programs[program]` over the host's rows for its `intrabars`, of all chart bars or from the window that a `LIMIT_REQUEST` before it gives, and keeps every output for the run. A live tick runs only new rows, or all of them again when the row of the last chart bar is another one. The elements have the output's type; an int element is the whole part, and one of 2^53 or more stops the run (`Unsupported`). A missing entry of a price that the program reads yields an empty array. Rows of different lengths stop the run (`MalformedMarketData`). Allocation charges the collection budget. **Metering:** costs 1 unit and one for each element after that first read, which costs what the program spent plus the rows that it reads and the values that it keeps. |
+| `LIMIT_REQUEST expression` | number of the requested expression | 1→0 | Pop an int, the `calc_bars_count` of the `READ_REQUEST_PROGRAM` or `READ_LOWER_TF_PROGRAM` that follows. That read runs its program over at most so many of the last requested bars of the history, with bar 0 at the first of them. Zero is all bars. Of the reads with the same `expression` and resolved timeframe, the first one that runs with a count above zero decides for all, until a live tick takes that read back. Negative or `na` stops the run (`Unsupported`). **Metering:** costs 1 unit. The first read of a lower-timeframe window costs one more for each chart bar of the history. |
 | `READ_PIVOT_LEVELS system anchor_seconds` | pivot system, anchor length (s) | 0→1 | Resample the chart feed, compute the requested pivot system from the prior completed anchor bucket, and push a fresh float array in `P,R1,S1,…` order (unsupported levels are `na`). Before a completed bucket exists, push an empty array. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_TIME_TF close tf_seconds` | open/close selector, timeframe length (s) | 0→1 | Push the epoch-millisecond open or close of the chart bar's enclosing timeframe bucket. This baked-timeframe opcode remains serializable; Pine's runtime timeframe/session overloads use `CALL_PURE`. **Metering:** costs 1 unit. |
 | `FOOTPRINT_ROW_BY_PRICE` | — | 2→1 | Pop a price (top) and a `footprint` object handle, and push the object's matching `volume_row` handle — the first row whose `[down_price, up_price]` range contains the price — or `na` when no row matches (or the footprint has no rows, or the price/bounds are non-finite). Backs `footprint.get_row_by_price(fp, price)`. An `na` footprint receiver raises `NaFieldAccess` (mirrors field access); never panics. **Metering:** costs 1 unit. |
