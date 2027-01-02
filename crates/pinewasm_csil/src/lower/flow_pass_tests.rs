@@ -24,6 +24,7 @@ fn slots(count: usize) -> Vec<SlotDef> {
             name: format!("s{index}"),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         })
         .collect()

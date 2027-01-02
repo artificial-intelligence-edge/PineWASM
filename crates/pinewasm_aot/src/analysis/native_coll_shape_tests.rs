@@ -33,6 +33,18 @@ pub(super) fn all_collection_funcs() -> Vec<F> {
         assert_eq!(serde_json::from_slice::<F>(&bytes).unwrap(), f);
         funcs.push(f);
     }
+    let head = "pub enum IntAggregate {";
+    let start = src.find(head).expect("integer overloads") + head.len();
+    let body = &src[start..start + src[start..].find("\n}\n").expect("enum end")];
+    for name in body
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter_map(|line| line.strip_suffix(','))
+    {
+        let kind = serde_json::from_str(&format!("\"{name}\"")).expect("integer overload");
+        funcs.push(F::IntAggregate(kind));
+    }
     funcs
 }
 
@@ -74,6 +86,36 @@ fn native_collection_shapes_table() {
         (F::ArrayMax, 2, true, Some(Op::Max)),
         (F::ArrayMin, 2, false, None),
         (F::ArrayMax, 2, false, None),
+        (
+            F::IntAggregate(pinewasm_hir::IntAggregate::ArraySum),
+            1,
+            false,
+            Some(Op::Sum),
+        ),
+        (
+            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
+            2,
+            true,
+            Some(Op::Min),
+        ),
+        (
+            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax),
+            2,
+            true,
+            Some(Op::Max),
+        ),
+        (
+            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayMin),
+            2,
+            false,
+            None,
+        ),
+        (
+            F::IntAggregate(pinewasm_hir::IntAggregate::ArrayMax),
+            2,
+            false,
+            None,
+        ),
         // `biased` is always materialized.
         (F::ArrayStdev, 2, false, Some(Op::Stdev)),
         (F::ArrayVariance, 2, false, Some(Op::Variance)),
@@ -90,14 +132,15 @@ fn native_collection_shapes_table() {
 }
 
 /// Five forms of `array.from` (legacy and four native scalar lanes) at
-/// every argc from 1 (5 * 255 shapes),
-/// four constructors, thirteen fixed receiver shapes and the two
-/// `biased` aggregates are native either way (1294), and with a
-/// materialized tail `array.min`/`array.max` with `nth` add two.
+/// every argc from 1 (5 * 255 shapes), four constructors, thirteen fixed
+/// receiver shapes, the two `biased` aggregates and the integer overload of
+/// the sum are native either way (1295). With a materialized tail,
+/// `array.min`/`array.max` with `nth` add two, and so do their integer
+/// overloads (1299).
 #[test]
 fn the_native_shape_count_is_exact() {
     let funcs = all_collection_funcs();
-    for (default_tail, expected) in [(false, 1294usize), (true, 1296)] {
+    for (default_tail, expected) in [(false, 1295usize), (true, 1299)] {
         let native = funcs
             .iter()
             .flat_map(|&func| (0..=u8::MAX).map(move |argc| (func, argc)))

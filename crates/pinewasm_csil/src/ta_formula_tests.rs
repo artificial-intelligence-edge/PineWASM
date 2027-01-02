@@ -469,13 +469,13 @@ fn call_validated_lengths_reject_invalid_serialized_bindings() {
         let mut q = p.clone();
         q.inputs[0].defval = InputValue::Int(7);
         assert!(rejected(&q).contains("default"), "{body}");
-        // An illegal default needs the smallest legal value.
+        // An illegal default needs the legal value nearest to 0.
         q.inputs[0].constraints.min = None;
-        q.inputs[0].defval = InputValue::Int(-5);
+        q.inputs[0].defval = InputValue::Int(-200_000);
         assert!(rejected(&q).contains("default"), "{body}");
         let binding = q.ta_input_bindings[0];
-        let min = q.ta_call_input_placeholder(&binding).expect("an int rule");
-        q.set_ta_inputs(&HashMap::from([(binding.target, min)]));
+        let placeholder = q.ta_call_input_placeholder(&binding).expect("an int rule");
+        q.set_ta_inputs(&HashMap::from([(binding.target, placeholder)]));
         validate(&q).unwrap_or_else(|errors| panic!("{body}: {errors:?}"));
         // Without the flag that value has no meaning.
         q.ta_input_bindings[0].validate_on_call = false;

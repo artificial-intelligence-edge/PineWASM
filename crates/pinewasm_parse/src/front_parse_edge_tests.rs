@@ -84,7 +84,9 @@ fn equality_binds_looser_than_comparison() {
     assert_eq!(parsed("a == b + c"), "(a == (b + c))");
     assert_eq!(parsed("a or b == c and d"), "(a or ((b == c) and d))");
     assert_eq!(parsed("+a * b"), "((+a) * b)");
-    assert_eq!(parsed("not a == b < c"), "(not (a == (b < c)))");
+    assert_eq!(parsed("not a == b < c"), "((not a) == (b < c))");
+    assert_eq!(parsed("not not a != b"), "((not (not a)) != b)");
+    assert_eq!(parsed("not a and b"), "((not a) and b)");
     assert_eq!(parsed("a == b == c"), "((a == b) == c)");
 }
 
