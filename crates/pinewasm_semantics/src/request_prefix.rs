@@ -141,7 +141,7 @@ impl Expansion {
                 HirExprKind::ConstFloat(value)
             }
             HirExprKind::CallCollection {
-                func: CollectionFunc::ArrayFrom,
+                func: func @ (CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_)),
                 args,
             } => {
                 let args = args
@@ -153,10 +153,7 @@ impl Expansion {
                 if !args.iter().all(cardinality_element) {
                     return None;
                 }
-                HirExprKind::CallCollection {
-                    func: CollectionFunc::ArrayFrom,
-                    args,
-                }
+                HirExprKind::CallCollection { func: *func, args }
             }
             HirExprKind::CallCollection {
                 func: CollectionFunc::ArraySize,
@@ -164,7 +161,7 @@ impl Expansion {
             } if args.len() == 1 => {
                 let array = self.expression(&args[0], depth + 1)?;
                 let HirExprKind::CallCollection {
-                    func: CollectionFunc::ArrayFrom,
+                    func: CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_),
                     args,
                 } = array.kind
                 else {
@@ -468,7 +465,7 @@ impl Analyzer<'_> {
             matches!(
                 value.kind,
                 HirExprKind::CallCollection {
-                    func: CollectionFunc::ArrayFrom,
+                    func: CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_),
                     ..
                 }
             ) || self.lower_htf_expr(value, &mut 0, &mut 0).is_some()

@@ -16,6 +16,7 @@ fn slot(lane: Option<Lane>) -> SlotDef {
         name: "x".into(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane,
     }
 }
@@ -25,6 +26,7 @@ fn object(field_lanes: Vec<Option<Lane>>) -> ObjectTypeDecl {
         name: "T".into(),
         field_count: 2,
         field_lanes,
+        varip_fields: Vec::new(),
     }
 }
 
