@@ -164,9 +164,9 @@ impl Analyzer<'_> {
             };
             self.resolve_int_argument(func_name, name, arg, Some(hir), min..=max, true, mode)
         } else {
-            IntArgument::Runtime(hir)
+            IntArgument::Runtime(hir, None)
         };
-        if !matches!(folded, IntArgument::Runtime(_)) {
+        if !matches!(folded, IntArgument::Runtime(..)) {
             self.folded_widths.push(FoldedWidth {
                 site,
                 hir: width.clone(),
@@ -174,7 +174,7 @@ impl Analyzer<'_> {
         }
         let (fixed, newer) = match folded {
             IntArgument::Fixed(value, input) => (Some((value, input)), newer),
-            IntArgument::Runtime(_) | IntArgument::OnCall(..) => {
+            IntArgument::Runtime(..) | IntArgument::OnCall(..) => {
                 (None, Some("is read each time that it runs"))
             }
             // The value is reported as no legal width. A `:=` may still change

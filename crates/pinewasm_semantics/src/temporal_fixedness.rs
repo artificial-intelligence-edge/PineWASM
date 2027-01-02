@@ -820,6 +820,7 @@ impl Analyzer<'_> {
                         | HirExprKind::ReadRequest { .. }
                         | HirExprKind::ReadSecurityLowerTf { .. }
                         | HirExprKind::BuildFootprint { .. }
+                        | HirExprKind::BuildFootprintRequest { .. }
                 )
             {
                 spans.push(expr.span);
@@ -1332,7 +1333,8 @@ pub(super) fn visit_expr(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     expr_children(expr, &mut |child| visit_expr(child, visitor));
 }
 
-pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
+/// Call `visitor` for each direct child of `expr`.
+pub fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     match &expr.kind {
         HirExprKind::Unary { operand, .. }
         | HirExprKind::IntToFloat(operand)
@@ -1400,6 +1402,7 @@ pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
         | HirExprKind::CallCollection { args, .. }
         | HirExprKind::ReadDynamicSecurity { args, .. }
         | HirExprKind::CallPivotPointLevels { args }
+        | HirExprKind::BuildFootprintRequest { args }
         | HirExprKind::NewObject { fields: args, .. }
         | HirExprKind::Tuple { elements: args } => {
             for arg in args {
@@ -1543,6 +1546,7 @@ pub(super) fn expr_children_mut(expr: &mut HirExpr, visitor: &mut dyn FnMut(&mut
         | HirExprKind::CallCollection { args, .. }
         | HirExprKind::ReadDynamicSecurity { args, .. }
         | HirExprKind::CallPivotPointLevels { args }
+        | HirExprKind::BuildFootprintRequest { args }
         | HirExprKind::NewObject { fields: args, .. }
         | HirExprKind::Tuple { elements: args } => {
             for arg in args {

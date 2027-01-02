@@ -76,6 +76,14 @@ const CALLS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Whether the function has a run-time window, which takes every length that is
+/// not fixed before the run, also one that changes between bars.
+fn takes_a_changing_length(call: &str) -> bool {
+    ["ta.wma(", "ta.mom(", "ta.roc("]
+        .iter()
+        .any(|function| call.contains(function))
+}
+
 /// A source with missing values.
 const SOURCE: &str = "s = bar_index % 11 == 7 ? na : close\n";
 
@@ -188,6 +196,11 @@ fn reads_a_length(program: &Program) -> bool {
         .any(|call| call.runtime_params != 0)
 }
 
+fn has_a_window(program: &Program) -> bool {
+    let mut code = program.functions[0].code.iter();
+    code.any(|instr| matches!(instr, CsilInstr::WindowStatisticDynamic { .. }))
+}
+
 /// The last three values of `expression` over [`small_market`].
 fn last_values(expression: &str, length: i64) -> Vec<Option<f64>> {
     let source = format!("//@version=6\nindicator(\"H\")\nn = input.int(4)\nplot({expression})\n");
@@ -287,12 +300,13 @@ fn every_length_equals_its_literal() {
             ] {
                 let source = script(setup, call, &argument);
                 assert_eq!(values(&source, options), expected, "{source}");
-                // `ta.wma` reads a length without any value before the run in
-                // its own run-time window.
-                assert!(
-                    reads_a_length(&program(&source)) || call.contains("ta.wma"),
-                    "{source}"
-                );
+                let program = program(&source);
+                let windows = takes_a_changing_length(call);
+                assert_eq!(reads_a_length(&program), !windows, "{source}");
+                assert_eq!(has_a_window(&program), windows, "{source}");
+                // Only a call that reads its length needs the newest number.
+                let abi = program.header.runtime_abi_version;
+                assert_eq!(abi, if windows { 0 } else { 9 }, "{source}");
             }
         }
     }
@@ -508,6 +522,59 @@ fn an_average_follows_a_calculation_that_the_program_cannot_carry() {
     assert_eq!(values(&source, &selected(7))[0], average(3));
 }
 
+/// `ta.change` reads such a calculation too, for every type of its source. A
+/// request for another symbol that names the call keeps the default.
+#[test]
+fn a_change_follows_a_calculation_that_the_program_cannot_carry() {
+    let helper = "f(series int l) => ta.change(SOURCE, l)";
+    let long = format!("ta.change(SOURCE, n{})", " - 1 + 1".repeat(20));
+    for source in ["close", "bar_index * bar_index", "close > open"] {
+        let shown = |call: &str| match source {
+            "close > open" => format!("r = {call}\nplot(r ? 1 : 0)"),
+            _ => format!("r = {call}\nplot(r)"),
+        };
+        for (setup, call, default, length) in [
+            (helper, "f(n - 1)", 3, 5),
+            (helper, "f(n * 2)", 8, 12),
+            ("", long.as_str(), 4, 6),
+        ] {
+            let setup = setup.replace("SOURCE", source);
+            let call = call.replace("SOURCE", source);
+            let literal = |length: i64| {
+                let call = format!("ta.change({source}, {length})");
+                values(&request("", "", "", &shown(&call)), &RunOptions::default())
+            };
+            let chart = request(&setup, "", "", &shown(&call));
+            assert_eq!(values(&chart, &RunOptions::default()), literal(default));
+            assert_eq!(values(&chart, &selected(6)), literal(length), "{chart}");
+
+            let both = format!("{}\nplot(<<r>>)", shown(&call));
+            let both = request(&setup, "D", "\"AAA:B\"", &both);
+            let compiled = compile(&both, CompileOptions::default());
+            if source != "close" {
+                // A request for another symbol holds no bool, and no int that
+                // can be too large for a float.
+                assert!(!compiled.success, "{both}");
+                continue;
+            }
+            assert_eq!(
+                reports(&both),
+                [(
+                    "W0010".to_owned(),
+                    format!("`ta.change` argument `length` is calculated from an input, so inside this `request.*()` call it keeps the value the input defaults give ({default})")
+                )]
+            );
+            let program = compiled.program.unwrap();
+            let host = format!("ta.change:{default}(");
+            assert!(program.to_json().contains(&host), "{both}");
+            for (options, length) in [(RunOptions::default(), default), (selected(6), length)] {
+                let run = run_program(&program, &market(), &options);
+                assert_eq!(plots(&run)[0], literal(length)[0], "{both}");
+            }
+        }
+    }
+}
+
 /// A constant that the compiler does not work out is checked at the call.
 #[test]
 fn a_constant_that_is_not_calculated_is_checked_at_the_call() {
@@ -538,8 +605,7 @@ fn a_constant_that_is_not_calculated_is_checked_at_the_call() {
 #[test]
 fn a_length_that_changes_is_refused() {
     for (call, name) in CALLS {
-        // `ta.wma` has a run-time window for a length that changes.
-        if call.contains("ta.wma") {
+        if takes_a_changing_length(call) {
             continue;
         }
         let function = call.split_once("= ").unwrap().1.split('(').next().unwrap();
@@ -597,6 +663,13 @@ fn an_illegal_length_stops_the_run_where_the_call_runs() {
             let error = &run.runtime_errors[0];
             assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength, "{call}");
             assert_eq!(error.bar_index, Some(0));
+            if takes_a_changing_length(call) {
+                assert_eq!(
+                    error.message,
+                    "dynamic TA length must be an int from 1 to 100000"
+                );
+                continue;
+            }
             assert!(error.message.contains(name), "{}", error.message);
             assert!(
                 error.message.ends_with(&format!(
@@ -609,10 +682,21 @@ fn an_illegal_length_stops_the_run_where_the_call_runs() {
         // A missing length.
         let source = script("n = input.int(0)", call, "8 / n");
         let run = run_program(&program(&source), &market(), &RunOptions::default());
-        assert!(run.runtime_errors[0].message.ends_with("found na"));
+        let error = &run.runtime_errors[0];
+        assert_eq!(error.kind, RuntimeErrorKind::InvalidTaLength, "{call}");
+        assert!(
+            takes_a_changing_length(call) || error.message.ends_with("found na"),
+            "{}",
+            error.message
+        );
     }
     // A call that does not run reads nothing.
-    for expression in ["ta.rsi(close, n / 2)", "ta.stdev(close, n / 2)"] {
+    for expression in [
+        "ta.rsi(close, n / 2)",
+        "ta.stdev(close, n / 2)",
+        "ta.wma(close, n / 2)",
+        "ta.mom(close, n / 2)",
+    ] {
         let source = format!(
             "//@version=6\nindicator(\"G\")\nn = input.int(0)\nx = 0.0\nif n > 1 or bar_index == 30\n    x := {expression}\nplot(x)\n"
         );
@@ -647,6 +731,9 @@ fn conditional_and_repeated_calls_equal_the_literal_form() {
     for body in [
         "float x = na\nif bar_index >= 30 and bar_index % 2 == 0\n    x := ta.stdev(close, {})\nplot(x)\n",
         "plot(close > open ? ta.mom(close, {}) : na)\n",
+        "plot(close > open ? ta.wma(close, {}) : na)\n",
+        "f(x) => ta.wma(x, {}) - ta.roc(x, {})\nplot(f(close))\nplot(f(close > open ? high : na))\n",
+        "float x = na\nfor i = 0 to 2\n    x := ta.wma(close + i, {})\nplot(x)\n",
         "x = 0\nwhile x < ta.stdev(close, {})\n    x += 1\nplot(x)\n",
         "x = 0\nfor i = 0 to ta.stdev(close, {})\n    x += 1\nplot(x)\n",
         "var x = ta.stdev(close, {})\nplot(x)\n",
@@ -683,7 +770,8 @@ fn units(source: &str, options: &RunOptions) -> u64 {
 }
 
 /// A call costs what the literal call costs, and once one unit for each value
-/// of the window that it allocates.
+/// of the window that it allocates. A run-time window is there before the run,
+/// so it costs only the literal call.
 #[test]
 fn a_window_costs_its_real_length() {
     const BARS: u64 = 80;
@@ -698,8 +786,11 @@ fn a_window_costs_its_real_length() {
     // One value more in the window, and in the copy that the percentile sorts.
     assert_eq!(literal("a = ta.stdev(s, {})"), BARS);
     assert_eq!(read("a = ta.stdev(s, {})"), BARS + 1);
-    assert_eq!(literal("a = ta.mom(s, {})"), 0);
-    assert_eq!(read("a = ta.mom(s, {})"), 1);
+    for call in ["a = ta.mom(s, {})", "a = ta.roc(s, {})"] {
+        assert_eq!((literal(call), read(call)), (0, 0), "{call}");
+    }
+    let average = "a = ta.wma(s, {})";
+    assert_eq!((literal(average), read(average)), (BARS, BARS));
     let percentile = "a = ta.percentile_nearest_rank(s, {}, 40)";
     assert_eq!(read(percentile), literal(percentile) + 2);
     // The placeholder of the program is not what a long window costs.
@@ -768,6 +859,7 @@ fn live(whole: &MarketData, history: usize, ticks: usize) -> (MarketData, RunOpt
                 volume: whole.volume[bar],
                 time: whole.time[bar],
                 trading_day: None,
+                time_now: None,
                 is_bar_close: last,
             }
         })
@@ -811,7 +903,6 @@ fn a_window_made_again_on_every_tick_is_charged_once() {
     let (data, options) = live(&whole, 20, 400);
     for (call, cells) in [
         ("ta.stdev(close, n / 2)", 100_000_u64),
-        ("ta.mom(close, n / 2)", 100_001),
         ("ta.valuewhen(close > 0, close, n / 2)", 100_001),
     ] {
         let source = format!(
@@ -840,14 +931,14 @@ fn a_window_made_again_on_every_tick_is_charged_once() {
     }
 }
 
-/// The run-time window of `ta.wma`, for a length that changes or that has no
-/// value before the run, is as long as the run. A length calculated from an
-/// input does not take that window, so many averages fit a long run.
+/// The run-time window of `ta.wma`, `ta.mom` and `ta.roc` is as long as the
+/// run and is reserved before it. A window that the call sizes, and that of a
+/// calculation that the program carries, take only what the length needs.
 #[test]
-fn many_averages_need_only_their_real_windows() {
-    let averages = |length: &str| {
+fn a_run_time_window_is_as_long_as_the_run() {
+    let calls = |function: &str, length: &str| {
         let calls: String = (0..130)
-            .map(|index| format!("x += ta.wma(close + {index}, {length})\n"))
+            .map(|index| format!("x += {function}(close + {index}, {length})\n"))
             .collect();
         program(&format!(
             "//@version=6\nindicator(\"M\")\nn = input.int(4)\nfloat x = 0\n{calls}plot(x)\n"
@@ -866,13 +957,55 @@ fn many_averages_need_only_their_real_windows() {
         max_vm_bytes_per_run: 3_000_000,
         ..selected(6)
     };
-    let run = run_program(&averages("n / 2"), &data, &options);
-    assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
-    let run = run_program(&averages("bar_index % 3 + 2"), &data, &options);
-    assert_eq!(
-        run.runtime_errors[0].kind,
-        RuntimeErrorKind::VmMemoryLimitExceeded
-    );
+    for fits in [
+        calls("ta.wma", "n * 2"),
+        calls("ta.wma", "3"),
+        calls("ta.stdev", "n / 2"),
+    ] {
+        let run = run_program(&fits, &data, &options);
+        assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+    }
+    for function in ["ta.wma", "ta.mom", "ta.roc"] {
+        for length in ["n / 2", "bar_index % 3 + 2"] {
+            let program = calls(function, length);
+            let run = run_program(&program, &data, &options);
+            assert_eq!(
+                run.runtime_errors[0].kind,
+                RuntimeErrorKind::VmMemoryLimitExceeded,
+                "{function} {length}"
+            );
+            // The default limit has room for them.
+            let run = run_program(&program, &data, &selected(6));
+            assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+        }
+    }
+}
+
+/// A Hull average written by hand. Each part follows the selected input, on
+/// live ticks too.
+#[test]
+fn a_hull_average_equals_its_literal_form() {
+    let hull = |setup: &str, half: &str, whole: &str, root: &str| {
+        format!(
+            "//@version=6\nindicator(\"H\")\n{SOURCE}{setup}\nplot(ta.wma(2 * ta.wma(s, {half}) - ta.wma(s, {whole}), {root}))\n"
+        )
+    };
+    let read = hull("n = input.int(4)", "n / 2", "n", "math.round(math.sqrt(n))");
+    let literal = |n: i64, root: i64| {
+        let source = hull("", &(n / 2).to_string(), &n.to_string(), &root.to_string());
+        values(&source, &RunOptions::default())
+    };
+    assert_eq!(values(&read, &RunOptions::default()), literal(4, 2));
+    let (data, options) = live(&market(), 60, 3);
+    for (n, root) in [(9, 3), (21, 5), (55, 7)] {
+        assert_eq!(values(&read, &selected(n)), literal(n, root), "{n}");
+        let options = RunOptions {
+            inputs: selected(n).inputs,
+            ..options.clone()
+        };
+        let run = run_program(&program(&read), &data, &options);
+        assert_eq!(plots(&run), literal(n, root), "{n}");
+    }
 }
 
 // ---- requests -------------------------------------------------------------
@@ -1100,7 +1233,7 @@ fn a_damaged_program_is_refused() {
     let good = program(&script("n = input.int(4)", "a = ta.stdev(s, {})", "n / 2"));
     let restored = Program::from_json(&good.to_json()).expect("round trip");
     assert_eq!(restored, good);
-    assert_eq!(good.header.runtime_abi_version, 8);
+    assert_eq!(good.header.runtime_abi_version, 9);
     let refused = |good: &Program, change: &dyn Fn(&mut Program)| {
         let mut damaged = good.clone();
         change(&mut damaged);
@@ -1108,25 +1241,35 @@ fn a_damaged_program_is_refused() {
         assert_eq!(run.runtime_errors[0].kind, RuntimeErrorKind::InvalidProgram);
     };
     refused(&good, &|program| program.header.runtime_abi_version = 7);
+    refused(&good, &|program| program.header.runtime_abi_version = 8);
+    // A number that is no length keeps the older number, which older readers
+    // take, and so does a program that reads nothing on a call.
+    let factor = program(&script(
+        "n = input.int(4)",
+        "[a, b, c] = ta.bb(s, 3, {})",
+        "n * 0.5",
+    ));
+    assert_eq!(factor.header.runtime_abi_version, 8);
+    refused(&factor, &|program| program.header.runtime_abi_version = 9);
     refused(&good, &|program| program.ta_states[0].runtime_params = 0);
     refused(&good, &|program| program.ta_states[0].params[0] = 0);
     // The stack does not hold a length for a fixed call.
     let fixed = program(&script("", "a = ta.stdev(s, {})", "3"));
     refused(&fixed, &|program| {
         program.ta_states[0].runtime_params = 1;
-        program.header.runtime_abi_version = 8;
+        program.header.runtime_abi_version = 9;
     });
     // The width of a pivot has an instruction of its own.
     let pivot = program(&script("", "a = ta.pivothigh(s, {}, 2)", "2"));
     refused(&pivot, &|program| {
         program.ta_states[0].runtime_params = 1;
-        program.header.runtime_abi_version = 8;
+        program.header.runtime_abi_version = 9;
     });
     // An input cannot size a window that the call sizes.
     let bound = program(&script("n = input.int(4)", "a = ta.stdev(s, {})", "n"));
     refused(&bound, &|program| {
         program.ta_states[0].runtime_params = 1;
-        program.header.runtime_abi_version = 8;
+        program.header.runtime_abi_version = 9;
     });
 }
 

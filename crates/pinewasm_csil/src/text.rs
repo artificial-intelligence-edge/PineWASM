@@ -194,6 +194,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
             format!("READ_REQUEST {} {selector}", func.member())
         }
         CsilInstr::BuildFootprint { selector } => format!("BUILD_FOOTPRINT {selector}"),
+        CsilInstr::BuildFootprintRows { selector } => format!("BUILD_FOOTPRINT_ROWS {selector}"),
         CsilInstr::ReadSecurityLowerTf { selector } => {
             format!("READ_SECURITY_LOWER_TF {selector}")
         }
@@ -211,6 +212,7 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
             )
         }
         CsilInstr::FootprintRowByPrice => "FOOTPRINT_ROW_BY_PRICE".to_string(),
+        CsilInstr::BuildFootprintRequest => "BUILD_FOOTPRINT_REQUEST".to_string(),
         CsilInstr::StoreUserSlotCurrent { slot } => format!("STORE_USER_SLOT_CURRENT {slot}"),
         CsilInstr::WindowMean { slot, length } => format!("WINDOW_MEAN {slot} {length}"),
         CsilInstr::WindowMeanDynamic { slot } => format!("WINDOW_MEAN_DYNAMIC {slot}"),

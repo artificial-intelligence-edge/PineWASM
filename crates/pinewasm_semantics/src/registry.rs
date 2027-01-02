@@ -6,8 +6,8 @@
 
 use crate::inputs::input_kind_type;
 use pinewasm_hir::{
-    BuiltinSeries, CalendarField, CollectionFunc, InputKind, LogLevel, OrderKind, PureFunc,
-    Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
+    BuiltinSeries, CalendarField, ChartType, CollectionFunc, InputKind, LogLevel, OrderKind,
+    PureFunc, Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
     STRATEGY_DIRECTION_TYPE, STR_FORMAT_MAX_ARGS,
 };
 use std::collections::HashMap;
@@ -347,11 +347,11 @@ pub enum BuiltinFunctionKind {
     Plot,
     /// `indicator(title)` — script metadata declaration.
     Indicator,
-    /// `max_bars_back(series, length)` — requests a history ceiling of
-    /// `length` bars: the depth a history offset computed at run time may
+    /// `max_bars_back(var, num)` — requests a history ceiling of
+    /// `num` bars: the depth a history offset computed at run time may
     /// reach. The call itself has no runtime effect and lowers to nothing; it
     /// only raises the ceiling carried in the program's metadata. Callable at
-    /// any statement position.
+    /// any statement position, also in a function body.
     MaxBarsBack,
     /// A stateful `ta.*` function (`ta.change`, `ta.sma`, ...).
     Ta(TaFunc),
@@ -390,7 +390,7 @@ pub enum BuiltinFunctionKind {
     /// name; the analyzer materializes the element-type tag.
     MatrixConstructor { elem: ScalarTy },
     /// A `log.info/warning/error(formatString, arg0, ...)` call. Variadic
-    /// like `str.format`: a required format string plus scalar substitution
+    /// like `str.format`: a required format string plus scalar or array substitution
     /// args. Records a `(level, bar, message)` event; produces void.
     Log(LogLevel),
     /// An `alert(message, freq?)` call. Records a `(bar, message, freq)`
@@ -514,7 +514,7 @@ pub enum ParamTypeRule {
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
-    /// Any scalar the `str.*` stringifiers accept: int, float, bool, or
+    /// Scalars and arrays of int, float, bool, or
     /// string (`str.tostring`'s value, `str.format`'s substitution args).
     Stringable,
 }
@@ -529,7 +529,7 @@ impl ParamTypeRule {
             ParamTypeRule::AnyValue => "any value",
             ParamTypeRule::NonBooleanValue => "a non-boolean value",
             ParamTypeRule::StringOnly => "string",
-            ParamTypeRule::Stringable => "int, float, bool, or string",
+            ParamTypeRule::Stringable => "int, float, bool, string, or an array of them",
         }
     }
 }
@@ -656,6 +656,7 @@ pub const TIME_FUNCTION_PARAM_NAMES: [&str; 5] = [
     "timeframe_bars_back",
 ];
 pub const VWAP_PARAM_NAMES: [&str; 3] = ["source", "anchor", "stdev_mult"];
+/// Historical public name for the numeric fields without a timezone.
 pub const TIMESTAMP_UTC_PARAM_NAMES: [&str; 6] =
     ["year", "month", "day", "hour", "minute", "second"];
 pub const TIMESTAMP_TZ_PARAM_NAMES: [&str; 7] = [
@@ -722,6 +723,17 @@ pub struct BuiltinFunction {
 }
 
 impl BuiltinFunction {
+    /// TA functions that also have a variable form, such as `ta.tr` and
+    /// `ta.obv`. A method receiver must be readable as a value on its own.
+    pub(crate) fn variable_ta(&self) -> Option<TaFunc> {
+        let BuiltinFunctionKind::Ta(ta) = self.kind else {
+            return None;
+        };
+        (matches!(ta, TaFunc::Tr | TaFunc::Vwap)
+            || self.ta_engine.as_ref().is_some_and(Vec::is_empty))
+        .then_some(ta)
+    }
+
     /// The strongest qualifier the `length` parameter of a stateful `ta.*`
     /// function accepts, from whichever table declares it. `simple` and
     /// `series` select the analyzer's run-time routes.
@@ -740,18 +752,20 @@ impl BuiltinFunction {
     }
 }
 
-// Chart-type context variables are stored as literals by the headless host,
-// but this catalog classifies them as Simple and permits their direct history. Keep
-// registration, qualification and history capability on this exact catalog;
-// neither the `chart.` prefix nor a non-Const qualifier grants that capability.
-const CHART_TYPE_PREDICATES: [(&str, bool); 7] = [
-    ("chart.is_standard", true),
-    ("chart.is_heikinashi", false),
-    ("chart.is_kagi", false),
-    ("chart.is_linebreak", false),
-    ("chart.is_pnf", false),
-    ("chart.is_range", false),
-    ("chart.is_renko", false),
+// The chart-type context variables, each with the one chart type for which it
+// is true. They all follow from one type, so they cannot contradict each other.
+// They are stored as literals, but this catalog classifies them as Simple and
+// permits their direct history. Keep registration, qualification and history
+// capability on this exact catalog; neither the `chart.` prefix nor a non-Const
+// qualifier grants that capability.
+const CHART_TYPE_PREDICATES: [(&str, ChartType); 7] = [
+    ("chart.is_standard", ChartType::Standard),
+    ("chart.is_heikinashi", ChartType::HeikinAshi),
+    ("chart.is_kagi", ChartType::Kagi),
+    ("chart.is_linebreak", ChartType::LineBreak),
+    ("chart.is_pnf", ChartType::PointFigure),
+    ("chart.is_range", ChartType::Range),
+    ("chart.is_renko", ChartType::Renko),
 ];
 
 /// A namespaced built-in constant (`math.pi`, `format.percent`, ...). Most
@@ -826,6 +840,16 @@ impl BuiltinRegistry {
             }
         }
         registry
+    }
+
+    /// Set all seven chart-type predicates from the chart type of the host's bars.
+    pub fn with_chart_type(mut self, chart_type: ChartType) -> Self {
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            if let Some(constant) = self.constants.get_mut(name) {
+                constant.bool_value = Some(true_for == chart_type);
+            }
+        }
+        self
     }
 
     /// Process-wide immutable standard registry.
@@ -926,7 +950,13 @@ impl BuiltinRegistry {
             BuiltinFunction {
                 name: "max_bars_back",
                 params: vec![
-                    declared_param("var", Type::Float, Qualifier::Series, true),
+                    ruled_param(
+                        "var",
+                        Type::Float,
+                        ParamTypeRule::AnyValue,
+                        Qualifier::Series,
+                        true,
+                    ),
                     declared_param("num", Type::Int, Qualifier::Const, true),
                 ],
                 ret: Type::Void,
@@ -937,7 +967,7 @@ impl BuiltinRegistry {
             },
         );
 
-        // log.* event stream. Variadic (format string + scalar args) like
+        // log.* event stream. Variadic (format string + substitutions) like
         // `str.format`; each records a `(level, bar, message)` event.
         for level in [LogLevel::Info, LogLevel::Warning, LogLevel::Error] {
             let name: &'static str = match level {
@@ -1201,11 +1231,11 @@ impl BuiltinRegistry {
 
         // Stateful ta.* functions. Adding one is a table entry: name, the
         // TaFunc tag, and whether the length is optional.
-        // The length qualifier is the analyzer's route: `ta.sma` also has a
-        // run-time window (`WINDOW_MEAN_DYNAMIC`), `ta.change` does not.
+        // The length qualifier is the analyzer's route: both functions also
+        // read a length that has no fixed value when the call runs.
         functions.insert(
             "ta.change",
-            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Input),
+            ta_function("ta.change", TaFunc::Change, Some(1), Qualifier::Series),
         );
         functions.insert(
             "ta.sma",
@@ -1273,10 +1303,8 @@ impl BuiltinRegistry {
             bool_value: None,
         };
         // Bool-valued constants (`chart.is_*`). The chart type is a host
-        // property, not a script value; each `chart.is_*` is a
-        // `const bool`. This headless VM has one feed and no chart-type host
-        // input, so we model the default: a standard chart
-        // (`chart.is_standard == true`, every other predicate `false`).
+        // property, not a script value. The default is a standard chart; a
+        // host with other bars sets the type through `with_chart_type`.
         let bool_const = |name: &'static str, value: bool| BuiltinConstant {
             name,
             value: 0.0,
@@ -1286,18 +1314,17 @@ impl BuiltinRegistry {
             int_value: None,
             bool_value: Some(value),
         };
-        // String-valued display-format constants (`str.tostring`'s format
-        // argument). Their value is the token the VM's numeric formatter
-        // matches on. `format.inherit` is accepted but formats as the default.
-        let format_const = |name: &'static str| BuiltinConstant {
+        let string_const = |name: &'static str, value: &'static str| BuiltinConstant {
             name,
             value: 0.0,
             ty: Type::String,
-            string_value: Some(name),
+            string_value: Some(value),
             color_value: None,
             int_value: None,
             bool_value: None,
         };
+        // The VM's numeric formatter matches these tokens by their full names.
+        let format_const = |name| string_const(name, name);
         // The 17 named `color.*` constants (all opaque, `t = 0`).
         for (name, r, g, b) in pinewasm_hir::NAMED_COLORS {
             constants.insert(
@@ -1357,13 +1384,10 @@ impl BuiltinRegistry {
             constants.insert(c.name, c);
         }
         // `chart.is_*` — Simple chart-type context predicates with history.
-        // The chart type is a host property; this headless VM models only the
-        // default of a standard chart, so `chart.is_standard` folds
-        // to `true` and every other predicate to `false`. A script referencing
-        // any of them compiles and evaluates the constant bool; branches that
-        // depend on a non-standard chart type are statically dead here.
-        for (name, value) in CHART_TYPE_PREDICATES {
-            let c = bool_const(name, value);
+        // On the default standard chart `chart.is_standard` folds to `true` and
+        // every other predicate to `false`.
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            let c = bool_const(name, true_for == ChartType::default());
             constants.insert(c.name, c);
         }
         for c in [
@@ -1383,12 +1407,9 @@ impl BuiltinRegistry {
             // VM's numeric formatter falls back to the default (like
             // `format.inherit`) for it, a precision approximation.
             format_const("format.price"),
-            // `session.regular` / `session.extended` — the session-type
-            // constants. Each is a const string whose value is a session
-            // token ("regular" / "extended"), modeled like `format.*`: an
-            // opaque string constant that round-trips through the pipeline.
-            format_const("session.regular"),
-            format_const("session.extended"),
+            // Session names participate in ordinary string comparisons and ticker IDs.
+            string_const("session.regular", "regular"),
+            string_const("session.extended", "extended"),
         ] {
             constants.insert(c.name, c);
         }
@@ -1730,6 +1751,17 @@ impl BuiltinRegistry {
 
     pub fn lookup_function(&self, name: &str) -> Option<&BuiltinFunction> {
         self.functions.get(name)
+    }
+
+    /// Whether `name` without parentheses is a variable of the `ta` namespace,
+    /// such as `ta.obv`. `ta.tr` and `ta.vwap` are functions as well.
+    pub(crate) fn is_ta_variable(&self, name: &str) -> bool {
+        self.lookup_function(name).is_some_and(|function| {
+            matches!(
+                function.kind,
+                BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap)
+            ) || function.ta_engine.as_ref().is_some_and(Vec::is_empty)
+        })
     }
 
     pub fn lookup_constant(&self, name: &str) -> Option<&BuiltinConstant> {
@@ -2106,7 +2138,7 @@ fn string_param(name: &'static str, required: bool) -> ParamSpec {
     }
 }
 
-/// A `series`-accepting stringable parameter (int/float/bool/string) —
+/// A `series`-accepting stringable parameter, scalar or collection, for
 /// `str.tostring`'s value, `str.format`'s substitution args.
 fn stringable_param(name: &'static str, required: bool) -> ParamSpec {
     ParamSpec {
@@ -2231,9 +2263,11 @@ fn ta_function(
     BuiltinFunction {
         name,
         params: vec![
-            // Numeric sources are accepted: int arguments are coerced
-            // to float through an explicit IntToFloat node.
-            declared_param("source", Type::Float, Qualifier::Series, true),
+            if func == TaFunc::Change {
+                numeric_or_bool_qualified_param("source", Qualifier::Series, true)
+            } else {
+                declared_param("source", Type::Float, Qualifier::Series, true)
+            },
             ParamSpec {
                 name: "length",
                 ty: Type::Int,
@@ -2464,8 +2498,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             BuiltinSeries::Low,
             Qualifier::Simple,
         ),
-        src_len("ta.mom", TaFunc::Mom),
-        src_len("ta.roc", TaFunc::Roc),
+        src_runtime_len("ta.mom", TaFunc::Mom, Qualifier::Series),
+        src_runtime_len("ta.roc", TaFunc::Roc, Qualifier::Series),
         ta_engine_function("ta.cum", TaFunc::Cum, vec![src("source")]),
         ta_engine_function("ta.max", TaFunc::Max, vec![src("source")]),
         ta_engine_function("ta.min", TaFunc::Min, vec![src("source")]),
@@ -3123,7 +3157,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             PureResult::String,
         ),
         // ---- timestamp() ---------------------------------------------
-        // Registered with the UTC overload's signature (six numeric
+        // Registered with the exchange-time overload's signature (six numeric
         // date/time fields; the last three optional). The dedicated analyzer
         // additionally dispatches the leading-`timezone` numeric form and
         // folds the one-string calendar-date form to a const epoch value.
@@ -3147,7 +3181,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
                 },
             ],
             ret: Type::Int,
-            kind: BuiltinFunctionKind::Pure(PureFunc::Timestamp),
+            kind: BuiltinFunctionKind::Pure(PureFunc::TimestampExchange),
             pure_result: Some(PureResult::Int),
             variadic_max: None,
             ta_engine: None,
@@ -3825,10 +3859,9 @@ const MATRIX_SCALAR_TYPES: [(&str, ScalarTy); 5] = [
 /// generic [`CollectionFunc`] machinery; the typed constructors are distinct
 /// names (`matrix.new_<T>`), the targets of the parser's scalar
 /// `matrix.new<T>` rewrite.
-/// `matrix.eigenvalues` / `matrix.eigenvectors` are implemented for symmetric
-/// matrices (cyclic Jacobi) and `matrix.pinv` for full-rank matrices
-/// (normal-equations); non-symmetric eigen and rank-deficient pinv are
-/// structured errors.
+/// `matrix.eigenvalues` and `matrix.eigenvectors` accept square matrices
+/// with a real spectrum. `matrix.pinv` accepts rectangular and
+/// rank-deficient input.
 fn matrix_functions() -> Vec<BuiltinFunction> {
     use CollectionFunc::{
         MatrixAddCol, MatrixAddRow, MatrixAvg, MatrixCol, MatrixColumns, MatrixConcat, MatrixCopy,

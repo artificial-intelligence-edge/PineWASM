@@ -24,9 +24,24 @@ export type Libraries = ReadonlyArray<LibraryPair>;
 /** String-keyed host tables accept either a plain object or a native JavaScript Map. */
 export type StringTable<T> = { readonly [key: string]: T } | Map<string, T>;
 
+/**
+ * The chart type of the bars that the host supplies. It sets the seven
+ * `chart.is_*` values and does not convert the bars.
+ */
+export type ChartType =
+  | "standard"
+  | "heikinashi"
+  | "renko"
+  | "kagi"
+  | "linebreak"
+  | "pointfigure"
+  | "range";
+
 interface CompileOptionFlags {
   readonly chartBackground?: readonly [number, number, number];
   readonly chartForeground?: readonly [number, number, number];
+  /** Omitted means `"standard"`. Any other name is an error. */
+  readonly chartType?: ChartType;
   readonly emitAst?: boolean;
   readonly emitHir?: boolean;
   readonly emitMir?: boolean;
@@ -274,6 +289,11 @@ export interface SymbolInfo {
    * none.
    */
   readonly session_hours?: string;
+  /**
+   * Optional regular hours nested in session_hours. Use matching weekdays,
+   * e.g. "0930-1600:23456" for a chart with "0400-2000:23456".
+   */
+  readonly regular_session_hours?: string;
   readonly volumetype?: string;
   readonly main_tickerid?: string;
   /** ISIN supplied by the symbol provider; empty when unavailable. */
@@ -291,7 +311,7 @@ export interface SymbolInfo {
   readonly employees?: IntegerInput | null;
   readonly shareholders?: IntegerInput | null;
   readonly shares_outstanding_float?: number | null;
-  readonly shares_outstanding_total?: number | null;
+  readonly shares_outstanding_total?: IntegerInput | null;
   readonly recommendations_buy?: IntegerInput | null;
   readonly recommendations_buy_strong?: IntegerInput | null;
   readonly recommendations_date?: IntegerInput | null;
@@ -301,7 +321,7 @@ export interface SymbolInfo {
   readonly recommendations_total?: IntegerInput | null;
   readonly target_price_average?: number | null;
   readonly target_price_date?: IntegerInput | null;
-  readonly target_price_estimates?: IntegerInput | null;
+  readonly target_price_estimates?: number | null;
   readonly target_price_high?: number | null;
   readonly target_price_low?: number | null;
   readonly target_price_median?: number | null;
@@ -342,7 +362,7 @@ export interface HostFootprint {
   readonly rows?: ReadonlyArray<HostVolumeRow>;
 }
 
-/** Host-supplied same-symbol bars for one higher-timeframe request. */
+/** Host-supplied same-symbol bars for one higher-timeframe request, or for the bar magnifier. */
 export interface RequestTimeframeBars {
   readonly time: ReadonlyArray<IntegerInput>;
   readonly timeClose: ReadonlyArray<IntegerInput>;
@@ -369,6 +389,8 @@ export interface MarketData {
   readonly time?: ReadonlyArray<IntegerInput>;
   readonly timeClose?: ReadonlyArray<IntegerInput>;
   readonly requestTimeClose?: StringTable<ReadonlyArray<IntegerInput>>;
+  /** Bars by timeframe. Below the chart timeframe, only the one that the bar
+   * magnifier reads is accepted: `strategy.barMagnifier.timeframe` names it. */
   readonly requestBars?: StringTable<RequestTimeframeBars>;
   readonly requestFeeds?: StringTable<StringTable<RequestTimeframeBars>>;
   readonly tradingDay?: ReadonlyArray<IntegerInput>;
@@ -392,6 +414,12 @@ export interface Tick {
   readonly close: number;
   readonly volume: number;
   readonly time: IntegerInput;
+  /**
+   * The value of timenow on this tick, in epoch milliseconds. Omit it, or pass
+   * null, to keep the value of an earlier tick. If no tick had one, timenow
+   * follows RunOptions.timeNow.
+   */
+  readonly timeNow?: IntegerInput | null;
   readonly tradingDay?: IntegerInput | null;
   readonly isBarClose: boolean;
 }
@@ -418,12 +446,16 @@ export interface StrategyRunOverrides {
   readonly currency?: string | null;
   readonly marginLong?: number | null;
   readonly marginShort?: number | null;
+  /** Fill historical orders along the lower bars in `requestBars`. */
   readonly useBarMagnifier?: boolean | null;
   readonly fillOrdersOnStandardOhlc?: boolean | null;
   readonly calcBarsCount?: number | null;
 }
 
-/** Omit unused properties; Serde rejects a property set to JavaScript `undefined`. */
+/**
+ * Omit unused properties. Serde rejects a property set to JavaScript
+ * `undefined`, unless its type also accepts null. There it acts as null.
+ */
 export interface RunOptions {
   readonly maxInstructionsPerBar?: IntegerInput;
   readonly maxInstructionsPerRun?: IntegerInput;
@@ -434,6 +466,19 @@ export interface RunOptions {
   readonly realtime?: { readonly ticks: ReadonlyArray<Tick> } | null;
   readonly realtimeTrace?: boolean;
   readonly profile?: boolean;
+  /**
+   * Seed for the math.random calls that pass no seed argument: a safe integer
+   * or a signed 64-bit bigint. Omit it, or pass null, for the built-in seed,
+   * which gives the same numbers on every run. Pass a new value for each run to
+   * get other numbers. Do not use the numbers for security.
+   */
+  readonly randomSeed?: IntegerInput | null;
+  /**
+   * The value of timenow on every bar, in epoch milliseconds, such as
+   * Date.now(): a safe integer or a signed 64-bit bigint. Omit it, or pass null,
+   * for the close of the last bar. PineWASM never reads the system clock.
+   */
+  readonly timeNow?: IntegerInput | null;
   /** A native JavaScript Map keyed by the numeric id from Program.inputs. */
   readonly inputs?: Map<number, InputValue>;
   readonly externalSources?: Map<number, ExternalSourceLane>;
@@ -481,7 +526,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number };
 }
 
 export type DisplayKind =
@@ -1015,6 +1060,20 @@ export interface StrategyOutcome {
   readonly maxDrawdownPercent?: number;
   readonly openEntryCommission?: number;
   readonly maxRunup: number;
+  /** Present only when `use_bar_magnifier` is on for the run. */
+  readonly barMagnifier?: BarMagnifierReport;
+}
+
+/** How many historical bars the bar magnifier could walk. A last bar that
+ * realtime ticks run again is in no count. */
+export interface BarMagnifierReport {
+  /** The `requestBars` key it reads. Absent when the chart timeframe has none. */
+  readonly timeframe?: string;
+  readonly barsMagnified: number;
+  /** Bars without lower bars: they kept the default price path. */
+  readonly barsWithoutData: number;
+  /** Bars whose lower bars have other prices: they kept the default path. */
+  readonly barsNotMatching: number;
 }
 
 export interface PlotTickSample {
@@ -2621,6 +2680,45 @@ mod rendering_contract_tests {
         }
     }
 
+    /// `IntegerInput` marks the host numbers that must be whole. A number
+    /// with a fraction is refused exactly for the fields declared that way.
+    #[test]
+    fn host_metadata_integers_are_declared_as_integers() {
+        fn accepts<T: serde::de::DeserializeOwned>(field: &str, value: serde_json::Value) -> bool {
+            serde_json::from_value::<T>(serde_json::json!({ field: value })).is_ok()
+        }
+        fn check<T: serde::de::DeserializeOwned>(name: &str) {
+            let (_, tail) = CONTRACT
+                .split_once(&format!("export interface {name} {{\n"))
+                .unwrap();
+            let mut numbers = 0;
+            for line in tail.split("\n}\n").next().unwrap().lines() {
+                let Some((field, declared)) = line
+                    .strip_prefix("  readonly ")
+                    .and_then(|property| property.split_once("?: "))
+                else {
+                    continue;
+                };
+                let whole = match declared.trim_end_matches(';').trim_end_matches(" | null") {
+                    "IntegerInput" => true,
+                    "number" => false,
+                    "string" => continue,
+                    other => panic!("{name}.{field}: unexpected type {other}"),
+                };
+                numbers += 1;
+                assert!(accepts::<T>(field, serde_json::json!(15)), "{name}.{field}");
+                assert_eq!(
+                    accepts::<T>(field, serde_json::json!(1.5)),
+                    !whole,
+                    "{name}.{field} is declared `{declared}`"
+                );
+            }
+            assert!(numbers > 0, "{name} declares no numbers");
+        }
+        check::<pinewasm_compiler::SymInfo>("SymbolInfo");
+        check::<pinewasm_compiler::UpcomingEvents>("UpcomingEvents");
+    }
+
     /// Every `interface` in the contract is a descriptor DTO, a boundary DTO
     /// checked above, or a reviewed non-Serde shape. Nothing is unclassified,
     /// and nothing is classified twice.
@@ -2970,6 +3068,7 @@ mod rendering_contract_tests {
         ("DocumentSymbolKind", "LocalSymbolKind::label for every variant; the documentSymbols binding writes that label."),
         ("StandaloneWasmRefusalCode", "The codes classify_standalone_wasm_refusal returns."),
         ("StandaloneWasmRefusalClass", "standalone_wasm_refusal_class for every pinewasm_aot::RefusalClass."),
+        ("ChartType", "The serde name of every pinewasm_compiler::ChartType; the compile options read it."),
     ];
 
     /// Object unions built by hand in the binding.
@@ -3060,6 +3159,36 @@ mod rendering_contract_tests {
                     .into_iter()
                     .map(every)
                     .collect()
+            }
+            "ChartType" => {
+                use pinewasm_compiler::ChartType;
+                // The match has no wildcard, so a new variant does not
+                // compile until its name is listed here.
+                let name = |chart_type: ChartType| {
+                    let name = match chart_type {
+                        ChartType::Standard => "standard",
+                        ChartType::HeikinAshi => "heikinashi",
+                        ChartType::Renko => "renko",
+                        ChartType::Kagi => "kagi",
+                        ChartType::LineBreak => "linebreak",
+                        ChartType::PointFigure => "pointfigure",
+                        ChartType::Range => "range",
+                    };
+                    assert_eq!(serde_json::to_value(chart_type).unwrap(), name);
+                    name
+                };
+                [
+                    ChartType::Standard,
+                    ChartType::HeikinAshi,
+                    ChartType::Renko,
+                    ChartType::Kagi,
+                    ChartType::LineBreak,
+                    ChartType::PointFigure,
+                    ChartType::Range,
+                ]
+                .into_iter()
+                .map(name)
+                .collect()
             }
             other => panic!("no source for {other}"),
         }

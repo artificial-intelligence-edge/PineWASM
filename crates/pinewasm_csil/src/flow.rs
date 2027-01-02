@@ -195,9 +195,10 @@ fn merge(into: &mut Producers, from: &Producers) -> bool {
 }
 
 /// Can a packed native module and its host discard the origin of a color
-/// input? A channel read, `na` and `color.new` inspect no identity and
-/// return none. Everything else (including comparisons, heap writes and
-/// display outputs) must keep it unless it just forwards the value.
+/// input? A channel read, `na`, `color.new` and equality tests inspect no
+/// identity and return none. Color equality compares RGB and transparency
+/// only, as in the interpreter. Heap writes and display outputs still need
+/// the identity, even if the same input also reaches a comparison.
 ///
 /// Walk backwards from those uses through every possible selection and
 /// slot write, including persistent state and history. `Flow` already
@@ -223,19 +224,21 @@ pub fn color_input_identity_unobserved(program: &CsilProgram) -> bool {
         if forwards(instr)
             || matches!(
                 instr,
-                CsilInstr::CallPure {
-                    func: PureFunc::Na
-                        | PureFunc::ColorNew
-                        | PureFunc::ColorR
-                        | PureFunc::ColorG
-                        | PureFunc::ColorB
-                        | PureFunc::ColorT
-                        | PureFunc::ColorRFloat
-                        | PureFunc::ColorGFloat
-                        | PureFunc::ColorBFloat
-                        | PureFunc::ColorTFloat,
-                    ..
-                }
+                CsilInstr::CmpEq
+                    | CsilInstr::CmpNe
+                    | CsilInstr::CallPure {
+                        func: PureFunc::Na
+                            | PureFunc::ColorNew
+                            | PureFunc::ColorR
+                            | PureFunc::ColorG
+                            | PureFunc::ColorB
+                            | PureFunc::ColorT
+                            | PureFunc::ColorRFloat
+                            | PureFunc::ColorGFloat
+                            | PureFunc::ColorBFloat
+                            | PureFunc::ColorTFloat,
+                        ..
+                    }
             )
         {
             continue;
