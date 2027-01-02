@@ -3668,14 +3668,19 @@ impl<'r> Analyzer<'r> {
         );
         let has_result =
             !expr_hir.ty.is_error() && expr_hir.ty != Type::Void && !ignored_result_is_intentional;
+        let bare_request = (has_result && !is_block_tail)
+            .then(|| self.bare_request(expr))
+            .flatten();
         // A statement at the end of a block gives its value to nothing either. It has no
         // `W0002`, so only the request is reported there.
         let request = (has_result || returns_tuple)
             .then(|| self.unused_request(expr))
             .flatten();
-        if let Some(request) = request {
+        if let Some(request) = bare_request {
+            self.report_bare_request(request, span);
+        } else if let Some(request) = request {
             let message = format!("the result of `{request}` is not used");
-            if self.unused_request_warnings.insert((span, message.clone())) {
+            if self.unused_request_reports.insert((span, message.clone())) {
                 self.warning(
                     codes::W0017,
                     message,

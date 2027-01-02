@@ -603,8 +603,9 @@ struct Analyzer<'r> {
     /// The `W0016` warnings given so far. Each call of a helper in a loop would
     /// repeat the one about a request in the helper.
     looped_argument_warnings: ReportedOnce,
-    /// The `W0017` warnings given so far, which each call of a helper would repeat too.
-    unused_request_warnings: ReportedOnce,
+    /// The reports of unused requests so far (`W0017`, `E0242`), which each call of a
+    /// helper would repeat too.
+    unused_request_reports: ReportedOnce,
     /// Whether an object variable has the name of a built-in namespace.
     namespace_objects: bool,
     /// The built-in names that the script reads through such a variable.
@@ -1735,7 +1736,7 @@ impl<'r> Analyzer<'r> {
             for_ends: Vec::new(),
             input_default_warnings: ReportedOnce::default(),
             looped_argument_warnings: ReportedOnce::default(),
-            unused_request_warnings: ReportedOnce::default(),
+            unused_request_reports: ReportedOnce::default(),
             namespace_objects: false,
             hidden_member_errors: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),

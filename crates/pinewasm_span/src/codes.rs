@@ -160,7 +160,8 @@ pub const E0240: &str = "E0240";
 pub const E0241: &str = "E0241";
 /// `request.security(...)` restriction: non-constant symbol/timeframe,
 /// out-of-range timeframe, a merge setting that is not known when the script is compiled, lookahead-on with an
-/// external symbol.
+/// external symbol. Also a statement that is a `request.*` call and not the
+/// last one of its block.
 pub const E0242: &str = "E0242";
 /// Library/import/export error: unresolved import, `export` outside a
 /// library, a library that exports nothing, private call through an alias,
@@ -260,7 +261,8 @@ pub const W0015: &str = "W0015";
 /// A loop changes what the fixed symbol or timeframe of a request in it comes
 /// from, after the request. Every pass requests the value from before the loop.
 pub const W0016: &str = "W0016";
-/// A statement gives the result of a `request.*` call to nothing. The call still runs.
+/// The result of a `request.*` call is not used where that is accepted, such as at the
+/// end of an `if` block. The call still runs.
 pub const W0017: &str = "W0017";
 /// The compiler does not know the value of a constant bool setting of
 /// `indicator` or `library`, so the setting keeps its default.

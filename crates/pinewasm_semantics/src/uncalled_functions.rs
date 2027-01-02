@@ -11,6 +11,7 @@
 //! - a `:=` whose target cannot be assigned (`E0217`);
 //! - an output or declaration call that a local scope may not hold (`E0254`,
 //!   `E0214`);
+//! - a `request.*` call whose result is not used (`E0242`);
 //! - an unknown name (`E0201`, `E0202`, `E0237`, `E0238`, `E0239`, `E0243`);
 //! - recursion (`E0224`).
 //!
@@ -98,6 +99,7 @@ enum Binding {
 enum Finding<'a> {
     Unassignable(&'a ast::Ident, Unassignable),
     GlobalOnlyCall(&'static str, Span),
+    BareRequest(&'a str, Span),
     IndicatorCall(Span),
     UnknownIdentifier {
         ident: &'a ast::Ident,
@@ -292,6 +294,7 @@ impl<'r> Analyzer<'r> {
         match finding {
             Finding::Unassignable(target, why) => self.report_unassignable(target, why),
             Finding::GlobalOnlyCall(name, span) => self.report_global_only_call(name, span),
+            Finding::BareRequest(name, span) => self.report_bare_request(name, span),
             Finding::IndicatorCall(span) => self.report_local_indicator_call(span),
             Finding::UnknownIdentifier {
                 ident,
@@ -495,10 +498,27 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         for (name, binding) in declared {
             self.declare(name, *binding);
         }
-        for stmt in stmts {
+        for (index, stmt) in stmts.iter().enumerate() {
             self.stmt(stmt);
+            // The last statement is the value of the block.
+            if index + 1 < stmts.len() {
+                self.bare_request(stmt);
+            }
         }
         self.scopes.pop();
+    }
+
+    /// Find a statement that is a `request.*` call.
+    fn bare_request(&mut self, stmt: &'a ast::Stmt) {
+        let ast::Stmt::Expr { expr, span } = stmt else {
+            return;
+        };
+        if let Some(name) = self.analyzer.bare_request(expr) {
+            // A variable can have the name of the namespace.
+            if !self.is_variable(head_segment(name)) {
+                self.findings.push(Finding::BareRequest(name, *span));
+            }
+        }
     }
 
     fn stmt(&mut self, stmt: &'a ast::Stmt) {
@@ -1099,7 +1119,7 @@ mod tests {
             .collect();
         assert!(values.len() > 700 && calls.len() > 500);
         let values = values.iter().map(|name| format!("    x := {name}\n"));
-        let calls = calls.iter().map(|name| format!("    {name}()\n"));
+        let calls = calls.iter().map(|name| format!("    x := {name}()\n"));
         let lines: String = values.chain(calls).collect();
         let program = parsed(&format!("//@version=6\nf() =>\n    x = 1\n{lines}    1\n"));
         let mut analyzer = analyzer();

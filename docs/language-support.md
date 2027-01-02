@@ -1721,22 +1721,29 @@ gives `W0002`. A tuple `[a, b]` is the exception: it warns at the end of such a 
 too when nothing uses the value of the block. Only the last tuple of a function
 that is called as a statement does not warn.
 
-**Unused requests** — a `request.*` call runs also when nothing reads its
-result, and the compiler warns with `W0017` in place of `W0002`. It looks at a
-statement that is the call, and at one that calculates its value from the call
-with an operator, `?:` or `[]`, as `request.security(...) + 1` and
-`request.security(...)[1]` do. It also looks at a statement that calls a function
-by its name, such as `f()` or `alias.f()`, when the last expression of the
-function is one of these. The
-warning is also given at the end of an `if`, `switch`, `for`, `while` or `once`
-block whose value nothing reads, and for a function that returns the tuple of a
-request
-([`a_request_statement_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs),
+**Unused requests** — a statement that is a `request.*` call, such as
+`request.security(syminfo.tickerid, "D", close)` on its own line, is an error
+(`E0242`), also in parentheses. This is so at the top level of a script, and in a
+block or a function body where another statement follows it. It also holds in a
+body that [no call reaches](#uncalled-functions)
+([`a_request_statement_is_an_error`](../crates/pinewasm_compiler/tests/unused_requests.rs)).
+The last statement of a block or a function body is its value, so a request may
+stand there.
+
+Where a request is accepted and nothing reads its result, the call still runs,
+and the compiler warns with `W0017` in place of `W0002`. This is so at the end of
+an `if`, `switch`, `for`, `while` or `once` block whose value nothing reads, and
+for a statement that calculates its value from the call with an operator, `?:` or
+`[]`, as `request.security(...) + 1` and `request.security(...)[1]` do. It is also
+so for a statement that calls a function by its name, such as `f()` or
+`alias.f()`, when the last expression of the function is a request or one of
+these, also a request of a tuple
+([`an_unused_request_at_the_end_of_a_block_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs),
 [`a_value_that_comes_from_a_request_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs)).
 Any other unused value keeps `W0002`: a variable that holds the result, a method
 call such as `x.f()`, and a call that has the request as an argument, such as
 `math.max(request.security(...), 1)`. Assign the result to `_` to run a request
-without the warning. A request of a tuple such as `[open, close]` cannot be a
+without the error or the warning. A request of a tuple such as `[open, close]` cannot be a
 statement (`E0225`); write `[_, _] = request.security(...)`.
 
 **`if` / `else if` / `else`** — the condition must be `bool` (`E0208`;
@@ -2364,6 +2371,8 @@ same messages as for a call:
   cannot be assigned (`E0217`);
 - a plot-family call or `alertcondition()` (`E0254`) and `indicator(...)`
   (`E0214`; a call that uses it as a value reports `E0212` instead);
+- a statement that is a `request.*` call and not the last one of its block
+  (`E0242`);
 - an unknown value or function (`E0201`, `E0202`), an unknown member of an
   enum, a drawing namespace or a type (`E0239`, `E0238`, `E0237`), and a
   function that an imported library does not export (`E0243`);
@@ -4727,7 +4736,7 @@ assignment.
 | E0239 | error | Enum error. A duplicate enum name, a name or title shared by two members, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
-| E0242 | error | A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector or identifier, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. Also `na` written as an identifier or as the currency of a scalar `request.*` call, and a [currency](runtime.md#currency-of-dividends-earnings-and-financials) of one that can change with `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, a [merge setting](#merge-settings-of-requests) that is not known when the script is compiled, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. A `calc_bars_count` other than 0 is E0242 for another symbol, for one that the run works out, and for a changing selector: it [applies to the chart's own symbol](runtime.md#limiting-the-history-of-a-request). With `dynamic_requests=false`, a changing symbol of `request.security_lower_tf` is E0242 too. |
+| E0242 | error | A statement that is a `request.*` call and not the last one of its block (see unused requests in [statements](#statements-and-scoping)). A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector or identifier, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. Also `na` written as an identifier or as the currency of a scalar `request.*` call, and a [currency](runtime.md#currency-of-dividends-earnings-and-financials) of one that can change with `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, a [merge setting](#merge-settings-of-requests) that is not known when the script is compiled, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. A `calc_bars_count` other than 0 is E0242 for another symbol, for one that the run works out, and for a changing selector: it [applies to the chart's own symbol](runtime.md#limiting-the-history-of-a-request). With `dynamic_requests=false`, a changing symbol of `request.security_lower_tf` is E0242 too. |
 | E0243 | error | Library/import/export error: an unresolved `import` in the script or in a library (path absent from the provided source map), a duplicate `import` alias in either, in the editor tools the mark at the import of a library with an error, an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that is oversized, fails to parse or declares a version below 6 |
 | E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. [`syminfo.cftc_code`](runtime.md#the-cftc-code-of-a-symbol) must be the whole expression and needs the chart's timeframe. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, an object with a `varip` field, another request (except one of `syminfo.cftc_code`), a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, such as one with a `calc_bars_count`, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments after the leading string of PineWASM's own `request.footprint` form |
@@ -4757,7 +4766,7 @@ assignment.
 | W0014 | warning | `request.quandl` refers to a retired data feed. Evaluating the call stops the script unless `ignore_invalid_symbol` is true. |
 | W0015 | warning | A constant title of an output other than `plot`, or the `shorttitle` of `indicator`, whose text the compiler does not know, such as `string(5)`, `"a" + na`, the result of an `if` or `switch`, or a variable that `:=` changes. The output has the name that it has without a title |
 | W0016 | warning | A loop changes a variable that the fixed symbol or timeframe of a `request.security(...)` call in it comes from, after the request. Every pass requests the value from before the loop, so the new value is not requested. Copy the value to a variable before the loop to keep it, or write a request for each value (see [requests in loops](runtime.md#requests-in-loops)). Reported once for each request and variable |
-| W0017 | warning | A statement gives the result of a `request.*` call to nothing. The call still runs. Use the result, remove the call, or assign it to `_` (see unused requests in [statements](#statements-and-scoping)). It takes the place of `W0002`, and is reported once for each statement |
+| W0017 | warning | The result of a `request.*` call is not used where that is accepted, such as at the end of an `if` block. The call still runs. Use the result, remove the call, or assign it to `_` (see unused requests in [statements](#statements-and-scoping)). It takes the place of `W0002`, and is reported once for each statement |
 | W0018 | warning | A constant bool setting of `indicator` or `library` whose value the compiler does not know: `overlay`, `dynamic_requests`, and for `indicator` also `explicit_plot_zorder` and `behind_chart`. Examples are the result of an `if` or `switch`, a variable that `:=` changes, and a name from a tuple. The setting keeps its default. Write `true` or `false` directly, or use a named constant, a comparison or a ternary |
 | W0019 | warning | An argument of `indicator()` or `strategy()` does not apply as written. A `max_lines_count`, `max_labels_count` or `max_boxes_count` above 500, or a `max_polylines_count` above 100, is held at that limit. `linktoseries`, which the Pine reference does not list, has no effect |
 

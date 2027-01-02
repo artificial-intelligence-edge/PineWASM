@@ -604,7 +604,7 @@ run. A host puts the two strings in their places:
 For the script line
 
 ```pine
-request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
+tether = request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
 ```
 
 on a one-hour chart of `COINBASE:BTCUSD`, that name is
