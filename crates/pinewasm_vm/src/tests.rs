@@ -21626,6 +21626,473 @@ fn strategy_short_trailing_exit_ratchets_across_bars() {
     assert_eq!(outcome.trades[0].pnl, 1.5);
 }
 
+/// Run `body` as a strategy on `bars` at `mintick`, with `options` added to
+/// the declaration, and return one row per closed trade: entry price, exit
+/// bar, exit price.
+fn fills_at_tick(
+    mintick: f64,
+    options: &str,
+    body: &str,
+    bars: &[(f64, f64, f64, f64)],
+) -> Vec<(f64, u32, f64)> {
+    let program = compile(&format!(
+        "//@version=6\nstrategy(\"S\", initial_capital=1000000, default_qty_value=1, margin_long=0, margin_short=0{options})\n{body}plot(close)\n"
+    ));
+    let data = MarketData {
+        mintick,
+        ..ohlc_data(bars)
+    };
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    outcome
+        .strategy
+        .expect("strategy outcome")
+        .trades
+        .iter()
+        .map(|trade| (trade.entry_price, trade.exit_bar, trade.exit_price))
+        .collect()
+}
+
+/// One market entry on the first bar, and one exit call on bar `placed`.
+fn entry_and_exit(side: &str, placed: usize, exit: &str) -> String {
+    format!(
+        "if bar_index == 0\n    strategy.entry(\"E\", strategy.{side})\nif bar_index == {placed}\n    strategy.exit(\"X\", \"E\", {exit})\n"
+    )
+}
+
+/// A price as the broker records it: a whole number of 0.1 ticks.
+fn tenths(ticks: i32) -> f64 {
+    f64::from(ticks) * 0.1
+}
+
+/// The market reaches 10.5 from below on bar 2, three ticks above an entry
+/// at 10.2, and no bar goes past it.
+const TOUCH_ABOVE: [(f64, f64, f64, f64); 4] = [
+    (10.2, 10.2, 10.2, 10.2),
+    (10.2, 10.3, 10.1, 10.2),
+    (10.2, 10.5, 10.1, 10.3),
+    (10.3, 10.3, 10.3, 10.3),
+];
+
+/// The mirror: three ticks below an entry at 10.5.
+const TOUCH_BELOW: [(f64, f64, f64, f64); 4] = [
+    (10.5, 10.5, 10.5, 10.5),
+    (10.5, 10.6, 10.4, 10.5),
+    (10.5, 10.6, 10.2, 10.4),
+    (10.4, 10.4, 10.4, 10.4),
+];
+
+/// The entry records 102 * 0.1 = 10.200000000000001. Adding 3 * 0.1 gives
+/// 10.500000000000002, one float step above 105 * 0.1, the price of the market.
+/// A distance in ticks counts ticks, so the exact touch fills the exit.
+#[test]
+fn an_exit_distance_in_ticks_fills_on_an_exact_touch() {
+    for (side, exit, bars, exit_ticks) in [
+        ("long", "profit=3", &TOUCH_ABOVE, 105),
+        ("short", "loss=3", &TOUCH_ABOVE, 105),
+        // Activates at 10.5 and leaves one tick below it.
+        ("long", "trail_points=3, trail_offset=1", &TOUCH_ABOVE, 104),
+        ("long", "loss=3", &TOUCH_BELOW, 102),
+        ("short", "profit=3", &TOUCH_BELOW, 102),
+        ("short", "trail_points=3, trail_offset=1", &TOUCH_BELOW, 103),
+        // 0.3 / 0.1 is 2.9999999999999996 ticks.
+        ("long", "profit=0.3 / syminfo.mintick", &TOUCH_ABOVE, 105),
+        ("long", "loss=0.3 / syminfo.mintick", &TOUCH_BELOW, 102),
+    ] {
+        let entry = if exit_ticks > 103 { 102 } else { 105 };
+        // The exit waits for the entry, or is placed once it has filled.
+        for placed in [0, 1] {
+            for options in ["", ", process_orders_on_close=true"] {
+                assert_eq!(
+                    fills_at_tick(0.1, options, &entry_and_exit(side, placed, exit), bars),
+                    [(tenths(entry), 2, tenths(exit_ticks))],
+                    "{side} {exit}, placed on bar {placed}{options}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exit_distance_in_ticks_fills_on_an_exact_touch_below_zero() {
+    let down = [
+        (-10.2, -10.2, -10.2, -10.2),
+        (-10.2, -10.1, -10.3, -10.2),
+        (-10.2, -10.1, -10.5, -10.3),
+        (-10.3, -10.3, -10.3, -10.3),
+    ];
+    for (side, exit) in [("long", "loss=3"), ("short", "profit=3")] {
+        assert_eq!(
+            fills_at_tick(0.1, "", &entry_and_exit(side, 0, exit), &down),
+            [(tenths(-102), 2, tenths(-105))],
+            "{side} {exit}"
+        );
+    }
+    // 2.3 ticks of 0.25 below -100 lie between -100.5 and -100.75.
+    let down = [
+        (-100.0, -100.0, -100.0, -100.0),
+        (-100.0, -99.75, -100.25, -100.0),
+        (-100.0, -99.75, -100.75, -100.25),
+        (-100.25, -100.25, -100.25, -100.25),
+    ];
+    for (side, exit) in [("long", "loss=2.3"), ("short", "profit=2.3")] {
+        assert_eq!(
+            fills_at_tick(0.25, "", &entry_and_exit(side, 0, exit), &down),
+            [(-100.0, 2, -100.75)],
+            "{side} {exit}"
+        );
+    }
+}
+
+/// A distance that a script works out from two prices carries their float
+/// noise. Past ten million ticks it is more than a billionth of a tick.
+#[test]
+fn an_exit_distance_worked_out_from_large_prices_fills_on_an_exact_touch() {
+    let (entry, low) = (126_780.71, 126_779.4);
+    let bars = [
+        (entry, entry, low, entry),
+        (entry, entry, entry, entry),
+        (entry, entry, low, entry),
+        (entry, entry, entry, entry),
+    ];
+    let trades = fills_at_tick(
+        0.01,
+        "",
+        &entry_and_exit("long", 0, "loss=(close - low) / syminfo.mintick"),
+        &bars,
+    );
+    assert_eq!(trades, [(12_678_071.0 * 0.01, 2, 12_677_940.0 * 0.01)]);
+}
+
+#[test]
+fn a_trailing_stop_fills_on_an_exact_touch() {
+    // Best 10.5 on bar 1. Three ticks below it is 10.2, the low of bar 2.
+    let long = [
+        (10.3, 10.3, 10.3, 10.3),
+        (10.3, 10.5, 10.3, 10.5),
+        (10.5, 10.5, 10.2, 10.4),
+        (10.4, 10.4, 10.4, 10.4),
+    ];
+    assert_eq!(
+        fills_at_tick(
+            0.1,
+            "",
+            &entry_and_exit("long", 0, "trail_price=10.4, trail_offset=3"),
+            &long
+        ),
+        [(tenths(103), 2, tenths(102))]
+    );
+    // Best 10.2 on bar 1, and bar 2 reaches 10.5.
+    let short = [
+        (10.4, 10.4, 10.4, 10.4),
+        (10.4, 10.4, 10.2, 10.2),
+        (10.2, 10.5, 10.2, 10.3),
+        (10.3, 10.3, 10.3, 10.3),
+    ];
+    assert_eq!(
+        fills_at_tick(
+            0.1,
+            "",
+            &entry_and_exit("short", 0, "trail_price=10.3, trail_offset=3"),
+            &short
+        ),
+        [(tenths(104), 2, tenths(105))]
+    );
+}
+
+/// The literal 9.6 is below 96 * 0.1, and 16.1 + 0.1 is above 162 * 0.1. The
+/// market still reaches both.
+#[test]
+fn a_trail_price_activates_on_an_exact_touch() {
+    let short = [
+        (9.9, 9.9, 9.9, 9.9),
+        (9.9, 10.0, 9.8, 9.9),
+        (9.9, 9.9, 9.6, 9.7),
+        (9.7, 9.7, 9.7, 9.7),
+    ];
+    assert_eq!(
+        fills_at_tick(
+            0.1,
+            "",
+            &entry_and_exit("short", 0, "trail_price=9.6, trail_offset=1"),
+            &short
+        ),
+        [(tenths(99), 2, tenths(97))]
+    );
+    let long = [
+        (16.1, 16.1, 16.1, 16.1),
+        (16.1, 16.1, 16.0, 16.1),
+        (16.1, 16.2, 16.0, 16.0),
+        (16.0, 16.0, 16.0, 16.0),
+    ];
+    // The literal 16.2 has no noise.
+    for price in ["close + syminfo.mintick", "16.2"] {
+        assert_eq!(
+            fills_at_tick(
+                0.1,
+                "",
+                &entry_and_exit("long", 0, &format!("trail_price={price}, trail_offset=1")),
+                &long
+            ),
+            [(tenths(161), 2, tenths(161))],
+            "{price}"
+        );
+    }
+}
+
+/// A trail price between two ticks activates at the one that is harder to
+/// reach. The market trades only at whole ticks, so 10.45 is reached at 10.5.
+#[test]
+fn a_trail_price_between_ticks_waits_for_the_harder_tick() {
+    let exit =
+        |side, price| entry_and_exit(side, 0, &format!("trail_price={price}, trail_offset=1"));
+    let fills = |side, price, bars: &[(f64, f64, f64, f64)]| {
+        fills_at_tick(0.1, "", &exit(side, price), bars)
+    };
+    assert_eq!(
+        fills("long", "10.45", &TOUCH_ABOVE),
+        [(tenths(102), 2, tenths(104))]
+    );
+    assert_eq!(fills("long", "10.55", &TOUCH_ABOVE), []);
+    assert_eq!(
+        fills("short", "10.25", &TOUCH_BELOW),
+        [(tenths(105), 2, tenths(103))]
+    );
+    assert_eq!(fills("short", "10.15", &TOUCH_BELOW), []);
+}
+
+/// The tick count of 1e308 overflows at a tick of 0.1. A trail price that the
+/// market has already passed is active at once. One that it never reaches leaves
+/// the stop-loss of the same exit in force.
+#[test]
+fn a_huge_trail_price_keeps_the_exit() {
+    // Bar 1 opens nearer to its high, so it goes there first.
+    let bars = |open: f64| {
+        [
+            (open, open, open, open),
+            (open, open + 0.1, open - 0.2, open),
+            (open, open, open, open),
+        ]
+    };
+    for (side, exit, bars, fill) in [
+        (
+            "short",
+            "trail_price=1e308, trail_offset=1, stop=10.8",
+            &bars(10.5)[..],
+            (tenths(105), 1, tenths(106)),
+        ),
+        (
+            "long",
+            "trail_price=-1e308, trail_offset=1, stop=9",
+            &bars(10.2),
+            (tenths(102), 1, tenths(102)),
+        ),
+        (
+            "long",
+            "trail_price=1e308, trail_offset=1, stop=10.2",
+            &TOUCH_BELOW,
+            (tenths(105), 2, tenths(102)),
+        ),
+    ] {
+        assert_eq!(
+            fills_at_tick(0.1, "", &entry_and_exit(side, 0, exit), bars),
+            [fill],
+            "{side} {exit}"
+        );
+    }
+}
+
+#[test]
+fn limit_verification_counts_whole_ticks_from_the_limit() {
+    let verified = ", backtest_fill_limits_assumption=3";
+    let long = |high| {
+        [
+            (10.1, 10.1, 10.1, 10.1),
+            (10.1, 10.1, 10.0, 10.1),
+            (10.1, high, 10.1, 10.2),
+            (10.1, 10.1, 10.1, 10.1),
+        ]
+    };
+    let exit = entry_and_exit("long", 0, "limit=10.2");
+    assert_eq!(
+        fills_at_tick(0.1, verified, &exit, &long(10.5)),
+        [(tenths(101), 2, tenths(102))]
+    );
+    // Two ticks past the limit are not three.
+    assert_eq!(fills_at_tick(0.1, verified, &exit, &long(10.4)), []);
+    let short = [
+        (10.6, 10.6, 10.6, 10.6),
+        (10.6, 10.7, 10.6, 10.6),
+        (10.6, 10.6, 10.2, 10.4),
+        (10.6, 10.6, 10.6, 10.6),
+    ];
+    // Alone, and beside a trailing leg that never activates.
+    for trailing in ["", ", trail_price=1, trail_offset=1"] {
+        assert_eq!(
+            fills_at_tick(
+                0.1,
+                verified,
+                &entry_and_exit("short", 0, &format!("limit=10.5{trailing}")),
+                &short
+            ),
+            [(tenths(106), 2, tenths(105))],
+            "{trailing}"
+        );
+    }
+    // The stop at 10.6 activates the limit at 10.5 on bar 1. Bar 2 trades
+    // three ticks below the limit. The market close fills on bar 3.
+    let stop_limit = "if bar_index == 0\n    strategy.entry(\"E\", strategy.long, limit=10.5, stop=10.6)\nif bar_index == 2\n    strategy.close(\"E\")\n";
+    let bars = [
+        (10.4, 10.4, 10.4, 10.4),
+        (10.4, 10.7, 10.4, 10.6),
+        (10.6, 10.6, 10.2, 10.3),
+        (10.3, 10.3, 10.3, 10.3),
+    ];
+    assert_eq!(
+        fills_at_tick(0.1, verified, stop_limit, &bars),
+        [(tenths(105), 3, tenths(103))]
+    );
+}
+
+/// Each lot gets its own level from its own entry price.
+#[test]
+fn an_exit_for_later_lots_fills_each_on_an_exact_touch() {
+    let body = "if bar_index == 0\n    strategy.entry(\"A\", strategy.long)\n    strategy.exit(\"X\", profit=3)\nif bar_index == 1\n    strategy.entry(\"B\", strategy.long)\n";
+    let bars = [
+        (10.2, 10.2, 10.2, 10.2),
+        (10.2, 10.3, 10.1, 10.2),
+        (10.3, 10.4, 10.2, 10.3),
+        (10.3, 10.5, 10.3, 10.4),
+        (10.4, 10.6, 10.4, 10.5),
+        (10.5, 10.5, 10.5, 10.5),
+    ];
+    assert_eq!(
+        fills_at_tick(0.1, ", pyramiding=2", body, &bars),
+        [(tenths(102), 3, tenths(105)), (tenths(103), 4, tenths(106))]
+    );
+}
+
+/// A distance of 2.3, 2.5 or 2.7 ticks ends between the second and the third
+/// tick. The level is the third, the one that is harder to reach.
+#[test]
+fn an_exit_distance_between_ticks_ends_at_the_harder_tick() {
+    let up = |high| {
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 100.25, 99.75, 100.0),
+            (100.0, high, 99.75, 100.25),
+            (100.25, 100.25, 100.25, 100.25),
+        ]
+    };
+    let down = |low| {
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 100.25, 99.75, 100.0),
+            (100.0, 100.25, low, 99.75),
+            (99.75, 99.75, 99.75, 99.75),
+        ]
+    };
+    // Best 101 on bar 1. The activation is far below it.
+    let trail = |low| {
+        [
+            (100.0, 100.0, 100.0, 100.0),
+            (100.0, 101.0, 100.0, 101.0),
+            (101.0, 101.0, low, 100.75),
+            (100.75, 100.75, 100.75, 100.75),
+        ]
+    };
+    for ticks in ["2.3", "2.5", "2.7"] {
+        for (side, exit, second, third, level) in [
+            ("long", "profit=", up(100.5), up(100.75), 100.75),
+            ("short", "loss=", up(100.5), up(100.75), 100.75),
+            ("long", "loss=", down(99.5), down(99.25), 99.25),
+            ("short", "profit=", down(99.5), down(99.25), 99.25),
+            (
+                "long",
+                "trail_price=100.75, trail_offset=",
+                trail(100.75),
+                trail(100.5),
+                100.5,
+            ),
+        ] {
+            let body = entry_and_exit(side, 0, &format!("{exit}{ticks}"));
+            assert_eq!(
+                fills_at_tick(0.25, "", &body, &third),
+                [(100.0, 2, level)],
+                "{side} {exit}{ticks}"
+            );
+            assert_eq!(
+                fills_at_tick(0.25, "", &body, &second),
+                [],
+                "{side} {exit}{ticks}: the second tick does not reach the level"
+            );
+        }
+    }
+    // With both forms in one call, the nearer level wins.
+    for (exit, level) in [
+        ("profit=2.3, limit=100.5", 100.5),
+        ("profit=2.3, limit=101", 100.75),
+    ] {
+        assert_eq!(
+            fills_at_tick(0.25, "", &entry_and_exit("long", 0, exit), &up(100.75)),
+            [(100.0, 2, level)],
+            "{exit}"
+        );
+    }
+}
+
+/// The level counts from the recorded entry price, slippage included, and the
+/// exit slips from the level.
+#[test]
+fn an_exit_distance_with_slippage_fills_on_an_exact_touch() {
+    let body = entry_and_exit("long", 0, "loss=3");
+    let bars = [
+        (10.3, 10.3, 10.3, 10.3),
+        (10.3, 10.6, 10.3, 10.5),
+        (10.5, 10.6, 10.2, 10.3),
+        (10.3, 10.3, 10.3, 10.3),
+    ];
+    assert_eq!(
+        fills_at_tick(0.1, ", slippage=2", &body, &bars),
+        [(tenths(105), 2, tenths(100))]
+    );
+    // Here the entry records 10.7 and bar 1 reaches the stop at 10.4.
+    assert_eq!(
+        fills_at_tick(0.1, ", slippage=2", &body, &TOUCH_BELOW),
+        [(tenths(107), 1, tenths(102))]
+    );
+}
+
+#[test]
+fn an_exit_distance_in_ticks_fills_on_the_live_tick_that_reaches_it() {
+    let source = format!(
+        "//@version=6\nstrategy(\"S\", initial_capital=10000)\n{}plot(close)\n",
+        entry_and_exit("long", 0, "profit=3")
+    );
+    let program = compile(&source);
+    let json = serde_json::to_string(&program).expect("serialize");
+    let restored: CsilProgram = serde_json::from_str(&json).expect("restore");
+    let data = MarketData {
+        mintick: 0.1,
+        ..ohlc_data(&TOUCH_ABOVE[..2])
+    };
+    for program in [&program, &restored] {
+        let mut session =
+            IncrementalSession::new(program, &data, &RunOptions::default()).expect("session");
+        let mut trades = Vec::new();
+        for (price, last) in [(10.2, false), (10.1, false), (10.5, false), (10.3, true)] {
+            let outcome = session.advance(&[tick(2, price, last)]);
+            assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+            let strategy = outcome.strategy.expect("strategy outcome");
+            trades.push(strategy.trades.len());
+            if let Some(trade) = strategy.trades.first() {
+                assert_eq!((trade.exit_bar, trade.exit_price), (2, tenths(105)));
+            }
+        }
+        assert_eq!(trades, [0, 0, 1, 1]);
+    }
+}
+
 #[test]
 fn strategy_close_and_close_all_immediately_fill_on_creation_tick() {
     for close_call in [
@@ -30020,6 +30487,36 @@ fn fx_margin_uses_current_rate_entry_capital_and_outstanding_commission() {
     assert_eq!(strategy.net_profit, -40.0);
     assert_eq!(strategy.equity, vec![300.0, 260.0, 380.0]);
     assert_eq!(strategy.margin_calls, 0);
+}
+
+/// With 10 contracts and a margin of 50 %, a long is called at
+/// `2 * entry - capital / 5` and a short at `(entry + capital / 10) / 1.5`.
+#[test]
+fn a_margin_liquidation_price_on_a_tick_stays_on_it() {
+    for (side, entry, capital, ticks) in [
+        // On a tick: the quotient of the float price misses it.
+        ("long", 3002, "1502.5", 2999),
+        ("short", 1001, "505", 1004),
+        // Between two ticks: 299.86 and 300.3333.
+        ("long", 3002, "1502.7", 2998),
+        ("short", 3002, "1503", 3004),
+    ] {
+        let program = compile(&format!(
+            "//@version=6\nstrategy(\"S\", initial_capital={capital}, default_qty_value=10, margin_long=50, margin_short=50)\nif bar_index == 0\n    strategy.entry(\"E\", strategy.{side})\nplot(strategy.margin_liquidation_price)\n"
+        ));
+        let price = tenths(entry);
+        let data = MarketData {
+            mintick: 0.1,
+            ..ohlc_data(&[(price, price, price, price); 2])
+        };
+        let outcome = run(&program, &data, &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(
+            floats(&outcome.plots[0].values),
+            [None, Some(tenths(ticks))],
+            "{side} from {entry} ticks with {capital}"
+        );
+    }
 }
 
 #[test]

@@ -25,6 +25,8 @@ use pinewasm_vm::{run, MarketData, RunOptions, RunOutcome};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
 
+#[path = "support/tick_levels.rs"]
+mod tick_levels;
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 
@@ -2483,6 +2485,22 @@ fn submatrix_endpoints_are_checked_before_narrowing_on_a_linked_chart() {
             assert_agrees(&reference, &chart, bounds),
             Agreement::Stopped
         );
+    }
+}
+
+/// An exit a distance in ticks away fills on an exact touch in a linked chart
+/// module.
+#[test]
+fn tick_distances_fill_on_an_exact_touch_like_the_interpreters() {
+    for case in &tick_levels::CASES {
+        let program = compile_csil(&case.source());
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let data = case.data(&synthetic_data(case.bars.len()));
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        case.assert_filled(&reference);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, case.bars.len(), "tick levels");
     }
 }
 

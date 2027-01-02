@@ -1064,3 +1064,70 @@ fn fills_agree_with_an_independent_walk() {
     }
     assert!(exits > 300 && changed > 50, "{exits} {changed}");
 }
+
+/// Exits a distance in ticks away have levels on the tick grid, and a lower bar
+/// that touches one exactly fills it. In decimal ticks the sum of the prices
+/// would miss the level by a float step.
+#[test]
+fn exits_in_ticks_fill_on_an_exact_touch_of_a_lower_bar() {
+    let at = |ticks: i32| f64::from(ticks) * 0.1;
+    let bar = |[open, high, low, close]: [i32; 4]| (at(open), at(high), at(low), at(close));
+    let flat = [102, 102, 102, 102];
+    let bracket = "strategy.exit(\"x\", \"a\", profit=3, loss=3)";
+    let trail = "strategy.exit(\"x\", \"a\", trail_points=3, trail_offset=2)";
+    // The chart bar and its lower bars, and the exits with the magnifier and
+    // without it.
+    let cases = [
+        // The stop loss at 99 comes first in the lower bars, the take profit at
+        // 105 in the chart bar.
+        (
+            bracket,
+            [102, 105, 98, 102],
+            [[102, 102, 99, 99], [99, 105, 98, 102]],
+            Some(99),
+            Some(105),
+        ),
+        // The high of 105 starts the trail. The jump to 107 moves its stop to
+        // 105, and the low of the second bar touches it.
+        (
+            trail,
+            [102, 107, 101, 105],
+            [[102, 105, 101, 105], [107, 107, 105, 105]],
+            Some(105),
+            Some(105),
+        ),
+        // One tick less does not reach it.
+        (
+            trail,
+            [102, 107, 101, 106],
+            [[102, 105, 101, 105], [107, 107, 106, 106]],
+            None,
+            None,
+        ),
+        // The first lower bar rises to 105 and falls to 103, where the trail
+        // stops. The chart bar only shows the fall from 108.
+        (
+            trail,
+            [102, 108, 101, 103],
+            [[102, 105, 101, 103], [103, 108, 103, 103]],
+            Some(103),
+            Some(106),
+        ),
+    ];
+    for (exit, whole, lower, on, off) in cases {
+        let mut data = daily(&[bar(flat), bar(whole), bar([104, 104, 104, 104])]);
+        data.mintick = 0.1;
+        data.request_bars
+            .insert("60".into(), hours(1, &lower.map(bar)));
+        for (setting, expected) in [(ON, on), ("", off)] {
+            let result = outcome(&script(setting, &[LONG, exit]), &data);
+            if setting == ON {
+                assert_eq!(counts(&result), (1, 2, 0));
+            }
+            let first = (result.strategy.as_ref().unwrap().trades.first())
+                .filter(|trade| trade.exit_bar == 1)
+                .map(|trade| trade.exit_price);
+            assert_eq!(first, expected.map(at), "{setting} {exit} {whole:?}");
+        }
+    }
+}

@@ -27,6 +27,11 @@
 //! * **Both a limit and a stop on the same entry/order** create a stop-limit
 //!   order: crossing the stop activates its limit, which fills only when the
 //!   remaining path reaches the limit at that price or better.
+//! * **Levels on the tick grid**: every limit, stop and trailing level is a
+//!   whole number of ticks, like the market prices it is compared with, so a
+//!   price equal to the level reaches it, unless limit verification asks for
+//!   more ticks. An exit distance counts ticks from the entry price, or from
+//!   the best price for the trailing stop.
 //! * **Slippage**: `slippage` ticks × `mintick` are added adversely to market
 //!   and stop fills (worse for the filling side), not to limit-only fills.
 //! * **Commission**: `percent` (of fill notional), `cash_per_contract`, or
@@ -467,7 +472,7 @@ pub struct ExitMetadata {
     pub disable_alert: bool,
 }
 
-/// Which declared order price is being rounded to the tick.
+/// Which level is being rounded to the tick. A trail activation is a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrderPriceKind {
     Limit,
@@ -1837,17 +1842,36 @@ impl Broker {
         libm::round(price / self.mintick) * self.mintick
     }
 
-    /// Round a declared limit or stop price onto the tick grid for the
+    /// Round a limit, stop or trailing level onto the tick grid for the
     /// order fill simulator: always toward the price that is
     /// harder to reach. A buy limit and a sell stop round down; a sell limit
-    /// and a buy stop round up. The rule depends only on the order's side and
-    /// kind, never on where the market is, so a stop already crossed still
-    /// rounds the same way, and the recorded trade shows the rounded price.
+    /// and a buy stop round up. A trailing exit's activation counts as a limit,
+    /// because the market reaches it in the favorable direction. The rule
+    /// depends only on the order's side and kind, never on where the market is,
+    /// so a stop already crossed still rounds the same way, and the recorded
+    /// trade shows the rounded price.
     fn round_order_price(&self, price: f64, buy: bool, kind: OrderPriceKind) -> f64 {
         if !price.is_finite() || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return price;
         }
-        let ticks = price / self.mintick;
+        self.price_at_tick(price / self.mintick, buy, kind)
+    }
+
+    /// The level `distance` ticks above `from`, or below it when negative,
+    /// rounded like [`Self::round_order_price`]. `from` must be on the grid, as
+    /// a fill or a market price is: the sum is taken in ticks, where a whole
+    /// distance is exact. `from + distance * mintick` can miss the grid price
+    /// by a float step, and then an exact touch would not reach the level.
+    fn price_ticks_away(&self, from: f64, distance: f64, buy: bool, kind: OrderPriceKind) -> f64 {
+        if !from.is_finite() || !self.mintick.is_finite() || self.mintick <= 0.0 {
+            return from + distance * self.mintick;
+        }
+        self.price_at_tick(libm::round(from / self.mintick) + distance, buy, kind)
+    }
+
+    /// The price of a level given in ticks. See [`Self::round_order_price`]
+    /// for the direction. The tick must be finite and positive.
+    fn price_at_tick(&self, ticks: f64, buy: bool, kind: OrderPriceKind) -> f64 {
         let up = match kind {
             OrderPriceKind::Limit => !buy,
             OrderPriceKind::Stop => buy,
@@ -2186,16 +2210,13 @@ impl Broker {
         let long = lot.qty > 0.0;
         // Exiting a long sells; exiting a short buys.
         let exit_buys = !long;
+        let favorable = if long { 1.0 } else { -1.0 };
+        let level_at =
+            |distance, kind| self.price_ticks_away(lot.entry_price, distance, exit_buys, kind);
         let relative_limit = template
             .profit
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|points| {
-                if long {
-                    lot.entry_price + points * self.mintick
-                } else {
-                    lot.entry_price - points * self.mintick
-                }
-            });
+            .map(|points| level_at(favorable * points, OrderPriceKind::Limit));
         let absolute_limit = template
             .limit
             .filter(|value| value.is_finite())
@@ -2211,13 +2232,7 @@ impl Broker {
         let relative_stop = template
             .loss
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|points| {
-                if long {
-                    lot.entry_price - points * self.mintick
-                } else {
-                    lot.entry_price + points * self.mintick
-                }
-            });
+            .map(|points| level_at(-favorable * points, OrderPriceKind::Stop));
         let absolute_stop = template
             .stop
             .filter(|value| value.is_finite())
@@ -2233,14 +2248,20 @@ impl Broker {
         let relative_trail = template
             .trail_points
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|points| {
-                if long {
-                    lot.entry_price + points * self.mintick
+            .map(|points| level_at(favorable * points, OrderPriceKind::Limit));
+        let absolute_trail = template
+            .trail_price
+            .filter(|value| value.is_finite())
+            .map(|value| {
+                let level = self.round_order_price(value, exit_buys, OrderPriceKind::Limit);
+                // The tick count of a huge price can overflow. An activation
+                // that is not finite would switch off the whole exit.
+                if level.is_finite() {
+                    level
                 } else {
-                    lot.entry_price - points * self.mintick
+                    value
                 }
             });
-        let absolute_trail = template.trail_price.filter(|value| value.is_finite());
         let trail_activation = match (absolute_trail, relative_trail) {
             (Some(absolute), Some(relative)) => Some(if long {
                 absolute.min(relative)
@@ -2251,7 +2272,8 @@ impl Broker {
         };
         let trail_offset_ticks = template
             .trail_offset
-            .filter(|value| value.is_finite() && *value >= 0.0);
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(libm::floor);
         let trailing_complete = trail_activation.is_some() && trail_offset_ticks.is_some();
         if limit.is_none() && stop.is_none() && !trailing_complete {
             return None;
@@ -3272,8 +3294,8 @@ impl Broker {
         close: f64,
     ) -> Option<(f64, FillKind)> {
         let activation = order.trail_activation?;
-        let offset = order.trail_offset_ticks? * self.mintick;
-        if !activation.is_finite() || !offset.is_finite() || offset < 0.0 {
+        let offset_ticks = order.trail_offset_ticks?;
+        if !activation.is_finite() || !offset_ticks.is_finite() || offset_ticks < 0.0 {
             return None;
         }
         // A sell reduce order exits a long position; a buy reduce order exits
@@ -3303,11 +3325,12 @@ impl Broker {
             // stop at the segment start.  Fixed legs use the same better/worse
             // market-at-open behavior as ordinary limit/stop orders.
             let trailing_stop = order.trail_best.map(|best| {
-                if long_exit {
-                    best - offset
+                let distance = if long_exit {
+                    -offset_ticks
                 } else {
-                    best + offset
-                }
+                    offset_ticks
+                };
+                self.price_ticks_away(best, distance, !long_exit, OrderPriceKind::Stop)
             });
             if long_exit {
                 if let Some(limit) = order
@@ -3457,14 +3480,16 @@ impl Broker {
     }
 
     /// Price that must trade before a limit is verified. The queue assumption
-    /// changes eligibility, never the order's declared limit price.
+    /// changes eligibility, never the order's declared limit price. The limit is
+    /// on the tick grid and the assumption counts whole ticks, so rounding to
+    /// the nearest tick only removes the float error of the sum.
     fn limit_trigger_price(&self, buy: bool, limit: f64) -> f64 {
         let verification = self.backtest_fill_limits_assumption as f64 * self.mintick;
-        if buy {
+        self.quantize_fill_price(if buy {
             limit - verification
         } else {
             limit + verification
-        }
+        })
     }
 
     fn limit_reached_at_price(&self, buy: bool, limit: f64, price: f64) -> bool {
@@ -4353,13 +4378,10 @@ impl Broker {
         if !raw.is_finite() || raw < 0.0 || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return f64::NAN;
         }
-        // A zero divided by the negative divisor of a long position is `-0.0`.
-        let raw = unsigned_zero(raw);
-        if direction > 0.0 {
-            libm::floor(raw / self.mintick) * self.mintick
-        } else {
-            libm::ceil(raw / self.mintick) * self.mintick
-        }
+        // A margin call closes a long at a falling price and a short at a
+        // rising one, so its price rounds like the stop of that exit. A zero
+        // divided by the negative divisor of a long position is `-0.0`.
+        unsigned_zero(self.round_order_price(raw, direction < 0.0, OrderPriceKind::Stop))
     }
 
     // Monetary sizing budgets, margin requirements and paid commissions
@@ -6338,6 +6360,286 @@ mod tests {
                 fine.round_order_price(16777.314, buy, kind),
                 fine.quantize_fill_price(16777.314)
             );
+        }
+    }
+
+    const TICKS: [f64; 7] = [0.01, 0.1, 0.05, 0.25, 0.00001, 1.0 / 32.0, 0.0001];
+
+    const SIDES: [(bool, OrderPriceKind); 4] = [
+        (true, OrderPriceKind::Limit),
+        (false, OrderPriceKind::Limit),
+        (true, OrderPriceKind::Stop),
+        (false, OrderPriceKind::Stop),
+    ];
+
+    #[test]
+    fn a_distance_in_ticks_ends_on_the_price_of_its_tick() {
+        let step = if cfg!(miri) { 9_973 } else { 37 };
+        for mintick in TICKS {
+            let broker = Broker::new_with_symbol(&config(), mintick, 1.0, 1.0, "USD");
+            let price = |ticks: i64| ticks as f64 * mintick;
+            let check = |from: i64, ticks: i64| {
+                for (buy, kind) in SIDES {
+                    // The second form is a distance that a script worked out
+                    // from prices.
+                    for distance in [ticks as f64, (ticks as f64 / 100.0) / 0.01] {
+                        assert_eq!(
+                            broker.price_ticks_away(price(from), distance, buy, kind),
+                            price(from + ticks),
+                            "{from} {distance:+} at {mintick}, buy {buy}, {kind:?}"
+                        );
+                    }
+                }
+            };
+            for from in (-20_000..50_000).step_by(step) {
+                for ticks in [0, 1, 2, 3, 7, 30, 499] {
+                    check(from, ticks);
+                    check(from, -ticks);
+                }
+            }
+            // A distance of almost the whole price: the error of the
+            // price sum is large against the small price that is left.
+            for from in [10_000_019, 100_000_007, 1_000_000_000] {
+                check(from, 3 - from);
+            }
+        }
+    }
+
+    #[test]
+    fn a_distance_between_ticks_ends_at_the_harder_tick() {
+        for mintick in TICKS {
+            let broker = Broker::new_with_symbol(&config(), mintick, 1.0, 1.0, "USD");
+            for (distance, lower) in [(2.3, 2), (2.5, 2), (2.7, 2), (-2.3, -3), (-2.7, -3)] {
+                for from in [1_000, 1, -1_000] {
+                    for ((buy, kind), up) in SIDES.into_iter().zip([false, true, true, false]) {
+                        assert_eq!(
+                            broker.price_ticks_away(f64::from(from) * mintick, distance, buy, kind),
+                            f64::from(from + lower + i32::from(up)) * mintick,
+                            "{from} {distance:+} at {mintick}, buy {buy}, {kind:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_verification_price_is_the_price_of_its_tick() {
+        let step = if cfg!(miri) { 9_973 } else { 7 };
+        for mintick in TICKS {
+            for assumption in 0..=5_u32 {
+                let cfg = BrokerConfig {
+                    backtest_fill_limits_assumption: assumption,
+                    ..config()
+                };
+                let broker = Broker::new_with_symbol(&cfg, mintick, 1.0, 1.0, "USD");
+                let price = |ticks: i64| ticks as f64 * mintick;
+                for limit in (-5_000..50_000).step_by(step) {
+                    let past = i64::from(assumption);
+                    for (buy, ticks) in [(true, limit - past), (false, limit + past)] {
+                        assert_eq!(
+                            broker.limit_trigger_price(buy, price(limit)),
+                            price(ticks),
+                            "limit {limit}, {assumption} ticks past it at {mintick}, buy {buy}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// One order of a random script, in whole ticks.
+    #[derive(Clone, Copy, Debug)]
+    enum TickOrder {
+        Entry {
+            id: u64,
+            sign: f64,
+            limit: Option<i32>,
+            stop: Option<i32>,
+        },
+        Exit {
+            id: u64,
+            from_entry: Option<u64>,
+            /// Profit, loss, trail points and trail offset.
+            distances: [Option<i32>; 4],
+            /// Limit, stop and trail price.
+            prices: [Option<i32>; 3],
+        },
+    }
+
+    /// The trades of `script` on `bars` at `mintick`: direction, entry bar and
+    /// price, exit bar and price, and the leg that closed.
+    fn trades_at_tick(
+        cfg: &BrokerConfig,
+        mintick: f64,
+        bars: &[[i32; 4]],
+        script: &[Vec<TickOrder>],
+    ) -> Vec<(f64, u32, f64, u32, f64, Option<String>)> {
+        // A written price as a script works it out: a base and a distance.
+        let price = |ticks: i32| f64::from(ticks - 7) * mintick + 7.0 * mintick;
+        let distance = |ticks: i32| f64::from(ticks) * mintick / mintick;
+        let mut broker = Broker::new_with_symbol(cfg, mintick, 1.0, 1.0, "USD");
+        for (index, (bar, orders)) in bars.iter().zip(script).enumerate() {
+            let [open, high, low, close] = bar.map(|ticks| f64::from(ticks) * mintick);
+            script_bar(&mut broker, index, (open, high, low, close), |b| {
+                for order in orders {
+                    match *order {
+                        TickOrder::Entry {
+                            id,
+                            sign,
+                            limit,
+                            stop,
+                        } => b.place_entry(
+                            alloc::format!("E{id}"),
+                            sign,
+                            Some(1.0),
+                            limit.map(price),
+                            stop.map(price),
+                            OrderMetadata::default(),
+                        ),
+                        TickOrder::Exit {
+                            id,
+                            from_entry,
+                            distances: [profit, loss, trail_points, trail_offset],
+                            prices: [limit, stop, trail_price],
+                        } => b.place_exit(
+                            alloc::format!("X{id}"),
+                            from_entry.map(|id| alloc::format!("E{id}")),
+                            None,
+                            None,
+                            profit.map(distance),
+                            limit.map(price),
+                            loss.map(distance),
+                            stop.map(price),
+                            trail_price.map(price),
+                            trail_points.map(distance),
+                            trail_offset.map(distance),
+                            ExitMetadata {
+                                comment_profit: Some("profit".into()),
+                                comment_loss: Some("loss".into()),
+                                comment_trailing: Some("trailing".into()),
+                                ..ExitMetadata::default()
+                            },
+                        ),
+                    }
+                }
+            });
+        }
+        broker
+            .trades
+            .iter()
+            .map(|trade| {
+                (
+                    trade.sign,
+                    trade.entry_bar,
+                    trade.entry_price,
+                    trade.exit_bar,
+                    trade.exit_price,
+                    trade.comment.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// With a tick of 1 every level is an exact integer. The same orders on
+    /// the same bars in decimal ticks must close the same trades on the same
+    /// bars, at the same number of ticks.
+    #[test]
+    fn decimal_ticks_trade_like_whole_ticks() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |bound: u64| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % bound
+        };
+        let runs = if cfg!(miri) { 3 } else { 3_000 };
+        let (mut closed, mut legs) = (0, [0; 3]);
+        for run in 0..runs {
+            let cfg = BrokerConfig {
+                initial_capital: 1e12,
+                margin_long: 0.0,
+                margin_short: 0.0,
+                pyramiding: 1 + below(3) as u32,
+                slippage: below(3) as u32,
+                backtest_fill_limits_assumption: below(4) as u32,
+                process_orders_on_close: below(4) == 0,
+                ..config()
+            };
+            let mut last = 100 + below(3_000) as i32;
+            let mut bars = Vec::new();
+            let mut script = Vec::new();
+            while bars.len() < 24 {
+                let open = last + below(5) as i32 - 2;
+                let close = open + below(9) as i32 - 4;
+                let high = open.max(close) + below(5) as i32;
+                let low = open.min(close) - below(5) as i32;
+                // The nearer extreme comes first on the assumed path. Decimal
+                // prices can break an exact tie either way, which is a
+                // matter of the path and not of the levels tested here.
+                if high - open == open - low {
+                    continue;
+                }
+                last = close;
+                bars.push([open, high, low, close]);
+                let mut orders = Vec::new();
+                if below(3) == 0 {
+                    let mut near = || (below(2) == 0).then(|| close + below(9) as i32 - 4);
+                    let (limit, stop) = (near(), near());
+                    orders.push(TickOrder::Entry {
+                        id: below(3),
+                        sign: if below(2) == 0 { 1.0 } else { -1.0 },
+                        limit,
+                        stop,
+                    });
+                }
+                if below(3) == 0 {
+                    let id = below(2);
+                    let from_entry = (below(2) == 0).then(|| below(3));
+                    let distances = [(); 4].map(|()| (below(2) == 0).then(|| below(8) as i32));
+                    let prices =
+                        [(); 3].map(|()| (below(4) == 0).then(|| close + below(13) as i32 - 6));
+                    orders.push(TickOrder::Exit {
+                        id,
+                        from_entry,
+                        distances,
+                        prices,
+                    });
+                }
+                script.push(orders);
+            }
+            let whole = trades_at_tick(&cfg, 1.0, &bars, &script);
+            closed += whole.len();
+            for (_, _, _, _, _, leg) in &whole {
+                for (count, name) in legs.iter_mut().zip(["profit", "loss", "trailing"]) {
+                    *count += usize::from(leg.as_deref() == Some(name));
+                }
+            }
+            for mintick in [0.1, 0.01, 0.05, 0.00001, 0.0001, 0.25, 1.0 / 32.0] {
+                let expected: Vec<_> = whole
+                    .iter()
+                    .cloned()
+                    .map(|(sign, entry_bar, entry, exit_bar, exit, leg)| {
+                        (
+                            sign,
+                            entry_bar,
+                            entry * mintick,
+                            exit_bar,
+                            exit * mintick,
+                            leg,
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    trades_at_tick(&cfg, mintick, &bars, &script),
+                    expected,
+                    "run {run}, tick {mintick}, {cfg:?}\n{bars:?}\n{script:?}"
+                );
+            }
+        }
+        if !cfg!(miri) {
+            assert!(closed > 5_000, "{closed} trades");
+            assert!(legs.iter().all(|count| *count > 500), "{legs:?}");
         }
     }
 
