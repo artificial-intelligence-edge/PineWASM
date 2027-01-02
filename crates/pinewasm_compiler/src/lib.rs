@@ -658,6 +658,10 @@ fn compile_stages(
     if has_errors(&result.diagnostics) {
         return result;
     }
+    if let Some(diagnostic) = missing_output(&mir) {
+        result.diagnostics.push(diagnostic);
+        return result;
+    }
     if options.emit_mir {
         result.mir_debug = Some(pinewasm_mir::dump_mir_annotated(&mir));
         sw.timings.dumps_ms += sw.lap();
@@ -708,6 +712,55 @@ fn compile_stages(
     result.program = Some(program);
     result.success = true;
     result
+}
+
+/// Check the complete script after lowering has reported invalid risk
+/// directives. Calls in conditional blocks count even when the branch never
+/// runs. Only the main program can create chart outputs.
+fn missing_output(body: &pinewasm_mir::MirBody) -> Option<Diagnostic> {
+    use pinewasm_hir::OrderKind;
+    use pinewasm_mir::MirInstr;
+
+    let metadata = &body.metadata;
+    let (span, message) = if let Some(indicator) = &metadata.indicator {
+        (indicator.span, "an indicator must produce an output")
+    } else if let Some(strategy) = &metadata.strategy {
+        (
+            strategy.span,
+            "a strategy must place an order or produce an output",
+        )
+    } else {
+        // Libraries have an export requirement. Undeclared fragments get W0001.
+        return None;
+    };
+    if !metadata.plots.is_empty() || !metadata.visuals.is_empty() || !metadata.fills.is_empty() {
+        return None;
+    }
+    let strategy = metadata.strategy.is_some();
+    let output = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instrs)
+        .any(|instr| match instr {
+            MirInstr::RegisterDrawing { .. }
+            | MirInstr::Log { .. }
+            | MirInstr::Alert { .. }
+            | MirInstr::AlertCondition { .. } => true,
+            MirInstr::Order {
+                kind:
+                    OrderKind::Entry
+                    | OrderKind::Order
+                    | OrderKind::Exit
+                    | OrderKind::Close
+                    | OrderKind::CloseAll,
+                ..
+            } => strategy,
+            _ => false,
+        });
+    (!output).then(|| {
+        Diagnostic::error(codes::E0255, message)
+            .with_label(span, "add a plot, drawing, alert or log call")
+    })
 }
 
 /// A warning for each int of a `request.security_lower_tf` expression that can hold a

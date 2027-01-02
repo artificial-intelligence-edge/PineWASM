@@ -321,11 +321,19 @@ Notes on the grammar:
   never both — the two are mutually exclusive top-level declarations
   (`E0240`). A duplicate `strategy(...)` is `E0213`. See runtime.md's
   broker-emulator section for the honored vs. metadata parameters.
+- **Minimum output.** An indicator or strategy must create a plot visual,
+  drawing, alert trigger, or Pine log. A strategy can also satisfy this
+  rule by placing an order. A call in a conditional block
+  counts, even if the block never runs. A hidden plot counts too.
+  `alertcondition()` creates a trigger only in an indicator, but it counts
+  in a strategy too (*assumed*). An unused helper, a risk rule, a
+  cancellation or a `runtime.error()` alone leaves the script without an
+  output (`E0255`). See the [output tests](../crates/pinewasm_compiler/tests/minimum_output.rs).
 - **Order primitives.** A strategy places orders with
-  `strategy.entry/order/exit/close/close_all/cancel/cancel_all`, directed by
-  the `strategy.long`/`strategy.short` constants. They are effect calls that
-  may execute conditionally inside `if`/`switch` blocks and require a
-  `strategy(...)` declaration; using one in an
+  `strategy.entry/order/exit/close/close_all` and cancels pending orders with
+  `strategy.cancel/cancel_all`. These calls can execute conditionally
+  inside `if`/`switch` blocks and require a `strategy(...)` declaration.
+  Using one in an
   indicator (or with no strategy decl) is `E0241`. The broker emulator fills
   them — market orders at the next bar's open, limit/stop orders intrabar
   against the bar's OHLC, or against lower bars with `use_bar_magnifier` — and reports the resulting trades, signed position,
@@ -4344,6 +4352,7 @@ assignment.
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
 | E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
+| E0255 | error | An indicator has no output, or a strategy has neither an output nor an order placement command. |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017` |
