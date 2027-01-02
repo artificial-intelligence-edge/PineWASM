@@ -987,22 +987,42 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   explicit zone with constant fields can be folded for an input default.
 - **`timestamp(dateString)`** parses constant text at compile time, so it
   can supply the default for `input.time`. Constant text that the compiler
-  does not fold, such as a `str.replace` result, is parsed during the run and
-  gives a `const int` that an input default cannot use. For other strings the
-  result is a `series int`. Parsing uses UTC for a missing zone and midnight
+  does not fold is parsed during the run and gives a `const int` that an input
+  default cannot use. For other strings the result is a `series int`, and the
+  text follows other rules (see below). Parsing uses UTC for a missing zone and midnight
   for a missing clock. Neither default depends on the chart, unlike the
   numeric form above.
-  Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
+  Accepted constant forms include `2024-01-01`, `2024-01-01 09:30`,
   `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
-  A two-digit year is read literally, so `1 Jan 24` is in the year 24.
+  After a month name, a year from 0 to 49 means 2000 to 2049 and one from 50 to
+  99 means 1950 to 1999, so `1 Jan 24` and `1 Jan 0024` are in 2024. Every other
+  year up to 275760 is read as it is written. The other forms need four digits,
+  so the year 24 is `0024-01-01`. A sign is refused.
   Fractional seconds are not supported.
   Invalid calendar dates in text known to the compiler produce `E0204`. A
   missing string gives `na`. A string declared as `string s = na` is empty
-  text, which is not a date. An unrecognized runtime date or zone stops
-  execution with `Unsupported` at the call site.
+  text, which is not a date.
+
+  Text that is not one constant, such as an input, a choice between two
+  literals or a field of an object, follows its own rules. A variable or
+  parameter that holds one constant text follows the rules for constants, also
+  where it is declared `simple` or `series`.
+  - A year is read as it is written, with an optional sign: `1 Jan 24` and
+    `24-01-01` are in the year 24.
+  - An ISO date needs `T` before its clock, as in `2024-01-01T09:30`. The month,
+    the day, the minutes and the seconds can be left out, and a fraction of a
+    second can follow the seconds. Months, days and clock fields have one or two
+    digits. `Z`, `+05:30`, `+0530` or `+05` can follow the clock directly.
+  - A date with a month name has single spaces: `1 Jan 2024`, `1 January 2024` or
+    `Jan 1 2024`, then an optional clock such as `09:30`, then an optional `Z`,
+    `+0530` or offset such as `GMT+3`. Names such as `America/New_York` and
+    weekdays are not read.
+  - Text that is not a date in these forms gives `na`, and the run goes on. So
+    `2024-01-01 09:30` from an input is `na`. Only an offset from UTC or GMT
+    that does not exist, such as `GMT+19`, stops the run with `Unsupported`.
 - **`ticker.*`** — a constructed ID carries a symbol and its modifiers.
   `ticker.new` creates one. `ticker.modify` changes only supplied options.
   `ticker.inherit` applies the first symbol's explicit modifiers to the second

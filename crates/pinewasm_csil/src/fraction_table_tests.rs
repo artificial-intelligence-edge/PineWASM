@@ -61,9 +61,9 @@ fn every_pure_function_has_a_decision() {
         seen += 1;
         func = next_purefunc(func);
     }
-    // Four float accessors are added to the 69 pure-function families.
+    // Four float accessors are added to the 70 pure-function families.
     // Enumeration and the decision match must still cover every variant.
-    assert_eq!(seen, 78);
+    assert_eq!(seen, 79);
 }
 
 #[test]
@@ -515,7 +515,8 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
         Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
         Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
-        Some(PureFunc::TimestampString) => PureFunc::StructuredTicker(TickerFunc::New),
+        Some(PureFunc::TimestampString) => PureFunc::TimestampSeriesString,
+        Some(PureFunc::TimestampSeriesString) => PureFunc::StructuredTicker(TickerFunc::New),
         Some(PureFunc::StructuredTicker(_)) => PureFunc::TickerPrefix,
         Some(PureFunc::TickerPrefix) => PureFunc::TickerSymbol,
         Some(PureFunc::TickerSymbol) => return None,
@@ -757,7 +758,7 @@ fn expected_purefunc(func: PureFunc) -> &'static str {
         PureFunc::TimeOpen => "5:Other[3,4]",
         PureFunc::TimeClose => "5:Other[3,4]",
         PureFunc::Timestamp | PureFunc::TimestampExchange => "6:Other[0,1,2,3,4,5]",
-        PureFunc::TimestampString => "1:Other[]",
+        PureFunc::TimestampString | PureFunc::TimestampSeriesString => "1:Other[]",
         PureFunc::TimestampTz => "7:Other[1,2,3,4,5,6]",
         PureFunc::CastInt => "1:Numeric[]",
         PureFunc::CastFloat => "1:Numeric[]",

@@ -5896,10 +5896,13 @@ plot(timestamp("1970-01-0" + str.tostring(bar_index + 1)))
     let loaded = Loaded::new(&module);
     let data = synthetic_data(4);
     for (text, outcome) in [
-        ("3 Nov 2024 01:30 America/New_York", Agreement::Finished),
-        ("Wed, 31 Dec 1969 23:59:59 +0000", Agreement::Finished),
+        ("3 Nov 2024 01:30 GMT-5", Agreement::Finished),
+        ("31 Dec 1969 23:59:59 +0000", Agreement::Finished),
         ("2024-01-01T12:34:56-05:00", Agreement::Finished),
-        ("2023-02-29", Agreement::Stopped),
+        ("1 Jan 24", Agreement::Finished),
+        // Text that is not a date gives na.
+        ("2023-02-29", Agreement::Finished),
+        ("3 Nov 2024 01:30 GMT+19", Agreement::Stopped),
     ] {
         let mut options = RunOptions::default();
         options.inputs.insert(0, InputValue::String(text.into()));

@@ -1025,6 +1025,7 @@ mod tests {
             pinewasm_hir::PureFunc::SyminfoTicker,
             pinewasm_hir::PureFunc::TimestampExchange,
             pinewasm_hir::PureFunc::TimestampString,
+            pinewasm_hir::PureFunc::TimestampSeriesString,
             pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::New),
             pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Modify),
             pinewasm_hir::PureFunc::StructuredTicker(pinewasm_hir::TickerFunc::Heikinashi),

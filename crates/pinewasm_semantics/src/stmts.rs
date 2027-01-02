@@ -2148,6 +2148,7 @@ impl<'r> Analyzer<'r> {
             && self.ast_foldable_number(value))
         .then(|| self.ta_known_number(&value_hir))
         .flatten();
+        let const_text = self.is_const_text(&value_hir);
         let mut value_hir = value_hir;
         if let Some(qualifier) = declared_qualifier {
             // `const` on a reference prevents rebinding, but its contents and
@@ -2377,6 +2378,9 @@ impl<'r> Analyzer<'r> {
             self.values_from_text_calls.insert(id);
         }
         self.keep_folded(id, const_value);
+        if const_text && !known_carried_scalar && symbol_qualifier != Qualifier::Const {
+            self.widened_const_texts.insert(id);
+        }
         if let Some(mask) = default_display_mask {
             self.default_display_masks.insert(id, mask);
         }
@@ -2690,6 +2694,7 @@ impl<'r> Analyzer<'r> {
         self.ta_int_inputs.remove(&symbol_id);
         self.ta_int_formulas.remove(&symbol_id);
         self.const_input_values.remove(&symbol_id);
+        self.widened_const_texts.remove(&symbol_id);
         self.consts_from_user_functions.remove(&symbol_id);
         self.long_const_strings.remove(&symbol_id);
         self.held_input_display_bits.remove(&symbol_id);

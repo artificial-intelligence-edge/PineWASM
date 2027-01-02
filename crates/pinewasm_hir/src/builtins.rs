@@ -1745,8 +1745,12 @@ pub enum PureFunc {
     /// fields. Appended so older readers reject this tag instead of silently
     /// treating the wall-clock time as UTC.
     TimestampExchange,
-    /// Parse one date string on the executing bar.
+    /// Parse constant text that only the run computes. Text that is not a date
+    /// stops the run.
     TimestampString,
+    /// Parse text that can change during the run. Text that is not a date gives
+    /// `na`.
+    TimestampSeriesString,
     /// Compose a ticker ID while retaining its base and modifiers.
     StructuredTicker(TickerFunc),
     /// Exchange of a plain or constructed ticker ID.
@@ -1973,7 +1977,8 @@ impl PureFunc {
             PureFunc::Timestamp
             | PureFunc::TimestampExchange
             | PureFunc::TimestampTz
-            | PureFunc::TimestampString => "timestamp",
+            | PureFunc::TimestampString
+            | PureFunc::TimestampSeriesString => "timestamp",
             PureFunc::CastInt => "int",
             PureFunc::CastFloat => "float",
             PureFunc::CastBool => "bool",
@@ -2074,7 +2079,7 @@ impl PureFunc {
             // bars_back=0, and timeframe_bars_back=0 after the required
             // timeframe string.
             PureFunc::TimeOpen | PureFunc::TimeClose => (5, 5),
-            PureFunc::TimestampString => (1, 1),
+            PureFunc::TimestampString | PureFunc::TimestampSeriesString => (1, 1),
             // Numeric timestamp calls supply six fields after clock defaults
             // are filled in. The explicit timezone adds one leading string.
             PureFunc::Timestamp | PureFunc::TimestampExchange => (6, 6),

@@ -2634,6 +2634,7 @@ impl<'r> Analyzer<'r> {
             // strengthens the argument's qualifier. Host-valued literals are
             // not source-closed even when their binding has no input leaves.
             let source_closed_active_origin = self.source_closed_active_expr_is_proven(&value);
+            let const_text = self.is_const_text(&value);
             // Keep the caller's direct integer input even when a series
             // parameter strengthens its qualifier. This also covers an
             // inline input.int(...) with no caller-side name.
@@ -2763,6 +2764,9 @@ impl<'r> Analyzer<'r> {
             let persistent_argument = matches!(&value.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent);
             if !persistent_argument {
+                if const_text && value.qualifier != Qualifier::Const {
+                    self.widened_const_texts.insert(temp_id);
+                }
                 if self.const_accessor_expr_is_stable(&value) {
                     self.const_accessor_stable_symbols.insert(temp_id);
                 }
@@ -4188,20 +4192,17 @@ impl<'r> Analyzer<'r> {
                     && Self::literal_date_choices(&first)
                 {
                     let mut choice = first;
-                    if Self::fold_timestamp_choices(&mut choice).is_none() {
-                        self.error(
-                            codes::E0204,
-                            "invalid calendar date in timestamp choice",
-                            values[0].span(),
-                            "use valid date literals",
-                        );
-                        return self.error_expr(span);
-                    }
+                    Self::fold_timestamp_choices(&mut choice);
                     choice.qualifier = Qualifier::Series;
                     choice.span = span;
                     return choice;
                 }
-                return Self::runtime_date_string(first, Qualifier::Series, span);
+                let func = if self.is_const_text(&first) {
+                    PureFunc::TimestampString
+                } else {
+                    PureFunc::TimestampSeriesString
+                };
+                return Self::runtime_date_string(func, first, Qualifier::Series, span);
             }
             let Some(InputValue::String(text)) = self.const_input_value_from_hir(&first) else {
                 if self.report_long_const_string(&first, values[0].span()) {
@@ -4211,7 +4212,12 @@ impl<'r> Analyzer<'r> {
                 // a call that the compiler does not fold or a missing string.
                 // The result keeps the qualifier, like other pure calls. A
                 // place that needs the value itself still refuses it.
-                return Self::runtime_date_string(first, Qualifier::Const, span);
+                return Self::runtime_date_string(
+                    PureFunc::TimestampString,
+                    first,
+                    Qualifier::Const,
+                    span,
+                );
             };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
             return match pinewasm_tz::parse_date_string(&text) {
@@ -4331,10 +4337,15 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Parse the text on the executing bar.
-    fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
+    fn runtime_date_string(
+        func: PureFunc,
+        text: HirExpr,
+        qualifier: Qualifier,
+        span: Span,
+    ) -> HirExpr {
         HirExpr {
             kind: HirExprKind::CallPure {
-                func: PureFunc::TimestampString,
+                func,
                 args: vec![text],
             },
             ty: Type::Int,
@@ -4344,10 +4355,13 @@ impl<'r> Analyzer<'r> {
     }
 
     // Check the entire tree before mutating it. A mixed literal and input
-    // selection must still supply the runtime parser with a string.
+    // selection must still supply the runtime parser with a string, and so
+    // must a text that stops the run.
     fn literal_date_choices(choice: &HirExpr) -> bool {
         match &choice.kind {
-            HirExprKind::ConstString(_) => true,
+            HirExprKind::ConstString(text) => {
+                pinewasm_tz::parse_series_date_string(text.as_str()).is_ok()
+            }
             HirExprKind::Ternary { then_e, else_e, .. } => {
                 Self::literal_date_choices(then_e) && Self::literal_date_choices(else_e)
             }
@@ -4357,19 +4371,21 @@ impl<'r> Analyzer<'r> {
 
     /// Keep each selector and its evaluation order. Only literal leaves
     /// can be replaced without changing when effects or errors occur.
-    fn fold_timestamp_choices(choice: &mut HirExpr) -> Option<()> {
+    fn fold_timestamp_choices(choice: &mut HirExpr) {
         match &mut choice.kind {
             HirExprKind::ConstString(text) => {
-                choice.kind = HirExprKind::ConstInt(pinewasm_tz::parse_date_string(text.as_str())?);
+                choice.kind = match pinewasm_tz::parse_series_date_string(text.as_str()) {
+                    Ok(Some(time)) => HirExprKind::ConstInt(time),
+                    _ => HirExprKind::ConstNa,
+                };
             }
             HirExprKind::Ternary { then_e, else_e, .. } => {
-                Self::fold_timestamp_choices(then_e)?;
-                Self::fold_timestamp_choices(else_e)?;
+                Self::fold_timestamp_choices(then_e);
+                Self::fold_timestamp_choices(else_e);
             }
-            _ => return None,
+            _ => {}
         }
         choice.ty = Type::Int;
-        Some(())
     }
 }
 

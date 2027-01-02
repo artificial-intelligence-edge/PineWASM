@@ -490,10 +490,12 @@ String work is metered by inspected or
 projected UTF-8 bytes and reserves the cumulative run-wide string budget; it
 is not a flat-cost pure surface.
 
-`CALL_PURE TimestampString 1` takes one string and returns an integer
-timestamp in milliseconds. Constant dates are folded in the compiler.
-The runtime checks the string lane and meters the input bytes. Earlier
-readers reject this new tag. The existing six- and seven-operand numeric
+`CALL_PURE TimestampString 1` and `CALL_PURE TimestampSeriesString 1` take one
+string and return an integer timestamp in milliseconds. The first reads constant
+text and stops the run for text that is not a date. The second reads text that can
+change during the run and gives `na` for such text. Constant dates are folded in
+the compiler. The runtime checks the string lane and meters the input bytes.
+Earlier readers reject these tags. The existing six- and seven-operand numeric
 calls retain their layouts.
 
 The **color** type uses the single `PUSH_COLOR r g b t` opcode. `#RRGGBB` /

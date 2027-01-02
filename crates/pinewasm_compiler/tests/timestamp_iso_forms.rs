@@ -200,7 +200,7 @@ fn named_date_string_choices_keep_the_selector_and_series_qualifier() {
 indicator("Dates")
 use = input.bool(true)
 const int base = timestamp(dateString = "1970-01-01T00:00:00Z")
-int next = timestamp(dateString = use ? (bar_index % 2 == 0 ? "1970-01-02T00:00:00Z" : "Thu, 01 Jan 1970 00:00:00 +0000") : "1969-12-31")
+int next = timestamp(dateString = use ? (bar_index % 2 == 0 ? "1970-01-02T00:00:00Z" : "01 Jan 1970 00:00:00 +0000") : "1969-12-31")
 plot(next - base)
 plot(timestamp(2024, 2, 30) - timestamp("2024-03-01"))
 "#;
@@ -238,10 +238,6 @@ plot(timestamp(2024, 2, 30) - timestamp("2024-03-01"))
         (
             r#"simple int x = timestamp(input.string("1970-01-01"))"#,
             "E0226",
-        ),
-        (
-            r#"x = timestamp(bar_index == 0 ? "1970-01-01" : "1970-02-30")"#,
-            "E0204",
         ),
     ] {
         let source = format!("//@version=6\nindicator(\"Dates\")\n{body}\nplot(close)");
@@ -350,5 +346,92 @@ fn unconfirmed_and_malformed_forms_stay_rejected() {
             codes.iter().any(|code| code.as_deref() == Some("E0204")),
             "{date}: {codes:?}"
         );
+    }
+}
+
+#[test]
+fn a_short_year_after_a_month_name_is_in_this_century_or_the_last() {
+    for (date, expected) in [
+        // Days from 1970-01-01 to the date in 2000 to 2049 or 1950 to 1999.
+        ("1 Jan 24", 19_723 * DAY_MS),
+        ("01 Jan 24 00:00 +0000", 19_723 * DAY_MS),
+        (
+            "1 January 24 09:30 America/New_York",
+            19_723 * DAY_MS + 52_200_000,
+        ),
+        ("Mon, 1 Jan 24 00:00 +0000", 19_723 * DAY_MS),
+        ("Jan 1 24", 19_723 * DAY_MS),
+        ("Jan 1, 24", 19_723 * DAY_MS),
+        ("29 Feb 24", 19_782 * DAY_MS),
+        ("05 Jan 15 00:00 +0000", 16_440 * DAY_MS),
+        ("24 Jan 01", 11_346 * DAY_MS),
+        ("1 Jan 00", 10_957 * DAY_MS),
+        ("1 Jan 4", 12_418 * DAY_MS),
+        ("1 Jan 49", 28_855 * DAY_MS),
+        ("1 Jan 50", -7_305 * DAY_MS),
+        ("1 Jan 99", 10_592 * DAY_MS),
+        // Zeros in front do not change the year.
+        ("1 Jan 024", 19_723 * DAY_MS),
+        ("1 Jan 0024", 19_723 * DAY_MS),
+        ("1 Jan 0099", 10_592 * DAY_MS),
+        ("1 Jan 00002024", 19_723 * DAY_MS),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+        // Constant text that only the run computes follows the same rule.
+        let source =
+            format!("//@version=6\nindicator(\"t\")\nplot(timestamp(str.trim(\" {date} \")))\n");
+        let data = MarketData {
+            open: vec![1.],
+            high: vec![1.],
+            low: vec![1.],
+            close: vec![1.],
+            volume: vec![1.],
+            ..MarketData::default()
+        };
+        let run = compile_and_run(
+            &source,
+            &data,
+            CompileOptions::default(),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            run.plots[0].values,
+            [Value::Float(expected as f64)],
+            "{date}"
+        );
+    }
+}
+
+#[test]
+fn other_years_keep_their_value() {
+    for (date, expected) in [
+        // Days from 1970-01-01 in the proleptic Gregorian calendar.
+        ("1 Jan 2024", 19_723 * DAY_MS),
+        ("1 Jan 1924", -16_802 * DAY_MS),
+        ("1 Jan 100", -683_003 * DAY_MS),
+        ("1 Jan 124", -674_238 * DAY_MS),
+        ("1 Jan 12024", 3_672_148 * DAY_MS),
+        ("1 Jan 275760", 99_999_744 * DAY_MS),
+        ("0024-01-01", -710_762 * DAY_MS),
+        ("31 Dec 9999", 2_932_896 * DAY_MS),
+    ] {
+        assert_eq!(input_time_default(date), Ok(expected), "{date}");
+    }
+}
+
+#[test]
+fn a_constant_year_has_no_sign_and_an_end() {
+    for date in [
+        "1 Jan +24",
+        "1 Jan +2024",
+        "Jan 1, +2024",
+        "1 Jan -100",
+        "1 Jan 275761",
+        "1 Jan 99999999999999999999",
+        "24-01-01",
+        "+2024-01-01",
+    ] {
+        let codes = input_time_default(date).expect_err(date);
+        assert!(codes.contains(&Some("E0204".into())), "{date}: {codes:?}");
     }
 }

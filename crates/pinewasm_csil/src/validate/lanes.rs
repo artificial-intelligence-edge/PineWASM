@@ -360,6 +360,7 @@ pub fn pure_row(func: PureFunc, argc: u8) -> PureRow {
         | PureFunc::Timestamp
         | PureFunc::TimestampExchange
         | PureFunc::TimestampString
+        | PureFunc::TimestampSeriesString
         | PureFunc::TimestampTz
         | PureFunc::WeekOfYear
         | PureFunc::Calendar(_) => Fixed(Lane::I64),

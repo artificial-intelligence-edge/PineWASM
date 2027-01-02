@@ -14161,16 +14161,18 @@ impl Vm {
         name: &str,
         pc: usize,
     ) -> Result<pinewasm_tz::TimeZone<'static>, RuntimeError> {
-        resolve_timezone(name).ok_or_else(|| {
-            self.fail(
-                RuntimeErrorKind::Unsupported,
-                format!(
-                    "timezone `{name}` is not a timezone PineWASM knows: give an IANA name such as `America/New_York` (IANA release {}) or a fixed offset such as `UTC-5`",
-                    pinewasm_tz::TZDATA_VERSION
-                ),
-                pc,
-            )
-        })
+        resolve_timezone(name).ok_or_else(|| self.unknown_zone(name, pc))
+    }
+
+    fn unknown_zone(&self, name: &str, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::Unsupported,
+            format!(
+                "timezone `{name}` is not a timezone PineWASM knows: give an IANA name such as `America/New_York` (IANA release {}) or a fixed offset such as `UTC-5`",
+                pinewasm_tz::TZDATA_VERSION
+            ),
+            pc,
+        )
     }
 
     /// Interpret calendar fields as wall time. Keep the same checked range
@@ -15078,6 +15080,16 @@ impl Vm {
                         )
                     })?)
                 }
+                _ => Value::Na,
+            },
+            PureFunc::TimestampSeriesString => match &args[0] {
+                Value::String(text) => match pinewasm_tz::parse_series_date_string(text) {
+                    Ok(Some(time)) => Value::Int(time),
+                    Ok(None) => Value::Na,
+                    Err(pinewasm_tz::InvalidOffset(zone)) => {
+                        return Err(self.unknown_zone(zone, pc));
+                    }
+                },
                 _ => Value::Na,
             },
             // timestamp(year, month, day, hour, minute, second): six ints (UTC

@@ -484,6 +484,10 @@ struct Analyzer<'r> {
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
     const_input_values: HashMap<SymbolId, ConstValue>,
+    /// Variables and parameters that hold one constant text although they are
+    /// declared `simple` or `series`. A date in them follows the rules for
+    /// constant dates.
+    widened_const_texts: HashSet<SymbolId>,
     /// A user function result can be const but cannot supply an input default.
     /// Count resolved calls and reads of their aliases during analysis, before
     /// inlining and short-circuit lowering erase them. Each initializer and
@@ -1653,6 +1657,7 @@ impl<'r> Analyzer<'r> {
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
+            widened_const_texts: HashSet::new(),
             user_function_values: 0,
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),

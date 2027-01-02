@@ -95,7 +95,7 @@ ReadLowerTfProgram	0	0
 LimitRequest	0	0
 ReadDynamicRequest	0	0
 [CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity ReadLowerTfProgram LimitRequest ReadDynamicRequest
-[PureFunc] 78 variants, 48 exercised, 30 never exercised
+[PureFunc] 79 variants, 48 exercised, 31 never exercised
 Na	7	78
 Nz	3	516
 MathAbs	2	358
@@ -171,10 +171,11 @@ SyminfoPrefix	0	0
 SyminfoTicker	0	0
 TimestampExchange	0	0
 TimestampString	0	0
+TimestampSeriesString	0	0
 StructuredTicker	2	0
 TickerPrefix	0	0
 TickerSymbol	0	0
-[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar Ticker SyminfoPrefix SyminfoTicker TimestampExchange TimestampString TickerPrefix TickerSymbol
+[PureFunc never exercised] StrReplace StrEndswith StrLower StrTrim StrRepeat StrMatch StrFormatTime ColorNew ColorRgb ColorFromGradient ColorR ColorG ColorB ColorT ColorGFloat ColorBFloat StrategyDefaultEntryQty TimeClose Timestamp TimestampTz CastColor WeekOfYear Calendar Ticker SyminfoPrefix SyminfoTicker TimestampExchange TimestampString TimestampSeriesString TickerPrefix TickerSymbol
 ";
 
 pub const PINNED: &str = r"# [modules] A program line is `P<TAB><program id>`. Each tier line under it is
