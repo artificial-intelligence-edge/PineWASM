@@ -30,6 +30,32 @@ impl OrderDirection {
     }
 }
 
+/// The chart type of the bars that a host supplies. It decides all seven
+/// `chart.is_*` values and does not convert any bar.
+///
+/// The serialized names are those of the `ticker.*()` functions, in lowercase:
+/// `standard`, `heikinashi`, `renko`, `kagi`, `linebreak` and `pointfigure`.
+/// `range` has no such function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartType {
+    /// Candles, bars, lines and every other chart type not listed below.
+    #[default]
+    Standard,
+    /// Heikin Ashi: `chart.is_heikinashi` is true.
+    HeikinAshi,
+    /// Renko: `chart.is_renko` is true.
+    Renko,
+    /// Kagi: `chart.is_kagi` is true.
+    Kagi,
+    /// Line break: `chart.is_linebreak` is true.
+    LineBreak,
+    /// Point and figure: `chart.is_pnf` is true.
+    PointFigure,
+    /// Range: `chart.is_range` is true.
+    Range,
+}
+
 /// The built-in market/context series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinSeries {
@@ -54,8 +80,9 @@ pub enum BuiltinSeries {
     /// `time_close` — the bar's close time in UNIX epoch milliseconds,
     /// `series int`. A supplied close takes precedence over a calculated one.
     TimeClose,
-    /// `timenow` — the current time. Deterministic in this VM: it equals the
-    /// last bar's close time on every bar (see docs/runtime.md). `series int`.
+    /// `timenow` — the clock that the host supplies for the run or for a live
+    /// tick, or else the last bar's close time (see docs/runtime.md). The VM never
+    /// reads the system clock. `series int`.
     Timenow,
     /// `last_bar_index` — the `bar_index` of the last bar in the dataset,
     /// `series int` (same value on every bar in historical execution).
@@ -216,7 +243,6 @@ pub enum BuiltinSeries {
     /// `timeframe.isseconds` — true when the timeframe is in seconds, `bool`.
     TimeframeIsseconds,
     /// `timeframe.isticks` — true when the timeframe is tick-based, `bool`.
-    /// This VM has no tick timeframes, so it is always false.
     TimeframeIsticks,
     /// `timeframe.change(tf)` is a function (see the analyzer), not a variable;
     /// no series variant is needed.
@@ -246,7 +272,7 @@ pub enum BuiltinSeries {
     SyminfoRoot,
     /// `syminfo.prefix` — the exchange prefix, `string` (default "").
     SyminfoPrefix,
-    /// `syminfo.session` — the session specification, `string` (default "").
+    /// `syminfo.session` — the active session name, `string` (default "regular").
     SyminfoSession,
     /// `syminfo.timezone` — the exchange timezone, `string` (default "UTC").
     SyminfoTimezone,
@@ -267,16 +293,12 @@ pub enum BuiltinSeries {
 
     // ---- session.* — session-position predicates. ----
     /// `session.isfirstbar` — true on the first bar of the session, `bool`.
-    /// This headless VM has one continuous session, so it is true on bar 0.
     SessionIsfirstbar,
-    /// `session.isfirstbar_regular` — like `isfirstbar` for the regular
-    /// session; true on bar 0 here, `bool`.
+    /// `session.isfirstbar_regular` — the first available regular bar.
     SessionIsfirstbarRegular,
-    /// `session.islastbar` — true on the last bar of the session, `bool`.
-    /// True on the final bar of the run here.
+    /// `session.islastbar` — a bar that reaches the session close.
     SessionIslastbar,
-    /// `session.islastbar_regular` — like `islastbar` for the regular session;
-    /// true on the final bar here, `bool`.
+    /// `session.islastbar_regular` — a bar that reaches the regular close.
     SessionIslastbarRegular,
     /// `session.ismarket` — true during the regular market session, `bool`.
     /// This VM models a single always-regular session, so it is always true.
@@ -303,7 +325,7 @@ pub enum BuiltinSeries {
     Ask,
     /// `syminfo.expiration_date` — a host-provided UNIX timestamp (epoch ms)
     /// for the start of the last day of a non-continuous futures contract.
-    /// PineWASM currently models this as `series int`; the host is responsible
+    /// PineWASM models this as `simple int`; the host is responsible
     /// for applicability and omission produces `na`.
     SyminfoExpirationDate,
     // ---- SYMINFO fundamentals (host-or-default, `na` by default). Company
@@ -311,13 +333,13 @@ pub enum BuiltinSeries {
     // `SymInfo` field; no real-time data feed is involved. Field
     // names follow the Pine Script naming convention. ----
     /// `syminfo.employees` — the number of employees the company has,
-    /// `series int`. Host-or-default `na`.
+    /// `simple int`. Host-or-default `na`.
     SyminfoEmployees,
     /// `syminfo.shareholders` — the number of shareholders the company has,
-    /// `series int`. Host-or-default `na`.
+    /// `simple int`. Host-or-default `na`.
     SyminfoShareholders,
     /// `syminfo.shares_outstanding_float` — the total shares outstanding
-    /// excluding restricted shares, `series float`. Host-or-default `na`.
+    /// excluding restricted shares, `simple float`. Host-or-default `na`.
     SyminfoSharesOutstandingFloat,
     /// `syminfo.shares_outstanding_total` — the total shares outstanding
     /// including restricted shares, `simple int`. Host-or-default `na`.
@@ -350,7 +372,7 @@ pub enum BuiltinSeries {
     /// target prediction, `series int`. Host-or-default `na`.
     SyminfoTargetPriceDate,
     /// `syminfo.target_price_estimates` — number of price target predictions,
-    /// `series int`. Host-or-default `na`.
+    /// `series float`. Host-or-default `na`.
     SyminfoTargetPriceEstimates,
     /// `syminfo.target_price_high` — the last highest yearly analyst price
     /// target, `series float`. Host-or-default `na`.
@@ -599,8 +621,8 @@ impl BuiltinSeries {
     }
 
     /// Whether this series marks the first or the last bar of a session. PineWASM
-    /// marks those of the run and not of each session, so a request, whose bars are
-    /// those of many sessions, cannot read it.
+    /// works these out for the chart's bars and does not follow the sessions of
+    /// requested bars, so a request cannot read it.
     pub fn marks_session_bar(self) -> bool {
         matches!(
             self,
@@ -816,8 +838,9 @@ impl BuiltinSeries {
                 | BuiltinSeries::ChartLeftVisibleBarTime
                 | BuiltinSeries::ChartRightVisibleBarTime
                 // SYMINFO fundamental integer counts and epoch-ms dates. The
-                // share-count and target-price fields below are `series float`
-                // (see the resolver's Float default), not listed here.
+                // float share count, the price targets and the estimate count
+                // are floats (see the resolver's Float default), not listed
+                // here.
                 | BuiltinSeries::SyminfoEmployees
                 | BuiltinSeries::SyminfoShareholders
                 | BuiltinSeries::SyminfoSharesOutstandingTotal
@@ -893,6 +916,38 @@ impl BuiltinSeries {
                 | BuiltinSeries::Ohlc4
                 | BuiltinSeries::Hlcc4
         )
+    }
+
+    /// Whether the series keeps a longer history than the others: up to
+    /// [`EXTENDED_BARS_BACK_LIMIT`](crate::EXTENDED_BARS_BACK_LIMIT) bars
+    /// instead of [`MAX_BARS_BACK_LIMIT`](crate::MAX_BARS_BACK_LIMIT). These
+    /// are the five series that the Pine manual names
+    /// (<https://www.tradingview.com/pine-script-docs/writing/limitations/#maximum-bars-back>).
+    /// Its list is open-ended, so any other built-in keeps the common limit.
+    pub fn has_extended_history(self) -> bool {
+        matches!(
+            self,
+            BuiltinSeries::Open
+                | BuiltinSeries::High
+                | BuiltinSeries::Low
+                | BuiltinSeries::Close
+                | BuiltinSeries::Time
+        )
+    }
+
+    /// The deepest offset computed at run time that may read this series in a
+    /// program whose history ceiling is `max_bars_back`.
+    ///
+    /// A script cannot declare more than
+    /// [`MAX_BARS_BACK_LIMIT`](crate::MAX_BARS_BACK_LIMIT), so a ceiling at
+    /// that limit asks for all the history there is. The series with a longer
+    /// history then answer up to their own limit.
+    pub fn history_limit(self, max_bars_back: u32) -> u32 {
+        if self.has_extended_history() && max_bars_back >= crate::MAX_BARS_BACK_LIMIT {
+            max_bars_back.max(crate::EXTENDED_BARS_BACK_LIMIT)
+        } else {
+            max_bars_back
+        }
     }
 
     /// Complete built-in-series registry in the compiler-defined iteration
@@ -1061,6 +1116,90 @@ pub struct TaStateDecl {
     /// program manifest documents only `inputs`/`metadata` as host-readable).
     #[serde(with = "ta_params_serde")]
     pub params: Vec<i64>,
+    /// The parameters that the call reads each time it runs, one bit each
+    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
+    /// parameter order, above the operands of the function. The entry in
+    /// `params` is then only a legal placeholder. Zero when every parameter
+    /// is fixed for the run. For one that sizes the state, see
+    /// [`Self::sizes_window_on_call`].
+    #[serde(default, skip_serializing_if = "no_runtime_params")]
+    pub runtime_params: u8,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // The signature serde calls.
+fn no_runtime_params(mask: &u8) -> bool {
+    *mask == 0
+}
+
+impl TaStateDecl {
+    /// The Pine name of parameter `param` when a call of this function may
+    /// read it each time it runs: every number except the widths of a pivot,
+    /// which have an instruction of their own.
+    pub fn runtime_param_name(&self, param: u32) -> Option<&'static str> {
+        Some(match (self.func, param) {
+            (TaFunc::Tsi, 0) => "short_length",
+            (TaFunc::Tsi, 1) => "long_length",
+            (TaFunc::Macd, 0) => "fastlen",
+            (TaFunc::Macd, 1) => "slowlen",
+            (TaFunc::Macd, 2) => "siglen",
+            (TaFunc::Dmi, 0) => "diLength",
+            (TaFunc::Dmi, 1) => "adxSmoothing",
+            (TaFunc::Supertrend, 1) => "atrPeriod",
+            (
+                TaFunc::ValueWhen
+                | TaFunc::ValueWhenInt
+                | TaFunc::ValueWhenBool
+                | TaFunc::ValueWhenColor,
+                0,
+            ) => "occurrence",
+            (TaFunc::Bb | TaFunc::Bbw | TaFunc::Kc | TaFunc::Kcw, 1) => "mult",
+            (TaFunc::Supertrend, 0) => "factor",
+            (TaFunc::Alma | TaFunc::Linreg, 1) => "offset",
+            (TaFunc::Alma, 2) => "sigma",
+            (TaFunc::Sar, 0) => "start",
+            (TaFunc::Sar, 1) => "inc",
+            (TaFunc::Sar, 2) => "max",
+            (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
+                "percentage"
+            }
+            (func, 0) if matches!(func.engine_param_rule(0), Some(TaParamRule::Length { .. })) => {
+                "length"
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether the call reads a length, or the occurrence of `ta.valuewhen`.
+    /// Runtimes before ABI 9 read only the other numbers on a call.
+    pub fn reads_length_on_call(&self) -> bool {
+        self.runtime_param_indexes().any(|param| {
+            matches!(
+                self.func.engine_param_rule(param),
+                Some(TaParamRule::Length { .. })
+            ) || self.runtime_param_name(param) == Some("occurrence")
+        })
+    }
+
+    /// Whether the call reads a number that sizes the state it keeps. Its
+    /// window is then allocated when the call first runs, and the number
+    /// cannot change afterwards.
+    pub fn sizes_window_on_call(&self) -> bool {
+        // Every function that keeps a window sizes it with its first parameter.
+        self.runtime_params & 1 != 0
+            && pinewasm_ta::Decl::new(self.func, &self.params)
+                .is_some_and(|decl| pinewasm_ta::cells_for(&decl) > 0)
+    }
+
+    /// The parameters read on each call, in the order `CALL_TA` takes them.
+    pub fn runtime_param_indexes(&self) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        (0..u8::BITS).filter(|param| self.runtime_params & (1 << param) != 0)
+    }
+
+    /// The values `CALL_TA` pops: the operands of the function, then the
+    /// parameters read on each call.
+    pub fn operand_count(&self) -> usize {
+        self.func.engine_operand_count() + self.runtime_params.count_ones() as usize
+    }
 }
 
 /// A run-constant numeric input used by a TA call. Integer parameters carry
@@ -1358,9 +1497,9 @@ mod ta_params_serde {
 /// no hidden slots, no bar-to-bar state. Backed by the single
 /// `CALL_PURE { func, argc }` opcode; the VM dispatches on this tag.
 ///
-/// All variants are na-propagating (any `na` argument produces an `na`
-/// result) except [`PureFunc::Na`] and [`PureFunc::Nz`], whose whole
-/// purpose is to inspect/replace `na`.
+/// Most variants are na-propagating (any `na` argument produces an `na`
+/// result). [`PureFunc::Na`] and [`PureFunc::Nz`] inspect or replace `na`, and
+/// a variant with a bool result gives false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PureFunc {
     /// `na(x)` — true iff `x` is `na`; never `na` itself.
@@ -1371,7 +1510,7 @@ pub enum PureFunc {
     Nz,
     /// `math.abs(x)` — int → int (checked; `abs(i64::MIN)` is na), float → float.
     MathAbs,
-    /// `math.sign(x)` — -1/0/1 preserving the numeric type.
+    /// `math.sign(x)` — -1.0, 0.0 or 1.0. New calls widen integer arguments.
     MathSign,
     MathSqrt,
     MathPow,
@@ -1408,8 +1547,8 @@ pub enum PureFunc {
     MathRoundToMintick,
 
     // ---- str.* namespace -------------------------------------------------
-    // All are na-propagating: any `na` argument yields `na`, including the
-    // predicate and int-returning functions.
+    // Most yield `na` for any `na` argument, also the int-returning functions.
+    // The bool tests give false instead; docs/runtime.md names the others.
     /// `str.tostring(value)` / `str.tostring(value, format)` — value is
     /// int/float/bool/string; the optional second argument is a const format
     /// string. Returns a string.
@@ -1516,7 +1655,8 @@ pub enum PureFunc {
 
     // ---- timeframe.* functions -------------------------------------------
     /// `timeframe.in_seconds(timeframe)` — the length of a timeframe string
-    /// in seconds. Returns `int`. An omitted argument reads the chart timeframe.
+    /// in seconds. Returns `int`. An omitted or empty argument reads the chart
+    /// timeframe.
     TimeframeInSeconds,
     /// `timeframe.from_seconds(seconds)` — the shortest chart timeframe at
     /// least that long (`604800` → `"1W"`). Returns `string`.
@@ -1532,21 +1672,12 @@ pub enum PureFunc {
     TimeClose,
 
     // ---- timestamp() -----------------------------------------------------
-    /// `timestamp` — the
-    /// UNIX time in **milliseconds** of the given UTC calendar date/time,
-    /// computed by civil-date math. Returns `int`. The leading-`timezone`
-    /// overload is a separate variant [`PureFunc::TimestampTz`]; the compiler
-    /// picks the variant from the first argument's type at the call site, or
-    /// from the argument names in a named call. All
-    /// six numeric arguments are always present at the CSIL level (the compiler
-    /// materializes the `hour`/`minute`/`second` defaults).
+    /// Legacy six-field UTC timestamp. New calls without a timezone use
+    /// [`PureFunc::TimestampExchange`]. Keep cached programs on UTC.
     Timestamp,
-    /// `timestamp` with a leading timezone argument, as [`PureFunc::Timestamp`]
-    /// but the leading `timezone` string shifts the
-    /// wall-clock fields into that fixed-offset zone before converting to
-    /// UNIX ms. Returns `int`. At the CSIL level all seven arguments are present
-    /// (the compiler materializes the `hour`/`minute`/`second` defaults). Only fixed-offset zones (`"UTC-5"`,
-    /// `"GMT+05:30"`) resolve; IANA names fall back to UTC.
+    /// Calendar fields in the given timezone. The leading string names a
+    /// fixed offset or an IANA zone. The compiler supplies the three
+    /// optional clock fields when omitted.
     TimestampTz,
 
     // ---- type-cast functions ---------------------------------------------
@@ -1596,6 +1727,13 @@ pub enum PureFunc {
     /// `syminfo.ticker(symbol)`: the symbol name of a ticker id (the part
     /// after the first `:`), or the whole id when it carries no prefix.
     SyminfoTicker,
+    /// Six numeric calendar fields interpreted in the exchange timezone
+    /// of the current feed. The compiler supplies zero for omitted clock
+    /// fields. Appended so older readers reject this tag instead of silently
+    /// treating the wall-clock time as UTC.
+    TimestampExchange,
+    /// Parse one date string on the executing bar.
+    TimestampString,
 }
 
 /// Which `ticker.*` interface function a [`PureFunc::Ticker`] is. Each folds
@@ -1813,7 +1951,10 @@ impl PureFunc {
             PureFunc::TimeframeFromSeconds => "timeframe.from_seconds",
             PureFunc::TimeOpen => "time",
             PureFunc::TimeClose => "time_close",
-            PureFunc::Timestamp | PureFunc::TimestampTz => "timestamp",
+            PureFunc::Timestamp
+            | PureFunc::TimestampExchange
+            | PureFunc::TimestampTz
+            | PureFunc::TimestampString => "timestamp",
             PureFunc::CastInt => "int",
             PureFunc::CastFloat => "float",
             PureFunc::CastBool => "bool",
@@ -1914,10 +2055,10 @@ impl PureFunc {
             // bars_back=0, and timeframe_bars_back=0 after the required
             // timeframe string.
             PureFunc::TimeOpen | PureFunc::TimeClose => (5, 5),
-            // timestamp: the compiler materializes the hour/minute/second
-            // defaults, so the CSIL form is always six (UTC overload) or seven
-            // (leading-timezone overload) numeric arguments.
-            PureFunc::Timestamp => (6, 6),
+            PureFunc::TimestampString => (1, 1),
+            // Numeric timestamp calls supply six fields after clock defaults
+            // are filled in. The explicit timezone adds one leading string.
+            PureFunc::Timestamp | PureFunc::TimestampExchange => (6, 6),
             PureFunc::TimestampTz => (7, 7),
             // Type casts take a single argument.
             PureFunc::CastInt | PureFunc::CastFloat | PureFunc::CastBool | PureFunc::CastColor => {
@@ -2083,6 +2224,18 @@ pub enum CollectionAbstract {
     Float,
     /// No value (void result: mutators like `array.push`/`array.set`).
     Void,
+}
+
+/// Static storage for an array.from call. An enum is stored as its integer
+/// index. A user-defined object keeps its index into the object-type table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ArrayFromType {
+    Float,
+    Int,
+    Bool,
+    String,
+    Color,
+    Object(u32),
 }
 
 /// A reference-typed collection builtin (`array.*`, `map.*`, `matrix.*`). Dispatched through
@@ -2402,15 +2555,15 @@ pub enum CollectionFunc {
     /// `matrix.col(id, column)` — the given column's cells as a fresh
     /// `array<T>`.
     MatrixCol,
-    /// `matrix.eigenvalues(id)` — the eigenvalues of a symmetric matrix as a
-    /// fresh `array<float>` (descending; via cyclic Jacobi rotations).
+    /// `matrix.eigenvalues(id)` — the real eigenvalues of a square matrix as a
+    /// fresh `array<float>` (descending).
     MatrixEigenvalues,
-    /// `matrix.eigenvectors(id)` — the eigenvectors of a symmetric matrix as a
+    /// `matrix.eigenvectors(id)` — the real eigenvectors of a square matrix as a
     /// new matrix (columns are unit eigenvectors, matched to
     /// `matrix.eigenvalues`'s descending order).
     MatrixEigenvectors,
-    /// `matrix.pinv(id)` — the Moore-Penrose pseudo-inverse of a full-rank
-    /// matrix as a new matrix (normal-equations form; reuses the LU inverse).
+    /// `matrix.pinv(id)` returns a new Moore-Penrose pseudoinverse with
+    /// the transposed shape, including for rank-deficient input.
     MatrixPinv,
     /// `matrix.sort(id, column, order)` — reorder the receiver's rows in place.
     MatrixSort,
@@ -2425,6 +2578,14 @@ pub enum CollectionFunc {
     /// Compiler-internal ordered scan over numeric arrays; returns the final
     /// threshold and mutates the two existing arrays. Metered inside the VM.
     InternalDistanceScan,
+    /// Matrix by column vector with two integer inputs. A distinct tag
+    /// preserves the result type even when every array entry is missing.
+    MatrixMultVectorInt,
+    /// Matrix by column vector with at least one floating-point input.
+    MatrixMultVectorFloat,
+    /// Carry the inferred type independently of the values. A tag in
+    /// the operation leaves all 255 argument slots available for elements.
+    ArrayFromTyped(ArrayFromType),
 }
 
 impl CollectionFunc {
@@ -2438,7 +2599,7 @@ impl CollectionFunc {
             CollectionFunc::ArrayNewString => "array.new_string",
             CollectionFunc::ArrayNewColor => "array.new_color",
             CollectionFunc::ArrayNewObject => "array.new_object",
-            CollectionFunc::ArrayFrom => "array.from",
+            CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => "array.from",
             CollectionFunc::StrSplit => "str.split",
             CollectionFunc::ArrayPush => "array.push",
             CollectionFunc::ArrayPop => "array.pop",
@@ -2517,7 +2678,9 @@ impl CollectionFunc {
             CollectionFunc::MatrixConcat => "matrix.concat",
             CollectionFunc::MatrixSum => "matrix.sum",
             CollectionFunc::MatrixDiff => "matrix.diff",
-            CollectionFunc::MatrixMult => "matrix.mult",
+            CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt
+            | CollectionFunc::MatrixMultVectorFloat => "matrix.mult",
             CollectionFunc::MatrixDet => "matrix.det",
             CollectionFunc::MatrixInv => "matrix.inv",
             CollectionFunc::MatrixTrace => "matrix.trace",
@@ -2564,7 +2727,7 @@ impl CollectionFunc {
             | F::ArrayNewString
             | F::ArrayNewColor
             | F::ArrayNewObject => (&["size", "initial_value"], 0),
-            F::ArrayFrom => (&["arg0", "..."], 1),
+            F::ArrayFrom | F::ArrayFromTyped(_) => (&["arg0", "..."], 1),
             F::StrSplit => (&["string", "separator"], 2),
             F::ArrayPush | F::ArrayUnshift => (&["id", "value"], 2),
             F::ArrayPop
@@ -2588,7 +2751,7 @@ impl CollectionFunc {
             F::ArraySet | F::ArrayInsert => (&["id", "index", "value"], 3),
             F::ArrayIncludes | F::ArrayIndexOf | F::ArrayLastIndexOf => (&["id", "value"], 2),
             F::ArrayBinarySearch | F::ArrayBinarySearchLeftmost | F::ArrayBinarySearchRightmost => {
-                (&["id", "val"], 2)
+                (&["id", "val", "sort_field"], 2)
             }
             F::ArrayConcat => (&["id1", "id2"], 2),
             F::ArraySlice => (&["id", "index_from", "index_to"], 3),
@@ -2601,7 +2764,7 @@ impl CollectionFunc {
             F::ArrayPercentileNearestRank | F::ArrayPercentileLinearInterpolation => {
                 (&["id", "percentage"], 2)
             }
-            F::ArraySort | F::ArraySortIndices => (&["id", "order"], 1),
+            F::ArraySort | F::ArraySortIndices => (&["id", "order", "sort_field"], 1),
 
             F::MapNew => (&[], 0),
             F::MapPut => (&["id", "key", "value"], 3),
@@ -2653,15 +2816,19 @@ impl CollectionFunc {
             ),
             F::MatrixAddRow => (&["id", "row", "array_id"], 1),
             F::MatrixAddCol => (&["id", "column", "array_id"], 1),
-            F::MatrixRemoveRow => (&["id", "row"], 2),
-            F::MatrixRemoveCol => (&["id", "column"], 2),
+            F::MatrixRemoveRow => (&["id", "row"], 1),
+            F::MatrixRemoveCol => (&["id", "column"], 1),
             F::MatrixSwapRows => (&["id", "row1", "row2"], 3),
             F::MatrixSwapColumns => (&["id", "column1", "column2"], 3),
             F::MatrixReshape => (&["id", "rows", "columns"], 3),
-            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 5),
-            F::MatrixConcat | F::MatrixSum | F::MatrixDiff | F::MatrixMult | F::MatrixKron => {
-                (&["id1", "id2"], 2)
-            }
+            F::MatrixSubmatrix => (&["id", "from_row", "to_row", "from_column", "to_column"], 1),
+            F::MatrixConcat
+            | F::MatrixSum
+            | F::MatrixDiff
+            | F::MatrixMult
+            | F::MatrixMultVectorInt
+            | F::MatrixMultVectorFloat
+            | F::MatrixKron => (&["id1", "id2"], 2),
             F::MatrixPow => (&["id", "power"], 2),
             F::MatrixRow => (&["id", "row"], 2),
             F::MatrixCol => (&["id", "column"], 2),
@@ -2685,7 +2852,7 @@ impl CollectionFunc {
             // Object constructor: (size, initial, type_tag).
             CollectionFunc::ArrayNewObject => (3, 3),
             // from: at least one element.
-            CollectionFunc::ArrayFrom => (1, ARRAY_FROM_MAX_ARGS),
+            CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => (1, ARRAY_FROM_MAX_ARGS),
             // str.split: (source, separator).
             CollectionFunc::StrSplit => (2, 2),
             // (id) unary operations.
@@ -2716,17 +2883,19 @@ impl CollectionFunc {
             | CollectionFunc::ArrayVariance
             | CollectionFunc::ArrayStdev => (2, 2),
             // sort / sort_indices: (id, order) — the order default is
-            // materialized by the checker, so CSIL argc is always 2.
-            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 2),
+            // materialized by the checker. An array of user-defined objects
+            // adds the index of the compared field, and no other array does.
+            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => (2, 3),
             // percentrank / percentile family: (id, x) where x is an index or a
             // percentage.
             CollectionFunc::ArrayPercentRank
             | CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::ArrayPercentileLinearInterpolation => (2, 2),
-            // binary search variants: (id, val).
+            // binary search variants: (id, val), and the index of the compared
+            // field for an array of user-defined objects.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
-            | CollectionFunc::ArrayBinarySearchRightmost => (2, 2),
+            | CollectionFunc::ArrayBinarySearchRightmost => (2, 3),
             // covariance: (id1, id2, biased) — the `biased` default (true) is
             // materialized by the checker, so CSIL argc is always 3.
             CollectionFunc::ArrayCovariance => (3, 3),
@@ -2806,6 +2975,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
             | CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
             | CollectionFunc::MatrixPow
             | CollectionFunc::MatrixKron
             | CollectionFunc::MatrixRow
@@ -2835,6 +3005,7 @@ impl CollectionFunc {
         matches!(
             self,
             CollectionFunc::ArrayFrom
+            | CollectionFunc::ArrayFromTyped(_)
                 | CollectionFunc::StrSplit
                 | CollectionFunc::ArrayNewObject
                 | CollectionFunc::ArrayNewFloat
@@ -2917,6 +3088,7 @@ impl CollectionFunc {
                 | CollectionFunc::MatrixSum
                 | CollectionFunc::MatrixDiff
                 | CollectionFunc::MatrixMult
+                | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
                 | CollectionFunc::MatrixDet
                 | CollectionFunc::MatrixInv
                 | CollectionFunc::MatrixTrace
@@ -2976,7 +3148,9 @@ impl CollectionFunc {
             // is `type_tag`.
             CollectionFunc::ArrayNewObject => vec![Int, Elem, Int],
             // from: all elements (any count).
-            CollectionFunc::ArrayFrom => vec![Elem; argc as usize],
+            CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => {
+                vec![Elem; argc as usize]
+            }
             // str.split: (source:string, separator:string). Top is separator.
             CollectionFunc::StrSplit => vec![Str, Str],
             // Unary (id).
@@ -3001,6 +3175,10 @@ impl CollectionFunc {
             CollectionFunc::ArrayMin | CollectionFunc::ArrayMax => vec![Int, Ref],
             // variance / stdev: (id, biased:bool). Top is `biased`.
             CollectionFunc::ArrayVariance | CollectionFunc::ArrayStdev => vec![Bool, Ref],
+            // sort / sort_indices of objects: (id, order:int, field:int).
+            CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices if argc == 3 => {
+                vec![Int, Int, Ref]
+            }
             // sort / sort_indices: (id, order:int). Top is `order`.
             CollectionFunc::ArraySort | CollectionFunc::ArraySortIndices => vec![Int, Ref],
             // percentrank: (id, index:int). Top is index.
@@ -3008,6 +3186,15 @@ impl CollectionFunc {
             // percentile family: (id, percentage:float). Top is percentage.
             CollectionFunc::ArrayPercentileNearestRank
             | CollectionFunc::ArrayPercentileLinearInterpolation => vec![Float, Ref],
+            // binary search variants over objects: (id, val, field:int). `val`
+            // has the type of the field, which is not the element type.
+            CollectionFunc::ArrayBinarySearch
+            | CollectionFunc::ArrayBinarySearchLeftmost
+            | CollectionFunc::ArrayBinarySearchRightmost
+                if argc == 3 =>
+            {
+                vec![Int, Elem, Ref]
+            }
             // binary search variants: (id, val:elem). Top is val.
             CollectionFunc::ArrayBinarySearch
             | CollectionFunc::ArrayBinarySearchLeftmost
@@ -3099,8 +3286,11 @@ impl CollectionFunc {
             | CollectionFunc::MatrixCol => vec![Int, Ref],
             // sort: (id, column:int, order:int). Top is order.
             CollectionFunc::MatrixSort => vec![Int, Int, Int, Ref],
-            // (id, other:ref). Top is the second matrix.
-            CollectionFunc::MatrixConcat | CollectionFunc::MatrixKron => vec![Ref, Ref],
+            // (id, other:ref). Top is the second matrix or vector.
+            CollectionFunc::MatrixConcat
+            | CollectionFunc::MatrixKron
+            | CollectionFunc::MatrixMultVectorInt
+            | CollectionFunc::MatrixMultVectorFloat => vec![Ref, Ref],
             // (id, matrix-or-scalar). Top is the second operand (Elem accepts a
             // Ref or a scalar at the CSIL level; the checker disambiguates).
             CollectionFunc::MatrixSum | CollectionFunc::MatrixDiff | CollectionFunc::MatrixMult => {
@@ -3141,6 +3331,7 @@ impl CollectionFunc {
             | CollectionFunc::ArrayNewColor
             | CollectionFunc::ArrayNewObject
             | CollectionFunc::ArrayFrom
+            | CollectionFunc::ArrayFromTyped(_)
             | CollectionFunc::StrSplit
             | CollectionFunc::ArraySlice
             | CollectionFunc::ArrayCopy
@@ -3215,6 +3406,7 @@ impl CollectionFunc {
             | CollectionFunc::MatrixSum
             | CollectionFunc::MatrixDiff
             | CollectionFunc::MatrixMult
+            | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat
             | CollectionFunc::MatrixInv
             | CollectionFunc::MatrixPow
             | CollectionFunc::MatrixKron
@@ -3267,6 +3459,16 @@ impl CollectionFunc {
             | CollectionFunc::MatrixReshape => Void,
         }
     }
+}
+
+/// Pine counts the same Unicode scalar values as `str.length`. The
+/// independent run and instruction budgets account for UTF-8 bytes.
+pub const MAX_STRING_CHARS: usize = 40_960;
+
+/// Whether the UTF-8 text contains more characters than Pine allows.
+pub fn exceeds_string_limit(s: &str) -> bool {
+    s.len() > MAX_STRING_CHARS
+        && (s.len() > MAX_STRING_CHARS * 4 || s.chars().count() > MAX_STRING_CHARS)
 }
 
 #[cfg(test)]
@@ -3356,5 +3558,67 @@ mod ta_formula_tests {
             vec![2, 0]
         );
         assert_eq!(ta_formula_first_input(&[Const(1), Input(4), Add]), Some(4));
+    }
+
+    /// Every number has a name, except the widths of a pivot. The first
+    /// parameter, and no other, sizes the window of a function that keeps one.
+    #[test]
+    fn a_call_can_read_every_number_and_the_first_sizes_the_window() {
+        for func in TaFunc::ALL {
+            let pivot = matches!(func, TaFunc::PivotHigh | TaFunc::PivotLow);
+            let rules = func.engine_param_rules();
+            let with = |row: usize, value: i64| {
+                let mut params = vec![2; rules.len()];
+                params[row] = value;
+                TaStateDecl {
+                    func,
+                    params,
+                    runtime_params: 1 << row,
+                }
+            };
+            let cells = |decl: &TaStateDecl| {
+                pinewasm_ta::cells_for(&pinewasm_ta::Decl::new(func, &decl.params).unwrap())
+            };
+            for (row, rule) in rules.iter().enumerate() {
+                let decl = with(row, 2);
+                let named = decl.runtime_param_name(row as u32).is_some();
+                let timeframe = func == TaFunc::TimeframeChange;
+                let length = decl.runtime_param_name(row as u32).is_some_and(|name| {
+                    ![
+                        "mult",
+                        "factor",
+                        "offset",
+                        "sigma",
+                        "start",
+                        "inc",
+                        "max",
+                        "percentage",
+                    ]
+                    .contains(&name)
+                });
+                if named {
+                    assert_eq!(decl.reads_length_on_call(), length, "{func:?} {row}");
+                }
+                assert_eq!(
+                    named,
+                    *rule != TaParamRule::Bool01 && !pivot && !timeframe,
+                    "{func:?} {row}"
+                );
+                if pivot {
+                    continue;
+                }
+                let sizes = cells(&with(row, 9)) != cells(&decl);
+                assert_eq!(decl.sizes_window_on_call(), sizes, "{func:?} {row}");
+                assert!(!sizes || row == 0, "{func:?} {row}");
+            }
+            let past_the_end = TaStateDecl {
+                func,
+                params: vec![2; rules.len()],
+                runtime_params: 0,
+            };
+            assert_eq!(past_the_end.runtime_param_name(rules.len() as u32), None);
+            assert!(!past_the_end.sizes_window_on_call());
+            assert!(!past_the_end.reads_length_on_call());
+        }
     }
 }

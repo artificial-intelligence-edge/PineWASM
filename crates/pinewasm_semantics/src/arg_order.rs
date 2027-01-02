@@ -248,7 +248,7 @@ impl<'r> Analyzer<'r> {
             // `nz`, and a script can have a function of its own with such a name,
             // but not with one in a namespace.
             (ast::Expr::Call { callee, args, .. }, HirExprKind::CallPure { func, .. }) => {
-                let kind = self.registry.lookup_function(&callee.name).map(|f| f.kind);
+                let kind = self.builtin_function(&callee.name, false).map(|f| f.kind);
                 *func != PureFunc::MathRandom
                     && callee.name.contains('.')
                     && kind == Some(BuiltinFunctionKind::Pure(*func))
@@ -389,8 +389,9 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 ..
-            } if self.call_orders_its_arguments(callee, type_args) => {
+            } if self.call_orders_its_arguments(callee, type_args, *generic) => {
                 self.frame_over(args.iter().map(|arg| &arg.value), child_depth)
             }
             // The receiver is bound to a hidden variable before the arguments.
@@ -418,15 +419,21 @@ impl<'r> Analyzer<'r> {
     /// Calls whose arguments are evaluated in another context or read as
     /// metadata. Nothing inside them is captured.
     fn call_keeps_arguments_inline(&self, expr: &ast::Expr) -> bool {
-        let ast::Expr::Call { callee, .. } = expr else {
+        let ast::Expr::Call {
+            callee, generic, ..
+        } = expr
+        else {
             return false;
         };
         let name = callee.name.as_str();
+        if self.library_call(name, *generic).is_some() {
+            return false;
+        }
         if name.starts_with("request.") || name.starts_with("input.") {
             return true;
         }
         matches!(
-            self.registry.lookup_function(name).map(|f| f.kind),
+            self.builtin_function(name, *generic).map(|f| f.kind),
             Some(
                 BuiltinFunctionKind::Input(_)
                     | BuiltinFunctionKind::InputGeneric
@@ -444,12 +451,20 @@ impl<'r> Analyzer<'r> {
     /// (`ta.*` too: `ta.sma(array.pop(a), f())` pops before `f` runs).
     /// A user function or method stores each argument into its parameter
     /// temp as it is analyzed, so its arguments are already in order.
-    fn call_orders_its_arguments(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_orders_its_arguments(
+        &self,
+        callee: &ast::Ident,
+        type_args: &[ast::Ident],
+        generic: bool,
+    ) -> bool {
         if !type_args.is_empty() {
             return true;
         }
         let name = callee.name.as_str();
-        if let Some(func) = self.registry.lookup_function(name) {
+        if self.library_call(name, generic).is_some() && !self.names_method_receiver(name) {
+            return false;
+        }
+        if let Some(func) = self.builtin_function(name, generic) {
             return matches!(
                 func.kind,
                 BuiltinFunctionKind::Plot
@@ -495,14 +510,17 @@ impl<'r> Analyzer<'r> {
         self.lookup_variable(prefix).is_some() && !self.calls_user_method(prefix, method)
     }
 
-    /// `prefix.method(...)` names a user-defined method on a variable.
+    /// `prefix.method(...)` inlines a user method even when the receiver
+    /// is a built-in value with no local symbol.
     fn calls_user_method(&self, prefix: &str, method: &str) -> bool {
-        let Some(symbol) = self.lookup_variable(prefix) else {
+        let key = if let Some(symbol) = self.lookup_variable(prefix) {
+            Self::value_type_key(&self.symbols[symbol.0 as usize].ty)
+        } else if let Some(ty) = self.builtin_receiver_type(prefix) {
+            Self::value_type_key(&ty)
+        } else {
             return false;
         };
-        let ty = &self.symbols[symbol.0 as usize].ty;
-        self.find_method(&(Self::value_type_key(ty), method.to_string()))
-            .is_some()
+        self.find_method(&(key, method.to_string())).is_some()
     }
 
     /// Whether analyzing `expr` may append statements to `pending_stmts`: a
@@ -527,8 +545,9 @@ impl<'r> Analyzer<'r> {
             | ast::Expr::Bool { .. }
             | ast::Expr::Na { .. }
             | ast::Expr::Str { .. }
-            | ast::Expr::Color { .. }
-            | ast::Expr::Ident(_) => false,
+            | ast::Expr::Color { .. } => false,
+            // Capture earlier reads before a staged argument runs its setup.
+            ast::Expr::Ident(id) => self.method_arg_stmts.contains_key(&id.name),
             ast::Expr::Unary { operand, .. } => any(&[operand]),
             ast::Expr::Binary { lhs, rhs, .. } => any(&[lhs, rhs]),
             ast::Expr::Ternary {
@@ -541,10 +560,11 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 ..
             } => {
                 let args: Vec<&ast::Expr> = args.iter().map(|arg| &arg.value).collect();
-                any(&args) | self.call_may_hoist(callee, type_args)
+                any(&args) | self.call_may_hoist(callee, type_args, *generic)
             }
             ast::Expr::FieldAccess { receiver, .. } => any(&[receiver]),
             ast::Expr::History { target, offset, .. } => any(&[target, offset]),
@@ -559,12 +579,15 @@ impl<'r> Analyzer<'r> {
         hoists
     }
 
-    fn call_may_hoist(&self, callee: &ast::Ident, type_args: &[ast::Ident]) -> bool {
+    fn call_may_hoist(&self, callee: &ast::Ident, type_args: &[ast::Ident], generic: bool) -> bool {
         if !type_args.is_empty() {
             return false;
         }
         let name = callee.name.as_str();
-        if let Some(func) = self.registry.lookup_function(name) {
+        if self.library_call(name, generic).is_some() && !self.names_method_receiver(name) {
+            return true;
+        }
+        if let Some(func) = self.builtin_function(name, generic) {
             // A `plot()`/`hline()` used as a value emits its plot statement.
             return matches!(
                 func.kind,
@@ -676,6 +699,7 @@ impl<'r> Analyzer<'r> {
         let qualifier = value.qualifier;
         let slot = self.allocate_synthetic_slot(ty.clone(), span);
         self.symbols[slot.0 as usize].qualifier = qualifier;
+        self.parameter_source(SymbolId(slot.0), &value);
         self.pending_stmts.push(HirStmt::Assign {
             symbol: SymbolId(slot.0),
             value,

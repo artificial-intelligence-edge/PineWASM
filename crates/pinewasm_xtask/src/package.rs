@@ -81,6 +81,7 @@ const REQUIRED_TYPESCRIPT_CONTRACT_SNIPPETS: &[&str] = &[
     "export {};",
     "declare const pineWasmProgram: unique symbol;",
     "export type CompileOptions =",
+    "readonly chartType?: ChartType;",
     "readonly disableDistanceScanOptimization?: boolean;",
     "readonly distanceScanKernels: number;",
     "readonly emitIl?: boolean; readonly emitCsil?: never",
