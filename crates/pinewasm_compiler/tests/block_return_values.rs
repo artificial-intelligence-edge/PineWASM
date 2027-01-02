@@ -218,3 +218,58 @@ plot(array.sum(values))
         "[33.0,66.0]"
     );
 }
+
+#[test]
+fn tuple_and_history_brackets_wrap_at_any_indent_in_a_function() {
+    let source = r#"//@version=6
+indicator("Wrapped brackets")
+pair() =>
+    [
+        close[
+0
+        ],
+        open
+    ]
+sumPair() =>
+    [a,
+        b
+] = pair()
+    a + b
+plot(sumPair())
+plot(close[
+    1
+])
+"#;
+    let market = MarketData {
+        open: vec![1.0, 4.0],
+        high: vec![2.0, 5.0],
+        low: vec![1.0, 4.0],
+        close: vec![2.0, 5.0],
+        volume: vec![1.0; 2],
+        ..MarketData::default()
+    };
+    let result = compile_and_run(
+        source,
+        &market,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert!(
+        result.compile.as_ref().is_some_and(|c| c.success),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+    assert_eq!(
+        serde_json::to_string(&result.plots[0].values).unwrap(),
+        "[3.0,9.0]"
+    );
+    assert_eq!(
+        serde_json::to_string(&result.plots[1].values).unwrap(),
+        "[null,2.0]"
+    );
+}

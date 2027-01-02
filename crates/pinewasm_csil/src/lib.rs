@@ -67,7 +67,7 @@ pub use pinewasm_mir::SlotDef;
 /// Magic identifying a CSIL program.
 pub const CSIL_MAGIC: &str = "CSIL";
 pub const MAX_BARS_BACK_DEFAULT: u32 = 500;
-pub const MAX_BARS_BACK_LIMIT: u32 = 5000;
+pub use pinewasm_hir::MAX_BARS_BACK_LIMIT;
 /// Bytecode format version. Version 1 defines the int/float numeric tower:
 /// `PushI64`, the checked integer opcodes (`IntAdd`..`IntNeg`), `F64Rem`,
 /// `IntToF64`, and `ReadBuiltin` (`BarIndex` pushes an int). Version 1 also
@@ -118,6 +118,18 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
+
+/// A TA call that reads a numeric parameter each time it runs
+/// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
+/// the lower versions allow. Readers without it reject such programs instead
+/// of leaving the values on the stack and running the placeholders.
+pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
+
+/// A TA call that reads a length, or the occurrence of `ta.valuewhen`, when it
+/// runs ([`TaStateDecl::reads_length_on_call`]) requires this ABI. It includes
+/// everything the lower versions allow. Readers of version 8 accept only the
+/// other parameters there.
+pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -344,6 +356,7 @@ fn instruction_bytes(instr: &CsilInstr, bytes: usize) -> Option<usize> {
             .checked_add(timeframe_expr.as_ref().map_or(0, String::capacity))?,
         CsilInstr::ReadRequest { selector, .. }
         | CsilInstr::BuildFootprint { selector }
+        | CsilInstr::BuildFootprintRows { selector }
         | CsilInstr::ReadSecurityLowerTf { selector } => selector.capacity(),
         CsilInstr::ReadRequestProgram { timeframe_expr, .. } => {
             timeframe_expr.as_ref().map_or(0, String::capacity)
@@ -659,6 +672,23 @@ impl<'de> Deserialize<'de> for F64Bits {
     }
 }
 
+/// Whether the function tag of a [`CsilInstr::WindowStatisticDynamic`] pushes
+/// the slot's cell `length` bars back unchanged: a float, int or bool.
+#[must_use]
+pub const fn reads_past_cell(func: TaFunc) -> bool {
+    matches!(
+        func,
+        TaFunc::ValueWhen | TaFunc::ValueWhenInt | TaFunc::ValueWhenBool
+    )
+}
+
+/// Whether the function tag of a [`CsilInstr::WindowStatisticDynamic`] reads
+/// its slot's bar history, up to [`MAX_WINDOW_LENGTH`] bars back.
+#[must_use]
+pub const fn reads_bar_history(func: TaFunc) -> bool {
+    matches!(func, TaFunc::Change) || reads_past_cell(func)
+}
+
 /// Stack-machine opcodes, version 2.
 ///
 /// Conventions:
@@ -699,19 +729,18 @@ pub enum CsilInstr {
         slot: u32,
         offset: u32,
     },
-    /// Pop an int-typed `offset` from the stack and push builtin `source`
-    /// read at `current_bar - offset`. A fractional runtime value produced
-    /// by Pine int division is truncated toward zero. A non-numeric (or `na`)
-    /// offset, a negative truncated offset, or unavailable history pushes
-    /// `na`.
+    /// Pop a numeric `offset` from the stack and push builtin `source`
+    /// read at `current_bar - offset`. A fractional runtime value rounds
+    /// down, so `-0.5` is `-1`. A non-numeric (or `na`) offset, an offset
+    /// that is negative after rounding, or unavailable history pushes `na`.
     /// The literal-offset form stays [`CsilInstr::ReadBuiltin`]. Stack effect
     /// `(1, 1)`.
     ReadBuiltinDynamic {
         source: BuiltinSeries,
     },
-    /// Pop an int-typed `offset` from the stack and push user `slot` read at
-    /// `current_bar - offset`; fractional runtime values truncate toward
-    /// zero (out-of-range / `na` offset → `na`). The
+    /// Pop a numeric `offset` from the stack and push user `slot` read at
+    /// `current_bar - offset`; fractional runtime values round down, so
+    /// `-0.5` is `-1` (out-of-range / `na` offset → `na`). The
     /// literal-offset form stays [`CsilInstr::ReadUserSlot`]. Stack effect
     /// `(1, 1)`.
     ReadUserSlotDynamic {
@@ -771,7 +800,8 @@ pub enum CsilInstr {
     /// `pinewasm_vm::resample` and docs/runtime.md, "secondary contexts").
     /// Metering: costs 1 unit (the VM memoizes the whole back-mapped series per
     /// site per run). Pushes **bool** when the tree has an `HtfExpr::BoolResult`
-    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`.
+    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`, or
+    /// false for a bool.
     ///
     /// A `selector` names the host's series for a symbol that is worked out in
     /// the run. The tree then runs when that symbol is the chart's.
@@ -836,9 +866,19 @@ pub enum CsilInstr {
     /// language surface complete and testable while data sourcing stays a host
     /// concern (see docs/ir.md and docs/runtime.md). Always pushes a `footprint`
     /// object reference. Metering: costs 1 unit.
+    /// This legacy instruction stores the three levels as prices.
     BuildFootprint {
         selector: String,
     },
+    /// Pop the imbalance percentage (top, float), the value-area percentage
+    /// (float) and the ticks per row (int), and push the `footprint` object of
+    /// the host-table entry that they name. Backs the documented form of
+    /// `request.footprint`. The key is `pinewasm_hir::footprint::request_key`;
+    /// without an entry under it the VM reads the entry `footprint`. Everything
+    /// else is as for [`CsilInstr::BuildFootprintRows`]: the levels are row
+    /// handles, and each host row costs one unit on top of the first. A value
+    /// outside its range, or `na`, is a structured runtime error.
+    BuildFootprintRequest,
     /// Build the current bar's `array<float>` of intrabar values
     /// (`request.security_lower_tf`) from the optional host table
     /// `MarketData::security_lower_tf_data`, keyed by `selector`; a miss (the
@@ -920,11 +960,18 @@ pub enum CsilInstr {
         slot: u32,
         highest: bool,
     },
-    /// Pop a runtime int length and compute median, mode, or range from a
-    /// user-series window. The function tag preserves integer result types.
-    /// With the `ta.wma` tag the window is instead a per-site ring of the
-    /// values stored on the executions of the instruction, as for the fixed
-    /// `ta.wma` state.
+    /// Pop a runtime int length and compute the median, mode, range or
+    /// weighted mean of the site's newest present observations. The
+    /// function tag preserves integer result types. Median, mode and range
+    /// retain the history reservation for existing artifacts, although
+    /// their observation ring only reads the slot's current value.
+    ///
+    /// Lags read two endpoints instead of a window. `ta.change` reads the
+    /// float cell `length` bars back and subtracts it from the current one.
+    /// `ta.mom` and `ta.roc` use a per-site ring for the endpoints `length`
+    /// executions apart, missing ones included. The `ta.valuewhen` tags
+    /// ([`reads_past_cell`]) push the cell `length` bars back as it is, for
+    /// a `ta.change` whose int or bool source must not pass through a float.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,
@@ -947,9 +994,8 @@ pub enum CsilInstr {
     /// function's value. Most numeric functions are stateless and O(1);
     /// `MathRandom` advances the deterministic per-run PRNG, time/calendar
     /// functions read run context, and string functions may scan or allocate
-    /// proportional to their UTF-8 inputs/results. Functions propagate `na`
-    /// except where their contract inspects or replaces it (`Na`/`Nz`). The
-    /// validator enforces per-function argument bounds and operand types.
+    /// proportional to their UTF-8 inputs/results. Most functions propagate
+    /// `na`; docs/runtime.md describes the exceptions. The validator enforces per-function argument bounds and operand types.
     /// Metering charges the dispatch unit plus string bytes inspected or
     /// projected, and string-producing calls reserve the run-wide string-byte
     /// budget (see docs/ir.md and docs/runtime.md).
@@ -1025,8 +1071,8 @@ pub enum CsilInstr {
     /// Metering: costs 1 unit.
     Select,
 
-    // Comparison (na-propagating; push bool). Numeric-polymorphic: int-int
-    // compares exactly, float-float as f64, mixed promotes the int side.
+    // Comparison (push bool; false with an na operand). Numeric-polymorphic:
+    // int-int compares exactly, float-float as f64, mixed promotes the int side.
     CmpGt,
     CmpGe,
     CmpLt,
@@ -1207,6 +1253,12 @@ pub enum CsilInstr {
     ReadDynamicSecurity {
         spec: pinewasm_hir::DynamicSecurity,
     },
+    /// Build a footprint whose POC, VAH and VAL fields are row handles.
+    /// Keep the earlier price constructor for serialized programs.
+    /// Each supplied row costs one extra unit before allocation.
+    BuildFootprintRows {
+        selector: String,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1286,6 +1338,7 @@ impl CsilInstr {
             | CsilInstr::ReadRequestProgram { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
+            | CsilInstr::BuildFootprintRows { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
             | CsilInstr::ReadPivotLevels { .. }
             | CsilInstr::ReadTimeTf { .. }
@@ -1339,7 +1392,7 @@ impl CsilInstr {
             | CsilInstr::BoolOr
             | CsilInstr::FootprintRowByPrice
             | CsilInstr::StrConcat => Fixed { pops: 2, pushes: 1 },
-            CsilInstr::Select => Fixed { pops: 3, pushes: 1 },
+            CsilInstr::Select | CsilInstr::BuildFootprintRequest => Fixed { pops: 3, pushes: 1 },
             CsilInstr::CallPure { argc, .. } | CsilInstr::CallPivotPointLevels { argc } => {
                 Payload {
                     pops: usize::from(*argc),
@@ -1413,7 +1466,7 @@ impl CsilInstr {
                             state_count: ta_states.len(),
                         })?;
                 (
-                    declaration.func.engine_operand_count(),
+                    declaration.operand_count(),
                     declaration.func.engine_result_arity() as usize,
                 )
             }
@@ -1510,14 +1563,17 @@ mod stack_effect_tests {
             TaStateDecl {
                 func: TaFunc::Change,
                 params: vec![],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::VwapBands,
                 params: vec![],
+                runtime_params: 0,
             },
             TaStateDecl {
                 func: TaFunc::Supertrend,
                 params: vec![],
+                runtime_params: 0,
             },
         ];
         let expected = [(1, 1), (3, 3), (0, 2)];
@@ -1544,14 +1600,17 @@ mod stack_effect_tests {
                 TaStateDecl {
                     func: TaFunc::Change,
                     params: vec![],
+                    runtime_params: 0,
                 },
                 TaStateDecl {
                     func: TaFunc::VwapBands,
                     params: vec![],
+                    runtime_params: 0,
                 },
                 TaStateDecl {
                     func: TaFunc::Supertrend,
                     params: vec![],
+                    runtime_params: 0,
                 },
             ])
             .expect_err("missing state must not use a placeholder effect");

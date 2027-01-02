@@ -122,7 +122,7 @@ fn append_metadata_sections(
         let mut required = Vec::new();
         let has_lane = !spec.projection.security_specs.is_empty();
         // A lane compares its timeframe with the chart's, too.
-        if spec.projection.reads_timeframe() || has_lane {
+        if spec.projection.requires_timeframe() || has_lane {
             required.push("timeframe");
         }
         if has_lane {
@@ -317,6 +317,9 @@ pub(crate) struct Globals {
     fill_color: Vec<Vec<u32>>,
     pub written_base: u32,
     pub scratch_base: u32,
+    /// The exchange's offset or static table address, and its zone tag.
+    /// Internal i32 globals, both replaced on every successful request.
+    pub timestamp_zone: Option<(u32, u32)>,
     /// Base of the linked ta engine's region, present only when the program
     /// has `CallTa` sites. A global rather than a header field: no loader
     /// reads it, so adding one would move every artifact's header for
@@ -414,6 +417,9 @@ impl Globals {
             .collect();
         let written_base = next();
         let scratch_base = next();
+        let timestamp_zone = projection
+            .is_some_and(crate::projection::StandaloneWasmProjection::reads_timestamp_zone)
+            .then(|| (next(), next()));
         let ta_base = layout.links_ta.then(&mut next);
         let heap = layout.native_heap.then(|| heap::HeapGlobals {
             base: next(),
@@ -441,6 +447,7 @@ impl Globals {
             fill_color,
             written_base,
             scratch_base,
+            timestamp_zone,
             ta_base,
             heap,
             base,
@@ -1090,6 +1097,10 @@ fn emit_module(
         (calls_calendar, runtime::standalone_wasm::CALENDAR),
         (calls_timestamp, runtime::standalone_wasm::TIMESTAMP),
         (
+            standalone_wasm.is_some_and(|spec| spec.projection.reads_timestamp_zone()),
+            runtime::standalone_wasm::TIMESTAMP_ZONE,
+        ),
+        (
             standalone_wasm.is_some_and(|spec| spec.projection.reads_period()),
             runtime::standalone_wasm::FILL_PERIOD,
         ),
@@ -1731,9 +1742,13 @@ fn emit_module(
     let period_addr = checked_add_u32(broker_cfg_addr, broker_cfg_aligned, "period match table")?;
     let period_len = checked_len_u32(period_table.len(), "period match table")?;
     let period_aligned = checked_align8(period_len, "period match table")?;
-    // Grouped bars and session closes share the exchange zone table.
+    // Grouped bars, session closes and numeric timestamps share the exchange zone table.
     let zone_table: &[u8] = standalone_wasm
-        .filter(|spec| spec.projection.groups_bars() || spec.projection.reads_chart_closes())
+        .filter(|spec| {
+            spec.projection.groups_bars()
+                || spec.projection.reads_chart_closes()
+                || spec.projection.reads_timestamp_zone()
+        })
         .map_or(&[], |_| crate::zones::zone_table());
     let zone_addr = checked_add_u32(period_addr, period_aligned, "zone table")?;
     let zone_len = checked_len_u32(zone_table.len(), "zone table")?;
@@ -2280,8 +2295,13 @@ fn lane_read(instruction: &CsilInstr) -> Option<u32> {
         | CsilInstr::WindowMean { slot, .. }
         | CsilInstr::WindowPivotDynamic { slot, .. }
         | CsilInstr::EmaSimpleDynamic { slot } => Some(*slot),
-        // A run-time average or extremum reads its own observation ring, not the lane.
-        CsilInstr::WindowStatisticDynamic { slot, func } if *func != pinewasm_hir::TaFunc::Wma => {
+        // A run-time average, momentum, ROC or extremum reads its own observation ring, not the lane.
+        CsilInstr::WindowStatisticDynamic { slot, func }
+            if !matches!(
+                func,
+                pinewasm_hir::TaFunc::Wma | pinewasm_hir::TaFunc::Mom | pinewasm_hir::TaFunc::Roc
+            ) =>
+        {
             Some(*slot)
         }
         _ => None,
@@ -2349,14 +2369,22 @@ fn slot_rings(program: &CsilProgram, slot_count: usize) -> Result<Vec<u32>, AotE
                 CsilInstr::WindowMean { slot, length } => {
                     (*slot as usize, length.saturating_sub(1))
                 }
-                // A run-time average or extremum reads its own observation ring
+                // A run-time average, momentum, ROC or extremum reads its own observation ring
                 // ([`SmaLayout`]) and only the current cell of its slot.
                 CsilInstr::WindowMeanDynamic { .. }
                 | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowStatisticDynamic {
-                    func: pinewasm_hir::TaFunc::Wma,
+                    func:
+                        pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Mom
+                        | pinewasm_hir::TaFunc::Roc,
                     ..
                 } => continue,
+                CsilInstr::WindowStatisticDynamic { slot, func }
+                    if pinewasm_csil::reads_bar_history(*func) =>
+                {
+                    (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH)
+                }
                 CsilInstr::WindowStatisticDynamic { slot, .. }
                 | CsilInstr::WindowPivotDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
@@ -2436,6 +2464,13 @@ impl SlotLayout {
                     *slot as usize,
                     pinewasm_csil::MAX_WINDOW_LENGTH.next_power_of_two(),
                 ),
+                CsilInstr::WindowStatisticDynamic {
+                    slot,
+                    func: pinewasm_hir::TaFunc::Mom | pinewasm_hir::TaFunc::Roc,
+                } => (
+                    *slot as usize,
+                    (pinewasm_csil::MAX_WINDOW_LENGTH + 1).next_power_of_two(),
+                ),
                 _ => continue,
             };
             observations[slot] = observations[slot].max(cells);
@@ -2460,7 +2495,10 @@ impl SlotLayout {
                 | CsilInstr::WindowExtremumDynamic { slot, .. }
                 | CsilInstr::WindowStatisticDynamic {
                     slot,
-                    func: pinewasm_hir::TaFunc::Wma,
+                    func:
+                        pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Mom
+                        | pinewasm_hir::TaFunc::Roc,
                 } => *slot as usize,
                 _ => continue,
             };
@@ -2534,6 +2572,11 @@ impl SlotLayout {
                     }
                     CsilInstr::ReadUserSlotDynamic { slot }
                     | CsilInstr::WindowMean { slot, .. } => {
+                        history_observed[*slot as usize] = true;
+                    }
+                    CsilInstr::WindowStatisticDynamic { slot, func }
+                        if pinewasm_csil::reads_bar_history(*func) =>
+                    {
                         history_observed[*slot as usize] = true;
                     }
                     CsilInstr::JumpIfSlotWritten { slot, .. } => {
@@ -3999,18 +4042,42 @@ fn emit_standalone_wasm_evaluate(
         f.instruction(&I::End);
     }
 
-    // standalone_wasm_fill_timeframe(json', len, slice_end, first_cell), in a
-    // module whose program reads the chart timeframe: the request must name
-    // it.
+    // standalone_wasm_fill_timeframe(json', len, slice_end, first_cell, required).
+    // An isticks-only read can take the default if the field is absent.
     if spec.projection.reads_timeframe() {
         f.instruction(&I::LocalGet(jsonp))
             .instruction(&I::LocalGet(1))
             .instruction(&I::LocalGet(slice_end))
             .instruction(&I::I32Const(spec.projection.timeframe_cells as i32))
+            .instruction(&I::I32Const(i32::from(
+                spec.projection.requires_timeframe() || !spec.projection.security_specs.is_empty(),
+            )))
             .instruction(&blob(standalone_wasm::FILL_TIMEFRAME))
             .instruction(&I::If(BlockType::Empty));
         fail(&mut f);
         f.instruction(&I::End);
+    }
+    if let Some((offset_or_address, tag)) = globals.timestamp_zone {
+        // Only the runtime resolves a name to a slice of the static table.
+        // Preserve both words in private globals, never in request memory.
+        f.instruction(&I::LocalGet(jsonp))
+            .instruction(&I::LocalGet(1))
+            .instruction(&I::I32Const(i32::from_ne_bytes(zone_table.0.to_ne_bytes())))
+            .instruction(&I::I32Const(i32::from_ne_bytes(zone_table.1.to_ne_bytes())))
+            .instruction(&blob(standalone_wasm::TIMESTAMP_ZONE))
+            .instruction(&I::LocalTee(scan64))
+            .instruction(&I::I64Eqz)
+            .instruction(&I::If(BlockType::Empty));
+        fail(&mut f);
+        f.instruction(&I::End)
+            .instruction(&I::LocalGet(scan64))
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::GlobalSet(offset_or_address))
+            .instruction(&I::LocalGet(scan64))
+            .instruction(&I::I64Const(32))
+            .instruction(&I::I64ShrU)
+            .instruction(&I::I32WrapI64)
+            .instruction(&I::GlobalSet(tag));
     }
     if spec.projection.reads_chart_closes() {
         let lane = *globals
@@ -4593,14 +4660,22 @@ mod slot_write_tests {
                 CsilInstr::WindowMean { slot, length } => {
                     (*slot as usize, length.saturating_sub(1))
                 }
-                // A run-time average or extremum reads its own observation ring
+                // A run-time average, momentum, ROC or extremum reads its own observation ring
                 // ([`SmaLayout`]) and only the current cell of its slot.
                 CsilInstr::WindowMeanDynamic { .. }
                 | CsilInstr::WindowExtremumDynamic { .. }
                 | CsilInstr::WindowStatisticDynamic {
-                    func: pinewasm_hir::TaFunc::Wma,
+                    func:
+                        pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Mom
+                        | pinewasm_hir::TaFunc::Roc,
                     ..
                 } => continue,
+                CsilInstr::WindowStatisticDynamic { slot, func }
+                    if pinewasm_csil::reads_bar_history(*func) =>
+                {
+                    (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH)
+                }
                 CsilInstr::WindowStatisticDynamic { slot, .. }
                 | CsilInstr::WindowPivotDynamic { slot, .. } => {
                     (*slot as usize, pinewasm_csil::MAX_WINDOW_LENGTH - 1)
@@ -4663,7 +4738,7 @@ mod slot_write_tests {
             .code
             .push(CsilInstr::WindowMeanDynamic { slot: 0 });
         assert_slot_rings_match(&program, slot_count);
-        // A run-time average or extremum reads its own observation ring, so it adds no
+        // A run-time average, momentum, ROC or extremum reads its own observation ring, so it adds no
         // bar history to its slot.
         assert_eq!(slot_rings(&program, slot_count).unwrap()[0], 8);
         program.functions[0]
@@ -4725,6 +4800,14 @@ mod slot_write_tests {
                 slot: 0,
                 func: pinewasm_hir::TaFunc::Wma,
             },
+            CsilInstr::WindowStatisticDynamic {
+                slot: 0,
+                func: pinewasm_hir::TaFunc::Mom,
+            },
+            CsilInstr::WindowStatisticDynamic {
+                slot: 0,
+                func: pinewasm_hir::TaFunc::Roc,
+            },
         ] {
             let empty = window_plan(&[]);
             let plan = window_plan(std::slice::from_ref(&window));
@@ -4743,6 +4826,16 @@ mod slot_write_tests {
                 assert_eq!(shared.rings[0], 8);
                 assert_eq!(shared.sma(0).mask, ring - 1, "{windows:?}");
             }
+        }
+        for func in [
+            pinewasm_hir::TaFunc::Change,
+            pinewasm_hir::TaFunc::ValueWhenInt,
+            pinewasm_hir::TaFunc::ValueWhenBool,
+        ] {
+            let change = window_plan(&[CsilInstr::WindowStatisticDynamic { slot: 0, func }]);
+            assert!(change.retains_history(0));
+            assert!(change.mask(0) >= pinewasm_csil::MAX_WINDOW_LENGTH);
+            assert!(change.sma[0].is_none());
         }
         // The other run-time statistics read bar history and have no ring.
         let median = window_plan(&[CsilInstr::WindowStatisticDynamic {
@@ -5022,7 +5115,7 @@ mod slot_write_tests {
         let program = pinewasm_compiler::compile(
             concat!(
                 "indicator('Slot write plan')\nx = close\ny = x * 2.0\n",
-                "var float held = na\nheld := close\nplot(y)\nplot(x[2])\n",
+                "var float held = na\nheld := close\nplot(y)\nplot(x[2])\nplot(held)\n",
             ),
             pinewasm_compiler::CompileOptions::default(),
         )
@@ -5060,7 +5153,7 @@ mod slot_write_tests {
             concat!(
                 "indicator('Linked slot plan')\nn = input.int(3)\nx = close\ny = x * 2.0\n",
                 "var float held = na\nheld := close\nwidth = int(math.pow(n, 2))\n",
-                "plot(y, linewidth = width)\nplot(x[2])\n",
+                "plot(y, linewidth = width)\nplot(x[2])\nplot(held)\n",
             ),
             pinewasm_compiler::CompileOptions::default(),
         )

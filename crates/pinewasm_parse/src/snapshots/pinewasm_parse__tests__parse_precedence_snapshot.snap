@@ -21,9 +21,9 @@ Program @ 0..68
   Assign `b` @ 29..67
     Binary `or` @ 33..67
       Binary `and` @ 33..58
-        Unary `not` @ 33..49
-          Binary `>` @ 37..49
+        Binary `>` @ 33..49
+          Unary `not` @ 33..42
             Ident `close` @ 37..42
-            Ident `open` @ 45..49
+          Ident `open` @ 45..49
         Bool true @ 54..58
       Bool false @ 62..67
