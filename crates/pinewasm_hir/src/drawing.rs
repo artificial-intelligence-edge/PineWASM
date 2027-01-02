@@ -446,11 +446,16 @@ fn build_drawing_function_surface() -> Vec<DrawingFunctionSpec> {
                     (DrawKind::Line, "y1" | "y2") => "y",
                     _ => field.name,
                 };
-                let value_required = !(kind == DrawKind::Table
-                    && matches!(
-                        field.name,
+                // Pine documents a default for these values. An omitted one
+                // writes the field's default.
+                let value_required = !matches!(
+                    (kind, field.name),
+                    (
+                        DrawKind::Table,
                         "bgcolor" | "frame_color" | "frame_width" | "border_color" | "border_width"
-                    ));
+                    ) | (DrawKind::Label, "size" | "text_formatting")
+                        | (DrawKind::Box, "text_formatting")
+                );
                 specs.push(drawing_spec(
                     format!("{}.set_{}", kind.namespace(), field.name),
                     vec![vec![
@@ -612,7 +617,7 @@ fn build_drawing_function_surface() -> Vec<DrawingFunctionSpec> {
         Type::Void,
     ));
     for &attr in CellAttr::all() {
-        let value_required = matches!(attr, CellAttr::TextFontFamily | CellAttr::TextFormatting);
+        let value_required = attr == CellAttr::TextFontFamily;
         specs.push(drawing_spec(
             format!("table.cell_set_{}", attr.setter_suffix()),
             vec![vec![
@@ -1301,6 +1306,27 @@ mod tests {
         }
         assert!(!names.contains("line.set_force_overlay"));
         assert!(!names.contains("line.get_force_overlay"));
+    }
+
+    #[test]
+    fn setter_values_with_a_documented_default_are_optional() {
+        for (name, required) in [
+            ("label.set_size", false),
+            ("label.set_text_formatting", false),
+            ("label.set_text_font_family", true),
+            ("label.set_style", true),
+            ("box.set_text_formatting", false),
+            ("box.set_text_size", true),
+            ("table.set_frame_width", false),
+            ("table.set_position", true),
+            ("table.cell_set_text_size", false),
+            ("table.cell_set_text_formatting", false),
+            ("table.cell_set_text_font_family", true),
+        ] {
+            let spec = drawing_function_spec(name).expect(name);
+            let value = spec.overloads[0].last().expect("a value parameter");
+            assert_eq!(value.required, required, "{name}");
+        }
     }
 
     #[test]

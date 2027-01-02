@@ -167,10 +167,7 @@ scripts! {
     grid_reversion: Compile::Yes,
     market_structure: Compile::Yes,
     mtf_ribbon: Compile::Yes,
-    // The v5 `while` condition calls `ta.sma`; the migrated loop evaluates
-    // it at the top of the body, and PineWASM rejects stateful calls in
-    // loop bodies.
-    order_flow_meter: Compile::No("a stateful call runs inside a loop body", "E0222"),
+    order_flow_meter: Compile::Yes,
     pivot_levels: Compile::Yes,
     regime_styles: Compile::Yes,
     regression_channel: Compile::Yes,

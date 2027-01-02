@@ -124,3 +124,39 @@ fn log_format_checks_the_rendered_message_before_recording_it() {
     assert!(out.errors.is_empty());
     assert_eq!(out.logs[0].message, "short");
 }
+
+#[test]
+fn long_host_text_can_be_read_and_held_but_not_joined() {
+    for (length, body, stops) in [
+        (600_000, "plot(str.length(syminfo.description))", false),
+        (
+            600_000,
+            "s = syminfo.description\nplot(str.length(s))",
+            false,
+        ),
+        (
+            600_000,
+            "s = syminfo.description\nplot(str.length(s) + str.length(s[bar_index]))",
+            false,
+        ),
+        (
+            41_000,
+            "plot(str.length(syminfo.description + \"!\"))",
+            true,
+        ),
+        // Past the byte cap of one operation, the result is not `na`.
+        (
+            600_000,
+            "plot(str.length(syminfo.description + syminfo.description))",
+            true,
+        ),
+    ] {
+        let program = super::compile(&format!("indicator(\"Length\")\n{body}\n"));
+        let mut data = super::data_from_close(&[1.0]);
+        data.syminfo.description = "x".repeat(length);
+        let out = crate::run(&program, &data, &RunOptions::default());
+        let kind = out.errors.first().map(|error| error.kind);
+        let expected = stops.then_some(RuntimeErrorKind::StringLimitExceeded);
+        assert_eq!(kind, expected, "{length}: {body}");
+    }
+}
