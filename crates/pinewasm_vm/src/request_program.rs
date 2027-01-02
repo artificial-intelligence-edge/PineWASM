@@ -114,6 +114,10 @@ pub(crate) struct LiveBars {
     history: usize,
     /// For each live bar, whether its last tick was also its first.
     ran_once: Vec<bool>,
+    /// For each live bar, the clock that its last tick supplied or took over from
+    /// an earlier tick. `None` for a bar that was over before any tick supplied
+    /// one. Empty until then.
+    clocks: Vec<Option<i64>>,
 }
 
 impl LiveBars {
@@ -122,6 +126,7 @@ impl LiveBars {
             first,
             history,
             ran_once: Vec::new(),
+            clocks: Vec::new(),
         }
     }
 
@@ -130,6 +135,49 @@ impl LiveBars {
         let at = bar - self.first;
         self.ran_once.resize(at + 1, true);
         self.ran_once[at] = is_new;
+    }
+
+    /// How many cells [`Self::set_clock`] adds for a tick on chart bar `bar`.
+    pub(crate) fn new_clock_cells(&self, bar: usize, supplied: bool) -> usize {
+        if !supplied && !self.has_clock() {
+            return 0;
+        }
+        (bar - self.first + 1).saturating_sub(self.clocks.len())
+    }
+
+    /// Note the clock of a tick on chart bar `bar`. A tick that supplies none keeps
+    /// the last one.
+    pub(crate) fn set_clock(&mut self, bar: usize, supplied: Option<i64>) {
+        let clock = supplied.or(self.clocks.last().copied().flatten());
+        if clock.is_some() {
+            let at = bar - self.first;
+            self.clocks.resize(at + 1, None);
+            self.clocks[at] = clock;
+        }
+    }
+
+    /// Whether a tick has supplied a clock.
+    pub(crate) fn has_clock(&self) -> bool {
+        !self.clocks.is_empty()
+    }
+
+    /// The clock that the last tick of chart bar `bar` supplied or took over.
+    fn clock(&self, bar: usize) -> Option<i64> {
+        let at = bar.checked_sub(self.first)?;
+        self.clocks.get(at).copied().flatten()
+    }
+
+    /// `timenow` when chart bar `bar` of `feed` ran for the last time. `run_clock` is
+    /// the run's own clock.
+    pub(crate) fn timenow(&self, feed: &MarketData, run_clock: Option<i64>, bar: usize) -> i64 {
+        let ended = if bar < self.first {
+            self.history.saturating_sub(1)
+        } else {
+            bar
+        };
+        self.clock(bar)
+            .or(run_clock)
+            .unwrap_or_else(|| feed.time_close_at(ended))
     }
 }
 
@@ -309,6 +357,9 @@ pub(crate) struct RequestingChart {
     pub(crate) main_period: String,
     /// `timenow` on the requested bar that runs.
     pub(crate) timenow: i64,
+    /// `timenow` of each requested bar, while one runs whose clock a tick has
+    /// supplied. On every other bar `timenow[n]` is the bar's own `timenow`.
+    pub(crate) recorded: Option<Arc<Vec<i64>>>,
     /// When the first requested bar opens whose trading day is not known
     /// ([`trading_days`]).
     pub(crate) undated: Option<i64>,
@@ -340,6 +391,8 @@ struct BarRun {
     prices: HtfBar,
     /// `timenow`, for a program that reads it.
     timenow: Option<i64>,
+    /// Whether a tick supplied that clock. Then `timenow[n]` counts requested bars.
+    clocked: bool,
     is_live: bool,
     is_new: bool,
 }
@@ -347,7 +400,10 @@ struct BarRun {
 impl BarRun {
     /// Whether two runs of a bar are the same, bit for bit.
     fn same(&self, other: &BarRun) -> bool {
-        let state = |run: &BarRun| (run.prices.time, run.timenow, run.is_live, run.is_new);
+        let state = |run: &BarRun| {
+            let clock = (run.timenow, run.clocked);
+            (run.prices.time, clock, run.is_live, run.is_new)
+        };
         price_bits(&self.prices) == price_bits(&other.prices) && state(self) == state(other)
     }
 }
@@ -367,10 +423,11 @@ struct Requested {
     /// When the first bar opens whose trading day they do not tell.
     undated: Option<i64>,
     /// `timenow` when each bar ran for the last time, for a program that reads it.
-    /// It is the close of a live bar's last chart bar, and on a bar that ran as
-    /// history the close of the history's last one. It follows from the bars alone,
-    /// so a program that has to run them again finds the same.
-    timenow: Option<Vec<i64>>,
+    /// On a live bar it is the clock of its last chart bar ([`LiveBars::timenow`]). On
+    /// a bar that ran as history it is the run's clock, or the close of the history's
+    /// last bar. It follows from the bars and the supplied clocks alone, so a program
+    /// that has to run them again finds the same.
+    timenow: Option<Arc<Vec<i64>>>,
     /// How many of the bars the chart's history has.
     known: usize,
     /// The first bar that holds a live chart bar.
@@ -475,9 +532,12 @@ impl Requested {
         let history = live.map_or(feed.bars(), |live| live.history);
         let history_end = history.saturating_sub(1);
         let timenow = |bucket: usize| {
-            let is_live = live_from.is_some_and(|first| bucket >= first);
             let last = buckets.bars[bucket].last_chart_bar;
-            feed.time_close_at(if is_live { last } else { history_end })
+            let is_live = live_from.is_some_and(|first| bucket >= first);
+            match live.filter(|_| is_live) {
+                Some(live) => live.timenow(feed, chart.run_clock, last),
+                None => (chart.run_clock).unwrap_or_else(|| feed.time_close_at(history_end)),
+            }
         };
         let last_chart_bar = feed.bars().saturating_sub(1);
         let opened = last_chart_bar == 0 || of[last_chart_bar - 1] != of[last_chart_bar];
@@ -485,7 +545,7 @@ impl Requested {
             closes,
             trading_day,
             undated,
-            timenow: reads_timenow.then(|| (0..bars).map(timenow).collect()),
+            timenow: reads_timenow.then(|| Arc::new((0..bars).map(timenow).collect())),
             known: if history == 0 { 0 } else { of[history_end] + 1 },
             live_from,
             last_is_new: live.is_none() || (chart.bar_is_new && opened),
@@ -506,9 +566,12 @@ impl Requested {
         } else {
             !is_live || self.ran_once(bar, live)
         };
+        let last = self.buckets.bars[bar].last_chart_bar;
+        let clocked = is_live && live.is_some_and(|live| live.clock(last).is_some());
         BarRun {
             prices: self.buckets.bars[bar].clone(),
             timenow: self.timenow.as_ref().map(|timenow| timenow[bar]),
+            clocked: clocked && self.timenow.is_some(),
             is_live,
             is_new,
         }
@@ -579,6 +642,8 @@ fn session_date(feed: &MarketData, session: DaySession, open: i64, seconds: i64)
 struct ChartState<'a> {
     live: Option<&'a LiveBars>,
     bar_is_new: bool,
+    /// [`RunOptions::time_now`].
+    run_clock: Option<i64>,
 }
 
 impl RequestProgramRun {
@@ -677,9 +742,12 @@ impl RequestProgramRun {
             }
             let ran = self.last.as_ref().map(|last| &last.ran);
             let (is_live, is_new) = ran.map_or((false, true), |run| (run.is_live, run.is_new));
-            let timenow = ran.and_then(|run| run.timenow);
-            if let (Some(chart), Some(timenow)) = (&mut self.vm.requesting_chart, timenow) {
+            let timenow = ran.and_then(|run| Some((run.timenow?, run.clocked)));
+            if let (Some(chart), Some((timenow, clocked))) =
+                (&mut self.vm.requesting_chart, timenow)
+            {
                 chart.timenow = timenow;
+                chart.recorded = requested.timenow.as_ref().filter(|_| clocked).cloned();
             }
             self.vm.bar = bar;
             self.vm.realtime_active = is_live;
@@ -687,6 +755,10 @@ impl RequestProgramRun {
             self.vm.bar_is_new = is_new;
             self.tidy = false;
             self.vm.run_bar()?;
+        }
+        // A kept run holds no clocks. The next tick brings its own.
+        if let Some(chart) = &mut self.vm.requesting_chart {
+            chart.recorded = None;
         }
         Ok(())
     }
@@ -779,6 +851,7 @@ impl Vm {
         let chart = ChartState {
             live: live.as_ref().filter(|_| self.realtime_active),
             bar_is_new: self.bar_is_new,
+            run_clock: self.options.time_now,
         };
         let shared = self.request_program(read.program);
         let (reads_timenow, reads_close) = (shared.reads_timenow, shared.reads_close);
@@ -945,7 +1018,9 @@ impl Vm {
         vm.gc_due = first_due(elements);
         vm.requesting_chart = Some(RequestingChart {
             main_period: self.main_period(),
-            timenow: self.timenow(),
+            // Every bar of a program that reads `timenow` sets its own.
+            timenow: self.timenow_at(self.bars - 1),
+            recorded: None,
             undated: requested.undated,
             max_elements: self.options.max_collection_elements,
         });

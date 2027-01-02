@@ -2665,7 +2665,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                     .or_else(|| strategy_snap_field(*source).map(|(_, ty)| ty))
                     .or_else(|| self.chart_builtin_vty(pc, *source))
                     .ok_or_else(|| self.unsup(instr))?;
-                self.emit_dynamic_offset_guard(pc, ty, |this| {
+                let limit = source.history_limit(self.ctx.program.metadata.max_bars_back);
+                self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     // index = bar - off (off in ti0, already ≤ bar)
                     this.f
                         .instruction(&I::LocalGet(l.bar))
@@ -2720,7 +2721,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             }
             Csil::ReadUserSlotDynamic { slot } => {
                 let ty = self.ctx.analysis.slot_ty[*slot as usize];
-                self.emit_dynamic_offset_guard(pc, ty, |this| {
+                let limit = self.ctx.program.metadata.max_bars_back;
+                self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     this.push_slot_addr(*slot, SlotIndex::DynamicTi0);
                     this.emit_typed_load(ty);
                     Ok(())
@@ -2781,6 +2783,18 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 func: pinewasm_hir::TaFunc::Wma,
             } => {
                 self.emit_window_weighted_mean_dynamic(pc, *slot);
+            }
+            Csil::WindowStatisticDynamic {
+                slot,
+                func:
+                    func @ (pinewasm_hir::TaFunc::Change
+                    | pinewasm_hir::TaFunc::Mom
+                    | pinewasm_hir::TaFunc::Roc),
+            } => self.emit_dynamic_lag(pc, *slot, *func),
+            Csil::WindowStatisticDynamic { slot, func }
+                if pinewasm_csil::reads_past_cell(*func) =>
+            {
+                self.emit_past_cell(pc, *slot);
             }
             Csil::WindowStatisticDynamic { .. } | Csil::WindowPivotDynamic { .. } => {
                 return Err(self.unsup(instr))
@@ -3214,14 +3228,14 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .instruction(&I::Select);
     }
 
-    /// Before the `int(...)` a chart-tier carry put in front of a history
-    /// offset (`Carried::offset_casts`), with the offset on the stack as an
+    /// Before the `math.floor` a chart-tier carry put in front of a history
+    /// offset (`Carried::offset_floors`), with the offset on the stack as an
     /// f64: hand the run back when the offset is one the interpreter reads
-    /// and the cast's cell cannot hold. The interpreter takes a float offset
+    /// and the cell it fills cannot hold. The interpreter takes a float offset
     /// below 2^64 as that many bars (`vm_f64_ops::history_offset`), and every
     /// one from 2^63 up is past `max_bars_back`, where it stops the run. The
-    /// cast would make it `na`, which reads as `na` and lets the run go on.
-    /// Any other value is left to the cast: the two agree on it. Uses `tf0`.
+    /// conversion would make it `na`, which reads as `na` and lets the run go
+    /// on. The two agree on every other value. Uses `tf0`.
     ///
     /// Only a linked chart module carries the guard. Its stops are the
     /// interpreter's errors or hand-backs (docs/aot.md §14); a module that
@@ -3231,7 +3245,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             || !self
                 .ctx
                 .carry
-                .is_some_and(|carry| carry.offset_casts.contains(&pc))
+                .is_some_and(|carry| carry.offset_floors.contains(&pc))
         {
             return;
         }
@@ -3368,17 +3382,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     }
 
     /// Shared guard for the dynamic-offset reads: pops the i64 offset, maps
-    /// na/negative → na, offsets beyond `max_bars_back` → structured error,
+    /// na/negative → na, offsets beyond `limit` → structured error,
     /// beyond available history → na; otherwise runs `read` with the offset
     /// in `ti0` (0 ≤ off ≤ bar).
     fn emit_dynamic_offset_guard(
         &mut self,
         pc: usize,
         ty: VTy,
+        limit: u32,
         read: impl FnOnce(&mut Self) -> Result<(), AotError>,
     ) -> Result<(), AotError> {
         let l = self.ctx.locals;
-        let mbb = i64::from(self.ctx.program.metadata.max_bars_back);
         self.want(1);
         self.consumed();
         self.f.instruction(&I::LocalSet(l.ti0));
@@ -3391,10 +3405,10 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         self.na_const(ty);
         self.f.instruction(&I::Else);
         {
-            // beyond max_bars_back → structured runtime error
+            // beyond the limit → structured runtime error
             self.f
                 .instruction(&I::LocalGet(l.ti0))
-                .instruction(&I::I64Const(mbb))
+                .instruction(&I::I64Const(i64::from(limit)))
                 .instruction(&I::I64GtS)
                 .instruction(&I::If(BlockType::Empty));
             if self.ctx.hosts.linked.is_some() {
@@ -3742,6 +3756,103 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
 
     // ---- windows / host calls ---------------------------------------------------
 
+    /// Pop a parameter that this call reads and store it in the call's entry
+    /// of the declaration table, which `pinewasm_rt_ta_init` copied to the
+    /// start of the engine region. The engine reads its parameters from there
+    /// on every step, so the call below uses it.
+    ///
+    /// A value that the interpreter stops the run for stops the module as an
+    /// illegal length does. So does a missing `ta.supertrend` factor: the
+    /// interpreter keeps the bands for the next bar and steps only the average
+    /// true range, and the linked engine has no such step.
+    fn emit_ta_runtime_param(
+        &mut self,
+        pc: u32,
+        state: u32,
+        decl: &pinewasm_hir::TaStateDecl,
+        param: u32,
+    ) -> Result<(), AotError> {
+        use pinewasm_hir::TaParamRule as Rule;
+        let value = self.ctx.locals.tf0;
+        let base = self.ctx.globals.ta_base.ok_or_else(|| {
+            AotError::InvalidProgram("CallTa without the linked ta engine".into())
+        })?;
+        let rule = decl.func.engine_param_rule(param);
+        self.want(1);
+        self.consumed();
+        if matches!(rule, Some(Rule::IntRange { .. })) {
+            self.f.instruction(&I::F64Trunc);
+        }
+        self.f.instruction(&I::LocalSet(value));
+        // Each test is true for a legal value and false for NaN.
+        let within = |this: &mut Self, min: f64, max: f64| {
+            this.f
+                .instruction(&I::LocalGet(value))
+                .instruction(&I::F64Const(min.into()))
+                .instruction(&I::F64Ge)
+                .instruction(&I::LocalGet(value))
+                .instruction(&I::F64Const(max.into()))
+                .instruction(&I::F64Le)
+                .instruction(&I::I32And);
+        };
+        let checked = match rule {
+            Some(Rule::FloatBits { positive: true }) => {
+                self.f
+                    .instruction(&I::LocalGet(value))
+                    .instruction(&I::F64Const(0.0.into()))
+                    .instruction(&I::F64Gt);
+                true
+            }
+            Some(Rule::FloatBits { positive: false }) => {
+                let present = decl.func == pinewasm_hir::TaFunc::Supertrend;
+                if present {
+                    self.f
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::LocalGet(value))
+                        .instruction(&I::F64Eq);
+                }
+                present
+            }
+            Some(Rule::Percent) => {
+                within(self, 0.0, 100.0);
+                true
+            }
+            Some(Rule::IntRange { min, max }) => {
+                within(self, min as f64, max as f64);
+                true
+            }
+            Some(Rule::Length { .. } | Rule::Bool01) | None => {
+                return Err(AotError::InvalidProgram(format!(
+                    "ta state {state} reads param {param} on each call"
+                )));
+            }
+        };
+        if checked {
+            self.f
+                .instruction(&I::I32Eqz)
+                .instruction(&I::If(BlockType::Empty));
+            self.reached_ta_length_stop(pc);
+            self.f.instruction(&I::End);
+        }
+        let address = MemArg {
+            // One declaration: a header of 8 bytes, then the parameters.
+            offset: u64::from(state) * pinewasm_ta::Decl::SIZE as u64 + 8 + u64::from(param) * 8,
+            align: 3,
+            memory_index: 0,
+        };
+        self.f
+            .instruction(&I::GlobalGet(base))
+            .instruction(&I::LocalGet(value));
+        if matches!(rule, Some(Rule::IntRange { .. })) {
+            self.f
+                .instruction(&I::I64TruncSatF64S)
+                .instruction(&I::I64Store(address));
+        } else {
+            self.f.instruction(&I::F64Store(address));
+        }
+        Ok(())
+    }
+
     fn emit_call_ta(&mut self, pc: usize, state: u32) -> Result<(), AotError> {
         let l = self.ctx.locals;
         let decl = self
@@ -3754,6 +3865,9 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             AotError::InvalidProgram("CallTa without the linked ta engine".into())
         })?;
         let operands = decl.func.engine_operands();
+        for param in decl.runtime_param_indexes().rev() {
+            self.emit_ta_runtime_param(pc as u32, state, decl, param)?;
+        }
 
         // Pop operands (last is on top) into f64 staging locals, encoding
         // Cond bool3 → f64 {0, 1, NaN}.

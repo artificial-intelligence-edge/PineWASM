@@ -109,6 +109,9 @@ fn assert_steady(body: &str, expected: &[i32]) {
 const FALSE: [i32; 8] = [2; 8];
 const TRUE: [i32; 8] = [1; 8];
 
+/// `s` is `na` on every bar.
+const MISSING_STRING: &str = "string s = close > 1e9 ? \"a\" : na\n";
+
 #[test]
 fn a_bool_without_data_is_false() {
     let map = "m = map.new<string, bool>()\n";
@@ -137,7 +140,11 @@ fn a_bool_without_data_is_false() {
 fn a_string_test_on_a_missing_string_is_false() {
     for name in ["contains", "startswith", "endswith"] {
         for args in ["s, \"a\"", "\"a\", s", "s, s", "s, \"\"", "\"\", s"] {
-            assert_bool(&format!("string s = na\nb = str.{name}({args})"), &FALSE);
+            assert_bool(&format!("{MISSING_STRING}b = str.{name}({args})"), &FALSE);
+        }
+        // A string that is declared with `na` is empty text, not a missing string.
+        for (args, expected) in [("s, \"a\"", FALSE), ("\"a\", s", TRUE), ("s, s", TRUE)] {
+            assert_bool(&format!("string s = na\nb = str.{name}({args})"), &expected);
         }
         for (args, expected) in [
             ("\"\", \"\"", TRUE),
@@ -171,7 +178,7 @@ fn every_form_of_a_call_gives_false() {
         format!("{map}c = m.get(1)\nb = c[1]"),
         format!("{map}b = bool(m.get(1))"),
         "a = matrix.new<bool>(1, 1, true)\nmatrix.add_row(id = a, row = 0)\nb = a.get(0, 0)".into(),
-        "string s = na\nb = str.contains(source = \"a\", str = s)".into(),
+        format!("{MISSING_STRING}b = str.contains(source = \"a\", str = s)"),
         "f(bool x) => ta.valuewhen(false, x, 0)\nb = f(true)".into(),
     ] {
         assert_bool(&body, &FALSE);
@@ -198,10 +205,43 @@ fn other_types_stay_missing() {
         "grown.get(0, 1)",
     ] {
         let body = format!(
-            "int i = na\nstring s = na\ngrown = matrix.new<float>(1, 1, 1.0)\ngrown.add_row(1)\ngrown.add_col(1)\nplot(na({value}) ? 1 : 0)\n"
+            "int i = na\n{MISSING_STRING}grown = matrix.new<float>(1, 1, 1.0)\ngrown.add_row(1)\ngrown.add_col(1)\nplot(na({value}) ? 1 : 0)\n"
         );
         assert_steady(&body, &[1]);
     }
+}
+
+/// A row or column that is added without a position, a loop used as a value and
+/// `ta.change` of a bool.
+#[test]
+fn omitted_positions_loops_and_changes_follow_the_rule() {
+    let map = "m = map.new<int, bool>()\n";
+    let matrix = "a = matrix.new<bool>(1, 1, true)\n";
+    for body in [
+        format!("{matrix}a.add_row()\nb = a.get(1, 0)"),
+        format!("{matrix}matrix.add_col(id = a)\nb = a.get(0, 1)"),
+        format!("{map}b = for i = 0 to 1\n    m.get(i)"),
+        format!("{map}[b, c] = for i = 0 to 1\n    [m.get(i), i]"),
+        format!("{map}b = for [k, v] in m\n    v"),
+        "b = while false\n    true".into(),
+        format!("{map}b = ta.change(m.get(1))"),
+    ] {
+        assert_bool(&body, &FALSE);
+    }
+    // False until bar 3, and true from there on. The value changes on bar 3,
+    // and bar 4 is compared with bar 2.
+    let held = "held = ta.valuewhen(bar_index == 3, true, 0)\n";
+    let step = [2, 2, 2, 1, 2, 2, 2, 2];
+    assert_bool(&format!("{held}b = ta.change(held)"), &step);
+    assert_bool(
+        &format!("{held}b = ta.change(held, bar_index == 4 ? 2 : 1)"),
+        &[2, 2, 2, 1, 1, 2, 2, 2],
+    );
+    // The requested value arrives on bar 2.
+    assert_bool(
+        "b = ta.change(request.security(syminfo.tickerid, \"3D\", close > 5))",
+        &[2, 2, 1, 2, 2, 2, 2, 2],
+    );
 }
 
 #[test]

@@ -4,11 +4,9 @@
 //! `timeframe.period` written in the call, a timeframe input or input
 //! expression whose selected value is exactly `""` or `na`, or a string that is
 //! worked out from the chart's properties and names the chart's own timeframe.
-//! Each chart bar is then
-//! its own requested bar, on every chart timeframe and feed. A literal equal
-//! to the chart period still groups on that period's grid, so the two must
-//! not share a cached series, and a host's requested lanes for the chart's
-//! timeframe are not read. A blank `" "` is one day, not the chart's period.
+//! Each chart bar is then its own requested bar. An equal explicit
+//! timeframe does the same unless the host supplies a requested feed or
+//! publication clock. A blank `" "` is one day, not the chart's period.
 use super::{compile, data_from_close, floats, run};
 use crate::{MarketData, RequestTimeframeBars, RunOptions};
 use pinewasm_hir::InputValue;
@@ -98,9 +96,9 @@ fn every_chart_relative_form_reads_the_charts_own_bars_on_an_off_grid_feed() {
                 }
             }
         }
-        // The equal literal still groups on the 5-minute grid.
+        // The equal literal also reads the chart bars.
         let literal = plots(&script("", "\"5\"", "on"), &data);
-        assert_eq!(literal[0], vec![Some(10.0), Some(20.0), Some(20.0)]);
+        assert_eq!(literal[0], own_bars(&data));
     }
 }
 
@@ -117,10 +115,10 @@ fn a_held_timeframe_input_selecting_the_empty_string_is_chart_relative() {
         for plot in plots_with(&source, &data, &options) {
             assert_eq!(plot, own_bars(&data), "{source}");
         }
-        // Held at the equal literal, the input groups on the grid.
+        // Holding the equal literal also reads the chart bars.
         options.inputs.insert(0, InputValue::String("5".into()));
         let literal = plots_with(&source, &data, &options);
-        assert_eq!(literal[0], vec![Some(10.0), Some(20.0), Some(20.0)]);
+        assert_eq!(literal[0], own_bars(&data));
     }
 }
 
@@ -128,9 +126,12 @@ fn a_held_timeframe_input_selecting_the_empty_string_is_chart_relative() {
 fn chart_relative_and_equal_literal_requests_keep_separate_series() {
     // Both sites resolve to 300 seconds. Whichever runs first must not
     // decide the other's values, for plain and compound requests alike.
-    let data = off_grid();
+    let mut data = off_grid();
+    data.time_close = [5, 6, 7].map(|minute| T0 + minute * MINUTE).to_vec();
+    data.request_time_close
+        .insert("5".into(), vec![T0 + 10 * MINUTE; 3]);
     let chart = vec![Some(10.0), Some(20.0), Some(30.0)];
-    let grid = vec![Some(10.0), Some(20.0), Some(20.0)];
+    let grid = vec![Some(10.0); 3];
     for (first, second, expected) in [
         ("\"\"", "\"5\"", [&chart, &grid]),
         ("\"5\"", "\"\"", [&grid, &chart]),

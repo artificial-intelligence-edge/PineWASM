@@ -1,4 +1,4 @@
 //@version=6
 indicator("Too Far Back")
-x = close[5001]
+x = close[10001]
 plot(x)
