@@ -130,7 +130,7 @@ pub fn classify(instr: &CsilInstr) -> Use {
         CsilInstr::NewObject { .. }
         | CsilInstr::SetField { .. }
         | CsilInstr::CallCollection {
-            func: CollectionFunc::ArrayFrom,
+            func: CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_),
             ..
         } => Use::Stored,
         _ => Use::Other,
@@ -182,6 +182,8 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::WindowPivotDynamic { .. } => true,
         // (source, length): the source is a float.
         CsilInstr::EmaSimpleDynamic { .. } => operand == 1,
+        // (ticks per row, value area, imbalance): the percentages are floats.
+        CsilInstr::BuildFootprintRequest => operand == 0,
 
         // Take the value as a number, fraction included ([`classify`]).
         CsilInstr::IntAdd
@@ -307,7 +309,7 @@ fn collection_reads_whole_part(
 /// as a number and are deliberately absent.
 fn elem_reads_whole_part(func: CollectionFunc) -> bool {
     match func {
-        CollectionFunc::ArrayFrom => STORED_READS_WHOLE,
+        CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => STORED_READS_WHOLE,
         // The initial value of a new container.
         CollectionFunc::ArrayNewFloat
         | CollectionFunc::ArrayNewInt
@@ -385,7 +387,8 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         // Operands 3 and 4 are the bars-back offsets.
         PureFunc::TimeOpen | PureFunc::TimeClose => operand == 3 || operand == 4,
         // All six operands are whole numbers.
-        PureFunc::Timestamp => true,
+        PureFunc::Timestamp | PureFunc::TimestampExchange => true,
+        PureFunc::TimestampString => false,
         // Operand 0 is the timezone; operands 1 and up are whole numbers.
         PureFunc::TimestampTz => operand >= 1,
 
@@ -457,6 +460,10 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
 fn slot_read(instr: &CsilInstr) -> Option<usize> {
     match instr {
         CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
+            Some(*slot as usize)
+        }
+        // The cell a run-time number of bars back.
+        CsilInstr::WindowStatisticDynamic { slot, func } if crate::reads_past_cell(*func) => {
             Some(*slot as usize)
         }
         _ => None,

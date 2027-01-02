@@ -276,6 +276,37 @@ fn a_user_method_wins_over_the_accessor() {
 }
 
 #[test]
+fn a_user_method_with_other_parameters_leaves_the_accessor() {
+    let library = "//@version=6\nlibrary(\"L\")\n\
+                   export method poc(footprint x, float add) => x.poc().up_price() + add\n";
+    let libraries = [("U/L/1".to_owned(), library.to_owned())];
+    assert_plots(
+        "import U/L/1 as l\n\
+         method delta(footprint x, float scale) => x.delta() * scale\n\
+         method delta(volume_row x, string unit) => 99.0\n\
+         method get_row_by_price(footprint x, string at) => x.poc()\n\
+         same(float x) => x\n\
+         plot(fp.delta())\n\
+         plot(fp.delta(2))\n\
+         plot(fp.poc().delta())\n\
+         plot(fp.poc(0.5))\n\
+         plot(fp.get_row_by_price(close).delta())\n\
+         plot(fp.get_row_by_price(price = same(close)).delta())\n\
+         plot(fp.get_row_by_price(\"poc\").delta())\n",
+        &libraries,
+        &[
+            "[5.0,8.0,11.0]",
+            "[10.0,16.0,22.0]",
+            "[7.0,8.0,9.0]",
+            "[12.5,12.5,12.5]",
+            "[-1.0,8.0,1.0]",
+            "[-1.0,8.0,1.0]",
+            "[7.0,8.0,9.0]",
+        ],
+    );
+}
+
+#[test]
 fn a_guard_keeps_a_chain_from_reading_a_missing_object() {
     assert_plots(
         "footprint missing = na\n\

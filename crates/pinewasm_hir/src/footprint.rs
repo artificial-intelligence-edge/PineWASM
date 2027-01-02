@@ -22,6 +22,10 @@ pub const FOOTPRINT_TYPE: &str = "footprint";
 /// The registered type name of one footprint volume row.
 pub const VOLUME_ROW_TYPE: &str = "volume_row";
 
+/// Parameter names used by both named argument binding and editor help.
+pub const ACCESSOR_PARAMS: [&str; 1] = ["id"];
+pub const ROW_BY_PRICE_PARAMS: [&str; 2] = ["id", "price"];
+
 /// One accessor member of a footprint-family object type: the member name (the
 /// function invoked as `<ns>.<name>(receiver)`), the field slot it reads, and
 /// the field's declared [`Type`].
@@ -165,4 +169,39 @@ pub fn footprint_field(name: &str) -> Option<&'static FpField> {
 /// Look up a `volume_row.*` accessor member by name.
 pub fn volume_row_field(name: &str) -> Option<&'static FpField> {
     VOLUME_ROW_FIELDS.iter().find(|f| f.name == name)
+}
+
+/// The parameters of `request.footprint`, in signature order.
+pub const REQUEST_PARAMS: [&str; 3] = ["ticks_per_row", "va_percent", "imbalance_percent"];
+/// The value area when the call names none, in percent of the total volume.
+pub const DEFAULT_VA_PERCENT: f64 = 70.0;
+/// The imbalance when the call names none, in percent.
+pub const DEFAULT_IMBALANCE_PERCENT: f64 = 300.0;
+
+/// What `ticks_per_row` accepts, in words for a message.
+pub const TICKS_PER_ROW_RANGE: &str = "a positive int";
+/// What `va_percent` accepts, in words for a message.
+pub const VA_PERCENT_RANGE: &str = "from 0 to 100";
+/// What `imbalance_percent` accepts, in words for a message.
+pub const IMBALANCE_PERCENT_RANGE: &str = "a finite number that is not negative";
+
+/// Whether `value` is a share of the total volume.
+pub fn va_percent_in_range(value: f64) -> bool {
+    (0.0..=100.0).contains(&value)
+}
+
+/// Whether `value` is an excess of one volume over another.
+pub fn imbalance_percent_in_range(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+/// The key of the host table for a `request.footprint` call with these
+/// numeric arguments. A percentage is written as its shortest exact decimal
+/// without an exponent (`70`, `68.5`). The colon keeps these keys apart from
+/// those of the call form that starts with text, which are `footprint` or
+/// start with `footprint/`.
+pub fn request_key(ticks_per_row: i64, va_percent: f64, imbalance_percent: f64) -> String {
+    // Adding zero turns a negative zero into zero.
+    let (va, imbalance) = (va_percent + 0.0, imbalance_percent + 0.0);
+    format!("footprint:ticks_per_row={ticks_per_row},va_percent={va},imbalance_percent={imbalance}")
 }
