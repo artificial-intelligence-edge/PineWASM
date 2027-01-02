@@ -90,8 +90,8 @@ fn the_warning_is_about_the_script_and_not_its_libraries() {
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
 }
 
-/// The version of a library is not checked, so a comment about its release
-/// does not refuse it, also where it uses `once`.
+/// Only an exact `//@version=` line states the version of a library, so a comment
+/// about its release does not refuse it, also where it uses `once`.
 #[test]
 fn a_release_number_does_not_refuse_an_imported_library() {
     let main = "//@version=6\nimport a/L/1 as l\nindicator(\"T\")\nplot(l.half(5))\n";
@@ -108,6 +108,8 @@ fn a_release_number_does_not_refuse_an_imported_library() {
     for line in [
         "// @version = 2",
         "// @version=5",
+        "// @version = 7",
+        "// @version = 2\n// @version = 3",
         "// @version = 20261231123456",
     ] {
         let result = compile_library(line);

@@ -301,6 +301,11 @@ Notes on the grammar:
   rejected with `E0249`, because PineWASM implements only version 6
   semantics. Rewrite older source with [`pinewasm migrate`](migration.md). A version above `6`
   compiles with warning `W0003` and version-6 semantics.
+  The same rules hold for every library that the script imports, directly or
+  through another library, except that only a line that starts with exactly
+  `//@version=` states the version of a library. `// @version = 2` in a library
+  is a comment about its release. The message then names the library and points
+  into its source.
 - `indicator(...)` is a top-level declaration item. Its required title is a
   constant string expression (`E0204`/`E0205`/`E0206`), and the supported optional
   parameters are accepted by name and type-checked. Some are presentation metadata, while
@@ -421,8 +426,8 @@ Notes on the grammar:
   parse *and* semantic diagnostics carry the library's own source id and byte
   offsets and are never clamped onto the main buffer (a host maps the marker to
   the right library editor; see docs/browser.md). A library that fails to parse
-  also emits a summary `E0243` anchored to the `import` statement so a
-  main-buffer-only host still surfaces the failure.
+  or declares a version below 6 also emits a summary `E0243` anchored to the
+  `import` statement so a main-buffer-only host still surfaces the failure.
   **Overloads and methods.** Every overload of a library function links, and
   `alias.f(...)` picks among the *exported* ones like a local call (see
   [Functions](#functions-user-defined)). A library's methods link too: its own
@@ -4159,13 +4164,13 @@ assignment.
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
 | E0242 | error | A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, an invalid `barmerge.*` flag, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. |
-| E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that fails to parse/oversized |
+| E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that is oversized, fails to parse or declares a version below 6 |
 | E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments after the leading string of PineWASM's own `request.footprint` form |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |
 | E0247 | error | Reserved for `ta.pivot_point_levels` type errors; never emitted. A type that is not a string is `E0205`, and an unknown pivot system stops the run (`Unsupported`) |
 | E0248 | error | Numeric builtin argument is statically outside its valid range, such as `math.round` precision outside `[0, 100]` or a `request.footprint` row size below 1. At run time a precision is clamped and a `request.footprint` argument is an error |
-| E0249 | error | `//@version=` below 6, in any accepted spelling. PineWASM implements version 6 semantics only, so the script must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)). If a line such as `// @version = 2` is the release number of the script itself, add `//@version=6` on a line of its own |
+| E0249 | error | `//@version=` below 6, in the script in any accepted spelling or in a library that it imports in exactly that spelling. PineWASM implements version 6 semantics only, so the source must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)). If a line such as `// @version = 2` is the release number of the script itself, add `//@version=6` on a line of its own |
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
@@ -4173,7 +4178,7 @@ assignment.
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. |
-| W0003 | warning | `//@version=` value above 6 (treated as 6) |
+| W0003 | warning | `//@version=` value above 6 (treated as 6), in the script or in a library it imports |
 | W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site records `na` for bars where the branch does not execute (unavailable history yields `false` for Boolean results and `na` otherwise), and an engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
 | W0006 | warning | A variable shadows a built-in variable |
@@ -4326,7 +4331,8 @@ status.
    implements only version 6 semantics. `pinewasm migrate` rewrites older
    source. Values above 6 compile with a warning (`W0003`) and version-6
    semantics. So does a script without a version line (`W0013`), which Pine
-   itself reads as version 1.
+   itself reads as version 1. Imported libraries follow the same rule for a
+   line that starts with exactly `//@version=`.
 9. **Current compatibility note — `varip`, realtime rollback,
    `barstate.*`, and bounded history storage are implemented.** An optional
    `RunOptions.realtime` segment replays ticks on the last bar(s) with PineWASM's

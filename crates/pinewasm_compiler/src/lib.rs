@@ -592,6 +592,14 @@ fn compile_stages(
             libs
         }
         Err(diagnostics) => {
+            // The analyzer, which checks the script's own version, does not run.
+            // An old script often imports an old library, and both need migration.
+            result
+                .diagnostics
+                .extend(pinewasm_semantics::check_version_directive(
+                    &parsed.program,
+                    None,
+                ));
             result.diagnostics.extend(diagnostics);
             return result;
         }
@@ -774,9 +782,9 @@ fn internal_error(message: String) -> Diagnostic {
 /// the arena holds each library once; an import **cycle** terminates (the
 /// in-progress path is reused rather than re-parsed). An import whose path is
 /// **not** in the map produces no arena entry — the analyzer reports the missing
-/// alias as `E0243`. A library whose source fails to parse, or is oversized, is
-/// a hard error returned in `Err`. The warnings about the libraries come with
-/// the arena, or with the errors.
+/// alias as `E0243`. A library whose source fails to parse, is oversized or
+/// declares a version below 6 is a hard error returned in `Err`. The warnings
+/// about the libraries come with the arena, or with the errors.
 ///
 /// Each library is parsed under a **distinct** [`SourceId`] derived from its
 /// position in the `libraries` slice — `libraries[i]` is source id `i + 1`
@@ -970,6 +978,29 @@ fn resolve_library(
             }
         }
         return None;
+    }
+
+    // Only warnings are left, which are about a repeated version directive. Lines
+    // in another spelling can be comments about the release of the library.
+    if parsed.program.version.as_ref().is_some_and(|v| v.exact) {
+        errors.extend(parsed.diagnostics);
+    }
+    if let Some(diagnostic) =
+        pinewasm_semantics::check_version_directive(&parsed.program, Some(path))
+    {
+        if diagnostic.is_error() {
+            // As for a parse failure, a host that shows only the importing
+            // buffer needs an error there too.
+            errors.push(
+                Diagnostic::error(
+                    codes::E0243,
+                    format!("library `{path}` is written for a version below 6"),
+                )
+                .with_label(import_span, "imported here")
+                .with_note("migrate the library source to version 6 before importing it"),
+            );
+        }
+        errors.push(diagnostic);
     }
 
     let (declaration, diagnostics) =

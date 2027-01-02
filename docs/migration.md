@@ -13,6 +13,8 @@ what some unchanged-looking code computes:
 - `color.red`, `color.teal`, and `color.yellow` have different shades.
 
 Compiling v5 source as v6 would therefore change results with no error.
+An imported library that declares version 5 is rejected in the same way, so
+migrate its source too.
 `pinewasm migrate` rewrites a v5 script as v6 source that compiles. Wherever
 v6 can express the original behavior, each rewrite carries a class (exact,
 exactWithHoisting, approximate or diagnostic) that states how closely it keeps
