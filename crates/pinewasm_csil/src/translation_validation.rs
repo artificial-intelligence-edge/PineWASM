@@ -1140,6 +1140,11 @@ mod tests {
             TaFunc::Range,
             TaFunc::RangeInt,
             TaFunc::Wma,
+            TaFunc::Change,
+            TaFunc::Mom,
+            TaFunc::Roc,
+            TaFunc::ValueWhenInt,
+            TaFunc::ValueWhenBool,
         ] {
             result.push(CsilInstr::WindowStatisticDynamic { slot, func });
         }

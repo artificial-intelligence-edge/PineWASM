@@ -107,6 +107,7 @@ mod resolver_root_tests {
         let states = [TaStateDecl {
             func: TaFunc::Change,
             params: vec![],
+            runtime_params: 0,
         }];
         assert_eq!(
             root_resolve_stack_effect(&CsilInstr::CallTa { state: 0 }, &states),

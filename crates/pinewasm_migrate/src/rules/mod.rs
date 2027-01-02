@@ -149,23 +149,54 @@ pub(crate) struct Note {
 /// Where a statement sits, which decides how code can be placed before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// On its own line in a block: temporaries go on the lines above.
+    /// In a block: temporaries go on the lines above, once the statement has
+    /// a line of its own.
     Block,
-    /// The single-line body of `f(x) => expr`.
+    /// In the single-line body of `f(x) => expr`.
     InlineFn,
-    /// The single-line body of a switch arm `label => expr`.
+    /// In the single-line body of a switch arm `label => expr`.
     InlineArm,
     /// The `if` of an `else if`, whose condition only runs when the earlier
     /// branches failed.
     ElseIf,
 }
 
+/// Where a statement or top-level item stands among those of its block, which
+/// may share its line (`a = 1, b = 2`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Spot {
+    start: usize,
+    end: usize,
+    /// The whole block, from its first statement to the end of its last.
+    /// `None` at the top level, which has no indentation.
+    block: Option<(usize, usize)>,
+    /// End of the statement before this one.
+    before: Option<usize>,
+    /// Start of the statement after this one.
+    after: Option<usize>,
+}
+
+/// The spots of the statements of one block.
+fn spots(spans: impl Iterator<Item = pinewasm_span::Span>) -> Vec<Spot> {
+    let spans: Vec<_> = spans.map(|s| (s.start as usize, s.end as usize)).collect();
+    let block = spans.first().zip(spans.last()).map(|(a, b)| (a.0, b.1));
+    let spot = |(i, &(start, end)): (usize, &(usize, usize))| Spot {
+        start,
+        end,
+        block,
+        before: i.checked_sub(1).map(|i| spans[i].1),
+        after: spans.get(i + 1).map(|s| s.0),
+    };
+    spans.iter().enumerate().map(spot).collect()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Site<'s> {
     pub(crate) stmt: &'s Stmt,
     pub(crate) place: Place,
-    /// Start of the line of the top-level item containing the statement.
-    pub(crate) top_line: usize,
+    pub(crate) spot: Spot,
+    /// The top-level item containing the statement.
+    pub(crate) top: Spot,
 }
 
 pub(crate) struct Cx<'a, 'p> {
@@ -210,8 +241,8 @@ impl Cx<'_, '_> {
         let Some(range) = self.range else {
             return true;
         };
-        let s = self.offsets.to_original(start) as u32;
-        let e = self.offsets.to_original(end) as u32;
+        let s = source_offset(self.offsets.to_original(start));
+        let e = source_offset(self.offsets.to_original(end));
         ranges_overlap(s, e, range)
     }
 
@@ -256,8 +287,9 @@ impl Cx<'_, '_> {
 
     fn walk(&mut self) {
         let program = self.model.program;
-        for item in &program.items {
-            let top_line = text::line_start(self.src, item.span().start as usize);
+        let tops = spots(program.items.iter().map(ast::Item::span));
+        for (item, top) in program.items.iter().zip(tops) {
+            let top = Spot { block: None, ..top };
             match item {
                 ast::Item::Stmt(stmt) => {
                     if self.phase == Phase::Types {
@@ -266,10 +298,11 @@ impl Cx<'_, '_> {
                     self.visit_stmt(Site {
                         stmt,
                         place: Place::Block,
-                        top_line,
+                        spot: top,
+                        top,
                     });
                 }
-                ast::Item::FuncDef(f) => self.visit_function(f, top_line),
+                ast::Item::FuncDef(f) => self.visit_function(f, top),
                 ast::Item::Indicator(d) => self.declaration("indicator", &d.args, d.span),
                 ast::Item::Strategy(d) => self.declaration("strategy", &d.args, d.span),
                 ast::Item::Library(d) => self.declaration("library", &d.args, d.span),
@@ -282,11 +315,13 @@ impl Cx<'_, '_> {
         }
     }
 
-    /// Whether a one-statement body follows its `=>` on the same logical
-    /// line (possibly wrapped onto a continuation line).
+    /// Whether a body follows its `=>` on the same logical line (possibly
+    /// wrapped onto a continuation line).
     fn inline_body(&self, body: &[Stmt]) -> bool {
-        let [only] = body else { return false };
-        let start = only.span().start as usize;
+        let Some(first) = body.first() else {
+            return false;
+        };
+        let start = first.span().start as usize;
         let before = &self.src[..start];
         let Some(arrow) = before.rfind("=>") else {
             return false;
@@ -301,12 +336,12 @@ impl Cx<'_, '_> {
         !indent.starts_with('\t') && indent.len() % 4 != 0
     }
 
-    fn visit_function(&mut self, f: &ast::FuncDef, top_line: usize) {
+    fn visit_function(&mut self, f: &ast::FuncDef, top: Spot) {
         if self.phase == Phase::Types {
             self.function_params(f);
         }
         let inline = self.inline_body(&f.body);
-        for stmt in &f.body {
+        for (stmt, spot) in f.body.iter().zip(spots(f.body.iter().map(Stmt::span))) {
             self.visit_stmt(Site {
                 stmt,
                 place: if inline {
@@ -314,7 +349,8 @@ impl Cx<'_, '_> {
                 } else {
                     Place::Block
                 },
-                top_line,
+                spot,
+                top,
             });
         }
         // Visit nested value blocks first so their tail reads precede a
@@ -325,10 +361,11 @@ impl Cx<'_, '_> {
     }
 
     fn visit_block(&mut self, body: &[Stmt], parent: Site<'_>) {
-        for stmt in body {
+        for (stmt, spot) in body.iter().zip(spots(body.iter().map(Stmt::span))) {
             self.visit_stmt(Site {
                 stmt,
                 place: Place::Block,
+                spot,
                 ..parent
             });
         }
@@ -404,9 +441,10 @@ impl Cx<'_, '_> {
     fn visit_arms(&mut self, s: &ast::SwitchStmt, parent: Site<'_>) {
         for arm in &s.arms {
             let inline = self.inline_body(&arm.body);
-            for stmt in &arm.body {
+            for (stmt, spot) in arm.body.iter().zip(spots(arm.body.iter().map(Stmt::span))) {
                 self.visit_stmt(Site {
                     stmt,
+                    spot,
                     place: if inline {
                         Place::InlineArm
                     } else {
@@ -462,6 +500,25 @@ impl Cx<'_, '_> {
     }
 
     // -- hoisting ------------------------------------------------------------------
+
+    /// Whether no statement stands before this one on its line and, with
+    /// `alone`, none after it either. Otherwise the commas between them become
+    /// line breaks now, and the rewrite that needs the line is retried in the
+    /// next iteration.
+    pub(crate) fn own_line(&mut self, spot: Spot, alone: bool) -> bool {
+        let indent = spot.block.map_or(String::new(), |b| self.indent_of(b.0));
+        let before = spot.before.map(|end| (end, spot.start));
+        let after = spot.after.filter(|_| alone).map(|next| (spot.end, next));
+        let mut own = true;
+        for (end, next) in before.into_iter().chain(after) {
+            if let Some(comma) = text::separating_comma(self.src, end, next, &indent) {
+                self.edits
+                    .break_line(self.src, comma, next, format!("\n{indent}"));
+                own = false;
+            }
+        }
+        own
+    }
 
     /// The expressions a statement evaluates, in evaluation order, that run
     /// every time the statement does (later `switch` labels run only when
@@ -606,6 +663,9 @@ impl Cx<'_, '_> {
                 return self.hoist_while(w, targets);
             }
         }
+        if site.place == Place::Block && !self.own_line(site.spot, false) {
+            return None;
+        }
         let lazy_label = |s: &ast::SwitchStmt| {
             s.subject.is_none()
                 && s.arms
@@ -698,7 +758,10 @@ impl Cx<'_, '_> {
             }
             Place::Block => {}
         }
-        if self.locked(s_start, s_end) || matches!(stmt, Stmt::While(_)) {
+        if self.locked(s_start, s_end)
+            || matches!(stmt, Stmt::While(_))
+            || !self.own_line(site.spot, false)
+        {
             return None;
         }
         let keyword = match stmt {
@@ -722,12 +785,11 @@ impl Cx<'_, '_> {
     }
 
     /// Turn a single-line body (`f(x) => expr`, `label => expr`) into block
-    /// form so statements can be placed before it.
+    /// form so statements can be placed in it.
     pub(crate) fn expand_inline_body(&mut self, site: Site<'_>) {
-        let (start, end) = (
-            site.stmt.span().start as usize,
-            site.stmt.span().end as usize,
-        );
+        let Some((start, end)) = site.spot.block else {
+            return;
+        };
         if !self.free(start, end) {
             return;
         }
@@ -901,6 +963,9 @@ impl Cx<'_, '_> {
             }
             return;
         }
+        if !self.own_line(site.spot, false) {
+            return;
+        }
         let prefix = self.prefix_units(stmt, ternary);
         let (ts, te) = (span.start as usize, span.end as usize);
         if !self.free(ts, te)
@@ -1006,6 +1071,9 @@ impl Cx<'_, '_> {
             );
             return RequestHoist::Deferred;
         }
+        if !self.own_line(site.top, false) {
+            return RequestHoist::Deferred;
+        }
         let name = self.temps.fresh();
         let mut body = self.src[as_..ae].to_string();
         let mut sorted: Vec<&&Expr> = targets.iter().collect();
@@ -1027,7 +1095,8 @@ impl Cx<'_, '_> {
         }
         def.push_str(&format!("{}{}\n", self.unit, body));
         self.edits.replace(as_, ae, format!("{name}()"));
-        self.edits.insert_lines(site.top_line, def);
+        self.edits
+            .insert_lines(text::line_start(self.src, site.top.start), def);
         self.lock(as_, ae);
         RequestHoist::Done(names)
     }
@@ -1275,6 +1344,12 @@ pub(crate) fn run(
     finish(source, state, range)
 }
 
+// Only successfully parsed sources enter migration. Rewrites can grow the
+// working text, so always project back to the bounded original before narrowing.
+fn source_offset(offset: usize) -> u32 {
+    u32::try_from(offset).unwrap_or(u32::MAX)
+}
+
 /// Empty spans/selections cover the byte at their start. Widen before
 /// extending that cursor so `u32::MAX + 1` remains representable.
 fn ranges_overlap(start: u32, end: u32, (lo, hi): (u32, u32)) -> bool {
@@ -1286,8 +1361,8 @@ fn ranges_overlap(start: u32, end: u32, (lo, hi): (u32, u32)) -> bool {
 }
 
 fn push_finding(state: &mut State, n: &Note, range: Option<(u32, u32)>) {
-    let start = state.offsets.to_original(n.start) as u32;
-    let end = (state.offsets.to_original(n.end) as u32).max(start);
+    let start = source_offset(state.offsets.to_original(n.start));
+    let end = source_offset(state.offsets.to_original(n.end)).max(start);
     if let Some(range) = range {
         if !ranges_overlap(start, end, range) {
             return;
@@ -1308,38 +1383,44 @@ fn push_finding(state: &mut State, n: &Note, range: Option<(u32, u32)>) {
 }
 
 fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migration {
-    // Helper functions go right after the declaration statement.
+    // Helper functions go on the line after the declaration statement. An item
+    // that shares the declaration's line moves below them.
     if !state.helpers.is_empty() {
         let unit = text::indent_unit(&state.text);
         let parsed = pinewasm_parse::parse(&state.text);
-        let anchor = parsed
-            .program
-            .items
-            .iter()
-            .find(|i| {
-                matches!(
-                    i,
-                    ast::Item::Indicator(_) | ast::Item::Strategy(_) | ast::Item::Library(_)
-                )
-            })
-            .map_or(0, |i| {
-                let end = i.span().end as usize;
-                (text::line_end(&state.text, end) + 1).min(state.text.len())
-            });
+        let items = &parsed.program.items;
+        let declaration = items.iter().position(|i| {
+            matches!(
+                i,
+                ast::Item::Indicator(_) | ast::Item::Strategy(_) | ast::Item::Library(_)
+            )
+        });
+        let end = declaration.map(|i| items[i].span().end as usize);
+        let anchor = end.map_or(0, |end| {
+            (text::line_end(&state.text, end) + 1).min(state.text.len())
+        });
+        let shared = end.zip(declaration).and_then(|(end, i)| {
+            let next = items.get(i + 1)?.span().start as usize;
+            Some((text::separating_comma(&state.text, end, next, "")?, next))
+        });
         let mut defs = String::new();
         for h in &state.helpers {
             defs.push_str(&h.definition(unit));
         }
         let mut edits = EditSet::default();
         let needs_newline = anchor == state.text.len() && !state.text.ends_with('\n');
-        edits.insert_lines(
-            anchor,
-            if needs_newline {
-                format!("\n{defs}")
-            } else {
-                defs
-            },
-        );
+        if let Some((comma, next)) = shared {
+            edits.break_line(&state.text, comma, next, format!("\n{defs}"));
+        } else {
+            edits.insert_lines(
+                anchor,
+                if needs_newline {
+                    format!("\n{defs}")
+                } else {
+                    defs
+                },
+            );
+        }
         let (next, map) = edits.apply(&state.text);
         if let Some(reason) = outgrows_the_parser(&pinewasm_parse::parse(&next).diagnostics) {
             return outgrown(source, reason);
@@ -1349,12 +1430,11 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
     }
     // A rewrite can remove the version line, which may stand between two
     // arguments of a call. The script still declares its version: put the line
-    // on top.
-    let directives = |text: &str| text.matches("//@version=").count();
-    if directives(&state.text) < directives(source)
-        && pinewasm_parse::parse(&state.text).program.version.is_none()
-    {
-        if let Some(version) = pinewasm_parse::parse(source).program.version {
+    // on top. Without it, another line can be read as the version.
+    let version_of = |text: &str| pinewasm_parse::parse(text).program.version;
+    let declared = version_of(source);
+    if let Some(version) = declared {
+        if version_of(&state.text).map(|v| v.version) != Some(version.version) {
             let line = &source[version.span.start as usize..version.span.end as usize];
             let mut edits = EditSet::default();
             edits.insert_lines(0, format!("{line}\n"));
@@ -1364,8 +1444,7 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
         }
     }
     if range.is_none() {
-        let original = pinewasm_parse::parse(source).program.version;
-        if let (Some(v), Some(o)) = (pinewasm_parse::parse(&state.text).program.version, original) {
+        if let (Some(v), Some(o)) = (version_of(&state.text), declared) {
             let (s, e) = (v.span.start as usize, v.span.end as usize);
             let mut edits = EditSet::default();
             edits.replace(s, e, "//@version=6");
@@ -1385,8 +1464,8 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
     state.findings.sort_by_key(|f| (f.start, f.end, f.rule));
     let edits = text::line_diff(source, &state.text)
         .map(|(start, end, new_text)| TextEdit {
-            start: start as u32,
-            end: end as u32,
+            start: source_offset(start),
+            end: source_offset(end),
             new_text,
         })
         .into_iter()
