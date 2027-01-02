@@ -445,6 +445,9 @@ impl VmHost {
             .enter(&self.core.program, &self.core.options, self.core.bars, 0)
             .resolve_input(input, 0)
             .map_err(|error| error.message)?;
+        if matches!(&value, Value::String(text) if pinewasm_hir::exceeds_string_limit(text)) {
+            return Err("string input above the character limit requires interpreter".into());
+        }
         self.encode(value, tag).map(Some)
     }
 
@@ -651,12 +654,25 @@ impl VmHost {
         self.core.state.take_alerts()
     }
 
+    /// The interpreter's message when it rejects this run's market data
+    /// ([`MarketData::validate`]), or `None` for data it accepts. The run
+    /// must then use the interpreter, for an indicator as for a strategy.
+    /// The module's first host call returns `ABI_MISMATCH` with this message
+    /// and [`VmHost::drain_strategy`] refuses with it, but a module that
+    /// makes no host call reads its lanes unchecked, so the loader should
+    /// check this before the run.
+    pub fn data_refusal(&self) -> Option<&str> {
+        self.core.state.data_refusal()
+    }
+
     /// Why this run's `strategy()` must rerun on the interpreter
     /// (a declaration setting, or a bar among the host's `bars` that the
     /// native bar loop cannot follow), or `None` when it can run natively.
     /// A strategy module's first host call returns `ABI_MISMATCH` with this
     /// reason, and [`VmHost::drain_strategy`] refuses, so the loader may
-    /// check it first and skip the run.
+    /// check it first and skip the run. Market data the interpreter rejects
+    /// are a reason here too, but both calls then give the message of
+    /// [`VmHost::data_refusal`] instead of this one.
     pub fn strategy_refusal(&self) -> Option<&'static str> {
         self.core.state.strategy_refusal(self.core.bars)
     }
@@ -669,13 +685,17 @@ impl VmHost {
     /// stream, so drain this before [`VmHost::drain_alerts`]. `Ok(None)` for
     /// an indicator, an already-drained run, or a run that stopped before its
     /// first bar ([`pre_bar_status`]), which the interpreter reports with no
-    /// strategy results; `Err` with the [`VmHost::strategy_refusal`] reason
-    /// when the run must use the interpreter.
+    /// strategy results; `Err` with the [`VmHost::data_refusal`] or
+    /// [`VmHost::strategy_refusal`] reason when the run must use the
+    /// interpreter.
     pub fn drain_strategy(
         &mut self,
         status: i32,
         bars_executed: u32,
     ) -> Result<Option<StrategyOutcome>, String> {
+        if let Some(why) = self.data_refusal() {
+            return Err(why.to_string());
+        }
         if let Some(why) = self.strategy_refusal() {
             return Err(why.to_string());
         }
@@ -717,6 +737,11 @@ impl VmHost {
             gc_site::COLLECT => return self.gc_collect(bar, cells, false),
             gc_site::COLLECT_IF_DUE => return self.gc_collect(bar, cells, true),
             _ => {}
+        }
+        // Data the interpreter rejects reroutes the run before any effect.
+        if let Some(why) = self.core.state.data_refusal() {
+            self.core.mismatch = Some(why.to_string());
+            return vm_status::ABI_MISMATCH;
         }
         // A strategy module's broker follows the module's bars; one this run
         // cannot follow, or a call for a bar the broker has already closed,
@@ -2103,7 +2128,7 @@ mod tests {
     fn repeated_max_length_concatenations_charge_every_hit() {
         let source = "//@version=6\nindicator(\"t\")\nx = \"a\" + \"b\"\nplot(str.length(x))\n";
         let mut host = concat_host(source).linked();
-        let bytes = crate::MAX_STRING_LEN;
+        let bytes = crate::format::MAX_STRING_CHARS * 2;
         let half = "λ".repeat(bytes / 4);
         assert_eq!(half.len() * 2, bytes);
         let operand = host.encode(Value::String(half), tag::STR).unwrap();
@@ -2124,10 +2149,24 @@ mod tests {
             assert_eq!(host.core.strings.len(), result + 1);
             assert_eq!(host.core.strings[result].capacity(), bytes);
         }
-        // Over the single-string limit, return na without a reservation.
-        let mut too_large = [0, operand, result as i64];
-        assert_eq!(host.vm_call_metered(0, 0, &mut too_large, 0), 0);
-        assert_eq!(too_large[1], -1);
+        // A separately funded host must reject a concatenation past the
+        // character limit even when its budget covers every UTF-8 byte.
+        let mut over = concat_host(source).linked();
+        let full = over
+            .encode(
+                Value::String("λ".repeat(crate::format::MAX_STRING_CHARS)),
+                tag::STR,
+            )
+            .unwrap();
+        let mut too_large = [i64::try_from(bytes * 2).unwrap(), full, full];
+        let room = over.string_room();
+        assert_eq!(
+            over.vm_call_metered(0, 0, &mut too_large, room),
+            -i64::from(vm_status::HOST_ERROR)
+        );
+        let error = over.take_error().unwrap();
+        assert_eq!(error.kind, RuntimeErrorKind::StringLimitExceeded);
+        assert!(error.message.contains("40960"));
         // A repeated result at the limit still needs fresh string budget.
         let mut cells = [bytes as i64 - 1, operand, operand];
         assert_eq!(
@@ -2583,6 +2622,32 @@ mod tests {
                 input_origin: Some(0),
             })
         );
+    }
+
+    #[test]
+    fn oversized_string_inputs_do_not_bypass_the_character_limit() {
+        let (program, data) = differential_host(
+            "//@version=6\nindicator(\"Input\")\ns = input.string(\"\")\nplot(str.length(s))\n",
+        );
+        for n in [40_960, 40_961] {
+            let mut options = RunOptions::default();
+            options
+                .inputs
+                .insert(0, pinewasm_hir::InputValue::String("🌲".repeat(n)));
+            let result = crate::run(&program, &data, &options);
+            let mut host =
+                VmHost::new(program.clone(), data.clone(), options, 4, Vec::new()).linked();
+            if n == 40_960 {
+                assert!(result.errors.is_empty());
+                assert!(host.input_cell(0).unwrap().is_some());
+            } else {
+                assert_eq!(result.errors[0].kind, RuntimeErrorKind::StringLimitExceeded);
+                assert!(host
+                    .input_cell(0)
+                    .unwrap_err()
+                    .contains("requires interpreter"));
+            }
+        }
     }
 
     /// `input_cell` is the hosted `ReadInput` of a string or color input,

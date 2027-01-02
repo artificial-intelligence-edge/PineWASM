@@ -30,6 +30,32 @@ impl OrderDirection {
     }
 }
 
+/// The chart type of the bars that a host supplies. It decides all seven
+/// `chart.is_*` values and does not convert any bar.
+///
+/// The serialized names are those of the `ticker.*()` functions, in lowercase:
+/// `standard`, `heikinashi`, `renko`, `kagi`, `linebreak` and `pointfigure`.
+/// `range` has no such function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartType {
+    /// Candles, bars, lines and every other chart type not listed below.
+    #[default]
+    Standard,
+    /// Heikin Ashi: `chart.is_heikinashi` is true.
+    HeikinAshi,
+    /// Renko: `chart.is_renko` is true.
+    Renko,
+    /// Kagi: `chart.is_kagi` is true.
+    Kagi,
+    /// Line break: `chart.is_linebreak` is true.
+    LineBreak,
+    /// Point and figure: `chart.is_pnf` is true.
+    PointFigure,
+    /// Range: `chart.is_range` is true.
+    Range,
+}
+
 /// The built-in market/context series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinSeries {
@@ -54,8 +80,9 @@ pub enum BuiltinSeries {
     /// `time_close` — the bar's close time in UNIX epoch milliseconds,
     /// `series int`. A supplied close takes precedence over a calculated one.
     TimeClose,
-    /// `timenow` — the current time. Deterministic in this VM: it equals the
-    /// last bar's close time on every bar (see docs/runtime.md). `series int`.
+    /// `timenow` — the clock that the host supplies for the run or for a live
+    /// tick, or else the last bar's close time (see docs/runtime.md). The VM never
+    /// reads the system clock. `series int`.
     Timenow,
     /// `last_bar_index` — the `bar_index` of the last bar in the dataset,
     /// `series int` (same value on every bar in historical execution).
@@ -298,7 +325,7 @@ pub enum BuiltinSeries {
     Ask,
     /// `syminfo.expiration_date` — a host-provided UNIX timestamp (epoch ms)
     /// for the start of the last day of a non-continuous futures contract.
-    /// PineWASM currently models this as `series int`; the host is responsible
+    /// PineWASM models this as `simple int`; the host is responsible
     /// for applicability and omission produces `na`.
     SyminfoExpirationDate,
     // ---- SYMINFO fundamentals (host-or-default, `na` by default). Company
@@ -306,13 +333,13 @@ pub enum BuiltinSeries {
     // `SymInfo` field; no real-time data feed is involved. Field
     // names follow the Pine Script naming convention. ----
     /// `syminfo.employees` — the number of employees the company has,
-    /// `series int`. Host-or-default `na`.
+    /// `simple int`. Host-or-default `na`.
     SyminfoEmployees,
     /// `syminfo.shareholders` — the number of shareholders the company has,
-    /// `series int`. Host-or-default `na`.
+    /// `simple int`. Host-or-default `na`.
     SyminfoShareholders,
     /// `syminfo.shares_outstanding_float` — the total shares outstanding
-    /// excluding restricted shares, `series float`. Host-or-default `na`.
+    /// excluding restricted shares, `simple float`. Host-or-default `na`.
     SyminfoSharesOutstandingFloat,
     /// `syminfo.shares_outstanding_total` — the total shares outstanding
     /// including restricted shares, `simple int`. Host-or-default `na`.
@@ -345,7 +372,7 @@ pub enum BuiltinSeries {
     /// target prediction, `series int`. Host-or-default `na`.
     SyminfoTargetPriceDate,
     /// `syminfo.target_price_estimates` — number of price target predictions,
-    /// `series int`. Host-or-default `na`.
+    /// `series float`. Host-or-default `na`.
     SyminfoTargetPriceEstimates,
     /// `syminfo.target_price_high` — the last highest yearly analyst price
     /// target, `series float`. Host-or-default `na`.
@@ -811,8 +838,9 @@ impl BuiltinSeries {
                 | BuiltinSeries::ChartLeftVisibleBarTime
                 | BuiltinSeries::ChartRightVisibleBarTime
                 // SYMINFO fundamental integer counts and epoch-ms dates. The
-                // share-count and target-price fields below are `series float`
-                // (see the resolver's Float default), not listed here.
+                // float share count, the price targets and the estimate count
+                // are floats (see the resolver's Float default), not listed
+                // here.
                 | BuiltinSeries::SyminfoEmployees
                 | BuiltinSeries::SyminfoShareholders
                 | BuiltinSeries::SyminfoSharesOutstandingTotal
@@ -1089,7 +1117,8 @@ pub struct TaStateDecl {
     /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
     /// parameter order, above the operands of the function. The entry in
     /// `params` is then only a legal placeholder. Zero when every parameter
-    /// is fixed for the run.
+    /// is fixed for the run. For one that sizes the state, see
+    /// [`Self::sizes_window_on_call`].
     #[serde(default, skip_serializing_if = "no_runtime_params")]
     pub runtime_params: u8,
 }
@@ -1101,10 +1130,25 @@ fn no_runtime_params(mask: &u8) -> bool {
 
 impl TaStateDecl {
     /// The Pine name of parameter `param` when a call of this function may
-    /// read it each time it runs. The engine uses these numbers only in the
-    /// step itself. A length, which sizes the state, is never among them.
+    /// read it each time it runs: every number except the widths of a pivot,
+    /// which have an instruction of their own.
     pub fn runtime_param_name(&self, param: u32) -> Option<&'static str> {
         Some(match (self.func, param) {
+            (TaFunc::Tsi, 0) => "short_length",
+            (TaFunc::Tsi, 1) => "long_length",
+            (TaFunc::Macd, 0) => "fastlen",
+            (TaFunc::Macd, 1) => "slowlen",
+            (TaFunc::Macd, 2) => "siglen",
+            (TaFunc::Dmi, 0) => "diLength",
+            (TaFunc::Dmi, 1) => "adxSmoothing",
+            (TaFunc::Supertrend, 1) => "atrPeriod",
+            (
+                TaFunc::ValueWhen
+                | TaFunc::ValueWhenInt
+                | TaFunc::ValueWhenBool
+                | TaFunc::ValueWhenColor,
+                0,
+            ) => "occurrence",
             (TaFunc::Bb | TaFunc::Bbw | TaFunc::Kc | TaFunc::Kcw, 1) => "mult",
             (TaFunc::Supertrend, 0) => "factor",
             (TaFunc::Alma | TaFunc::Linreg, 1) => "offset",
@@ -1115,8 +1159,32 @@ impl TaStateDecl {
             (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
                 "percentage"
             }
+            (func, 0) if matches!(func.engine_param_rule(0), Some(TaParamRule::Length { .. })) => {
+                "length"
+            }
             _ => return None,
         })
+    }
+
+    /// Whether the call reads a length, or the occurrence of `ta.valuewhen`.
+    /// Runtimes before ABI 9 read only the other numbers on a call.
+    pub fn reads_length_on_call(&self) -> bool {
+        self.runtime_param_indexes().any(|param| {
+            matches!(
+                self.func.engine_param_rule(param),
+                Some(TaParamRule::Length { .. })
+            ) || self.runtime_param_name(param) == Some("occurrence")
+        })
+    }
+
+    /// Whether the call reads a number that sizes the state it keeps. Its
+    /// window is then allocated when the call first runs, and the number
+    /// cannot change afterwards.
+    pub fn sizes_window_on_call(&self) -> bool {
+        // Every function that keeps a window sizes it with its first parameter.
+        self.runtime_params & 1 != 0
+            && pinewasm_ta::Decl::new(self.func, &self.params)
+                .is_some_and(|decl| pinewasm_ta::cells_for(&decl) > 0)
     }
 
     /// The parameters read on each call, in the order `CALL_TA` takes them.
@@ -1426,9 +1494,9 @@ mod ta_params_serde {
 /// no hidden slots, no bar-to-bar state. Backed by the single
 /// `CALL_PURE { func, argc }` opcode; the VM dispatches on this tag.
 ///
-/// All variants are na-propagating (any `na` argument produces an `na`
-/// result) except [`PureFunc::Na`] and [`PureFunc::Nz`], whose whole
-/// purpose is to inspect/replace `na`.
+/// Most variants are na-propagating (any `na` argument produces an `na`
+/// result). [`PureFunc::Na`] and [`PureFunc::Nz`] inspect or replace `na`, and
+/// a variant with a bool result gives false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PureFunc {
     /// `na(x)` — true iff `x` is `na`; never `na` itself.
@@ -1439,7 +1507,7 @@ pub enum PureFunc {
     Nz,
     /// `math.abs(x)` — int → int (checked; `abs(i64::MIN)` is na), float → float.
     MathAbs,
-    /// `math.sign(x)` — -1/0/1 preserving the numeric type.
+    /// `math.sign(x)` — -1.0, 0.0 or 1.0. New calls widen integer arguments.
     MathSign,
     MathSqrt,
     MathPow,
@@ -1476,8 +1544,8 @@ pub enum PureFunc {
     MathRoundToMintick,
 
     // ---- str.* namespace -------------------------------------------------
-    // All are na-propagating: any `na` argument yields `na`, including the
-    // predicate and int-returning functions.
+    // Most yield `na` for any `na` argument, also the int-returning functions.
+    // The bool tests give false instead; docs/runtime.md names the others.
     /// `str.tostring(value)` / `str.tostring(value, format)` — value is
     /// int/float/bool/string; the optional second argument is a const format
     /// string. Returns a string.
@@ -1584,7 +1652,8 @@ pub enum PureFunc {
 
     // ---- timeframe.* functions -------------------------------------------
     /// `timeframe.in_seconds(timeframe)` — the length of a timeframe string
-    /// in seconds. Returns `int`. An omitted argument reads the chart timeframe.
+    /// in seconds. Returns `int`. An omitted or empty argument reads the chart
+    /// timeframe.
     TimeframeInSeconds,
     /// `timeframe.from_seconds(seconds)` — the shortest chart timeframe at
     /// least that long (`604800` → `"1W"`). Returns `string`.
@@ -3389,6 +3458,16 @@ impl CollectionFunc {
     }
 }
 
+/// Pine counts the same Unicode scalar values as `str.length`. The
+/// independent run and instruction budgets account for UTF-8 bytes.
+pub const MAX_STRING_CHARS: usize = 40_960;
+
+/// Whether the UTF-8 text contains more characters than Pine allows.
+pub fn exceeds_string_limit(s: &str) -> bool {
+    s.len() > MAX_STRING_CHARS
+        && (s.len() > MAX_STRING_CHARS * 4 || s.chars().count() > MAX_STRING_CHARS)
+}
+
 #[cfg(test)]
 mod ta_formula_tests {
     use super::*;
@@ -3476,5 +3555,67 @@ mod ta_formula_tests {
             vec![2, 0]
         );
         assert_eq!(ta_formula_first_input(&[Const(1), Input(4), Add]), Some(4));
+    }
+
+    /// Every number has a name, except the widths of a pivot. The first
+    /// parameter, and no other, sizes the window of a function that keeps one.
+    #[test]
+    fn a_call_can_read_every_number_and_the_first_sizes_the_window() {
+        for func in TaFunc::ALL {
+            let pivot = matches!(func, TaFunc::PivotHigh | TaFunc::PivotLow);
+            let rules = func.engine_param_rules();
+            let with = |row: usize, value: i64| {
+                let mut params = vec![2; rules.len()];
+                params[row] = value;
+                TaStateDecl {
+                    func,
+                    params,
+                    runtime_params: 1 << row,
+                }
+            };
+            let cells = |decl: &TaStateDecl| {
+                pinewasm_ta::cells_for(&pinewasm_ta::Decl::new(func, &decl.params).unwrap())
+            };
+            for (row, rule) in rules.iter().enumerate() {
+                let decl = with(row, 2);
+                let named = decl.runtime_param_name(row as u32).is_some();
+                let timeframe = func == TaFunc::TimeframeChange;
+                let length = decl.runtime_param_name(row as u32).is_some_and(|name| {
+                    ![
+                        "mult",
+                        "factor",
+                        "offset",
+                        "sigma",
+                        "start",
+                        "inc",
+                        "max",
+                        "percentage",
+                    ]
+                    .contains(&name)
+                });
+                if named {
+                    assert_eq!(decl.reads_length_on_call(), length, "{func:?} {row}");
+                }
+                assert_eq!(
+                    named,
+                    *rule != TaParamRule::Bool01 && !pivot && !timeframe,
+                    "{func:?} {row}"
+                );
+                if pivot {
+                    continue;
+                }
+                let sizes = cells(&with(row, 9)) != cells(&decl);
+                assert_eq!(decl.sizes_window_on_call(), sizes, "{func:?} {row}");
+                assert!(!sizes || row == 0, "{func:?} {row}");
+            }
+            let past_the_end = TaStateDecl {
+                func,
+                params: vec![2; rules.len()],
+                runtime_params: 0,
+            };
+            assert_eq!(past_the_end.runtime_param_name(rules.len() as u32), None);
+            assert!(!past_the_end.sizes_window_on_call());
+            assert!(!past_the_end.reads_length_on_call());
+        }
     }
 }

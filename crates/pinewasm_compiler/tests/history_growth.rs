@@ -479,6 +479,7 @@ fn tick(bar: usize, close: f64, last: bool) -> Tick {
         volume: 1.0 + bar as f64,
         trading_day: None,
         is_bar_close: last,
+        time_now: None,
     }
 }
 

@@ -185,16 +185,20 @@ plot(na(parse(d)) ? 1 : 0)
 fn unfolded_constant_text_reports_errors_where_they_are_known() {
     let source = |body: &str| format!("//@version=6\nindicator('dates')\n{body}\n");
     // The run parses the text, so the run reports a bad date.
-    let p = program("plot(timestamp(str.replace('2023-02/29', '/', '-')))");
+    let p = program("plot(timestamp(str.replace_all('2023-02/29', '/', '-')))");
     let out = run(&p, &RunOptions::default());
     assert_eq!(out.runtime_errors[0].kind, RuntimeErrorKind::Unsupported);
     assert_eq!(out.runtime_errors[0].bar_index, Some(0));
     for (body, code) in [
-        // The compiler knows this text.
+        // The compiler knows these texts.
         ("plot(timestamp('2023-02-' + '29'))", "E0204"),
+        (
+            "plot(timestamp(str.replace('2023-02/29', '/', '-')))",
+            "E0204",
+        ),
         // An input default needs the value, not only a constant qualifier.
         (
-            "plot(input.time(timestamp(str.replace('1970-01/02', '/', '-'))))",
+            "plot(input.time(timestamp(str.replace_all('1970-01/02', '/', '-'))))",
             "E0230",
         ),
         (

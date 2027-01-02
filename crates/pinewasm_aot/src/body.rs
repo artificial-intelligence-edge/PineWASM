@@ -1201,7 +1201,8 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                         let idx = self.stack_local(base + 1, VTy::I64);
                         self.emit_recv_check(recv, pcu);
                         // A missing index selects no cell, even in an empty
-                        // array. Both calls return na and a set writes nothing.
+                        // array. A get gives na, or false (0) for a bool, and
+                        // a set writes nothing.
                         // Skip the extra branch for a get whose literal
                         // index is pushed immediately before it in this block.
                         let literal = op == N::Get
@@ -1214,7 +1215,11 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::I64Const(NA_I64))
                                 .instruction(&I::I64Eq)
                                 .instruction(&I::If(BlockType::Result(val_type(elem))));
-                            self.na_const(elem);
+                            if op == N::Get && elem == VTy::Bool3 {
+                                self.f.instruction(&I::I32Const(0));
+                            } else {
+                                self.na_const(elem);
+                            }
                             self.f.instruction(&I::Else);
                         }
                         self.emit_len_i64(recv, l.ti1);
@@ -3223,14 +3228,14 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .instruction(&I::Select);
     }
 
-    /// Before the `int(...)` a chart-tier carry put in front of a history
-    /// offset (`Carried::offset_casts`), with the offset on the stack as an
+    /// Before the `math.floor` a chart-tier carry put in front of a history
+    /// offset (`Carried::offset_floors`), with the offset on the stack as an
     /// f64: hand the run back when the offset is one the interpreter reads
-    /// and the cast's cell cannot hold. The interpreter takes a float offset
+    /// and the cell it fills cannot hold. The interpreter takes a float offset
     /// below 2^64 as that many bars (`vm_f64_ops::history_offset`), and every
     /// one from 2^63 up is past what any series keeps, where it stops the run. The
-    /// cast would make it `na`, which reads as `na` and lets the run go on.
-    /// Any other value is left to the cast: the two agree on it. Uses `tf0`.
+    /// conversion would make it `na`, which reads as `na` and lets the run go
+    /// on. The two agree on every other value. Uses `tf0`.
     ///
     /// Only a linked chart module carries the guard. Its stops are the
     /// interpreter's errors or hand-backs (docs/aot.md §14); a module that
@@ -3240,7 +3245,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             || !self
                 .ctx
                 .carry
-                .is_some_and(|carry| carry.offset_casts.contains(&pc))
+                .is_some_and(|carry| carry.offset_floors.contains(&pc))
         {
             return;
         }
@@ -3775,7 +3780,12 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         let rule = decl.func.engine_param_rule(param);
         self.want(1);
         self.consumed();
-        if matches!(rule, Some(Rule::IntRange { .. })) {
+        let int_bounds = match rule {
+            Some(Rule::IntRange { min, max }) => Some((min, max)),
+            Some(Rule::Length { min }) => Some((min, i64::from(pinewasm_csil::MAX_WINDOW_LENGTH))),
+            _ => None,
+        };
+        if int_bounds.is_some() {
             self.f.instruction(&I::F64Trunc);
         }
         self.f.instruction(&I::LocalSet(value));
@@ -3812,11 +3822,12 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 within(self, 0.0, 100.0);
                 true
             }
-            Some(Rule::IntRange { min, max }) => {
+            Some(Rule::IntRange { .. } | Rule::Length { .. }) => {
+                let (min, max) = int_bounds.expect("an int parameter has a range");
                 within(self, min as f64, max as f64);
                 true
             }
-            Some(Rule::Length { .. } | Rule::Bool01) | None => {
+            Some(Rule::Bool01) | None => {
                 return Err(AotError::InvalidProgram(format!(
                     "ta state {state} reads param {param} on each call"
                 )));
@@ -3838,7 +3849,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         self.f
             .instruction(&I::GlobalGet(base))
             .instruction(&I::LocalGet(value));
-        if matches!(rule, Some(Rule::IntRange { .. })) {
+        if int_bounds.is_some() {
             self.f
                 .instruction(&I::I64TruncSatF64S)
                 .instruction(&I::I64Store(address));
@@ -3979,10 +3990,17 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                 self.pushed(VTy::I64);
             }
             TaResult::Bool => {
-                // na → 1 else (r != 0) << 1
+                // NaN → `missing`, else (r != 0) << 1. A bool without data is
+                // false (0). Only `ta.valuewhen` can have none: the other
+                // functions never give NaN, so the constant they had stays.
+                let missing = if decl.func == pinewasm_hir::TaFunc::ValueWhenBool {
+                    0
+                } else {
+                    NA_BOOL3
+                };
                 self.f
                     .instruction(&I::LocalSet(l.tf0))
-                    .instruction(&I::I32Const(NA_BOOL3))
+                    .instruction(&I::I32Const(missing))
                     .instruction(&I::LocalGet(l.tf0))
                     .instruction(&I::F64Const(0.0.into()))
                     .instruction(&I::F64Ne)

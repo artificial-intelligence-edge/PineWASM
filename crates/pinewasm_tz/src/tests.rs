@@ -352,6 +352,7 @@ fn a_session_with_one_period_keeps_its_hours_and_days() {
             open_minute: 540,
             close_minute: 900,
             days: 0b111_1111,
+            week: None,
         }))
     );
     assert_eq!(
@@ -360,6 +361,7 @@ fn a_session_with_one_period_keeps_its_hours_and_days() {
             open_minute: 570,
             close_minute: 960,
             days: 0b111_1111,
+            week: None,
         }))
     );
     for hours in [
@@ -915,5 +917,344 @@ fn every_calendar_bar_closes_between_its_open_and_the_next_one() {
                 }
             }
         }
+    }
+}
+
+/// Daily bars without a supplied close: the session, the exchange, and the instants at
+/// which the bar opens and closes. Another implementation of the IANA rules gave
+/// the instants.
+#[cfg(feature = "bundled")]
+const DAILY_BARS: &str = "
+One period, stamped at its open, at local midnight and at 00:00 UTC.
+0930-1600:23456 | America/New_York | 1709908200000 | 1709931600000
+0930-1600:23456 | America/New_York | 1709874000000 | 1709931600000
+0930-1600:23456 | America/New_York | 1709856000000 | 1709931600000
+1000-1600:23456 | Australia/Sydney | 1705276800000 | 1705294800000
+
+The clock changes between two bars.
+0930-1600:23456 | America/New_York | 1710163800000 | 1710187200000
+0930-1600:23456 | America/New_York | 1730467800000 | 1730491200000
+0930-1600:23456 | America/New_York | 1730730600000 | 1730754000000
+
+The clock changes inside the session, which lasts 21, 24 and 25 hours.
+0100-2300 | America/New_York | 1710050400000 | 1710126000000
+0100-2300 | America/New_York | 1730606400000 | 1730692800000
+0930-0000 | America/New_York | 1730606400000 | 1730696400000
+
+The session ends after 00:00 UTC, so that a stamp of 00:00 UTC comes before
+the close of the bar before it.
+0400-2000:23456 | America/New_York | 1704790800000 | 1704848400000
+0400-2000:23456 | America/New_York | 1704776400000 | 1704848400000
+0400-2000:23456 | America/New_York | 1704758400000 | 1704848400000
+0400-2000:23456 | America/New_York | 1705050000000 | 1705107600000
+0400-2000:23456 | America/New_York | 1705035600000 | 1705107600000
+0400-2000:23456 | America/New_York | 1705017600000 | 1705107600000
+0400-2000:23456 | America/New_York | 1720512000000 | 1720569600000
+0400-2000:23456 | America/New_York | 1720497600000 | 1720569600000
+0400-2000:23456 | America/New_York | 1720483200000 | 1720569600000
+0400-2000:23456 | America/New_York | 1720771200000 | 1720828800000
+0400-2000:23456 | America/New_York | 1720756800000 | 1720828800000
+0400-2000:23456 | America/New_York | 1720742400000 | 1720828800000
+1700-0000:23456 | America/New_York | 1704758400000 | 1704862800000
+
+A day outside the weekdays, and a stamp exactly at a close.
+0930-1600:23456 | America/New_York | 1709994600000 | 1710018000000
+0930-0000:23456 | America/New_York | 1709994600000 | 1710046800000
+0930-1600:23456 | America/New_York | 1709845200000 | 1709931600000
+
+Two periods within one day.
+0900-1130,1230-1500:23456 | Asia/Tokyo | 1709510400000 | 1709532000000
+0900-1130,1230-1500:23456 | Asia/Tokyo | 1709478000000 | 1709532000000
+
+The evening before opens the trading day. Friday evening opens Monday's.
+1700-1600:23456 | America/Chicago | 1709506800000 | 1709589600000
+1700-1600:23456 | America/Chicago | 1709532000000 | 1709589600000
+1700-1600:23456 | America/Chicago | 1710108000000 | 1710190800000
+1700-1700 | America/New_York | 1710021600000 | 1710104400000
+0900-0830:23456 | Asia/Tokyo | 1705795200000 | 1705879800000
+2100-0230,0900-1500:23456 | Asia/Shanghai | 1704373200000 | 1704438000000
+2100-0230,0900-1500:23456 | Asia/Shanghai | 1704459600000 | 1704697200000
+2100-2300,0900-1500:23456 | Asia/Shanghai | 1704373200000 | 1704438000000
+2100-2300,0900-1500:23456 | Asia/Shanghai | 1704459600000 | 1704697200000
+2100-2300,0900-1130,1330-1500:23456 | Asia/Shanghai | 1704373200000 | 1704438000000
+2100-2300,0900-1130,1330-1500:23456 | Asia/Shanghai | 1704459600000 | 1704697200000
+";
+
+#[cfg(feature = "bundled")]
+#[test]
+fn a_daily_bar_ends_with_its_session() {
+    let mut rows = 0;
+    for row in DAILY_BARS.lines().filter(|row| row.contains('|')) {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let [hours, name, open, close] = cells[..] else {
+            panic!("{row}");
+        };
+        let shape = session_shape(hours).expect("a session");
+        let open: i64 = open.parse().expect("an instant");
+        let closes = shape.chart_close(&zone(name), open, DAY_MS, None);
+        assert_eq!(closes, Some(close.parse().expect("an instant")), "{row}");
+        // The bar still reaches a whole day.
+        let reaches = shape.span_end(&zone(name), open, DAY_MS, None);
+        assert_eq!(reaches, Some(open + DAY_MS), "{row}");
+        rows += 1;
+    }
+    assert_eq!(rows, 39);
+}
+
+/// Without hours that name the end of the day, and in a fixed width of several
+/// days, a bar lasts its nominal time.
+#[test]
+fn a_bar_without_a_known_end_of_day_lasts_its_width() {
+    let zone = TimeZone::Fixed(-5 * 3600);
+    // 09:30 and 17:00 on the clock of the zone, and 00:00 UTC.
+    for open in [1_709_908_200_000, 1_709_589_600_000, 1_709_856_000_000] {
+        for hours in [
+            "",
+            "24x7",
+            "0000-0000",
+            "0000-0000:23456",
+            "0900-1500,2100-0230",
+        ] {
+            let shape = session_shape(hours).expect("a session");
+            let close = shape.chart_close(&zone, open, DAY_MS, None);
+            assert_eq!(close, Some(open + DAY_MS), "{hours:?}");
+        }
+        for hours in ["0930-1600:23456", "0900-1130,1230-1500", "1700-1600"] {
+            let shape = session_shape(hours).expect("a session");
+            for days in [2, 7, 30] {
+                let close = shape.chart_close(&zone, open, days * DAY_MS, None);
+                assert_eq!(close, Some(open + days * DAY_MS), "{hours}, {days}D");
+            }
+        }
+    }
+    // Near the ends of the range there is a close whenever a whole day fits.
+    for hours in [
+        "0930-1600:23456",
+        "0900-1130,1230-1500",
+        "1700-1600:1",
+        "24x7",
+    ] {
+        let shape = session_shape(hours).expect("a session");
+        for back in [0, 1, DAY_MS - 1, DAY_MS, 3 * DAY_MS, 9 * DAY_MS] {
+            for open in [i64::MIN + back, i64::MAX - back] {
+                let close = shape.chart_close(&zone, open, DAY_MS, None);
+                assert_eq!(close.is_some(), open.checked_add(DAY_MS).is_some());
+                assert!(close.is_none_or(|close| close > open), "{hours}, {open}");
+            }
+        }
+    }
+}
+
+/// The evening of a closed day opens the next trading day, also when each period
+/// lies within one day. So the bar after Friday evening's opens on Monday evening.
+#[cfg(feature = "bundled")]
+#[test]
+fn the_day_after_a_friday_evening_opens_on_monday_evening() {
+    let zone = zone("Asia/Shanghai");
+    for (hours, open, next) in [
+        (
+            "2100-0230,0900-1500:23456",
+            "2024-01-05 21:00",
+            "2024-01-08 21:00",
+        ),
+        (
+            "2100-2300,0900-1500:23456",
+            "2024-01-05 21:00",
+            "2024-01-08 21:00",
+        ),
+        (
+            "2100-2300,0900-1500:23456",
+            "2024-01-03 21:00",
+            "2024-01-04 21:00",
+        ),
+        // A day that starts and ends on one date. An exchange can trade on a
+        // Saturday that its session leaves out.
+        ("0930-1600:23456", "2024-01-06 09:30", "2024-01-08 09:30"),
+        ("0930-0000:23456", "2024-01-06 09:30", "2024-01-08 09:30"),
+    ] {
+        let shape = session_shape(hours).expect("a session");
+        let opens = shape.next_open(&zone, at(&zone, open), None);
+        assert_eq!(opens, Some(at(&zone, next)), "{hours} from {open}");
+    }
+}
+
+/// In every zone and for each stamp of a day, the bar ends when the exchange's
+/// clock reads the end of the session, after its open and not after the next bar's.
+#[cfg(feature = "bundled")]
+#[test]
+fn every_daily_bar_ends_at_the_close_on_the_exchanges_clock() {
+    let sessions = [
+        "0930-1600:23456",
+        "0400-2000",
+        "0900-1130,1230-1500:23456",
+        "2100-2300,0900-1500:23456",
+        "1700-1600:23456",
+        "1700-1700",
+    ];
+    let mut read = 0;
+    for name in bundled_names() {
+        let zone = zone(name);
+        let clock = |time: i64| time.div_euclid(1000) + i64::from(zone.offset_at(time / 1000));
+        for hours in sessions {
+            let shape = session_shape(hours).expect("a session");
+            let trading = shape.trading_day().expect("hours");
+            // Two years, on every weekday.
+            for day in (19_723..20_454)
+                .step_by(5)
+                .filter(|&day| trading.trades_on(day))
+            {
+                let ends = day * DAY + i64::from(trading.close_minute) * 60;
+                let stamps = [
+                    trading.opens_on(&zone, day).expect("an open"),
+                    zone.utc_from_local(day * DAY) * 1000,
+                    day * DAY_MS,
+                ];
+                for (style, open) in stamps.into_iter().enumerate() {
+                    let label = format!("{hours} {name} day {day} stamp {style}");
+                    // 00:00 UTC can be the open of another trading day, or come after
+                    // the session.
+                    if style == 2 && (trading.opens_at(clock(open) * 1000) || clock(open) >= ends) {
+                        continue;
+                    }
+                    let close = shape.chart_close(&zone, open, DAY_MS, None);
+                    let close = close.expect("a close");
+                    assert!(close > open, "{label}: {close}");
+                    // The clock can skip the time of the close.
+                    let skipped = clock(zone.utc_from_local(ends) * 1000) != ends;
+                    assert!(clock(close) == ends || skipped, "{label}: {close}");
+                    let instant = style < 2 || clock(open) * 1000 == open;
+                    let next = shape.next_open(&zone, open, None).expect("an open");
+                    assert!(close <= next || !instant, "{label}: {close}, {next}");
+                    read += 1;
+                }
+            }
+        }
+    }
+    assert!(read > 500_000, "{read}");
+}
+
+/// A feed can have a bar of its own for a day that the session leaves out, such as
+/// the short Sunday of a currency feed whose bars start at midnight. The bar ends on
+/// its own date, before the next one opens.
+#[cfg(feature = "bundled")]
+#[test]
+fn a_daily_bar_on_a_closed_day_ends_on_its_own_date() {
+    let sessions = [
+        "0930-1600:23456",
+        "2100-2300,0900-1500:23456",
+        "1700-1600:23456",
+        "1700-1700:23456",
+        "1800-1700:23456",
+    ];
+    let mut read = 0;
+    for name in bundled_names() {
+        let zone = zone(name);
+        let clock = |time: i64| time.div_euclid(1000) + i64::from(zone.offset_at(time / 1000));
+        let midnight = |day: i64| zone.utc_from_local(day * DAY) * 1000;
+        for hours in sessions {
+            let shape = session_shape(hours).expect("a session");
+            let trading = shape.trading_day().expect("hours");
+            // Two years of Saturdays and Sundays.
+            for day in (19_723..20_454).filter(|&day| !trading.trades_on(day)) {
+                let ends = day * DAY + i64::from(trading.close_minute) * 60;
+                for open in [midnight(day), day * DAY_MS] {
+                    // Where 00:00 UTC is local midnight, it counts as a local time.
+                    let utc = open == day * DAY_MS && clock(open) != day * DAY;
+                    let label = format!("{hours} {name} day {day} utc {utc}");
+                    // 00:00 UTC can be the open of another trading day, or come after
+                    // the session.
+                    if utc && (trading.opens_at(clock(open) * 1000) || clock(open) >= ends) {
+                        continue;
+                    }
+                    let close = shape.chart_close(&zone, open, DAY_MS, None);
+                    let close = close.expect("a close");
+                    let skipped = clock(zone.utc_from_local(ends) * 1000) != ends;
+                    assert!(close > open, "{label}: {close}");
+                    assert!(clock(close) == ends || skipped, "{label}: {close}");
+                    // Monday's bar comes after Sunday's.
+                    if trading.trades_on(day + 1) && (utc || clock(open) == day * DAY) {
+                        let monday = if utc {
+                            open + DAY_MS
+                        } else {
+                            midnight(day + 1)
+                        };
+                        assert!(utc || close <= monday, "{label}: {close}");
+                        let next = shape.next_open(&zone, open, None);
+                        assert_eq!(next, Some(monday), "{label}");
+                    }
+                    read += 1;
+                }
+            }
+        }
+    }
+    assert!(read > 100_000, "{read}");
+}
+
+#[test]
+fn a_dated_trading_week_follows_the_new_first_day() {
+    let hours = day_session("1;1000-1500:12345#20251231/2;1000-1500:23456");
+    let monday = days_from_civil(2026, 1, 5);
+    let calendar = SessionShape::SinglePeriod(hours).week_calendar();
+    assert_eq!(calendar.bounds(monday - 1, 1), (monday - 1, monday));
+    assert_eq!(calendar.bounds(monday, 1), (monday, monday + 7));
+    assert_eq!(calendar.bounds(monday + 6, 1), (monday, monday + 7));
+    for day in (monday - 36)..(monday + 36) {
+        let trades = |d: i64| (d - monday + i64::from(d < monday)).rem_euclid(7) < 5;
+        assert_eq!(hours.hours.trades_on(day), trades(day));
+        for steps in -20_i64..=20 {
+            let mut expected = day;
+            for _ in 0..steps.unsigned_abs() {
+                expected += steps.signum();
+                while !trades(expected) {
+                    expected += steps.signum();
+                }
+            }
+            assert_eq!(hours.hours.after(day, steps), expected, "{day} {steps}");
+            if steps >= 0 {
+                assert_eq!(hours.trading_days_between(day, expected), steps);
+            }
+        }
+        for weeks in [1, 2, 3, 8] {
+            let (start, end) = calendar.bounds(day, weeks);
+            assert!(start <= day && day < end);
+            assert_eq!(calendar.bounds(start - 1, weeks).1, start);
+            assert_eq!(calendar.bounds(end, weeks).0, end);
+        }
+    }
+}
+
+#[test]
+fn explicit_weeks_require_a_valid_anchor_and_switch() {
+    let sunday = days_from_civil(2025, 1, 5);
+    for spec in ["1;1000-1500", "1;1000-1500:12345", "1000-1500:12345"] {
+        let cal = session_shape(spec).unwrap().week_calendar();
+        assert_eq!(cal.bounds(sunday, 1), (sunday, sunday + 7), "{spec}");
+    }
+    for invalid in [
+        "0;1000-1500",
+        "8;1000-1500",
+        "1;1000-1500:23456",
+        "1;2400-1500",
+        "1;1700-1600",
+        "1;24x7",
+        "1;1000-1500#20260229/2;1000-1500",
+        "1;1000-1500#20260105/2;0930-1500",
+        "1;1000-1500#20260105/1000-1500",
+        "1;1000-1500#20260105/2;1000-1500#20270101/1;1000-1500",
+    ] {
+        assert!(session_shape(invalid).is_none(), "{invalid}");
+        assert!(plain_sessions(invalid).is_none(), "{invalid}");
+    }
+    let monday = days_from_civil(2026, 1, 5);
+    let (one, other) = ("1000-1500:12345", "1000-1500:23456");
+    for (spec, plain) in [
+        (String::from(one), (one, None)),
+        (format!(" 1;{one} "), (one, None)),
+        (
+            format!("1;{one}#20260101/2;{other}"),
+            (one, Some((monday, other))),
+        ),
+    ] {
+        assert_eq!(plain_sessions(&spec), Some(plain), "{spec}");
     }
 }

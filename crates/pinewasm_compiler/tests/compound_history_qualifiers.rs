@@ -464,15 +464,23 @@ fn dynamic_input_offsets_and_values_bind_independently_on_each_run() {
     let fractional = source("float lag = input.float(1.9)\nplot((1.0 + 2.0)[lag])");
     let compiled = compile(&fractional, CompileOptions::default());
     assert!(compiled.success, "{:?}", compiled.diagnostics);
-    assert_run(
-        &run_program(
-            &compiled.program.unwrap(),
-            &market(),
-            &RunOptions::default(),
+    let program = compiled.program.unwrap();
+    // An override of the same input: -0.5 rounds down to -1.
+    let mut below_zero = RunOptions::default();
+    below_zero.inputs.insert(0, InputValue::Float(-0.5));
+    for (options, expected) in [
+        (
+            RunOptions::default(),
+            [None, Some(3.0), Some(3.0), Some(3.0)],
         ),
-        &[&[None, Some(3.0), Some(3.0), Some(3.0)]],
-        "fractional offset truncates toward zero",
-    );
+        (below_zero, [None; 4]),
+    ] {
+        assert_run(
+            &run_program(&program, &market(), &options),
+            &[&expected],
+            "a fractional offset rounds down",
+        );
+    }
 }
 
 #[test]
@@ -618,7 +626,7 @@ fn computed_history_and_its_offset_execute_once_per_bar() {
 }
 
 #[test]
-fn computed_weak_history_keeps_series_branch_gaps_and_scheduling_warnings() {
+fn computed_history_carries_skipped_values_and_keeps_scheduling_warnings() {
     for (one, two) in [("1", "2"), ("lag", "lag + 1")] {
         let text = source(&format!(
             "lag = input.int(1)\nfloat a = 0.0\nfloat b = 0.0\nif bar_index % 2 == 0\n    a := (1 + 2)[{one}]\n    b := (1 + 2)[{two}]\nplot(a)\nplot(b)"
@@ -640,10 +648,10 @@ fn computed_weak_history_keeps_series_branch_gaps_and_scheduling_warnings() {
                 &RunOptions::default(),
             ),
             &[
-                &[None, Some(0.0), None, Some(0.0)],
+                &[None, Some(0.0), Some(3.0), Some(0.0)],
                 &[None, Some(0.0), Some(3.0), Some(0.0)],
             ],
-            "skipped history sites keep gaps",
+            "skipped sites retain their last evaluation",
         );
     }
 
@@ -894,4 +902,62 @@ fn newly_materialized_weak_values_warn_in_a_loop_and_keep_buffer_limits() {
         RuntimeErrorKind::HistoryBufferLimitExceeded
     );
     assert_eq!(result.runtime_errors[0].bar_index, Some(0));
+}
+
+#[test]
+fn skipped_locals_and_parameters_read_the_last_value_as_of_the_offset() {
+    // Bars 0, 2 and 3 execute each call. At bar 2 both offsets reach the
+    // value on bar 0. At bar 3 only [1] sees the write on bar 2.
+    for lag in ["1", "n"] {
+        let text = source(&format!(
+            "n = input.int(1)
+local(float x) =>
+    y = x
+    y[{lag}]
+parameter(float x) => x[{lag} + 1]
+active = bar_index != 1
+plot(active ? local(bar_index + 10) : na)
+plot(active ? parameter(bar_index + 20) : na)
+plot(active ? local(bar_index == 2 ? na : bar_index + 30) : na)
+plot(active ? close[1] : na)"
+        ));
+        for options in [CompileOptions::default(), CompileOptions::all()] {
+            let compiled = compile(&text, options);
+            assert!(compiled.success, "{:?}", compiled.diagnostics);
+            assert_run(
+                &run_program(
+                    &compiled.program.unwrap(),
+                    &market(),
+                    &RunOptions::default(),
+                ),
+                &[
+                    &[None, None, Some(10.0), Some(12.0)],
+                    &[None, None, Some(20.0), Some(20.0)],
+                    &[None, None, Some(30.0), None],
+                    &[None, None, Some(1.0), Some(2.0)],
+                ],
+                "last committed local history",
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unrelated_branch_does_not_force_history_carry_after_its_join() {
+    let text = source(
+        "plot(close > open ? close : open)
+for i = 0 to 1
+    if i == 0
+        continue
+    break
+after = close
+plot(after[1])
+plot((bar_index + 1)[1])",
+    );
+    for options in [CompileOptions::default(), CompileOptions::all()] {
+        let result = compile(&text, options);
+        assert!(result.success, "{:?}", result.diagnostics);
+        let program = result.program.unwrap();
+        assert!(program.series_slots.iter().all(|slot| !slot.persistent));
+    }
 }
