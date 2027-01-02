@@ -241,8 +241,8 @@ impl Cx<'_, '_> {
         let Some(range) = self.range else {
             return true;
         };
-        let s = self.offsets.to_original(start) as u32;
-        let e = self.offsets.to_original(end) as u32;
+        let s = source_offset(self.offsets.to_original(start));
+        let e = source_offset(self.offsets.to_original(end));
         ranges_overlap(s, e, range)
     }
 
@@ -1344,6 +1344,12 @@ pub(crate) fn run(
     finish(source, state, range)
 }
 
+// Only successfully parsed sources enter migration. Rewrites can grow the
+// working text, so always project back to the bounded original before narrowing.
+fn source_offset(offset: usize) -> u32 {
+    u32::try_from(offset).unwrap_or(u32::MAX)
+}
+
 /// Empty spans/selections cover the byte at their start. Widen before
 /// extending that cursor so `u32::MAX + 1` remains representable.
 fn ranges_overlap(start: u32, end: u32, (lo, hi): (u32, u32)) -> bool {
@@ -1355,8 +1361,8 @@ fn ranges_overlap(start: u32, end: u32, (lo, hi): (u32, u32)) -> bool {
 }
 
 fn push_finding(state: &mut State, n: &Note, range: Option<(u32, u32)>) {
-    let start = state.offsets.to_original(n.start) as u32;
-    let end = (state.offsets.to_original(n.end) as u32).max(start);
+    let start = source_offset(state.offsets.to_original(n.start));
+    let end = source_offset(state.offsets.to_original(n.end)).max(start);
     if let Some(range) = range {
         if !ranges_overlap(start, end, range) {
             return;
@@ -1460,8 +1466,8 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
     state.findings.sort_by_key(|f| (f.start, f.end, f.rule));
     let edits = text::line_diff(source, &state.text)
         .map(|(start, end, new_text)| TextEdit {
-            start: start as u32,
-            end: end as u32,
+            start: source_offset(start),
+            end: source_offset(end),
             new_text,
         })
         .into_iter()

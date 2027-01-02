@@ -258,7 +258,8 @@ impl IterationMap {
     /// inside inserted or replaced text map to the start of the region they
     /// replaced.
     fn map_back(&self, pos: usize) -> usize {
-        let mut delta: isize = 0;
+        let mut old_end = 0usize;
+        let mut new_end = 0usize;
         for m in &self.moved {
             if pos < m.new_start {
                 break;
@@ -266,9 +267,12 @@ impl IterationMap {
             if pos < m.new_end {
                 return m.old_start;
             }
-            delta = m.old_end as isize - m.new_end as isize;
+            old_end = m.old_end;
+            new_end = m.new_end;
         }
-        (pos as isize + delta).max(0) as usize
+        // The suffix since the last completed edit is unchanged. The test
+        // above guarantees new_end <= pos, including for a deletion.
+        old_end.saturating_add(pos - new_end)
     }
 }
 
@@ -402,6 +406,38 @@ mod tests {
         offsets.push(map);
         assert_eq!(offsets.to_original(out.find('x').unwrap()), 0);
         assert_eq!(offsets.to_original(out.find('c').unwrap()), 8);
+    }
+
+    #[test]
+    fn offsets_track_expansion_and_deletion_across_unicode() {
+        let mut edits = EditSet::default();
+        let source = "αxβzzγ";
+        assert!(edits.replace(2, 3, "🙂"));
+        assert!(edits.replace(5, 7, ""));
+        let (out, map) = edits.apply(source);
+        assert_eq!(out, "α🙂βγ");
+        assert_eq!(map.map_back(0), 0);
+        assert_eq!(map.map_back(2), 2);
+        assert_eq!(map.map_back(5), 2);
+        assert_eq!(map.map_back(6), 3);
+        assert_eq!(map.map_back(8), 7);
+        assert_eq!(map.map_back(out.len()), source.len());
+    }
+
+    #[test]
+    fn offsets_do_not_cross_a_signed_integer_boundary() {
+        let large = usize::MAX - 6;
+        let map = IterationMap {
+            moved: vec![Moved {
+                old_start: 1,
+                old_end: large,
+                new_start: 1,
+                new_end: 2,
+            }],
+        };
+        assert_eq!(map.map_back(1), 1);
+        assert_eq!(map.map_back(5), large + 3);
+        assert_eq!(map.map_back(20), usize::MAX);
     }
 
     #[test]

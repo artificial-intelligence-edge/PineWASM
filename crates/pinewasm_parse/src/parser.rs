@@ -591,7 +591,10 @@ impl<'s> Parser<'s> {
     ) {
         if directive.kind == TokenKind::AlertMessageDirective {
             let text = self.text(directive);
-            if let Some(message) = text.strip_prefix("//@strategy_alert_message=") {
+            if let Some(message) = text
+                .strip_prefix("//@strategy_alert_message")
+                .and_then(|rest| rest.strip_prefix([' ', '\t', '=']))
+            {
                 *strategy_alert_message = Some(message.trim().to_string());
             }
         } else if version.is_some() {
@@ -4748,10 +4751,10 @@ mod contextual_method_extraction_controls {
     fn tokens(kinds: &[TokenKind]) -> Vec<Token> {
         kinds
             .iter()
-            .enumerate()
-            .map(|(i, &kind)| Token {
+            .zip(0_u32..)
+            .map(|(&kind, i)| Token {
                 kind,
-                span: Span::new(SourceId(17 + i as u32), (i * 7) as u32, (i * 7 + 3) as u32),
+                span: Span::new(SourceId(17 + i), i * 7, i * 7 + 3),
             })
             .collect()
     }
