@@ -1333,7 +1333,8 @@ pub(super) fn visit_expr(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     expr_children(expr, &mut |child| visit_expr(child, visitor));
 }
 
-pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
+/// Call `visitor` for each direct child of `expr`.
+pub fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     match &expr.kind {
         HirExprKind::Unary { operand, .. }
         | HirExprKind::IntToFloat(operand)

@@ -3271,7 +3271,7 @@ mod tests {
     /// Accepted as it stands; `plant_mixed_slot` turns it into a program the
     /// front end cannot produce.
     const REFUSAL_FIXTURE: &str = "//@version=6\nindicator(\"refusal class case\")\n\
-         var int n = 0\nn := 5\nplot(close, \"Backtest Signal\")\n";
+         var int n = 0\nn := 5\nplot(n > 0 ? close : 0, \"Backtest Signal\")\n";
 
     /// Reads a string input, which the importless module cannot do.
     const HOST_SITE: &str = "//@version=6\nindicator(\"host site\")\n\

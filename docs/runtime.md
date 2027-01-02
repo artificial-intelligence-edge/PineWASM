@@ -2221,6 +2221,20 @@ literal steps compile. **Verified**:
 `infinite_while_true_hits_the_instruction_budget`
 (`crates/pinewasm_vm/src/tests.rs`).
 
+**Unused code.** The compiler removes calculations and `for` loops that no
+output depends on ([rules](language-support.md#unused-code)). Removed code does
+not run. It costs no instructions, it has no rows in the profile, and it is not
+in the program's `budget_reference`. An unused literal, as in
+`x = 1`, is removed in a later step and is in that reference.
+
+- Unused work that can fail still runs, and its error still stops the script
+  (*assumed*).
+- An unused `while` loop still runs, so `while true` still reaches the
+  instruction limit. The same holds for a `for` loop that may never end, such
+  as one with a float counter (*assumed*).
+
+**Verified**: the tests in `crates/pinewasm_compiler/tests/unused_code.rs`.
+
 Expected validation, resource-limit, and execution failures use a structured
 `RuntimeError`:
 

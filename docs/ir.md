@@ -217,6 +217,60 @@ name resolution, type checking, and qualifier checking, and produces a
 as statement lists); an `else if` chain arrives as a nested `If` in the
 else branch.
 
+### Unused code
+
+Before HIR is lowered to MIR, the compiler removes the statements that nothing
+observable depends on (`crates/pinewasm_compiler/src/unused_code.rs`). Function
+calls are already expanded at this point, so one pass covers the code inside
+functions too. It also runs on every request program. It comes after the
+[ordered distance scan](#ordered-distance-scan), which matches whole loop
+bodies.
+
+The pass starts from the statements that must run. It keeps every write of a
+variable that they read, the `if` or loop around each kept statement, and every
+`break` and `continue` of a kept loop. The rest is removed. These must run:
+
+- outputs, drawings, table cells, alerts, logs, orders, risk rules,
+  `runtime.error`, and writes to fields and collections;
+- the values that the run hands to the host for fixed presentation options,
+  such as a calculated `linewidth`;
+- a statement with an expression that is not known to be safe to drop;
+- every `while` loop, and a `for` loop that is not certain to end.
+
+An expression is safe to drop when it cannot stop the run and changes nothing
+that later code could see. The pass has a list of the safe kinds: literals,
+reads of variables and built-in series at a literal offset, operators,
+conditional expressions, and the numeric and color functions that give a value
+for every argument. All of its values must be numbers, bools, colors or enum
+members. Everything else stays. That includes direct reads of inputs, requests,
+`ta.*` calls and other indicator state, `math.random`, `math.round` with a
+precision, date and time functions, history reads with a calculated offset,
+text, objects, and all collection calls. `time_close` also stays, because a
+request reports an error when its expression contains it and the closing times
+are unknown.
+
+There is one exception for text. An unused assignment of a literal, text
+included, to a variable that is not `var` or `varip` never keeps the block around
+it. If such an assignment is left over, the lowering to CSIL removes it.
+
+All outputs of a request program count as used, also a tuple element that the
+script never reads.
+
+A `for` loop is certain to end when its counter always holds a whole number,
+its step is 1 or a positive int literal, and nothing in its body writes a
+variable that its end reads. The type `int` is not enough for the counter: an
+int can keep the fraction of a division, and it then counts as a float. The
+pass follows the start through variables, int arithmetic and the functions that
+always give a whole number, such as `int`, `array.size`, `str.length`,
+`ta.barssince` and `timestamp`. An array element, an object field, a requested
+value and any other source count as a number that may have a fraction.
+
+Symbols, slots, inputs and the other tables keep their numbers. HIR dumps show
+the program before this pass, and MIR and CSIL dumps show it afterwards. The
+budget reference starts from the shorter program. A serialized program keeps
+the code it was compiled with. The opt-in validated lowering checks the CSIL
+passes and not this one.
+
 ## MIR
 
 `pinewasm_mir::lower` makes execution order and control flow

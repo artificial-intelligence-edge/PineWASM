@@ -8297,7 +8297,7 @@ fn numeric_typing_matrix_has_no_type_conflict_and_matches_the_vm() {
 #[test]
 fn numeric_typing_matrix_classifier_still_sees_a_real_type_conflict() {
     let mut program = compile_csil(
-        "//@version=6\nindicator(\"control\")\nvar int n = 0\nn := 5\nplot(close, \"Backtest Signal\")\n",
+        "//@version=6\nindicator(\"control\")\nvar int n = 0\nn := 5\nplot(n > 0 ? close : 0, \"Backtest Signal\")\n",
     );
     let function = &mut program.functions[0];
     let slot = function
@@ -11024,10 +11024,72 @@ fn immediately_widened_integer_division_runs_natively() {
     );
 }
 
+/// Code that no output depends on is gone before any backend sees the program:
+/// the interpreter, the native chart module and the standalone module agree.
+/// On the first script each of them would need 100,000,000 iterations a bar.
+#[test]
+fn unused_code_runs_on_no_route() {
+    let data = synthetic_data(48);
+    let shifted: Vec<f64> = data.close.iter().map(|close| close + 1.0).collect();
+    let previous = std::iter::once(f64::NAN).chain(shifted.iter().copied());
+    let previous: Vec<f64> = previous.take(48).collect();
+    for (body, expected) in [
+        (
+            "f(x) =>\n    int k = 0\n    for i = 1 to 100000000\n        k += i\n    x + 1\nplot(f(close))\n",
+            &shifted,
+        ),
+        (
+            "x = close + 1\nunused = math.sin(math.exp(x))\nplot(x[1])\n",
+            &previous,
+        ),
+    ] {
+        let program = compile_csil(&format!("//@version=6\nindicator(\"Unused\")\n{body}"));
+        let options = RunOptions {
+            max_instructions_per_bar: 1_000,
+            ..RunOptions::default()
+        };
+        let reference = run(&program, &data, &options);
+        assert!(reference.errors.is_empty(), "{body}\n{:?}", reference.errors);
+        let interpreted = reference.plots[0].values.iter().map(|value| match value {
+            Value::Float(number) => *number,
+            _ => f64::NAN,
+        });
+        let bits = |values: &[f64]| -> Vec<Option<u64>> {
+            let number = |value: &f64| (!value.is_nan()).then(|| value.to_bits());
+            values.iter().map(number).collect()
+        };
+        assert_eq!(
+            bits(&interpreted.collect::<Vec<_>>()),
+            bits(expected),
+            "{body}"
+        );
+
+        let native = compile_program(&program).expect("a native module");
+        assert_eq!(native.layout.execution_mode, ExecutionMode::Native);
+        let actual = run_aot(&native, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
+        assert_outcomes_match(&reference, &actual, data.bars(), body);
+
+        let standalone = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Indicator,
+            },
+        )
+        .expect("a standalone module");
+        let mut host = StandaloneWasmHost::new(&standalone);
+        host.evaluate(&standalone_wasm_wire(&data, None))
+            .expect("the module runs");
+        assert_eq!(bits(&host.plot_lane(0)), bits(expected), "{body}");
+    }
+}
+
 #[test]
 fn pine_int_division_stored_only_in_unobserved_slot_compiles_natively() {
-    let program =
-        compile_csil("indicator(\"Unobserved division\")\nscratch = bar_index / 2\nplot(close)\n");
+    let program = compile_csil(
+        "indicator(\"Unobserved division\")\nscratch = bar_index / input.int(2)\nplot(close)\n",
+    );
     let division_pc = program
         .main()
         .code
@@ -11117,7 +11179,7 @@ fn kept_pine_int_division_lowers_natively_and_matches_the_interpreter() {
 #[test]
 fn standalone_unbounded_integer_inputs_refuse_the_na_sentinel_at_the_request() {
     let unbounded = compile_csil(
-        "indicator(\"Unbounded int input\")\na = input.int(8, \"Length\")\nscratch = a / 2\nplot(a)\n",
+        "indicator(\"Unbounded int input\")\na = input.int(8, \"Length\")\nplot(a)\nplot(a / 2)\n",
     );
     let wasm = compile_standalone_wasm_program(
         &unbounded,
@@ -11160,7 +11222,7 @@ fn standalone_unbounded_integer_inputs_refuse_the_na_sentinel_at_the_request() {
     options.inputs.insert(0, InputValue::Int(i64::MIN));
     assert_present_min_stops(&hosted, &unbounded, &data, &options, 0, "MIN input cell");
     let bounded = compile_csil(
-        "indicator(\"Bounded int input\")\na = input.int(8, minval = 1, maxval = 100)\nscratch = a / 2\nplot(close)\n",
+        "indicator(\"Bounded int input\")\na = input.int(8, minval = 1, maxval = 100)\nplot(close)\nplot(a / 2)\n",
     );
     compile_program(&bounded).expect("declared input limits exclude the integer na sentinel");
 }
@@ -11511,7 +11573,7 @@ fn erased_drawing_sites_preserve_standalone_fuel_boundaries() {
 #[test]
 fn widened_integer_division_preserves_standalone_fuel_boundaries() {
     let program = compile_csil(
-        "indicator('Division fuel')\nscratch = bar_index / 4\nplot(close)\nplot(bar_index / 4)\nplot(math.round(bar_index / 2))\nplot(bar_index[1] / 0)\n",
+        "indicator('Division fuel')\nscratch = bar_index / input.int(4)\nplot(close)\nplot(bar_index / 4)\nplot(math.round(bar_index / 2))\nplot(bar_index[1] / 0)\n",
     );
     let (standalone, _) = standalone_wasm_fuel_test_module(&program);
     let original = compile_program(&program).unwrap();
