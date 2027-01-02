@@ -3059,6 +3059,7 @@ fn a_display_array_of_requested_values_does_not_refuse_the_module() {
     for value in [
         request("math.max(close, open)"),
         request("bar_index"),
+        request("ta.pivot_point_levels(\"DM\", close > open).get(0)"),
         format!("{} ? 1.0 : 0.0", request("close > open and high > low")),
     ] {
         let module = compile_standalone_wasm_sliced(&source(&value), 2, true)
@@ -4976,6 +4977,11 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
         ),
         (
             "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", bar_index",
+            price,
+            program,
+        ),
+        (
+            "syminfo.tickerid, \"240\", ta.pivot_point_levels(\"DM\", close > open).get(0)",
             price,
             program,
         ),

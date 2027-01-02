@@ -678,6 +678,9 @@ fn request_programs_match_the_interpreter() {
         // The bar state and the calendar of a request, what a condition
         // changes, a guarded length and a constant.
         format!("{functions}var kept = array.from(1.0, 2.0, 3.0)\nstate() =>\n    var int history = 0\n    history += barstate.ishistory ? 1 : 0\n    history * 1000 + (barstate.isrealtime ? 100 : 0) + (barstate.islast ? 10 : 0) + (barstate.isnew ? 1 : 0)\nfloat size = na\nif kept.pop() > 0\n    kept.push(1)\n    size := request.security(syminfo.tickerid, \"W\", kept.size() + kept.sum())\nplot(size)\nplot(request.security(syminfo.tickerid, \"W\", state(), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", timenow - time(\"M\"), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", n > 2 ? ta.sma(close, n * 2 - 1) : close))\nplot(request.security(syminfo.tickerid, \"W\", 7))\n"),
+        // Pivot levels, whose array counts toward the script's elements where no other
+        // instruction of the request makes one.
+        format!("{functions}var own = array.new_float(5, 1.0)\nown.set(0, close)\nlevels(kind, grows) =>\n    p = ta.pivot_point_levels(kind, bar_index % 3 == 0, grows)\n    [p.get(0), p.get(1), p.size()]\nplot(request.security(syminfo.tickerid, \"W\", ta.pivot_point_levels(\"DM\", timeframe.change(\"M\")).get(0)))\n[a, b, c] = request.security(syminfo.tickerid, \"W\", levels(\"Woodie\", false))\nplot(a)\nplot(b)\nplot(c)\n[d, e, h] = request.security(syminfo.tickerid, \"W\", levels(\"Traditional\", true), lookahead = barmerge.lookahead_on)\nplot(d)\nplot(e)\nplot(h)\nplot(request.security(syminfo.tickerid, \"W\", na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2) + own.sum())\n"),
     ];
     // Text tells a whole int from a float, so a possible fraction written as
     // text stays on the interpreter, like any other `int / int`.
@@ -735,6 +738,10 @@ fn request_program_failures_match_the_interpreter() {
             "9007199254740990 + bar_index",
             "cannot give an int of 2^53 or more",
         ),
+        (
+            "ta.pivot_point_levels(\"Woodie\", close > open, bar_index == 2).get(0)",
+            "bar 2: ta.pivot_point_levels cannot use developing=true with Woodie pivots",
+        ),
     ] {
         let program = compile_csil(&format!("//@version=6\nindicator(\"Failures\")\nfast = input.int(3)\nslow = input.int(5)\nplot(ta.sma(close, fast))\nplot(request.security(syminfo.tickerid, \"W\", {requested}))\n"));
         let module = compile_chart_wasm_program(&program).expect("compiles");
@@ -778,6 +785,18 @@ fn request_program_failures_match_the_interpreter() {
         stopped += usize::from(check(&shared, &linked, &options) != Agreement::Finished);
     }
     assert!((90..360).contains(&stopped), "{stopped}");
+    // So do the levels of a requested pivot, with no other array in the request.
+    let shared = compile_csil("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(80, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2))\nplot(own.sum())\n");
+    let linked = compile_chart_wasm_program(&shared).expect("compiles");
+    let mut agreed = Vec::new();
+    for limit in 60..300 {
+        let options = RunOptions {
+            max_collection_elements: limit,
+            ..RunOptions::default()
+        };
+        agreed.push(check(&shared, &linked, &options) == Agreement::Finished);
+    }
+    assert!(agreed.contains(&true) && agreed[..31].iter().all(|finished| !finished));
     // Once less is left of the run's budget than of the bar's, the module hands
     // the run back at its first host site, whether or not the interpreter
     // would finish (docs/aot.md §6). The request is that site.

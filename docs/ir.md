@@ -735,16 +735,21 @@ costs the length in bytes of the format and of the finished message, and each
 use of an array in the format costs its element count times (1 + the length of
 its number pattern). `ALERT`/`ALERT_CONDITION` cost 1 unit each.
 
-The **pivot-point levels** call
-`ta.pivot_point_levels(type, anchor, developing)` lowers to
-`CALL_PIVOT_POINT_LEVELS 3`. It pops a type string and two bools, keeps the
-period of each call site and always pushes an 11-slot array, with `na` levels
-while no period is available. An unknown type, or Woodie with `developing` true,
-stops the run with `Unsupported`. The compiler no longer emits the
-`READ_PIVOT_LEVELS { system, anchor_seconds }` op. It remains for serialized
-programs, and the rest of this paragraph describes it.
-It sidesteps the array-returning-stateful
-engine plumbing entirely by riding the RESAMPLE machinery, exactly like
+The **pivot-point levels** function,
+`ta.pivot_point_levels(type, anchor, developing)`, lowers to
+`CALL_PIVOT_POINT_LEVELS 3`, which pops a type string and two bools. The three
+operands are read each time the call runs. A bar whose anchor is true ends one
+period and starts the next. The VM keeps the prices of the periods for each call
+site, puts them back before each live tick, and pushes a fresh `array<float>`
+with the 11 levels in the order given below. Every level is `na` until there is a
+period to read. An unknown type, or Woodie with `developing` true, stops the run
+with `Unsupported`.
+
+The older form, `READ_PIVOT_LEVELS { system, anchor_seconds }`, has a fixed
+system and a fixed anchor length. The compiler no longer emits it. It stays for
+serialized programs, and the rest of this description is about it. It sidesteps
+the array-returning-stateful engine plumbing entirely by riding the RESAMPLE
+machinery, exactly like
 `READ_SECURITY`: the VM resamples the chart feed to `anchor_seconds` (the same
 `pinewasm_vm::resample` used by `request.security`, memoized once per run per
 anchor), reads the anchor period STRICTLY BEFORE the current forming one
@@ -930,6 +935,10 @@ An `CsilProgram` contains:
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
   The VM stops a request that reads it without a known clock.
+  A program may hold `CALL_PIVOT_POINT_LEVELS`, the instruction of
+  `ta.pivot_point_levels`. It runs on the requested bars.
+  Older validators refuse it in a request program, even at ABI 5.
+  The older `READ_PIVOT_LEVELS` stays refused.
 - `metadata` — the program title from `indicator(...)`, plus the
   `strategy` field: `Some(StrategyInfo { … })` const-folded from a
   `strategy(...)` declaration, `None` for indicators. It carries the
@@ -1142,6 +1151,7 @@ Semantics are as implemented by `pinewasm_vm`.
 | `BUILD_FOOTPRINT_ROWS selector` | selector string | 0→1 | Allocate a `volume_row` object per host row, the rows array and a `footprint` object from `MarketData::footprint_data`. Fields 0–3 hold aggregates, 4–6 hold the selected POC, VAH and VAL row handles, and field 7 holds the array. A missing sample yields missing aggregates and levels and an empty array. See the [host selection rules](runtime.md). Field access on an `na` receiver raises `NaFieldAccess`. Allocation is subject to the collection limit. Costs 1 unit plus 1 per host row. |
 | `BUILD_FOOTPRINT selector` | selector string | 0→1 | Earlier programs use numeric prices in fields 4–6. This opcode retains those fields and costs 1 unit. |
 | `READ_SECURITY_LOWER_TF selector` | canonical host selector | 0→1 | Allocate and push the current bar's `array<float>` from `MarketData::security_lower_tf_data`. A missing selector or bar yields an empty array; the VM does not fabricate intrabar data. Allocation charges the collection budget. **Metering:** costs 1 unit. |
+| `CALL_PIVOT_POINT_LEVELS argc` | operand count, always 3 | 3→1 | Pop the developing flag (bool), the anchor (bool) and the type (string), advance the site's period, and push a fresh float array of 11 levels in `P,R1,S1,…` order (unsupported levels are `na`). The levels come from the last completed period, or from the current one when developing is true. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_PIVOT_LEVELS system anchor_seconds` | pivot system, anchor length (s) | 0→1 | Resample the chart feed, compute the requested pivot system from the prior completed anchor bucket, and push a fresh float array in `P,R1,S1,…` order (unsupported levels are `na`). Before a completed bucket exists, push an empty array. **Metering:** costs 1 unit plus the charged allocation. |
 | `READ_TIME_TF close tf_seconds` | open/close selector, timeframe length (s) | 0→1 | Push the epoch-millisecond open or close of the chart bar's enclosing timeframe bucket. This baked-timeframe opcode remains serializable; Pine's runtime timeframe/session overloads use `CALL_PURE`. **Metering:** costs 1 unit. |
 | `FOOTPRINT_ROW_BY_PRICE` | — | 2→1 | Pop a price (top) and a `footprint` object handle, and push the object's matching `volume_row` handle — the first row whose `[down_price, up_price]` range contains the price — or `na` when no row matches (or the footprint has no rows, or the price/bounds are non-finite). Backs `footprint.get_row_by_price(fp, price)`. An `na` footprint receiver raises `NaFieldAccess` (mirrors field access); never panics. **Metering:** costs 1 unit. |

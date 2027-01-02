@@ -3194,7 +3194,9 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
             let allocates = |instr: &CsilInstr| {
                 matches!(
                     instr,
+                    // The levels of a pivot are a new array as well.
                     CsilInstr::CallCollection { .. }
+                        | CsilInstr::CallPivotPointLevels { .. }
                         | CsilInstr::NewObject { .. }
                         | CsilInstr::CopyObject { .. }
                 )
@@ -6928,6 +6930,10 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
 fn a_request_program_with_collections_keeps_the_heap_on_the_host() {
     for (requested, alloc) in [
         ("array.from(close, open).max()", HostedAlloc::Unbounded),
+        (
+            "na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2",
+            HostedAlloc::Unbounded,
+        ),
         ("math.max(close, open)", HostedAlloc::None),
     ] {
         let source = format!("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(5, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", {requested}) + own.sum())\n");
