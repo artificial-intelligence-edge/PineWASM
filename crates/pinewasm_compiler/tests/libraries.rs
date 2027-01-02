@@ -387,6 +387,135 @@ plot(g.foo(5))
 }
 
 #[test]
+fn library_inputs_in_unused_exports_fail_at_declaration_in_both_source_kinds() {
+    use pinewasm_span::SourceId;
+
+    let main = "//@version=6\nindicator(\"Importer\")\nimport me/L/1 as lib\nplot(lib.good())\n";
+    for (signature, callee) in [
+        ("bad(int a) => a + input.int(11)", "input.int"),
+        ("bad(int a) => input(2) + a", "input"),
+        ("bad(int a = input.int(1)) => a", "input.int"),
+        ("method bad(float v) => v + input.source(close)", "input.source"),
+        ("bad(float a) =>\n    n = if close > 0\n        input.float(2.0)\n    else\n        a\n    n", "input.float"),
+    ] {
+        let library = format!("//@version=6\nlibrary(\"L\")\nexport good() => 42\nexport {signature}\n");
+        let libraries = [("me/L/1".to_owned(), library.clone())];
+        for (source, result) in [
+            (SourceId::MAIN, compile(&library, CompileOptions::default())),
+            (SourceId(1), compile_with_libraries(main, &libraries, CompileOptions::default())),
+        ] {
+            assert!(!result.success && result.program.is_none(), "{signature}");
+            let error = result.diagnostics.iter().find(|d| d.code.as_deref() == Some("E0243") && d.message.contains("library input")).unwrap_or_else(|| panic!("{signature}: {:?}", result.diagnostics));
+            assert!(error.message.contains("`bad`"));
+            let reports = result.diagnostics.iter().filter(|d| d.code.as_deref() == Some("E0243"));
+            assert_eq!(reports.count(), 1, "{signature}: {:?}", result.diagnostics);
+            for name in [callee, "bad"] {
+                assert!(error.labels.iter().any(|label| {
+                    let span = label.span;
+                    span.source == source && &library[usize::try_from(span.start).unwrap()..usize::try_from(span.end).unwrap()] == name
+                }), "{signature}: {error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exported_inputs_follow_resolved_library_reads_and_private_calls() {
+    let main = "//@version=6\nindicator(\"Importer\")\nimport me/L/1 as lib\nplot(lib.work(3))\n";
+    for body in [
+        "export work(int a) => a + input.int(11)",
+        "n = input.int(2)\nexport work(int a) => a + n",
+        "n = input.source(close)\nexport work(int a) => a + n",
+        "n = input.int(2)\nm = n * 2\nexport work(int a) => a + m",
+        "n = input.int(2)\nexport work(int a, int b = n) => a + b",
+        "n = 0\nn := input.int(2)\nexport work(int a) => a + n",
+        "n = 0\nif input.bool(true)\n    n := 1\nexport work(int a) => a + n",
+        "enabled = input.bool(true)\nn = 0\nif enabled\n    n := 1\nexport work(int a) => a + n",
+        "n = 1\nfor i = 0 to input.int(2)\n    n += i\nexport work(int a) => a + n",
+        "n = 1\nfor i = 0 to 3\n    if input.bool(true)\n        break\n    n += i\nexport work(int a) => a + n",
+        "n = 0\nm = input.int(2)\nn := m\nm := n + 1\nexport work(int a) => a + n",
+        "hidden() => input.int(2)\nn = hidden()\nexport work(int a) => a + n",
+        "hidden() => input.int(2)\nexport work(int a) => a + hidden()",
+        "n = input.int(2)\nexport method work(int a) => a + n",
+    ] {
+        let library = format!("//@version=6\nlibrary(\"L\")\n{body}\n");
+        let libraries = [("me/L/1".to_owned(), library)];
+        let result = compile_with_libraries(main, &libraries, CompileOptions::default());
+        assert!(!result.success && result.program.is_none(), "{body}");
+        let error = result
+            .diagnostics
+            .iter()
+            .find(|d| d.code.as_deref() == Some("E0243") && d.message.contains("library input"))
+            .unwrap_or_else(|| panic!("{body}: {:?}", result.diagnostics));
+        assert!(error.message.contains("`work`"));
+        assert!(
+            error
+                .labels
+                .iter()
+                .filter(|label| label.span.source == pinewasm_span::SourceId(1))
+                .count()
+                >= 2
+        );
+        if !body.contains("a + input.int") {
+            assert!(error
+                .labels
+                .iter()
+                .any(|label| label.span.source == pinewasm_span::SourceId::MAIN));
+        }
+    }
+}
+
+#[test]
+fn caller_inputs_and_unrelated_library_inputs_leave_an_export_valid() {
+    let library = r#"//@version=6
+library("L")
+n = input.int(100)
+hidden() => input.int(8)
+privateDemo() => n + hidden()
+export first(int n) => n + 1
+export second(int input) =>
+    n = input + 2
+    n
+export method third(int n) => n + 3
+"#;
+    let main = r#"//@version=6
+indicator("Importer")
+import me/L/1 as lib
+n = input.int(10)
+plot(lib.first(input.int(20)))
+plot(lib.second(n))
+plot(n.third())
+"#;
+    let libraries = [("me/L/1".to_owned(), library.to_owned())];
+    assert_eq!(
+        first_bar_values(main, &libraries),
+        [Value::Float(21.0), Value::Float(12.0), Value::Float(13.0)]
+    );
+}
+
+#[test]
+fn initializing_a_nested_import_does_not_attribute_its_demo_inputs_to_the_caller() {
+    let inner = r#"//@version=6
+library("Inner")
+demo = input.int(9)
+privateDemo() => demo
+export double(float value) => value * 2
+"#;
+    let outer = r#"//@version=6
+library("Outer")
+import me/Inner/1 as dep
+export work(float value) => dep.double(value) + 1
+"#;
+    let libraries = [
+        ("me/Outer/1".to_owned(), outer.to_owned()),
+        ("me/Inner/1".to_owned(), inner.to_owned()),
+    ];
+    let main =
+        "indicator(\"Importer\")\nimport me/Outer/1 as lib\nplot(lib.work(input.float(4.0)))\n";
+    assert_eq!(first_plot(main, &libraries), Value::Float(9.0));
+}
+
+#[test]
 fn library_exports_cannot_depend_on_global_reference_values() {
     use pinewasm_span::SourceId;
 

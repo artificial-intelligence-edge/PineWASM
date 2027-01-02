@@ -1622,6 +1622,25 @@ impl<'r> Analyzer<'r> {
         self.lib_functions = tables.collect();
     }
 
+    /// Report each library export that calls an input directly, once, whether
+    /// or not the script uses the export. This runs during analysis so that a
+    /// bad input default still receives its own diagnostic.
+    pub(crate) fn check_library_export_inputs(&mut self) {
+        // Function tables have no source order.
+        for unit in &self.libs.units {
+            let mut exports: Vec<_> = unit
+                .functions
+                .values()
+                .flatten()
+                .chain(&unit.methods)
+                .filter(|def| def.exported)
+                .collect();
+            exports.sort_unstable_by_key(|def| def.span.start);
+            self.diagnostics
+                .extend(exports.into_iter().filter_map(validate_exported_inputs));
+        }
+    }
+
     /// Build [`Self::lib_methods`] from every library unit's methods, keyed by
     /// receiver like a main-script method. A method whose receiver is a type
     /// the analyzer does not know at this point (a type the library declares
@@ -2651,25 +2670,37 @@ impl<'r> Analyzer<'r> {
     /// chart runs. Run this in the library's global scope, before restoring
     /// the caller. A bare mutation in the library's demonstration code does
     /// not run when the library is imported.
-    fn check_exported_globals(&mut self, def: &ast::FuncDef, since: usize, call: Span) {
+    fn check_exported_globals(
+        &mut self,
+        def: &ast::FuncDef,
+        since: request_names::NameMark,
+        call: Span,
+    ) {
         if !def.exported {
             return;
         }
-        if let Some(id) = self.export_global_object_since(since) {
-            let object = &self.symbols[id.0 as usize];
-            self.diagnostics.push(
-                Diagnostic::error(
-                    codes::E0243,
-                    format!(
-                        "library export `{}` cannot depend on global object `{}`",
-                        def.name.name, object.name
-                    ),
-                )
-                .with_label(call, "called here")
-                .with_label(def.name.span, "exported here")
-                .with_label(object.decl_span, "global object declared here")
-                .with_note("pass the object as a parameter or create it inside the function"),
-            );
+        match self.export_dependency_since(since, def.span) {
+            None => {}
+            Some(request_names::ExportDependency::Input(span)) => {
+                self.diagnostics
+                    .push(export_input_error(def, span).with_label(call, "called here"));
+            }
+            Some(request_names::ExportDependency::Object(id)) => {
+                let object = &self.symbols[id.0 as usize];
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        codes::E0243,
+                        format!(
+                            "library export `{}` cannot depend on global object `{}`",
+                            def.name.name, object.name
+                        ),
+                    )
+                    .with_label(call, "called here")
+                    .with_label(def.name.span, "exported here")
+                    .with_label(object.decl_span, "global object declared here")
+                    .with_note("pass the object as a parameter or create it inside the function"),
+                );
+            }
         }
     }
 

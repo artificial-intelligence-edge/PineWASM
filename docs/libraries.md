@@ -90,12 +90,18 @@ function or method can read or assign, including dependencies of private
 helpers. It drops unrelated globals and bare top-level expressions such
 as plot calls.
 
-When PineWASM expands an imported function or method, it reports `E0243`
-if the export depends on a library-global array, map, matrix, drawing or
-object. This check includes private helper calls, omitted parameter
-defaults, and scalars whose values depend on the object, also when the
-object only decides whether a scalar is assigned. Exports that the importer
-does not call are not checked for this. For example, a top-level
+An exported function or method cannot declare inputs, even in a parameter
+default. The compiler reports `E0243` for a direct input call in every
+export, including unused exports. The importing script can create an input
+and pass its value as an argument.
+
+When PineWASM expands an imported function or method, it also reports
+`E0243` for a dependency on library inputs or library-global arrays, maps,
+matrices, drawings and objects. This check follows private helper calls,
+omitted defaults, aliases and conditions that decide whether a scalar
+is assigned. It only checks indirect dependencies when expanding a call.
+
+For example, a top-level
 `a.push(1)` in a library does not run in the importer. An export that
 returns `a.size()` would therefore see the wrong size. Pass the array as
 a parameter or create it inside the function.

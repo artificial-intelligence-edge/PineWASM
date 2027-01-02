@@ -2223,6 +2223,7 @@ impl<'r> Analyzer<'r> {
         }
         self.seed_drawing_types();
         self.seed_footprint_types();
+        self.check_library_export_inputs();
         // The default of a field may be the name of a function, so the functions
         // are there before the types, and again once their signatures are resolved.
         self.collect_library_functions();
@@ -2596,6 +2597,42 @@ pub fn repeated_import_alias(decl: &ast::ImportDecl, first: Span) -> Diagnostic 
     .with_label(decl.span, "reused here")
     .with_label(first, "first bound here")
     .with_note("each import must bind a distinct alias")
+}
+
+/// An exported definition cannot declare library inputs. Check every
+/// definition, including methods that never get called. Dependencies through
+/// other names need the resolved library scope at the call site.
+fn validate_exported_inputs(def: &ast::FuncDef) -> Option<Diagnostic> {
+    if !def.exported {
+        return None;
+    }
+    let mut input = None;
+    def.for_each_named_call(&mut |callee| {
+        if input.is_none()
+            && matches!(
+                BuiltinRegistry::standard_ref()
+                    .lookup_function(&callee.name)
+                    .map(|f| f.kind),
+                Some(BuiltinFunctionKind::Input(_) | BuiltinFunctionKind::InputGeneric)
+            )
+        {
+            input = Some(callee.span);
+        }
+    });
+    input.map(|span| export_input_error(def, span))
+}
+
+fn export_input_error(def: &ast::FuncDef, input: Span) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!(
+            "library export `{}` cannot depend on a library input",
+            def.name.name
+        ),
+    )
+    .with_label(input, "library input declared here")
+    .with_label(def.name.span, "exported here")
+    .with_note("declare the input in the importing script and pass its value as an argument")
 }
 
 /// Validate parameter declaration rules shared by local scripts and imported

@@ -697,10 +697,11 @@ fn a_price_of_a_changing_feed_may_come_from_a_helper_with_an_unused_input_length
 }
 
 /// The variables of a library are the chart's own code. A request that is the
-/// first to use the library leaves out no call of theirs.
+/// first to use the library leaves out no call of theirs. (An export cannot
+/// read the library's inputs, so the length is a constant.)
 #[test]
-fn a_library_that_a_request_uses_first_keeps_its_input_lengths() {
-    let library = "//@version=6\nlibrary(\"CalcLib\")\nn = input.int(3, minval=1)\nfloat mean = ta.sma(close, n)\nexport level() => mean\nexport twice(float p) =>\n    unused = ta.sma(p, n)\n    p * 2\n";
+fn a_library_that_a_request_uses_first_keeps_its_own_calls() {
+    let library = "//@version=6\nlibrary(\"CalcLib\")\nconst int n = 3\nfloat mean = ta.sma(close, n)\nexport level() => mean\nexport twice(float p) =>\n    unused = ta.sma(p, n)\n    p * 2\n";
     let libraries = vec![("me/CalcLib/1".to_string(), library.to_string())];
     let source = |first: &str| {
         format!(
@@ -708,14 +709,10 @@ fn a_library_that_a_request_uses_first_keeps_its_input_lengths() {
         )
     };
     let requested = source("request.security(syminfo.tickerid, \"1D\", L.twice(close))");
-    let mut found = Vec::new();
-    for selected in [&[][..], &[(0, 9)][..]] {
-        let values = plots(&run_with(&requested, &libraries, selected));
-        let expected = plots(&run_with(&source("0"), &libraries, selected));
-        assert_eq!(values, expected);
-        found.push(values);
-    }
-    assert_ne!(found[0], found[1]);
+    let values = plots(&run_with(&requested, &libraries, &[]));
+    let expected = plots(&run_with(&source("0"), &libraries, &[]));
+    assert_eq!(values, expected);
+    assert_ne!(values[0].first(), values[0].last(), "the average moves");
 }
 
 /// A chart call and a request for another symbol reach one target through
