@@ -635,6 +635,7 @@ fn a_tick_reads_its_own_flag() {
             time: whole.time[bar],
             trading_day: None,
             is_bar_close: last,
+            time_now: None,
         })
         .collect();
     let options = RunOptions {

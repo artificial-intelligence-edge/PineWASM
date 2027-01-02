@@ -1194,6 +1194,18 @@ fn emit_module(
             )
         })
     });
+    // Likewise the integer reduction, for a native `IntAggregate` site.
+    let uses_exact = analysis.heap.as_ref().is_some_and(|plan| {
+        plan.coll.keys().any(|&pc| {
+            matches!(
+                program.main().code[pc],
+                CsilInstr::CallCollection {
+                    func: pinewasm_hir::CollectionFunc::IntAggregate(_),
+                    ..
+                }
+            )
+        })
+    });
     let heap_fns = if layout.native_heap {
         let helper = |params: &[ValType],
                       results: &[ValType],
@@ -1332,6 +1344,16 @@ fn emit_module(
                 &mut next_type,
                 &mut next_idx,
             ),
+            exact: uses_exact.then(|| {
+                helper(
+                    &[ValType::I32, ValType::I32],
+                    &[ValType::I64, ValType::I32],
+                    &mut types,
+                    &mut funcs,
+                    &mut next_type,
+                    &mut next_idx,
+                )
+            }),
             var: uses_var.then(|| {
                 let lane = |types: &mut TypeSection,
                             funcs: &mut FunctionSection,
@@ -1890,6 +1912,9 @@ fn emit_module(
         code.function(&heap::pop_fn(g, heap::LANE_I32));
         code.function(&heap::agg_fn(false));
         code.function(&heap::agg_fn(true));
+        if fns.exact.is_some() {
+            code.function(&heap::exact_agg_fn());
+        }
         if fns.var.is_some() {
             code.function(&heap::var_fn(false));
             code.function(&heap::var_fn(true));
@@ -1980,7 +2005,8 @@ fn emit_module(
                 + 1
                 + match &hosts.heap {
                     Some(fns) => {
-                        15 + if fns.var.is_some() { 2 } else { 0 }
+                        15 + u32::from(fns.exact.is_some())
+                            + if fns.var.is_some() { 2 } else { 0 }
                             + u32::from(fns.collect.is_some())
                     }
                     None => 0,
@@ -2353,7 +2379,7 @@ fn slot_rings(program: &CsilProgram, slot_count: usize) -> Result<Vec<u32>, AotE
         };
         bound_depths[slot as usize] = bound_depths[slot as usize].max(depth);
     }
-    // A history ceiling permits reads; it does not require retaining every
+    // The history buffer of the script permits reads; it does not require retaining every
     // temporary in an inlined helper function for that many bars.
     let mut own_depths = Vec::with_capacity(program.series_slots.len());
     for slot in &program.series_slots {
@@ -5115,7 +5141,7 @@ mod slot_write_tests {
         let program = pinewasm_compiler::compile(
             concat!(
                 "indicator('Slot write plan')\nx = close\ny = x * 2.0\n",
-                "var float held = na\nheld := close\nplot(y)\nplot(x[2])\n",
+                "var float held = na\nheld := close\nplot(y)\nplot(x[2])\nplot(held)\n",
             ),
             pinewasm_compiler::CompileOptions::default(),
         )
@@ -5153,7 +5179,7 @@ mod slot_write_tests {
             concat!(
                 "indicator('Linked slot plan')\nn = input.int(3)\nx = close\ny = x * 2.0\n",
                 "var float held = na\nheld := close\nwidth = int(math.pow(n, 2))\n",
-                "plot(y, linewidth = width)\nplot(x[2])\n",
+                "plot(y, linewidth = width)\nplot(x[2])\nplot(held)\n",
             ),
             pinewasm_compiler::CompileOptions::default(),
         )

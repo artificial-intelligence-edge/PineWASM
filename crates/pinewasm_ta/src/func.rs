@@ -152,8 +152,8 @@ pub enum TaFunc {
     Wvad,
     /// `ta.iii` — intraday intensity index (variable-style, per-bar).
     Iii,
-    /// `ta.vwap` — the bare **variable** form: volume-weighted average of
-    /// `hlc3`, cumulative from bar 0 (no operand, empty signature).
+    /// The variable `ta.vwap` of programs compiled earlier: VWAP of `hlc3`
+    /// from bar 0, no operand. The compiler now emits `VwapAnchored` for it.
     Vwap,
     /// `ta.vwap(source)` — volume-weighted average price of the supplied
     /// source, cumulative from bar 0.
@@ -248,6 +248,24 @@ pub enum TaOperand {
     Bool,
     /// Color value source (`ta.valuewhen`).
     Color,
+}
+
+/// A value of the bar that an engine function reads without an operand for it
+/// ([`TaFunc::feed_lanes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedLane {
+    /// `open`
+    Open,
+    /// `high`
+    High,
+    /// `low`
+    Low,
+    /// `close`
+    Close,
+    /// `volume`
+    Volume,
+    /// The opening time of the bar.
+    Time,
 }
 
 #[derive(Clone, Copy)]
@@ -810,6 +828,94 @@ impl TaFunc {
             TaFunc::Supertrend => TaParamRuleSet::FloatLength,
 
             TaFunc::TimeframeChange => TaParamRuleSet::Timeframe,
+        }
+    }
+
+    /// What the engine reads from the bar itself for this function, apart from its
+    /// operands ([`crate::Lanes`]). `params` is this state's `TaStateDecl::params`.
+    ///
+    /// The bars of a `request.security_lower_tf` expression have only the values that
+    /// the host supplies, so a lane that is missing here would read as na without an
+    /// error. Every function has to be listed.
+    pub fn feed_lanes(self, params: &[i64]) -> &'static [FeedLane] {
+        use FeedLane::{Close, High, Low, Open, Time, Volume};
+        match self {
+            // The true range takes the previous close.
+            TaFunc::Atr
+            | TaFunc::Tr
+            | TaFunc::Dmi
+            | TaFunc::Supertrend
+            | TaFunc::Sar
+            | TaFunc::Wpr
+            | TaFunc::Wad => &[High, Low, Close],
+            // Without `useTrueRange` the range of a bar is `high - low`.
+            TaFunc::Kc | TaFunc::Kcw if params.get(2) == Some(&0) => &[High, Low],
+            TaFunc::Kc | TaFunc::Kcw => &[High, Low, Close],
+            TaFunc::Obv | TaFunc::Nvi | TaFunc::Pvi | TaFunc::Pvt => &[Close, Volume],
+            TaFunc::AccDist | TaFunc::Iii | TaFunc::Vwap => &[High, Low, Close, Volume],
+            TaFunc::Wvad => &[Open, High, Low, Close, Volume],
+            TaFunc::Vwma
+            | TaFunc::Mfi
+            | TaFunc::VwapSource
+            | TaFunc::VwapAnchored
+            | TaFunc::VwapBands => &[Volume],
+            TaFunc::TimeframeChange => &[Time],
+            TaFunc::Change
+            | TaFunc::Sma
+            | TaFunc::Fixnan
+            | TaFunc::MathSum
+            | TaFunc::Ema
+            | TaFunc::Rma
+            | TaFunc::Wma
+            | TaFunc::Hma
+            | TaFunc::Swma
+            | TaFunc::Alma
+            | TaFunc::Rsi
+            | TaFunc::Stdev
+            | TaFunc::Dev
+            | TaFunc::Variance
+            | TaFunc::Highest
+            | TaFunc::Lowest
+            | TaFunc::HighestBars
+            | TaFunc::LowestBars
+            | TaFunc::Mom
+            | TaFunc::Roc
+            | TaFunc::Cum
+            | TaFunc::Max
+            | TaFunc::Min
+            | TaFunc::Crossover
+            | TaFunc::Crossunder
+            | TaFunc::Cross
+            | TaFunc::BarsSince
+            | TaFunc::ValueWhen
+            | TaFunc::Linreg
+            | TaFunc::Rising
+            | TaFunc::Falling
+            | TaFunc::Cci
+            | TaFunc::Cmo
+            | TaFunc::Cog
+            | TaFunc::Correlation
+            | TaFunc::Median
+            | TaFunc::Mode
+            | TaFunc::PercentileLinearInterpolation
+            | TaFunc::PercentileNearestRank
+            | TaFunc::PercentRank
+            | TaFunc::Range
+            | TaFunc::Stoch
+            | TaFunc::Tsi
+            | TaFunc::Rci
+            | TaFunc::Bbw
+            | TaFunc::PivotHigh
+            | TaFunc::PivotLow
+            | TaFunc::Macd
+            | TaFunc::Bb
+            | TaFunc::ValueWhenInt
+            | TaFunc::FixnanInt
+            | TaFunc::MedianInt
+            | TaFunc::ModeInt
+            | TaFunc::RangeInt
+            | TaFunc::ValueWhenBool
+            | TaFunc::ValueWhenColor => &[],
         }
     }
 

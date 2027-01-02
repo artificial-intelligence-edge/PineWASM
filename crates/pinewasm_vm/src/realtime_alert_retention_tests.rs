@@ -143,8 +143,8 @@ plot(close)
 fn strategy_fill_recalculations_preserve_alerts_and_do_not_repeat_once_sites() {
     let program = compile(
         r#"//@version=6
-strategy("Recalculate",calc_on_order_fills=true,calc_on_every_tick=true)
-if bar_index == 0
+strategy("Recalculate",calc_on_order_fills=true,process_orders_on_close=true)
+if bar_index == 1
     strategy.entry("L",strategy.long,alert_message="entry")
 if barstate.isrealtime
     alert("update",alert.freq_all)
@@ -329,8 +329,8 @@ alertcondition(strategy.position_size > 0, "L", "long")
 }
 
 /// The entry of bar 1 fills when bar 2 opens, and an immediate close fills in
-/// the calculation after it. Bar 2 has two fills and more than two
-/// calculations.
+/// the calculation at that price. Bar 2 has two fills, and the second one adds
+/// a calculation.
 #[test]
 fn two_fills_on_the_closing_tick_leave_only_the_last_close_alerts() {
     let live = check_close_alerts(
@@ -364,7 +364,6 @@ alertcondition(bar_index > 1, "C", "condition")
         [
             (2, "all 1/0", ALL),
             (2, "once 1/0", ONCE),
-            (2, "all 0/1", ALL),
             (2, "all 0/1", ALL),
             (2, "close 0/1", CLOSE),
             (2, "condition", CLOSE),
@@ -409,8 +408,9 @@ alertcondition(bar_index > 1 and strategy.position_size == 0, "F", "flat")
 alertcondition(bar_index > 1 and strategy.position_size > 0, "L", "long")
 "#;
 
-/// Earlier ticks keep their alerts when the closing tick calculates twice, and
-/// sending the closing tick again gives the alerts of that tick alone.
+/// Earlier ticks keep their alerts when the closing tick fills an order. Sending
+/// the closing tick again fills the order in the close pass, so that tick
+/// calculates twice, and gives the alerts of that tick alone.
 #[test]
 fn an_updated_last_bar_reports_the_close_alerts_of_its_last_calculation() {
     let program = compile(UPDATED);
@@ -423,7 +423,6 @@ fn an_updated_last_bar_reports_the_close_alerts_of_its_last_calculation() {
         [
             (2, "once 12/0", ONCE),
             (2, "all 12/0", ALL),
-            (2, "all 13/1", ALL),
             (2, "all 13/1", ALL),
             (2, "close 13/1", CLOSE),
             (2, "long", CLOSE),

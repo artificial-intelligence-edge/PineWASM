@@ -48,7 +48,11 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // synthetic feed each finite value is 8 / EMA20(close), ending at 0.064.
     // Scaling only those contributions by 100 yields the accumulator lane
     // bit for bit; every other fixture lane is unchanged.
-    plot("ta accumulator", 60, 0x4144_487c_d6d8_4e7d),
+    // The one-argument VWAP restarts each day. Writing its daily
+    // anchor explicitly gives this same accumulator on the 60 daily bars.
+    // So does the variable ta.vwap, from the first bar on. Reading
+    // ta.vwap(hlc3, true) in its place gives this value too.
+    plot("ta accumulator", 60, 0x4144_4a02_4a90_a28c),
     plot("ta checks passed", 60, 0x40a3_3800_0000_0000),
     // The two seed-7 calls advance one stream, the seed-3 call another.
     plot("math_str_color_acc", 60, 0x40fe_1070_d975_06a0),
@@ -81,7 +85,7 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // The five unseeded calls consume consecutive default draws on each bar.
     plot("gap 2-05 accumulator", 60, 0x40b8_2e8d_232d_064a),
     plot("gap 2-05 checks", 60, 0x402e_0000_0000_0000),
-    plot("gap acc", 60, 0x40c2_fc00_0000_0000),
+    plot("gap acc", 60, 0x40ac_9800_0000_0000),
     plot("gap checks", 60, 0x4014_0000_0000_0000),
     plot("gap_s1_s3_na_series", 30, 0x4060_3800_0000_0000),
     plot("gap_s1_s3_acc", 60, 0x40b0_5c00_0000_0000),
@@ -91,7 +95,7 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
 ];
 
 const STRATEGY_EXPECTATIONS: &[ExpectedPlot] = &[
-    plot("strategy_request_input_acc", 60, 0x42d9_40aa_9869_4d3c),
+    plot("strategy_request_input_acc", 60, 0x42d9_40aa_986b_ff3c),
     plot("strategy_request_input_checks", 60, 0x40ad_1000_0000_0000),
     plot("gap strategy acc", 60, 0x40ca_0100_0000_0000),
     plot("gap strategy checks", 60, 0x4024_0000_0000_0000),

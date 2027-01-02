@@ -737,6 +737,19 @@ fn a_standalone_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     );
 }
 
+/// `ta.valuewhen` of a bool is false, not missing, before its first occurrence.
+#[test]
+fn a_bool_valuewhen_without_an_occurrence_is_false() {
+    let source = "//@version=6\nindicator(\"Missing bools\")\nb = ta.valuewhen(bar_index == 2, true, 0)\nplot(b ? 1 : not b ? 2 : 3)";
+    let standalone =
+        compile_standalone_program(&compile_csil(source)).expect("a standalone module");
+    let bars = [1, 2, 3, 4].map(|time| bar(time, 10.0, 10.0));
+    assert_eq!(
+        run_standalone_plot0(&standalone.wasm, &bars),
+        [2.0, 2.0, 1.0, 1.0]
+    );
+}
+
 #[test]
 fn numeric_math_overloads_match_expected_values_in_emitted_wasm() {
     // Each case is a math overload PineWASM implements, with its expected
@@ -2304,6 +2317,47 @@ fn a_ta_backed_artifact_evaluates_through_the_whole_standalone_wasm_sequence() {
     assert_same_signals(&got, &expected, "ta posture");
 }
 
+/// A `ta.*` field default advances on every bar in a standalone module, also when
+/// `T.new()` runs only on some bars. The expected values are added up here.
+#[test]
+fn a_ta_field_default_advances_on_every_bar_in_a_standalone_module() {
+    let closes = [10.0, 12.0, 11.0, 9.0, 8.0, 9.0, 10.0, 11.0, 12.0, 11.0];
+    let bars: Vec<Bar> = closes
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| bar(1_700_000_000_000 + i as i64 * 60_000, 10.0, close))
+        .collect();
+    let mut volume = 0.0;
+    let mut expected = vec![0.0];
+    for i in 1..closes.len() {
+        volume += if closes[i] > closes[i - 1] {
+            100.0
+        } else {
+            -100.0
+        };
+        expected.push(if i % 2 == 1 { volume } else { 0.0 });
+    }
+    let script = "indicator(\"D\")\ntype T\n    float v = ta.obv\nfloat x = 0\n\
+         if bar_index % 2 == 1\n    x := T.new().v\n";
+    let standalone = compile_standalone_program(&compile_csil(&format!("{script}plot(x)\n")))
+        .expect("standalone");
+    assert_eq!(run_standalone_plot0(&standalone.wasm, &bars), expected);
+
+    let sides: Vec<f64> = expected
+        .iter()
+        .map(|&v| f64::from(i8::from(v > 0.0) - i8::from(v < 0.0)))
+        .collect();
+    let posture = format!("{script}plot(x > 0 ? 1 : x < 0 ? -1 : 0)\n");
+    let mut module = StandaloneWasm::new(&compile_standalone_wasm(&posture));
+    let expected = edge_detect(&sides, &bars);
+    assert!(expected.len() >= 3, "{expected:?}");
+    // The second evaluation starts from fresh state.
+    for run in ["first run", "second run"] {
+        let out = module.evaluate(&wire_v1(&bars)).expect("evaluate succeeds");
+        assert_same_signals(&signals(&out), &expected, run);
+    }
+}
+
 #[test]
 fn a_resident_instance_resets_the_ta_engine_between_evaluations() {
     // The resident-instance statelessness rule, aimed at this state. A TA site
@@ -2452,7 +2506,7 @@ fn deep_history_reads_the_right_bar_or_stops() {
         })
         .collect();
     let read = |series: &str, offset: u32| format!("{series}[bar_index < 10002 ? 0 : {offset}]");
-    let script = |value: &str| format!("indicator(\"deep\", max_bars_back=5000)\nplot({value})\n");
+    let script = |value: &str| format!("indicator(\"deep\")\nplot({value})\n");
     let signal = |series: &str, offset: u32| {
         let source = script(&format!("{} > 0 ? 1 : -1", read(series, offset)));
         StandaloneWasm::new(&compile_standalone_wasm(&source)).evaluate(&wire_v1(&bars))
@@ -2468,6 +2522,38 @@ fn deep_history_reads_the_right_bar_or_stops() {
         let error = signal(series, offset).unwrap_err();
         assert!(error.contains("history buffer limit exceeded"), "{error}");
     }
+}
+
+/// A standalone module has no interpreter that could start again with a larger
+/// history buffer. A constant offset sizes the buffer when it is compiled, and
+/// a read past the buffer of a series of the script stops the evaluation.
+#[test]
+fn an_own_series_keeps_the_history_that_the_script_states() {
+    let bars: Vec<_> = (0..700)
+        .map(|i| {
+            let close = 100.0 + f64::from(i);
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let plot = |body: &str| {
+        let program = compile_csil(&format!("indicator(\"own\")\nx = close * 2\n{body}\n"));
+        let module = compile_standalone_program(&program).unwrap();
+        run_standalone_plot0(&module.wasm, &bars)
+    };
+    assert_eq!(plot("plot(close[bar_index])"), vec![100.0; 700]);
+    let read = plot("LEN = 600\nplot(x[LEN])");
+    assert!(read[599].is_nan());
+    assert_eq!((read[600], read[699]), (200.0, 398.0));
+
+    let source =
+        "indicator(\"own\")\nx = close * 2\nn = input.int(600, \"N\")\nplot(x[n] > 0 ? 1 : -1)\n";
+    let error = StandaloneWasm::new(&compile_standalone_wasm(source))
+        .evaluate(&wire_v1(&bars))
+        .unwrap_err();
+    assert!(
+        error.contains("history buffer limit exceeded (max_bars_back)"),
+        "{error}"
+    );
 }
 
 /// A standalone module reads a calculated `ta.*` parameter from the parameters
@@ -2505,6 +2591,87 @@ fn runtime_ta_parameters_follow_each_evaluation() {
     }
     assert_eq!(seen.len(), 3, "the parameter matters");
     let illegal = resident.evaluate(&wire("\"params\":{\"x\":1.0},", &bars));
+    assert!(illegal.unwrap_err().contains("out of range"));
+    resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
+}
+
+/// A window that is sized when its call runs refuses a module only where the
+/// signal needs it.
+#[test]
+fn a_window_sized_on_call_outside_the_signal_leaves_the_module_buildable() {
+    let script = |signal: &str| {
+        format!(
+            "indicator(\"Drawn\")\nn = input.int(6, \"N\")\nd = ta.stdev(close, n / 2)\n\
+             plot({signal} ? 1 : -1, \"Signal\")\nplot(d, \"Drawn\")\n"
+        )
+    };
+    let bars = spaced_walk(120, 3_600_000, false);
+    let source = script("ta.sma(close, 3) > close");
+    let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect("builds");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let signals = posture_of(&wasm, &bars);
+    assert!(signals.len() > 5, "{} signals", signals.len());
+    assert_same_signals(&signals, &vm_posture(&source, 0, &bars, "60"), &source);
+    for (source, slice) in [(source, false), (script("d > 1"), true)] {
+        assert!(
+            matches!(
+                compile_standalone_wasm_sliced(&source, 0, slice),
+                Err(AotError::UnsupportedOpcode(ref reason)) if reason.starts_with("CallTa")
+            ),
+            "{source}"
+        );
+    }
+}
+
+/// The same for a length that sizes no window.
+#[test]
+fn runtime_ta_lengths_follow_each_evaluation() {
+    lengths_follow_each_evaluation(
+        "r = ta.rsi(close, n / 2)\nb = ta.rma(close, n / 2)\n\
+         [m, s, h] = ta.macd(close, n / 2, n * 5 / 2, 4)\n\
+         plot(r > 50 and close > b or h > 0 ? 1 : -1)\n",
+    );
+}
+
+/// `ta.wma`, `ta.mom` and `ta.roc` read a calculated length in the run-time
+/// window of the module.
+#[test]
+fn run_time_windows_follow_each_evaluation() {
+    for body in [
+        "plot(close > ta.wma(close, n / 2) ? 1 : -1)\n",
+        "plot(ta.mom(close, n / 2) > 0 ? 1 : -1)\n",
+        "plot(ta.roc(close, n / 2) > 0.5 ? 1 : -1)\n",
+        "h = ta.wma(2 * ta.wma(close, n / 2) - ta.wma(close, n), math.round(math.sqrt(n)))\n\
+         plot(h > h[1] ? 1 : -1)\n",
+    ] {
+        lengths_follow_each_evaluation(body);
+    }
+}
+
+/// One module gives the signals of the literal form for each value of the
+/// input `n`, and fails an evaluation with an illegal length.
+fn lengths_follow_each_evaluation(body: &str) {
+    let script = |n: &str| format!("indicator(\"p\")\nn = {n}\n{body}");
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let mut resident =
+        StandaloneWasm::new(&compile_standalone_wasm(&script("input.int(6, \"N\")")));
+    let mut seen = std::collections::BTreeSet::new();
+    for value in ["6", "20", "3", "6"] {
+        let params = format!("\"params\":{{\"n\":{value}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(value)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literal evaluates");
+        assert_eq!(signals(&actual), signals(&expected), "{value}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 3, "the length matters");
+    let illegal = resident.evaluate(&wire("\"params\":{\"n\":1},", &bars));
     assert!(illegal.unwrap_err().contains("out of range"));
     resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
 }
@@ -3062,11 +3229,73 @@ fn a_display_array_of_requested_values_does_not_refuse_the_module() {
     for value in [
         request("math.max(close, open)"),
         request("bar_index"),
+        request("ta.pivot_point_levels(\"DM\", close > open).get(0)"),
         format!("{} ? 1.0 : 0.0", request("close > open and high > low")),
     ] {
         let module = compile_standalone_wasm_sliced(&source(&value), 2, true)
             .unwrap_or_else(|error| panic!("{value}: {error}"));
         assert_same_signals(&posture_of(&module, &bars), &expected, &value);
+    }
+}
+
+/// A request with a count needs a host, and the refusal names the count.
+#[test]
+fn a_request_with_a_count_needs_a_host() {
+    let request = |count: &str| format!("request.security(syminfo.tickerid, \"1W\", close{count})");
+    let read = |count: &str| {
+        format!(
+            "indicator(\"COUNT\")\nplot(close > {} ? 1 : -1, \"Signal\")\n",
+            request(count)
+        )
+    };
+    assert!(compile_standalone_wasm_sliced(&read(""), 0, true).is_ok());
+    let error = compile_standalone_wasm_sliced(&read(", calc_bars_count = 5"), 0, true)
+        .expect_err("the count needs a host");
+    let AotError::StandaloneWasmNotStandalone(_) = error else {
+        panic!("got {error:?}");
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("request.security: its `calc_bars_count` makes it run as a program"),
+        "{text}"
+    );
+}
+
+/// The slice leaves out a request with a count that only display code reads, unless the
+/// count can stop the run or decide the count of another request.
+#[test]
+fn a_counted_request_of_display_code_is_erased() {
+    let header = "indicator(\"COUNT\")\nn = input.int(5)\n";
+    let signal = "plot(close > open ? 1 : -1, \"Signal\")\n";
+    let request = |count: &str| {
+        format!("request.security(syminfo.tickerid, \"1W\", close, calc_bars_count = {count})")
+    };
+    let rows = "request.security_lower_tf(syminfo.tickerid, \"60\", close, ignore_invalid_timeframe = true, calc_bars_count = 100)";
+    let erased = [
+        format!("plot({}, \"Shown\")\n", request("5")),
+        // The same count in every call: any of them can go.
+        format!("plot({0}, \"Shown\")\nplotshape({0} > 1)\n", request("5")),
+        "[c, o] = request.security(syminfo.tickerid, \"1W\", [close, open], calc_bars_count = 5)\nplot(c + o, \"Shown\")\n".into(),
+        format!("plot({rows}.size(), \"Shown\")\n"),
+    ];
+    for shown in &erased {
+        let source = format!("{header}{signal}{shown}");
+        let built = compile_standalone_wasm_sliced(&source, 0, true);
+        assert!(built.is_ok(), "{source}\n{:?}", built.err());
+    }
+    // An input can be negative, and different counts depend on which call runs first.
+    let kept = [
+        format!("plot({}, \"Shown\")\n", request("n")),
+        format!(
+            "plot({}, \"Shown\")\nplot({})\n",
+            request("5"),
+            request("6")
+        ),
+    ];
+    for shown in &kept {
+        let source = format!("{header}{signal}{shown}");
+        let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err(&source);
+        assert!(error.to_string().contains("calc_bars_count"), "{error}");
     }
 }
 
@@ -3296,6 +3525,8 @@ fn a_request_that_only_display_code_reads_does_not_refuse_the_module() {
             "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", ta.highest(high, n + 1)",
             program,
         ),
+        ("syminfo.tickerid, \"240\", ta.rsi(close, n / 2)", program),
+        ("syminfo.tickerid, \"240\", ta.stdev(close, n / 2)", program),
     ] {
         let q = format!("q = request.security({request})\n");
         for display in DISPLAYS {
@@ -3432,6 +3663,41 @@ fn a_display_array_of_numbers_does_not_keep_what_it_reads() {
 /// An array for a signal to read.
 const LEVELS: &str = "var levels = array.new_float()\nlevels.push(close)\nif levels.size() > 5\n    levels.shift()\n";
 
+/// The price of a line that only display code reads leaves the module with its
+/// check. A signal that reads it needs the host, as before, and a
+/// `runtime.error` of the script stays, also with the text of that check.
+#[test]
+fn a_display_price_of_a_line_leaves_the_module_with_its_check() {
+    let bars = spaced_walk(200, 3_600_000, false);
+    let signal = "plot(close > open ? 1 : -1, \"Signal\")\n";
+    let line = "var l = line.new(bar_index, low, bar_index + 5, high)\n";
+    for display in [
+        "plot(l.get_price(bar_index))\n",
+        "if close > l.get_price(bar_index)\n    label.new(bar_index, high, \"up\")\n",
+        "alertcondition(ta.crossover(close, l.get_price(bar_index)), \"up\")\n",
+        "var float p = na\nfor i = 0 to 3\n    p := nz(p) + l.get_price(i)\nplot(p)\n",
+    ] {
+        let source = format!("indicator(\"PRICE\")\n{line}{signal}{display}");
+        let wasm = compile_standalone_wasm_sliced(&source, 0, true)
+            .unwrap_or_else(|error| panic!("{error}\n{source}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let expected = vm_posture(&source, 0, &bars, "60");
+        assert!(expected.len() > 20, "the fixture must actually trade");
+        assert_same_signals(&posture_of(&wasm, &bars), &expected, display);
+    }
+    let error = format!(
+        "if bar_index == 2\n    runtime.error(\"{}\")\n",
+        pinewasm_hir::LINE_PRICE_ANCHOR_ERROR
+    );
+    for source in [
+        format!("indicator(\"PRICE\")\n{line}plot(close > l.get_price(bar_index) ? 1 : -1, \"Signal\")\n"),
+        format!("indicator(\"PRICE\")\n{signal}{error}"),
+    ] {
+        let refusal = compile_standalone_wasm_sliced(&source, 0, true).expect_err(&source);
+        assert!(refusal.to_string().contains("host.vm"), "{refusal}");
+    }
+}
+
 /// The display code that still refuses a module, each beside a form of it that does not.
 #[test]
 fn display_code_that_a_module_cannot_leave_out() {
@@ -3464,6 +3730,12 @@ fn display_code_that_a_module_cannot_leave_out() {
             "m = map.new<int, float>()\nm.put(1, close)\nfor [k, v] in m\n    log.info(str.tostring(v))\n",
             host,
             "m = map.new<int, float>()\nm.put(1, close)\nfor v in m.values()\n    log.info(str.tostring(v))\n",
+        ),
+        // And one for a lower-timeframe symbol that only the run knows.
+        (
+            "plot(request.security_lower_tf(input.symbol(\"\"), \"60\", close, ignore_invalid_timeframe = true).size())\n",
+            host,
+            "plot(request.security_lower_tf(syminfo.tickerid, \"60\", close, ignore_invalid_timeframe = true).size())\n",
         ),
         // What comes straight out of a collection that the signal reads, also a number.
         (
@@ -4562,6 +4834,32 @@ fn a_long_run_leaves_little_garbage_below_what_it_keeps() {
     assert!(memory < 24_000_000, "{memory} bytes");
 }
 
+/// A standalone module reads a source input from the lane of its default. The
+/// volume has such a lane, on the chart's bars and on requested ones.
+#[test]
+fn a_volume_source_input_matches_the_volume_series() {
+    const HOUR: i64 = 3_600_000;
+    let bars = spaced_walk(360, HOUR, true);
+    for value in [
+        "src",
+        "ta.sma(src, 3)",
+        "request.security(syminfo.tickerid, \"240\", src)",
+        "request.security(syminfo.tickerid, \"240\", ta.ema(src, 3))",
+    ] {
+        let source = |declared: &str| {
+            format!(
+                "indicator(\"V\")\nsrc = {declared}\nv = {value}\nplot(na(v) ? 0 : v > v[1] ? 1 : -1, \"Signal\")\n"
+            )
+        };
+        let wasm = compile_standalone_wasm_sliced(&source("input.source(volume)"), 0, true)
+            .unwrap_or_else(|e| panic!("{value}: {e:?}"));
+        audit_standalone_wasm(&wasm).expect("importless");
+        let expected = vm_posture(&source("volume"), 0, &bars, "60");
+        assert!(expected.len() > 10, "{value}: {}", expected.len());
+        assert_same_signals(&posture_on(&wasm, &bars, "60"), &expected, value);
+    }
+}
+
 #[test]
 fn a_same_symbol_request_security_matches_the_reference_interpreter() {
     const MINUTE: i64 = 60_000;
@@ -4700,6 +4998,55 @@ fn requests_the_module_cannot_resample_still_refuse() {
             );
             compile_standalone_wasm_sliced(&source, 0, true)
                 .unwrap_or_else(|e| panic!("{timeframe} {expression}: {e}"));
+        }
+    }
+}
+
+/// The module does not count its requests, so it refuses a script that can exceed the
+/// limit of the interpreter.
+#[test]
+fn more_distinct_requests_than_a_run_allows_are_refused() {
+    let calls = |count: usize, call: &dyn Fn(usize) -> String| {
+        (1..=count).map(call).collect::<Vec<_>>().join("+")
+    };
+    let days = |day: usize| format!("f(\"{day}D\")");
+    let helper = "f(t) => request.security(syminfo.tickerid, t, close)\n";
+    let same = calls(70, &|_| "f(\"2D\")".to_owned());
+    let expressions = calls(70, &|n| {
+        format!("request.security(syminfo.tickerid, \"2D\", close * {n})")
+    });
+    for (sum, refused) in [
+        (calls(64, &days), false),
+        (calls(65, &days), true),
+        (same, false),
+        (expressions, false),
+    ] {
+        let source =
+            format!("//@version=6\nindicator(\"L\")\n{helper}plot({sum} > close ? 1 : -1)\n");
+        let program = compile_csil(&source);
+        let market = pinewasm_vm::MarketData {
+            open: vec![1.0; 2],
+            high: vec![1.0; 2],
+            low: vec![1.0; 2],
+            close: vec![1.0; 2],
+            volume: vec![1.0; 2],
+            time: vec![0, 86_400_000],
+            timeframe: "1D".into(),
+            ..pinewasm_vm::MarketData::default()
+        };
+        let outcome = pinewasm_vm::run(&program, &market, &pinewasm_vm::RunOptions::default());
+        assert_eq!(!outcome.errors.is_empty(), refused, "{:?}", outcome.errors);
+        let module = compile_standalone_wasm_sliced(&source, 0, true);
+        match module {
+            Ok(_) => assert!(!refused),
+            Err(error) => {
+                assert!(refused, "{error}");
+                assert!(
+                    error.to_string().contains("more than 64 distinct calls"),
+                    "{error}"
+                );
+                assert_eq!(error.class(), pinewasm_aot::RefusalClass::Capability);
+            }
         }
     }
 }
@@ -4979,6 +5326,11 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
         ),
         (
             "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", bar_index",
+            price,
+            program,
+        ),
+        (
+            "syminfo.tickerid, \"240\", ta.pivot_point_levels(\"DM\", close > open).get(0)",
             price,
             program,
         ),
@@ -6056,12 +6408,15 @@ fn held_text_input_refusals() {
     assert_invalid(&[(1, SECRET)], 1, "not a text input");
     assert_invalid(&[(2, SECRET)], 2, "select its value with params instead");
 
-    let at_limit = "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES);
+    // Two bytes per character reach the byte limit below the limit on the
+    // characters of a string.
+    let marked = |bytes: usize| {
+        let rest = bytes - SECRET.len();
+        format!("{SECRET}{}{}", "é".repeat(rest / 2), "a".repeat(rest % 2))
+    };
+    let at_limit = "é".repeat(MAX_INPUT_ACTIVE_STRING_BYTES / 2);
     compile_held(source, 0, &[(0, &at_limit)], true).expect("a value at the limit compiles");
-    let over = format!(
-        "{SECRET}{}",
-        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES + 1 - SECRET.len())
-    );
+    let over = marked(MAX_INPUT_ACTIVE_STRING_BYTES + 1);
     assert_invalid(
         &[(0, &over)],
         0,
@@ -6075,10 +6430,7 @@ fn held_text_input_refusals() {
         many.push_str(&format!("s{i} = input.string(\"\", \"S{i}\")\n"));
     }
     many.push_str("plot(s0 == \"\" and close > open ? 1 : -1, \"Signal\")\n");
-    let value = format!(
-        "{SECRET}{}",
-        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES - SECRET.len())
-    );
+    let value = marked(MAX_INPUT_ACTIVE_STRING_BYTES);
     let held: Vec<(u32, &str)> = (0..=count as u32).map(|id| (id, value.as_str())).collect();
     standalone_eligibility(
         &compile_csil(&many),
@@ -7210,4 +7562,56 @@ fn a_calculated_request_length_out_of_range_stops_the_module_and_the_interpreter
         let expected = vm_plot(&source, 0, &bars, "60", &[(0, accepted)]).expect("interpreter");
         assert_same_values(&got, &expected, &format!("{call} n={accepted}"));
     }
+}
+
+#[test]
+fn conditional_history_retains_committed_values_in_the_standalone_module() {
+    for lag in ["1", "bar_index >= 0 ? 1 : 2"] {
+        let source = format!(
+            r#"//@version=6
+indicator("Conditional history")
+previous(x) => x[{lag}]
+plot(bar_index % 2 == 0 ? previous(bar_index + 10) : 0)
+"#
+        );
+        let program = compile_csil(&source);
+        let module = compile_standalone_program(&program).unwrap();
+        let values = run_standalone_plot0(&module.wasm, &alternating(6));
+        assert!(values[0].is_nan(), "{values:?}");
+        assert_eq!(&values[1..], &[0.0, 10.0, 0.0, 12.0, 0.0]);
+    }
+}
+
+/// Closes 10, 11, 13, 13, 14.5, 16 with calls on even bars. A standalone
+/// module holds about 256 one-MiB rings, so 300 calls with short lengths show
+/// that a skipped call keeps a short history.
+#[test]
+fn skipped_lags_carry_committed_values_in_the_standalone_module() {
+    let mut bars = alternating(6);
+    for (bar, close) in bars.iter_mut().zip([10.0, 11.0, 13.0, 13.0, 14.5, 16.0]) {
+        bar.close = close;
+    }
+    let change = [f64::NAN, 0.0, 3.0, 0.0, 1.5, 0.0];
+    let rate = [f64::NAN, 0.0, 30.0, 0.0, 150.0 / 13.0, 0.0];
+    for (call, expected) in [
+        ("ta.change(close)", change),
+        ("ta.mom(close, 2)", change),
+        ("ta.roc(close, 2)", rate),
+        ("ta.roc(close, bar_index % 2 + 2)", rate),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator('Skipped lag')\nplot(bar_index % 2 == 0 ? {call} : 0)\n"
+        );
+        let module = compile_standalone_program(&compile_csil(&source)).unwrap();
+        assert_same_values(&run_standalone_plot0(&module.wasm, &bars), &expected, call);
+    }
+    let mut many =
+        String::from("//@version=6\nindicator('Many')\nfloat total = 0\nif bar_index % 2 == 0\n");
+    for _ in 0..150 {
+        many.push_str("    total += nz(ta.mom(close, 1)) + nz(ta.roc(close, 1))\n");
+    }
+    many.push_str("plot(total)\n");
+    let module = compile_standalone_program(&compile_csil(&many)).unwrap();
+    let values = run_standalone_plot0(&module.wasm, &bars);
+    assert_eq!(&values[..4], &[0.0, 0.0, 150.0 * 33.0, 0.0]);
 }
