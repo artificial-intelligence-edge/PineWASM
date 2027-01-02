@@ -2095,6 +2095,10 @@ impl<'r> Analyzer<'r> {
         if hir.ty.is_text_format() || hir.ty.is_plot_display() {
             return (None, hir.ty, hir.qualifier);
         }
+        // Nor may the styles of `plot()` and `hline()`.
+        if hir.ty.is_output_style() {
+            return (None, hir.ty, hir.qualifier);
+        }
         if hir.qualifier != Qualifier::Const {
             // A nested input declaration is not a const expression. The outer
             // declaration will fail, so do not leave an unreachable manifest

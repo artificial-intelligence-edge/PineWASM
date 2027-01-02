@@ -303,6 +303,17 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            // Pine v6 takes no `na` for the constants of `plot.style_*` and
+            // `hline.style_*` either.
+            Some(ty) if ty.is_output_style() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply a style on every branch or omit the parameter",
+                );
+                self.error_expr(span)
+            }
             Some(ty) => HirExpr {
                 kind: HirExprKind::ConstNa,
                 ty: ty.clone(),
@@ -1416,6 +1427,7 @@ impl<'r> Analyzer<'r> {
                 if both_numeric
                     || drawing_ids
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
+                    || (lhs_hir.ty == rhs_hir.ty && lhs_hir.ty.is_output_style())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(
                             lhs_hir.ty,
@@ -2227,7 +2239,9 @@ impl<'r> Analyzer<'r> {
                 } else {
                     then_val.ty.clone()
                 };
-                if na_ty.is_error() {
+                if na_ty.is_error()
+                    || self.refuse_missing_option(&then_val, "`if` has no `else`", span)
+                {
                     return self.error_expr(span);
                 }
                 let default = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
@@ -2455,16 +2469,22 @@ impl<'r> Analyzer<'r> {
                     branches.push((arm.block, arm.value));
                 }
             }
-            let default = default.unwrap_or_else(|| {
-                let value = branches
-                    .iter()
-                    .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
-                    .expect("tuple arm");
-                (
-                    Vec::new(),
-                    Self::tuple_default(&value.1, span, Self::missing_value),
-                )
-            });
+            let default = match default {
+                Some(default) => default,
+                None => {
+                    let (_, value) = branches
+                        .iter()
+                        .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
+                        .expect("tuple arm");
+                    if self.refuse_missing_option(value, "`switch` has no default arm", span) {
+                        return self.error_expr(span);
+                    }
+                    (
+                        Vec::new(),
+                        Self::tuple_default(value, span, Self::missing_value),
+                    )
+                }
+            };
             branches.push(default);
             let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
             else {
@@ -2525,6 +2545,11 @@ impl<'r> Analyzer<'r> {
                 span,
                 "use text.format_none in the default arm",
             );
+            return self.error_expr(span);
+        }
+
+        if !has_default && self.refuse_missing_type(&result_ty, "`switch` has no default arm", span)
+        {
             return self.error_expr(span);
         }
 
@@ -2631,6 +2656,34 @@ impl<'r> Analyzer<'r> {
         } else {
             Self::missing_value(ty, span)
         }
+    }
+
+    /// Report a branch that is `missing` where the others give a style or a display
+    /// set, alone or in a tuple: nothing can stand for its value.
+    fn refuse_missing_option(&mut self, value: &HirExpr, missing: &str, span: Span) -> bool {
+        match &value.kind {
+            HirExprKind::Tuple { elements } => elements
+                .iter()
+                .any(|element| self.refuse_missing_type(&element.ty, missing, span)),
+            _ => self.refuse_missing_type(&value.ty, missing, span),
+        }
+    }
+
+    /// [`Self::refuse_missing_option`] for a value of type `ty`.
+    fn refuse_missing_type(&mut self, ty: &Type, missing: &str, span: Span) -> bool {
+        if !ty.is_output_option() {
+            return false;
+        }
+        self.error(
+            codes::E0220,
+            format!(
+                "this {missing}, and a {} value cannot be missing",
+                ty.describe()
+            ),
+            span,
+            "give a value on every branch",
+        );
+        true
     }
 
     /// What a path without a value gives: false for a bool, and `na` for any other
@@ -2853,7 +2906,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         if is_na {
-            if result_ty.is_text_format() || result_ty.is_plot_display() {
+            if result_ty.is_text_format() || result_ty.is_output_option() {
                 return self.analyze_na_literal(span, Some(result_ty));
             }
             return HirExpr {
@@ -2865,6 +2918,10 @@ impl<'r> Analyzer<'r> {
         }
         if *result_ty == Type::Float && value.ty == Type::Int {
             return Self::coerce_int_to_float(value);
+        }
+        // The value of a path that gives none.
+        if result_ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+            return self.analyze_na_literal(value.span, Some(result_ty));
         }
         value
     }
@@ -2902,6 +2959,12 @@ impl<'r> Analyzer<'r> {
                 "provide an explicit text.format_none result",
             );
             return None;
+        }
+        for value in [&then_val, &else_val] {
+            if value.ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(value.span, Some(&value.ty));
+                return None;
+            }
         }
         let ty = if then_val.ty == else_val.ty {
             then_val.ty.clone()
@@ -2988,6 +3051,23 @@ impl<'r> Analyzer<'r> {
             "history references are not defined for built-in text_format values",
             span,
             "compute the formatting flags for the current bar",
+        );
+        true
+    }
+
+    /// The bars before the first one have no value, and a style is never `na`.
+    fn reject_output_style_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if !value.ty.is_output_style() {
+            return false;
+        }
+        self.error(
+            codes::E0209,
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
+            span,
+            "use the value of the current bar",
         );
         true
     }
@@ -3113,6 +3193,7 @@ impl<'r> Analyzer<'r> {
     ) -> bool {
         self.reject_text_format_history(value, span)
             || self.reject_object_field_history(target, value)
+            || self.reject_output_style_history(value, span)
             || self.reject_unmaterializable_history_target(target)
     }
 

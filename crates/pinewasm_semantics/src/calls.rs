@@ -3395,6 +3395,13 @@ impl<'r> Analyzer<'r> {
                     }
                 }
             };
+            let type_ok = match pure {
+                // A style is never `na`.
+                PureFunc::Na if hir.ty.is_output_style() => false,
+                // Keep str.length on built-in style names for compatibility.
+                PureFunc::StrLength if hir.ty.is_output_style() => true,
+                _ => type_ok,
+            };
             if !type_ok {
                 let expected_desc = if pure == PureFunc::StrTostring && args.len() == 2 && i == 0 {
                     "int or float, or an array or matrix of them".to_string()

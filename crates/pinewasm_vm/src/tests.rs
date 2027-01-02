@@ -7119,7 +7119,6 @@ fn d1_drawing_style_constants_round_trip_as_distinct_strings() {
         "extend.both",
         "line.style_solid",
         "line.style_arrow_both",
-        "hline.style_dashed",
         "label.style_none",
         "label.style_label_up",
         "label.style_text_outline",

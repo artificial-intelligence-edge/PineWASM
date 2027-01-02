@@ -7050,7 +7050,7 @@ fn self_referential_field_type_is_allowed() {
 
 // -----------------------------------------------------------------------
 // Drawing-style constant namespaces (xloc/yloc/extend/line.style_*/
-// hline.style_*/label.style_*/size/text.align_*/text.wrap_*).
+// label.style_*/size/text.align_*/text.wrap_*).
 // Registered as opaque string tokens (like format.*): each resolves to a
 // const string carrying its registered string value. Other namespaces keep
 // their existing token representation.
@@ -7066,7 +7066,6 @@ fn d1_drawing_style_constants_are_const_string() {
         ("yloc.abovebar", "ab"),
         ("extend.both", "b"),
         ("line.style_dashed", "dsh"),
-        ("hline.style_dotted", "hline.style_dotted"),
         ("label.style_label_up", "lup"),
         ("size.large", "large"),
         ("text.align_center", "center"),
@@ -7261,6 +7260,8 @@ fn display_style_constants_are_const_strings() {
                     "plot_simple_display"
                 } else if display {
                     "plot_display"
+                } else if member.starts_with("plot.style_") {
+                    "plot_style"
                 } else {
                     "string"
                 }
@@ -7279,6 +7280,8 @@ fn display_style_constants_are_const_strings() {
                 pinewasm_hir::Type::PlotSimpleDisplay
             } else if display {
                 pinewasm_hir::Type::PlotDisplay
+            } else if member.starts_with("plot.style_") {
+                pinewasm_hir::Type::PlotStyle
             } else {
                 pinewasm_hir::Type::String
             }
@@ -7311,6 +7314,9 @@ fn display_style_member_lists_are_registered() {
         "plot.style_areabr",
         "plot.style_columns",
         "plot.style_circles",
+        "hline.style_solid",
+        "hline.style_dotted",
+        "hline.style_dashed",
         "plot.linestyle_solid",
         "plot.linestyle_dotted",
         "plot.linestyle_dashed",
@@ -7374,6 +7380,10 @@ fn display_style_member_lists_are_registered() {
                 pinewasm_hir::Type::PlotSimpleDisplay
             } else if member.starts_with("display.") {
                 pinewasm_hir::Type::PlotDisplay
+            } else if member.starts_with("plot.style_") {
+                pinewasm_hir::Type::PlotStyle
+            } else if member.starts_with("hline.style_") {
+                pinewasm_hir::Type::HlineStyle
             } else {
                 pinewasm_hir::Type::String
             },

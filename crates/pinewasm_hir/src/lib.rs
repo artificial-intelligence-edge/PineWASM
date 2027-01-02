@@ -112,6 +112,11 @@ pub enum Type {
     /// lane.
     PlotDisplay,
     PlotSimpleDisplay,
+    /// Built-in `plot.style_*` constants (Pine's `plot_style`), encoded by
+    /// member name.
+    PlotStyle,
+    /// Built-in `hline.style_*` constants, encoded by member name.
+    HlineStyle,
     /// An RGBA color (`#RRGGBB`/`#RRGGBBAA` literals, `color.*` constants and
     /// functions). Values are `Value::Color { r, g, b, t }`.
     Color,
@@ -159,6 +164,8 @@ impl Type {
             Type::TextFormat => text_format::TEXT_FORMAT_TYPE.into(),
             Type::PlotDisplay => display_set::PLOT_DISPLAY_TYPE.into(),
             Type::PlotSimpleDisplay => "plot_simple_display".into(),
+            Type::PlotStyle => "plot_style".into(),
+            Type::HlineStyle => "hline_style".into(),
             Type::Color => "color".into(),
             Type::Void => "void".into(),
             Type::Plot => "plot".into(),
@@ -187,6 +194,18 @@ impl Type {
     /// not a string and not a valid explicit Pine type keyword.
     pub fn is_plot_display(&self) -> bool {
         matches!(self, Type::PlotDisplay | Type::PlotSimpleDisplay)
+    }
+
+    /// The nominal types of `plot.style_*` and `hline.style_*`. Neither is a
+    /// string or a valid explicit Pine type keyword.
+    pub fn is_output_style(&self) -> bool {
+        matches!(self, Type::PlotStyle | Type::HlineStyle)
+    }
+
+    /// The nominal option types of `plot()` and `hline()`: a style or a
+    /// display set. An `na` cannot stand for one, and a choice needs every branch.
+    pub fn is_output_option(&self) -> bool {
+        self.is_plot_display() || self.is_output_style()
     }
 
     /// True for the reference-typed collection shapes (`array`/`matrix`/`map`).

@@ -1583,8 +1583,8 @@ The manual does not settle these points, so they are **assumed**:
   has no value (`E0227`), as in any other value position. So does a trailing
   tuple declaration such as `[a, b] = f()`, and a tuple with an element that is
   a call without a value.
-- A loop cannot return a plot or hline ID, a `text.format_*` value or a
-  `display.*` value (`E0220`). It may run no iteration, and these types have no
+- A loop cannot return a plot or hline ID, a `text.format_*` value, a
+  `display.*` value or a style of `plot()` or `hline()` (`E0220`). It may run no iteration, and these types have no
   missing value.
 - An `na` that a loop returns takes its type from the variable that the loop
   initializes. It cannot take it from another branch of an `if` or `switch`
@@ -2485,11 +2485,10 @@ from bar to bar, because they follow the trading day and its sessions.
 
 **Drawing-style constants.** The drawing namespaces contribute a set
 of enum-like *style* constants — `xloc.*`, `yloc.*`, `extend.*`,
-`line.style_*`, `hline.style_*`, `label.style_*`, `size.*`, `text.align_*`,
+`line.style_*`, `label.style_*`, `size.*`, `text.align_*`,
 and `text.wrap_*`. Each is modelled as an opaque **`const string`** token.
 Most have a short value (`line.style_solid` is `"sol"`, `xloc.bar_index` is
-`"bi"`, `size.small` is `"small"`), while each `hline.style_*` value is its full
-name, such as `"hline.style_solid"`. Distinct members of one namespace hold
+`"bi"`, `size.small` is `"small"`). Distinct members of one namespace hold
 distinct values and round-trip through the checker, CSIL, and VM
 (`line.style_solid ≠ line.style_dashed`).
 These constants are consumed by the drawing-object model below.
@@ -3380,6 +3379,41 @@ gives `na`, which a host receives as `null`. `text_format` is
 not an explicit type-annotation keyword. See the [focused contract tests](../crates/pinewasm_compiler/tests/v6_text_format_contracts.rs)
 and local regression tests.
 
+#### Constants with their own types
+
+The `plot.style_*` constants have the `const plot_style` type and the
+`hline.style_*` constants the `const hline_style` type. As the Pine manual says of
+[unique types](https://www.tradingview.com/pine-script-docs/language/type-system/#types),
+only the parameter they are made for takes them: `style` of `plot()` and
+`linestyle` of `hline()`. There, a string (`style = "plot.style_line"`), a number
+or a constant of another family is `E0205`. A script can keep a style in an
+untyped variable or parameter, choose one with `?:`, `if` or `switch`, and compare two
+of one family with `==` and `!=`. A style is not a string:
+`string s = plot.style_line` is `E0226`, and string functions, inputs, arrays,
+fields and `request.*` symbols refuse it. The names `plot_style` and
+`hline_style` cannot be written as a type. A host still receives the names of
+the constants.
+
+`na` cannot stand for a style or a display set, and a choice of one needs every branch
+([migration guide](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/)):
+`style = na`, an `na` branch, an `if` without `else` and a `switch` without a default
+arm are `E0220`. The last statement of a function is its value, also where a script calls
+the function as a statement and does not use it. So a function that ends in an `if`
+without `else` around a style is refused, although the same `if` at the top level of the
+script is accepted. See the
+[focused tests](../crates/pinewasm_compiler/tests/v6_output_style_types.rs).
+
+Four points are assumptions, because the manual does not settle them:
+
+- `hline.style_*` follows what the manual says about `plot.style_*`. It does not
+  name the type.
+- History on a style (`s[1]`) is `E0209`, because the bars before the first one would
+  have to give `na`, and `na(s)` is `E0205`. Both stay available on a display set.
+- `plot.linestyle_*` constants stay strings. They are `E0205` as an `hline`
+  style, and `hline.style_*` is `E0205` as `linestyle` of `plot()`.
+- `str.length()` still takes a style, for older scripts that measure the member
+  names.
+
 There are seven `display.*` constants. A display value is a set of
 destinations: the pane, the price scale, the status line, the Data Window and
 the screener. `display.all` holds all five destinations, and
@@ -3907,7 +3941,7 @@ assignment.
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
-| E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value, or one of these, other than a number, is the `var` of `max_bars_back`; computed weak-qualifier values can materialize history |
+| E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`; computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
 | E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
