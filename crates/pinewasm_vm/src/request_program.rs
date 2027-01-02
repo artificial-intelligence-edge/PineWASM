@@ -178,9 +178,14 @@ impl LiveBars {
         self.clocks.get(at).copied().flatten()
     }
 
-    /// `timenow` when chart bar `bar` of `feed` ran for the last time. `run_clock` is
-    /// the run's own clock.
-    pub(crate) fn timenow(&self, feed: &MarketData, run_clock: Option<i64>, bar: usize) -> i64 {
+    /// `timenow` when chart bar `bar` ran for the last time. `close` gives the close
+    /// of a chart bar, and `run_clock` is the run's own clock.
+    pub(crate) fn timenow(
+        &self,
+        close: impl Fn(usize) -> i64,
+        run_clock: Option<i64>,
+        bar: usize,
+    ) -> i64 {
         let ended = if bar < self.first {
             self.history.saturating_sub(1)
         } else {
@@ -188,7 +193,7 @@ impl LiveBars {
         };
         self.clock(bar)
             .or(run_clock)
-            .unwrap_or_else(|| feed.time_close_at(ended))
+            .unwrap_or_else(|| close(ended))
     }
 }
 
@@ -584,7 +589,7 @@ impl Requested {
             let last = buckets.bars[bucket].last_chart_bar;
             let is_live = live_from.is_some_and(|first| bucket >= first);
             match live.filter(|_| is_live) {
-                Some(live) => live.timenow(feed, chart.run_clock, last),
+                Some(live) => live.timenow(|bar| feed.time_close_at(bar), chart.run_clock, last),
                 None => (chart.run_clock).unwrap_or_else(|| feed.time_close_at(history_end)),
             }
         };

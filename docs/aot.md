@@ -448,6 +448,12 @@ a marketing list of Pine Script® features. The current backend includes:
 - analyzable collection and UDT operations on the bounded native heap;
 - explicit `host.vm` plans for supported residual operations.
 
+A positive `calc_bars_count` declaration needs the interpreter's
+[calculation window](runtime.md#historical-calculation-windows). The
+portable compiler selects hosted execution. Native, linked chart and
+standalone WebAssembly builds reject positive windows even when a
+particular feed would fit inside the window.
+
 On the ordinary chart tier a `strategy()` declaration lowers natively and keeps
 the interpreter's broker in the host (`host_broker` in the layout). Orders,
 `strategy.*` reads, trade accessors and currency conversions are `host.vm`

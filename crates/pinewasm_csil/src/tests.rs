@@ -3301,3 +3301,114 @@ mod fraction_tests;
 
 #[path = "fraction_table_tests.rs"]
 mod fraction_table_tests;
+
+#[test]
+fn calculated_bars_require_their_marker_count_and_abi_together() {
+    for kind in ["indicator", "strategy"] {
+        let program = |count| {
+            compile_to_csil(&format!(
+                "//@version=6\n{kind}('Window',calc_bars_count={count})\nplot(bar_index)\n"
+            ))
+        };
+        let ordinary = program(0);
+        validate(&ordinary).unwrap();
+        assert_eq!(
+            ordinary.header.runtime_abi_version,
+            crate::RUNTIME_ABI_VERSION
+        );
+        let old = serde_json::to_value(&ordinary).unwrap();
+        assert!(old["metadata"].get("rebase_calculated_bars").is_none());
+        assert!(old["metadata"]["indicator"]
+            .get("calc_bars_count")
+            .is_none());
+        let window = program(3);
+        assert_eq!(
+            window.header.runtime_abi_version,
+            crate::CALCULATED_BARS_ABI_VERSION
+        );
+        validate(&window).unwrap();
+        for version in 0..=crate::CALCULATED_BARS_ABI_VERSION + 1 {
+            let mut changed = window.clone();
+            changed.header.runtime_abi_version = version;
+            assert_eq!(
+                validate(&changed).is_ok(),
+                version == crate::CALCULATED_BARS_ABI_VERSION
+            );
+        }
+        let mut missing = window.clone();
+        missing.metadata.rebase_calculated_bars = false;
+        assert!(validate(&missing).is_err());
+        missing.header.runtime_abi_version = 0;
+        assert_eq!(validate(&missing).is_ok(), kind == "strategy");
+        let mut forged = ordinary.clone();
+        forged.header = window.header;
+        assert!(validate(&forged).is_err());
+        forged.metadata.rebase_calculated_bars = true;
+        assert!(validate(&forged).is_err());
+        if let Some(info) = &mut forged.metadata.indicator {
+            info.calc_bars_count = Some(0);
+            assert!(validate(&forged).is_err());
+        }
+    }
+}
+
+#[test]
+fn dynamic_price_requests_and_declaration_windows_require_both_capabilities() {
+    let mut program = compile_to_csil(
+        "indicator('Window', calc_bars_count=2)\nsym = bar_index == 0 ? 'A' : 'B'\nplot(request.security(sym, '1D', close))\n",
+    );
+    assert!(program
+        .main()
+        .code
+        .iter()
+        .any(|op| matches!(op, CsilInstr::ReadDynamicSecurity { .. })));
+    assert_eq!(
+        program.header.runtime_abi_version,
+        crate::CALCULATED_BARS_ABI_VERSION
+    );
+    validate(&program).unwrap();
+    program.header.runtime_abi_version = crate::DYNAMIC_SECURITY_ABI_VERSION;
+    assert!(validate(&program).is_err());
+    program.metadata.rebase_calculated_bars = false;
+    assert!(validate(&program).is_err());
+    program.metadata.indicator.as_mut().unwrap().calc_bars_count = None;
+    validate(&program).unwrap();
+    program.header.runtime_abi_version = crate::CALCULATED_BARS_ABI_VERSION;
+    assert!(validate(&program).is_err());
+}
+
+#[test]
+fn calculated_bars_include_ta_bindings_selectors_and_requested_programs() {
+    let mut program = compile_to_csil(
+        r#"//@version=6
+indicator("Window", calc_bars_count = 3)
+n = input.int(4)
+u = input.bool(true)
+f() =>
+    var float total = 0.0
+    total += close
+    [total + ta.highest(high,n), bar_index / 2]
+[a, b] = request.security(syminfo.tickerid, "60", f())
+s = input.symbol("X:Y")
+plot(request.security(s,u ? "1D" : "1W", close))
+plot(ta.sma(close, n + 1) + ta.ema(close, n) + a + b)
+"#,
+    );
+    validate(&program).unwrap();
+    assert_eq!(
+        program.header.runtime_abi_version,
+        crate::CALCULATED_BARS_ABI_VERSION
+    );
+    assert!(!program.ta_input_bindings.is_empty());
+    assert!(!program.ta_input_formulas.is_empty());
+    assert!(
+        crate::request_selectors::needs_selector_abi(&program)
+            || crate::request_selectors::works_out_a_symbol(&program)
+    );
+    let child = &mut program.request_programs[0].program;
+    assert!(!child.metadata.rebase_calculated_bars);
+    child.header.runtime_abi_version = crate::CALCULATED_BARS_ABI_VERSION;
+    child.metadata.indicator = program.metadata.indicator.clone();
+    child.metadata.rebase_calculated_bars = true;
+    assert!(validate(&program).is_err());
+}

@@ -1143,6 +1143,9 @@ fn validate_request_programs(program: &CsilProgram, errors: &mut Vec<ValidationE
             let (plots, outputs) = (child.plots.len(), request.outputs.len());
             bad(format!("{plots} plot(s) for {outputs} output(s)"));
         }
+        if child.metadata.rebase_calculated_bars {
+            bad("a calculation window belongs on the chart declaration".into());
+        }
         if !child.request_programs.is_empty() {
             bad("holds a request program itself".into());
         }
@@ -4032,6 +4035,8 @@ fn validate_ta_input_formulas(
         .any(pinewasm_hir::TaStateDecl::reads_length_on_call);
     let required = if crate::rolls_back_fields(program) {
         Some(crate::VARIP_FIELDS_ABI_VERSION)
+    } else if program.metadata.rebase_calculated_bars {
+        Some(crate::CALCULATED_BARS_ABI_VERSION)
     } else if identifiers {
         Some(crate::DYNAMIC_REQUEST_ABI_VERSION)
     } else if runtime_lengths {
@@ -4382,6 +4387,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
             crate::TA_RUNTIME_LENGTH_ABI_VERSION,
             crate::DYNAMIC_REQUEST_ABI_VERSION,
+            crate::CALCULATED_BARS_ABI_VERSION,
             crate::VARIP_FIELDS_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
@@ -4459,6 +4465,9 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
 }
 fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
     if let Err(detail) = crate::validate_varip_fields(program) {
+        errors.push(ValidationError::Header(detail.into()));
+    }
+    if let Err(detail) = crate::validate_calculated_bars(program) {
         errors.push(ValidationError::Header(detail.into()));
     }
     let context = BindingContext::new(program);

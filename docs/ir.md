@@ -432,7 +432,16 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `10`, `13` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`, [TA lengths read on each call](#ta-parameters-read-on-each-call) `9`, [per-execution identifiers and currencies](#per-execution-identifiers-and-currencies) `10`, and [per-field rollback](#user-defined-field-persistence) `13`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `11`, `13` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`, [TA lengths read on each call](#ta-parameters-read-on-each-call) `9`, [per-execution identifiers and currencies](#per-execution-identifiers-and-currencies) `10`, rebased calculation windows `11`, and [per-field rollback](#user-defined-field-persistence) `13`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+
+A positive `calc_bars_count` on a newly compiled indicator or strategy
+sets `metadata.rebase_calculated_bars` and selects runtime ABI 11 or later. The
+validator requires the marker, version and a positive count on exactly
+one chart declaration together. Requested subprograms cannot declare a
+chart window. `renderingContract().programRuntimeAbi.calculatedBars`
+identifies this capability. An older strategy without the marker retains
+absolute bar indices. Earlier indicator artifacts omitted the count.
+Recompile the source to use [calculation windows](runtime.md#historical-calculation-windows).
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology

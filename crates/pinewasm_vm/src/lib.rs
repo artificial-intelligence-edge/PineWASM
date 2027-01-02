@@ -265,6 +265,7 @@ mod broker {
 mod array_get;
 mod array_math;
 mod bar_magnifier;
+mod calculation_window;
 mod constant_pow;
 mod display_binding;
 mod format;
@@ -2190,10 +2191,19 @@ impl PlotColorSeries {
         values: &[Value],
         palette: &[pinewasm_hir::StyleColorPaletteEntry],
     ) -> Self {
+        Self::from_window(role, values, palette, 0)
+    }
+
+    fn from_window(
+        role: PlotColorRole,
+        values: &[Value],
+        palette: &[pinewasm_hir::StyleColorPaletteEntry],
+        origin: usize,
+    ) -> Self {
         use pinewasm_hir::StyleColorSource;
+        let values = calculation_window::prefixed(origin, Value::Na, values);
         Self {
             role,
-            values: values.to_vec(),
             palette_indices: values
                 .iter()
                 .map(|value| {
@@ -2222,6 +2232,7 @@ impl PlotColorSeries {
                         .and_then(|index| u32::try_from(index).ok())
                 })
                 .collect(),
+            values,
         }
     }
 }
@@ -3109,10 +3120,9 @@ impl IncrementalSession {
                 .vm
                 .outcome(vec![error], self.bars_executed, self.vm.bars, None);
         }
-        if ticks
-            .iter()
-            .any(|tick| tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.vm.bars)
-        {
+        if ticks.iter().any(|tick| {
+            tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.resident_bars()
+        }) {
             let error = session_limit_error(MAX_INCREMENTAL_BARS.saturating_add(1));
             self.failed = Some(error.clone());
             return self
@@ -3178,10 +3188,9 @@ impl IncrementalSession {
         if let Some(error) = self.failed.clone() {
             return Err(error);
         }
-        if ticks
-            .iter()
-            .any(|tick| tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.vm.bars)
-        {
+        if ticks.iter().any(|tick| {
+            tick.bar_index >= MAX_INCREMENTAL_BARS && tick.bar_index >= self.resident_bars()
+        }) {
             let error = session_limit_error(MAX_INCREMENTAL_BARS.saturating_add(1));
             self.failed = Some(error.clone());
             return Err(error);
@@ -3207,11 +3216,11 @@ impl IncrementalSession {
     }
 
     pub fn committed_bars(&self) -> u32 {
-        self.bars_executed
+        self.vm.window.chart_u32(self.bars_executed)
     }
 
     pub fn resident_bars(&self) -> usize {
-        self.vm.bars
+        self.vm.window.chart(self.vm.bars)
     }
 
     pub fn is_failed(&self) -> bool {
@@ -3507,6 +3516,7 @@ struct DynamicEmaState {
 }
 
 struct Vm {
+    window: calculation_window::Window,
     program: Arc<CsilProgram>,
     /// Owned working copy of the market data. Historical execution never
     /// mutates it; the realtime driver overwrites the realtime bar's
@@ -6089,6 +6099,27 @@ fn vm_preallocation_bytes_for_rings(
     if let Some(key) = data.daily_clock_key() {
         bytes = bytes.checked_add(key.len())?;
     }
+    // The full chart and both output copies remain charged. Also budget the
+    // script's own copy of its bars and preserved idle broker rates.
+    let origin = calculation_window::start(program, options, bars);
+    if origin > 0 {
+        let script_bars = data.bars().checked_sub(origin)?;
+        bytes = bytes.checked_add(calculation_window::feed_bytes(data, script_bars)?)?;
+        add_product(
+            &mut bytes,
+            realtime_ticks,
+            calculation_window::APPENDED_FEED_BYTES,
+        )?;
+        let days = |tick: &Tick| tick.trading_day.is_some();
+        if data.trading_day.is_empty()
+            && (options.realtime.as_ref()).is_some_and(|sim| sim.ticks.iter().any(days))
+        {
+            add_product(&mut bytes, data.bars(), size_of::<i64>())?;
+        }
+        if program.metadata.strategy.is_some() {
+            add_product(&mut bytes, origin, size_of::<Option<f64>>())?;
+        }
+    }
     let declarations = plots.checked_add(visuals)?.checked_add(fills)?;
 
     // Output lanes exist once inside Vm and once in the returned snapshot.
@@ -6513,7 +6544,9 @@ impl Vm {
         data: &MarketData,
         options: &RunOptions,
     ) -> Result<Self, RuntimeError> {
-        if let Err(message) = pinewasm_csil::validate_varip_fields(program) {
+        if let Err(message) = pinewasm_csil::validate_varip_fields(program)
+            .and_then(|()| pinewasm_csil::validate_calculated_bars(program))
+        {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::InvalidProgram,
                 message: message.into(),
@@ -6624,6 +6657,8 @@ impl Vm {
             .strategy
             .as_ref()
             .map(|base| options.strategy.applied_to(base));
+        let origin = calculation_window::start(program, options, bars);
+        let bars = bars - origin;
         let layout = vm_layout::alloc_layout(
             &slot_rings,
             history_ring,
@@ -6634,7 +6669,8 @@ impl Vm {
         let heap = Heap::with_limit(options.max_collection_elements);
         let mut run_data = data.clone();
         let magnifier_bars = run_data.take_magnifier_bars();
-        Ok(Vm {
+        let mut vm = Vm {
+            window: calculation_window::Window::default(),
             program: Arc::clone(&program_owner),
             daily_clock: data.daily_clock_key().cloned(),
             session_clock: session_flags::SessionClock::default(),
@@ -6776,7 +6812,9 @@ impl Vm {
             }),
             external_lane_verdicts: new_external_lane_verdicts(options),
             run_inputs: std::cell::OnceCell::new(),
-        })
+        };
+        vm.install_window(origin);
+        Ok(vm)
     }
 
     /// Execute the immutable history prefix once. This is shared by one-shot
@@ -6789,8 +6827,11 @@ impl Vm {
             .strategy
             .as_ref()
             .map(|base| self.options.strategy.applied_to(base));
+        // Cached strategies without the marker and host-only legacy overrides retain
+        // the old absolute numbering. A marked program was trimmed before this loop.
         let strategy_start_bar = strategy_info
             .as_ref()
+            .filter(|_| !program.metadata.rebase_calculated_bars)
             .map(|info| info.calc_bars_count as usize)
             .filter(|count| *count > 0)
             .map_or(0, |count| self.bars.saturating_sub(count));
@@ -6880,6 +6921,9 @@ impl Vm {
         }
         // As after each tick.
         self.fit_kept_elements();
+        for error in &mut errors {
+            error.bar_index = error.bar_index.map(|bar| self.window.chart_u32(bar));
+        }
         (bars_executed, errors)
     }
 
@@ -6984,14 +7028,19 @@ impl Vm {
                     .copied()
                     .zip(&self.plot_colors[i])
                     .map(|(role, values)| {
-                        PlotColorSeries::from_values(
+                        PlotColorSeries::from_window(
                             role,
                             vm_output_prefix::visible_prefix(values, visible_bars),
                             &program.plots[i].style.color_palette,
+                            self.window.start,
                         )
                     })
                     .collect(),
-                values: vm_output_prefix::visible_prefix(values, visible_bars).to_vec(),
+                values: calculation_window::prefixed(
+                    self.window.start,
+                    Value::Na,
+                    vm_output_prefix::visible_prefix(values, visible_bars),
+                ),
             })
             .collect();
         let visuals = self
@@ -7008,10 +7057,11 @@ impl Vm {
                     .copied()
                     .zip(channels)
                     .map(|(role, values)| {
-                        PlotColorSeries::from_values(
+                        PlotColorSeries::from_window(
                             role,
                             vm_output_prefix::visible_prefix(values, visible_bars),
                             &program.visuals[i].style.color_palette,
+                            self.window.start,
                         )
                     })
                     .collect(),
@@ -7033,10 +7083,11 @@ impl Vm {
                     .copied()
                     .zip(channels)
                     .map(|(role, values)| {
-                        PlotColorSeries::from_values(
+                        PlotColorSeries::from_window(
                             role,
                             vm_output_prefix::visible_prefix(values, visible_bars),
                             &program.fills[i].style.color_palette,
+                            self.window.start,
                         )
                     })
                     .collect(),
@@ -7053,7 +7104,7 @@ impl Vm {
         if let Some(broker) = broker.as_mut() {
             merge_order_fill_alerts(&mut alerts, broker);
         }
-        let strategy = strategy_info.as_ref().map(|strategy| {
+        let mut strategy = strategy_info.as_ref().map(|strategy| {
             let final_close = visible_bars
                 .checked_sub(1)
                 .and_then(|bar| self.data.close.get(bar).copied())
@@ -7101,6 +7152,18 @@ impl Vm {
             }
         });
 
+        let mut logs = self.logs.clone();
+        if self.window.start > 0 {
+            for entry in &mut logs {
+                entry.bar = self.window.chart_u32(entry.bar);
+            }
+            for event in &mut alerts {
+                event.bar = self.window.chart_u32(event.bar);
+            }
+            if let Some(outcome) = strategy.as_mut() {
+                self.window.strategy(outcome);
+            }
+        }
         RunOutcome {
             requested_feeds: self.request_feeds.discovered.clone(),
             requested_data: self.request_feeds.requested_data.clone(),
@@ -7108,10 +7171,10 @@ impl Vm {
             visuals,
             fills,
             errors,
-            bars_executed,
+            bars_executed: self.window.chart_u32(bars_executed),
             realtime_trace,
             drawings: self.serialize_drawings(),
-            logs: self.logs.clone(),
+            logs,
             alerts,
             strategy,
             profile,
@@ -7511,6 +7574,13 @@ impl Vm {
         if self.broker.is_some() {
             bytes = bytes.checked_add(STRATEGY_BAR_RESERVATION_BYTES)?;
         }
+        if self.window.start > 0 {
+            bytes = bytes.checked_add(calculation_window::APPENDED_FEED_BYTES)?;
+            if self.data.trading_day.is_empty() && tick_trading_day {
+                let lane = self.window.chart(self.bars).checked_mul(size_of::<i64>())?;
+                bytes = bytes.checked_add(lane)?;
+            }
+        }
         let synthesized_identity_lanes = usize::from(self.data.time.is_empty()).checked_add(
             usize::from(self.data.trading_day.is_empty() && tick_trading_day),
         )?;
@@ -7628,10 +7698,12 @@ impl Vm {
         self.request_program_memo.clear();
         self.request_memo.used = 0;
         self.request_memo.idle = self.live_security.next_tick();
-        self.request_limits.forget_first_reads(self.bar);
+        // Requests count the bars of the chart.
+        let bar = self.window.chart(self.bar);
+        self.request_limits.forget_first_reads(bar);
         let intrabars = &self.intrabar_memo;
         (self.request_runs)
-            .forget_first_reads(self.bar, |read| intrabars.holds(read.program, read.limit));
+            .forget_first_reads(bar, |read| intrabars.holds(read.program, read.limit));
     }
 
     /// Strategies that recalculate on every historical tick have only the
@@ -8293,7 +8365,12 @@ impl Vm {
         }
         let run_clock = self.options.time_now;
         match self.live_bars.as_ref().filter(|live| live.has_clock()) {
-            Some(live) => live.timenow(&self.data, run_clock, index),
+            // The live bars count the bars of the chart.
+            Some(live) => {
+                let offset = self.chart_offset();
+                let close = |bar: usize| self.data.time_close_at(bar - offset);
+                live.timenow(close, run_clock, index + offset)
+            }
             None => run_clock.unwrap_or_else(|| self.data.time_close_at(self.bars - 1)),
         }
     }
@@ -8558,7 +8635,7 @@ impl Vm {
         let timeframe = (seconds, calendar);
         let own = relative
             || (resample::host_timeframe_key(&self.data.timeframe) == Some(timeframe)
-                && !self.data.has_requested_clock(seconds, calendar));
+                && !self.requested_feed().has_requested_clock(seconds, calendar));
         (seconds, calendar, own)
     }
 
@@ -9593,11 +9670,12 @@ impl Vm {
         selector: &str,
         pc: usize,
     ) -> Result<Value, RuntimeError> {
+        let chart_bar = self.window.chart(self.bar);
         let items: Vec<Value> = self
-            .data
+            .requested_feed()
             .security_lower_tf_data
             .get(selector)
-            .and_then(|series| series.get(self.bar))
+            .and_then(|series| series.get(chart_bar))
             .map(|values| values.iter().map(|v| Value::from_f64(*v)).collect())
             .unwrap_or_default();
         let h = self
@@ -9717,14 +9795,10 @@ impl Vm {
         if !Self::valid_time_offset(bars_back) || !Self::valid_time_offset(timeframe_bars_back) {
             return Ok(Value::Na);
         }
-        let Some((open, nominal_close)) = self.time_function_open_close(
-            requested_tf,
-            bars_back,
-            timeframe_bars_back,
-            pc,
-            budget,
-        )?
-        else {
+        let times = self.on_chart_feed(|vm| {
+            vm.time_function_open_close(requested_tf, bars_back, timeframe_bars_back, pc, budget)
+        })?;
+        let Some((open, nominal_close)) = times else {
             return Ok(Value::Na);
         };
         let close = match self.session_close_for_open(open, nominal_close, session, timezone, pc)? {
@@ -9987,7 +10061,7 @@ impl Vm {
 
     fn chart_open_for_offset(&self, bars_back: i64, step_ms: i64) -> Option<(Option<usize>, i64)> {
         let target_index = i64::try_from(self.bar).ok()?.checked_sub(bars_back)?;
-        if target_index < 0 {
+        if target_index < i64::try_from(self.window.first_bar()).ok()? {
             return None;
         }
         if let Ok(index) = usize::try_from(target_index) {
@@ -10525,7 +10599,10 @@ impl Vm {
                     .get(&input)
                     .filter(|lane| self.external_lane_is_valid(input, lane, source))
                 {
-                    return Ok(vm_ops::external_sample_value(&lane.values, self.bar));
+                    return Ok(vm_ops::external_sample_value(
+                        &lane.values,
+                        self.window.chart(self.bar),
+                    ));
                 }
             }
             return Ok(match &decl.defval {
@@ -17685,7 +17762,7 @@ impl Vm {
                 // Polylines carry their vertices out of line the same way: the
                 // `points` field itself is an array handle (serialized `null`),
                 // so inline the dereferenced chart.points for hosts.
-                let points = if kind == DrawKind::Polyline {
+                let mut points = if kind == DrawKind::Polyline {
                     schema
                         .iter()
                         .position(|field| field.name == "points")
@@ -17713,6 +17790,7 @@ impl Vm {
                 } else {
                     None
                 };
+                self.window.drawing(kind, &mut map, &mut points);
                 group.push(DrawingObject {
                     kind: kind.namespace().to_string(),
                     id,
@@ -18149,24 +18227,38 @@ impl Vm {
         // Move the driver out so its snapshot can be borrowed while `self`
         // mutates. It is restored even when a tick returns a structured error.
         let mut driver = std::mem::take(&mut self.realtime_driver);
+        let mut chart_bar = None;
         let result = (|| {
             for tick in &sim.ticks {
                 let ordinal = driver.next_tick_ordinal;
-                let bar = tick.bar_index;
+                chart_bar = Some(u32::try_from(tick.bar_index).unwrap_or(u32::MAX));
+                let Some(bar) = tick.bar_index.checked_sub(self.window.start) else {
+                    return Err(RuntimeError {
+                        kind: RuntimeErrorKind::InvalidProgram,
+                        message: format!(
+                            "realtime tick {ordinal} targets bar {} before the declaration window",
+                            tick.bar_index
+                        ),
+                        bar_index: chart_bar,
+                        instruction_offset: None,
+                        span: None,
+                    });
+                };
                 // Is this the first tick landing on `bar`? Once a bar is open,
                 // subsequent ticks on it are re-runs (roll back to its start).
                 // The first tick on a bar either re-runs the last committed
                 // bar or appends the next; validated against the pre-open
                 // `self.bars` so a mid-bar recompute cannot flip the decision.
                 let Some(start) = vm_tick::begin_tick(&mut driver, self.bars, bar) else {
-                    let last_committed = self.bars.saturating_sub(1);
-                    let message = match driver.open_bar {
+                    let bar = tick.bar_index;
+                    let last_committed = self.window.chart(self.bars.saturating_sub(1));
+                    let message = match driver.open_bar.map(|i| self.window.chart(i)) {
                         Some(open) => format!(
                             "realtime tick {ordinal} targets bar {bar} but bar {open} is still open; only bar {open} is valid until a closing tick commits it"
                         ),
                         None => format!(
                             "realtime tick {ordinal} targets bar {bar} but only bar {last_committed} (re-run) or {} (append) are valid",
-                            self.bars
+                            self.window.chart(self.bars)
                         ),
                     };
                     return Err(RuntimeError {
@@ -18178,10 +18270,14 @@ impl Vm {
                     });
                 };
                 let first_tick_on_bar = start != vm_tick::TickStart::Rollback;
+                // Requests count the bars of the chart.
+                let chart_bars = self.window.chart(self.bars);
                 self.live_bars
-                    .get_or_insert_with(|| request_program::LiveBars::new(bar, self.bars))
-                    .tick(bar, first_tick_on_bar);
-                self.record_tick_clock(bar, tick.time_now)?;
+                    .get_or_insert_with(|| {
+                        request_program::LiveBars::new(tick.bar_index, chart_bars)
+                    })
+                    .tick(tick.bar_index, first_tick_on_bar);
+                self.record_tick_clock(tick.bar_index, tick.time_now)?;
 
                 if first_tick_on_bar {
                     let opening_new_bar = start == vm_tick::TickStart::Append;
@@ -18411,7 +18507,7 @@ impl Vm {
                 if let Some(trace) = trace.as_mut() {
                     trace.push(PlotTickSample {
                         tick_ordinal: ordinal,
-                        bar_index: bar as u32,
+                        bar_index: u32::try_from(tick.bar_index).unwrap_or(u32::MAX),
                         is_bar_close: tick.is_bar_close,
                         values: self.plots.iter().map(|p| p[bar].clone()).collect(),
                     });
@@ -18448,7 +18544,12 @@ impl Vm {
             Ok(trace)
         })();
         self.realtime_driver = driver;
-        result
+        result.map_err(|mut error| {
+            if self.window.start > 0 && error.bar_index.is_some() {
+                error.bar_index = chart_bar;
+            }
+            error
+        })
     }
 
     /// Append one bar to the working market data for a realtime tick that opens
@@ -18460,6 +18561,7 @@ impl Vm {
             || !self.data.request_time_close.is_empty()
             || !self.data.request_bars.is_empty()
             || !self.data.request_feeds.is_empty()
+            || self.window.has_requested_feed()
         {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::MalformedMarketData,
@@ -18499,7 +18601,7 @@ impl Vm {
                 kind: RuntimeErrorKind::MalformedMarketData,
                 message: format!(
                     "timeframe close time exceeds the i64 timestamp range at realtime bar {}: open {time}, timeframe `{}`",
-                    self.bars, self.data.timeframe
+                    self.window.chart(self.bars), self.data.timeframe
                 ),
                 bar_index: Some(self.bars as u32),
                 instruction_offset: None,
@@ -19289,6 +19391,7 @@ impl Vm {
     ) -> Vm {
         st.unpark();
         Vm {
+            window: calculation_window::Window::default(),
             program: Arc::clone(program),
             data: std::mem::take(&mut st.data),
             daily_clock: st.daily_clock.take(),

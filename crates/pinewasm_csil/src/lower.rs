@@ -909,6 +909,16 @@ fn assemble_program(mir: &MirBody, ctx: LowerCtx) -> CsilProgram {
             title: mir.metadata.title.clone(),
             overlay: mir.metadata.overlay,
             strategy: mir.metadata.strategy.clone(),
+            rebase_calculated_bars: mir
+                .metadata
+                .indicator
+                .as_ref()
+                .is_some_and(|i| i.calc_bars_count.is_some())
+                || mir
+                    .metadata
+                    .strategy
+                    .as_ref()
+                    .is_some_and(|s| s.calc_bars_count > 0),
             drawing_caps: mir.metadata.drawing_caps,
             max_bars_back: mir.metadata.max_bars_back,
         },
@@ -934,7 +944,7 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 }
 
 /// The lowest runtime ABI an assembled program needs: 13 for per-field
-/// rollback, 10 for a scalar request whose identifiers are read per
+/// rollback, 11 for a rebased calculation window, 10 for a scalar request whose identifiers are read per
 /// execution or that names a currency, 9 for a TA length read when the call runs,
 /// 8 for another TA parameter read on each call, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
@@ -946,6 +956,9 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
     if crate::rolls_back_fields(program) {
         return crate::VARIP_FIELDS_ABI_VERSION;
+    }
+    if program.metadata.rebase_calculated_bars {
+        return crate::CALCULATED_BARS_ABI_VERSION;
     }
     let code = || {
         program

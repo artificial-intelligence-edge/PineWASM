@@ -310,16 +310,18 @@ impl Vm {
             }
             DynamicFeed::Chart(axes) => {
                 let (seconds, calendar, relative) = *axes;
-                self.read_security(
-                    spec.source,
-                    seconds,
-                    calendar,
-                    relative,
-                    spec.gaps_on,
-                    spec.lookahead_on,
-                    pc,
-                    budget,
-                )?
+                self.on_chart_feed(|vm| {
+                    vm.read_security(
+                        spec.source,
+                        seconds,
+                        calendar,
+                        relative,
+                        spec.gaps_on,
+                        spec.lookahead_on,
+                        pc,
+                        budget,
+                    )
+                })?
             }
         };
         self.push(value, pc)

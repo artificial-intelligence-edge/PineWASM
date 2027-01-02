@@ -820,6 +820,13 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             "per-field rollback requires interpreter".into(),
         ));
     }
+    // The emitted loop and direct feed loads use absolute bar numbers.
+    // Strategies have more specific preflight errors in both tiers.
+    if program.metadata.rebase_calculated_bars && program.metadata.strategy.is_none() {
+        return Err(AotError::UnsupportedOpcode(
+            "indicator calc_bars_count requires interpreter".into(),
+        ));
+    }
     // Until the host contract includes feed discovery, these reads need
     // the interpreter, including on paths dead to a signal slice.
     for instr in program.functions.iter().flat_map(|f| &f.code) {

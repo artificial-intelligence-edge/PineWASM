@@ -140,6 +140,11 @@ pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
 /// asked for. It includes everything the lower versions allow.
 pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
 
+/// Positive declaration windows start the script on logical bar zero.
+/// Earlier readers skip strategy executions without fencing chart history
+/// and ignore indicator counts. They must refuse these programs.
+pub const CALCULATED_BARS_ABI_VERSION: u32 = 11;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -429,6 +434,10 @@ pub struct ProgramMetadata {
     /// when the field is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<StrategyInfo>,
+    /// Distinguish a rebased declaration window from the absolute bar
+    /// numbers of a cached strategy. Requires runtime ABI 11 or later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebase_calculated_bars: bool,
     /// The `indicator(max_*_count=)` per-kind drawing GC caps. Consumed
     /// by the VM's `DrawingRegistry`. Defaults to all-`None`.
     #[serde(default, skip_serializing_if = "DrawingCaps::is_empty")]
@@ -561,6 +570,42 @@ pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> 
         return Err("varip fields and runtime ABI do not agree");
     }
     Ok(())
+}
+
+/// Check the declaration capability independently of code validation. The
+/// low-level VM also uses this gate when called with a borrowed program.
+///
+/// # Errors
+///
+/// Returns an error for an unsupported or inconsistent declaration marker.
+/// Before ABI 11 a strategy count skipped executions but kept absolute indices.
+/// Old indicators did not carry a count at all.
+pub fn validate_calculated_bars(program: &CsilProgram) -> Result<(), &'static str> {
+    let meta = &program.metadata;
+    let abi = program.header.runtime_abi_version;
+    let count = meta
+        .indicator
+        .as_ref()
+        .and_then(|info| info.calc_bars_count);
+    let strategy = meta.strategy.as_ref().map(|info| info.calc_bars_count);
+    let valid = if meta.rebase_calculated_bars {
+        abi >= CALCULATED_BARS_ABI_VERSION
+            && match (&meta.indicator, strategy) {
+                (Some(_), None) => matches!(count, Some(1..)),
+                (None, Some(count)) => count > 0,
+                _ => false,
+            }
+    } else {
+        // Only an older strategy can have a count without the marker. A later
+        // feature alone can ask for a higher version, but not for this one.
+        count.is_none()
+            && (abi < CALCULATED_BARS_ABI_VERSION
+                || (abi > CALCULATED_BARS_ABI_VERSION && strategy.unwrap_or(0) == 0))
+    };
+    if valid {
+        return Ok(());
+    }
+    Err("a rebased positive calc_bars_count requires a single chart declaration and runtime ABI 11 or later")
 }
 
 impl CsilProgram {

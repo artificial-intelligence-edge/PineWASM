@@ -307,6 +307,18 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
+        // The program runs over the rows of the whole chart, and its memo and its first
+        // read count the bars of the chart.
+        self.on_chart_feed(|vm| vm.read_intrabars(program, output, pc, budget))
+    }
+
+    fn read_intrabars(
+        &mut self,
+        program: u32,
+        output: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         self.count_intrabar_program(program, pc, budget)?;
         let request = self.program.request_programs.get(program as usize);
         let feed = request.and_then(|request| request.intrabars.as_ref());

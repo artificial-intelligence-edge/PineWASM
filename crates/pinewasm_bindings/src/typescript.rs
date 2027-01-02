@@ -544,7 +544,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number; readonly varipFields: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number; readonly calculatedBars: number; readonly varipFields: number };
 }
 
 export type DisplayKind =
@@ -751,6 +751,7 @@ export interface IndicatorInfo {
   readonly scale: string | null;
   readonly explicit_plot_zorder: boolean;
   readonly behind_chart: boolean;
+  readonly calc_bars_count?: number;
   readonly max_bars_back: number | null;
   readonly max_lines_count: number | null;
   readonly max_labels_count: number | null;
@@ -806,6 +807,7 @@ export interface ProgramMetadata {
   readonly rendering_contract_version?: number;
   readonly title: string | null;
   readonly indicator?: IndicatorInfo;
+  readonly rebase_calculated_bars?: boolean;
   readonly overlay: boolean;
   readonly strategy?: StrategyInfo;
   readonly drawing_caps?: DrawingCaps;

@@ -1354,3 +1354,53 @@ fn live_intrabars_extend_the_window() {
         assert_eq!(row, &expected[at / 2], "tick {at}");
     }
 }
+
+/// The script's own `calc_bars_count` moves its first bar. The window of a request stays
+/// where the chart puts it, and a tick still takes back what it read first.
+#[test]
+fn a_window_of_the_script_keeps_the_windows_of_its_requests() {
+    let data = days(40);
+    let row = |bar: usize| vec![bar as f64, bar as f64 + 0.5, bar as f64 + 0.25];
+    let mut history = cut(&data, 0..28);
+    history.security_lower_tf_data.insert(
+        "security_lower_tf/syminfo.tickerid/60/Close".into(),
+        (0..40).map(row).collect(),
+    );
+    let code = "varip int t = 0\nfirst = dayofmonth == 29\nif first\n    t += 1\nfloat x = na\nfloat y = na\nif first and t == 1\n    x := R(\"1D\", bar_index, calc_bars_count = 5)\n    y := L(\"60\", bar_index * 1, calc_bars_count = 50).sum()\nif first and t >= 2\n    x := R(\"1D\", bar_index, calc_bars_count = 2)\n    y := L(\"60\", bar_index * 1, calc_bars_count = 20).sum()\nif dayofmonth > 29\n    x := R(\"1D\", bar_index, calc_bars_count = 9)\n    y := L(\"60\", bar_index * 1, calc_bars_count = 70).sum()\nplot(x)\nplot(y)\nplot(R(\"1W\", ta.cum(close), lookahead = barmerge.lookahead_on, calc_bars_count = 3))\nplot(L(\"60\", ta.cum(close), calc_bars_count = 11).sum())";
+    let declared = |count: &str| {
+        let source = source(code).replace("\"t\"", &format!("\"t\"{count}"));
+        let result = compile(&source, CompileOptions::default());
+        assert!(result.success, "{source}\n{:?}", result.diagnostics);
+        result.program.expect("a compiled program")
+    };
+    let rows = |count: &str| -> Vec<Row> {
+        let program = declared(count);
+        let options = RunOptions::default();
+        let mut session = IncrementalSession::new(&program, &history, &options).expect("a session");
+        let ticks = [
+            tick(&data, 27, 27.5, true),
+            tick(&data, 28, 30.0, false),
+            tick(&data, 28, 31.0, false),
+            tick(&data, 28, 29.0, true),
+            tick(&data, 29, 30.0, true),
+        ];
+        let rows = ticks.iter().map(|tick| {
+            let run = session.advance(std::slice::from_ref(tick));
+            assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+            let plots = plots(&run);
+            plots.iter().map(|plot| plot[tick.bar_index]).collect()
+        });
+        rows.collect()
+    };
+    let whole = rows("");
+    assert_eq!(whole[1][..2], [Some(5.0), Some(153.0)]);
+    assert_eq!(whole[3][..2], [Some(2.0), Some(63.0)]);
+    assert_eq!(whole[4][..2], [Some(3.0), Some(72.0)]);
+    for count in [1, 3, 27] {
+        assert_eq!(
+            rows(&format!(", calc_bars_count = {count}")),
+            whole,
+            "{count}"
+        );
+    }
+}

@@ -1652,6 +1652,46 @@ See `math_random_interleaved_seeds_use_independent_positions`,
   take it as a per-tick sample instead of a full-lane snapshot, which is what
   keeps the cost of one realtime tick independent of the resident history.
 
+### Historical calculation windows
+
+A positive constant `calc_bars_count=N` on an indicator or strategy makes
+the last `N` historical bars available to the script. The compiler accepts
+counts in the unsigned 32-bit range. Zero, omission and counts larger than
+the available history use all available bars. The host's `maxBars` selects
+a prefix first. The VM still validates and budgets the entire supplied feed.
+
+At the first accessible bar, `bar_index` is zero and `barstate.isfirst` is
+true. History references cannot reach earlier bars. Series, TA state and
+trade accessors use those same indices. Timestamps keep their original
+values and separately supplied requested candles keep their own clocks.
+Rerunning the last bar or appending realtime bars preserves the origin.
+
+PineWASM **assumes** that the count limits the script and not its requests,
+because each
+[`request.*()` call has a count of its own](https://www.tradingview.com/pine-script-docs/release-notes/#may-2024),
+which by default covers all available data. So `request.security`
+groups the full chart feed, evaluates its expression there, and is read
+from inside the window. A requested bar that opened before the window keeps
+its early chart bars. Completed requested bars, `ta.*` state, variables and
+`bar_index` inside the request match a run without the count. This includes
+requests on the chart's own timeframe and the
+[calculation on lower-timeframe bars](#expressions-on-lower-timeframe-bars)
+of `request.security_lower_tf`. `time(timeframe)` and
+`time_close(timeframe)` read the same full buckets, but a positive
+`bars_back` cannot reach a chart bar before the window. Functions that
+calculate on the script's bars, such as `ta.pivot_point_levels`, stay inside
+the window. A windowed run keeps the full price and time lanes for requests
+beside the script's shorter ones, and the memory limit counts both.
+
+The host uses full chart positions for ticks, traces, error locations,
+events, drawings, trades and committed bar counts. Plot, color and palette
+lanes carry missing values before the first execution. Idle strategy rows
+retain starting equity, zero margin and the host conversion rate. The
+`strategy.calcBarsCount` run option replaces a positive strategy declaration,
+including zero to select all bars. A host override without a positive
+declaration retains absolute numbering. Recompile an indicator to change
+its count. Existing compiled programs retain their original behavior.
+
 ### `indicator(...)` display parameters
 
 `indicator(...)` accepts the parameter names listed in the coverage matrix, in the positions listed there.
@@ -1660,7 +1700,7 @@ Covered display values are const-folded during analysis
 semantics remain tracked in the coverage matrix.
 Most are display/metadata-only in this headless VM (a matrix note flags each):
 `shorttitle`/`overlay`/`format`/`precision`/`scale`/`timeframe`/`timeframe_gaps`/
-`explicit_plot_zorder`/`calc_bars_count`/`behind_chart`. `timeframe_gaps` is
+`explicit_plot_zorder`/`behind_chart`. `timeframe_gaps` is
 accepted only with a `timeframe` argument. In `indicator(...)` and
 `strategy(...)`, `format` takes `format.inherit`, `format.price`,
 `format.volume` or `format.percent`. Any other string, `format.mintick`

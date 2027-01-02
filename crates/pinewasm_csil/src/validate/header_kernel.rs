@@ -53,7 +53,8 @@ pub(crate) fn check_header(facts: HeaderFacts<'_>, expected_magic: &[u8]) -> Hea
             && facts.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
             && facts.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
             && facts.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
-            && facts.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION,
+            && facts.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
+            && facts.runtime_abi_version != crate::CALCULATED_BARS_ABI_VERSION,
     }
 }
 
