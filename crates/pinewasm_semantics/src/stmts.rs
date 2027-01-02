@@ -1080,15 +1080,8 @@ impl<'r> Analyzer<'r> {
     /// Validate an account currency code against the supported code list;
     /// any other text is rejected.
     pub(crate) fn strategy_const_currency(&mut self, arg: &ast::Expr) -> Option<String> {
-        const CODES: &[&str] = &[
-            "AED", "ARS", "AUD", "BDT", "BHD", "BRL", "BTC", "CAD", "CHF", "CLP", "CNY", "COP",
-            "CZK", "DKK", "EGP", "ETH", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK",
-            "JPY", "KES", "KRW", "KWD", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NONE", "NZD",
-            "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB",
-            "TND", "TRY", "TWD", "USD", "USDT", "VES", "VND", "ZAR",
-        ];
         let value = self.declaration_const_string("strategy", "currency", arg)?;
-        if CODES.contains(&value.as_str()) {
+        if pinewasm_hir::is_currency_code(&value) {
             Some(value)
         } else {
             self.e0219(
@@ -1447,6 +1440,7 @@ impl<'r> Analyzer<'r> {
             }
 
             let mut fields: Vec<FieldInfo> = Vec::new();
+            let mut varip_fields = Vec::new();
             let mut seen: HashMap<&str, Span> = HashMap::new();
             for field in &decl.fields {
                 if let Some(first) = seen.get(field.name.name.as_str()) {
@@ -1478,6 +1472,7 @@ impl<'r> Analyzer<'r> {
                     .default
                     .as_ref()
                     .and_then(|expr| self.analyze_field_default(expr, &field_ty, field.name.span));
+                varip_fields.push(field.varip);
                 fields.push(FieldInfo {
                     name: field.name.name.clone(),
                     ty: field_ty,
@@ -1487,13 +1482,36 @@ impl<'r> Analyzer<'r> {
             }
 
             let type_id = self.object_types.len() as u32;
+            let field_count = fields.len() as u32;
+            self.types.insert(
+                type_name.clone(),
+                TypeInfo::new(type_id, fields, decl.name.span),
+            );
+            // Resolve self-referential collections before checking their fields.
+            for (i, &persistent) in varip_fields.iter().enumerate() {
+                if !persistent {
+                    continue;
+                }
+                let field = &self.types[&type_name].fields[i];
+                if let Some(kind) = self.varip_drawing(&field.ty) {
+                    self.error(
+                        codes::E0226,
+                        format!("a `varip` field cannot store `{}` IDs", kind.type_name()),
+                        field.span,
+                        "omit `varip` from this field",
+                    );
+                }
+            }
             self.object_types.push(ObjectTypeDecl {
-                name: type_name.clone(),
-                field_count: fields.len() as u32,
+                name: type_name,
+                field_count,
                 field_lanes: Vec::new(),
+                varip_fields: if varip_fields.contains(&true) {
+                    varip_fields
+                } else {
+                    Vec::new()
+                },
             });
-            self.types
-                .insert(type_name, TypeInfo::new(type_id, fields, decl.name.span));
         }
     }
 
@@ -1968,6 +1986,40 @@ impl<'r> Analyzer<'r> {
         });
     }
 
+    /// A `varip` variable can hold a UDT reference, but a `varip`
+    /// collection must also satisfy the restriction through its elements'
+    /// fields. Follow resolved names (including imports) and visit recursive
+    /// UDTs once. A chart point carries only coordinate data.
+    fn varip_drawing(&self, declared: &Type) -> Option<DrawKind> {
+        let collection = declared.is_collection();
+        if !collection && !matches!(declared, Type::Object(_)) {
+            return None;
+        }
+        let mut pending = vec![declared];
+        let mut visited = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                // Map keys were checked as scalars or enum members.
+                Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => pending.push(item),
+                Type::Object(name) => {
+                    if let Some(&kind) =
+                        DrawKind::all().iter().find(|kind| kind.type_name() == name)
+                    {
+                        if kind != DrawKind::Point {
+                            return Some(kind);
+                        }
+                    } else if collection && visited.insert(name) {
+                        if let Some(info) = self.types.get(name) {
+                            pending.extend(info.fields.iter().rev().map(|field| &field.ty));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Declare the variable of an analyzed `analyze_assign` initializer.
     ///
     /// Kept out of `analyze_assign`, which is on the stack while its
@@ -2148,9 +2200,7 @@ impl<'r> Analyzer<'r> {
             self.request_input_expr_origin(&value_hir, &input_active_origin);
         let current_feed_symbol = self
             .chart_symbol_origin_for_expr(&value_hir)
-            .filter(|series| {
-                *series != BuiltinSeries::SyminfoBasecurrency || (!is_var && !is_varip)
-            });
+            .filter(|series| Self::is_feed_symbol(*series) || (!is_var && !is_varip));
         // A `var` can retain a later `:=` value on the next bar, even when
         // that reassignment appears after this request in source order.
         let current_chart_timeframe =
@@ -4852,6 +4902,7 @@ impl<'r> Analyzer<'r> {
 fn has_carried_floor(ty: &Type) -> bool {
     ty.is_ticker_option()
         || ty.is_output_style()
+        || ty.is_merge_mode()
         || matches!(
             ty,
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Color | Type::Enum(_)

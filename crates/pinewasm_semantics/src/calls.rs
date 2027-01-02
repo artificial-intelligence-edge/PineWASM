@@ -2650,7 +2650,9 @@ impl<'r> Analyzer<'r> {
                     value.qualifier = qualifier;
                 }
             }
-            let current_feed_symbol = self.current_feed_symbol_for_expr(&value);
+            let current_feed_symbol = self
+                .chart_symbol_origin_for_expr(&value)
+                .filter(|series| *series != BuiltinSeries::SyminfoBasecurrency);
             let current_chart_timeframe = self.current_chart_timeframe_for_expr(&value);
             let input_origin = if matches!(&value.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent)
@@ -3637,11 +3639,13 @@ impl<'r> Analyzer<'r> {
                         !matches!(hir.ty, Type::Void | Type::Bool)
                             && !hir.ty.is_text_format()
                             && !hir.ty.is_ticker_option()
+                            && !hir.ty.is_merge_mode()
                     }
                     ParamTypeRule::StringOnly => {
                         // Keep str.length on built-in option names for compatibility.
                         hir.ty == Type::String
-                            || (pure == PureFunc::StrLength && hir.ty.is_ticker_option())
+                            || (pure == PureFunc::StrLength
+                                && (hir.ty.is_ticker_option() || hir.ty.is_merge_mode()))
                     }
                     ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
                         format_substitution(&hir.ty)

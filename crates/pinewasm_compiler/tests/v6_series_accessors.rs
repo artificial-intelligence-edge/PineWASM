@@ -444,7 +444,7 @@ fn ticker_options_cannot_be_missing_or_recovered_from_their_string_encoding() {
         ("o = backadjustment.off\nv = o[1]", "E0209"),
         ("o = backadjustment.on + \"\"", "E0207"),
         ("o = request.security(backadjustment.on, \"D\", close)", "E0205"),
-        ("o = request.security(\"\", settlement_as_close.on, close)", "E0242"),
+        ("o = request.security(\"\", settlement_as_close.on, close)", "E0205"),
         ("o = request.financial(\"A\", backadjustment.on, \"FQ\")", "E0205"),
         ("o = request.security_lower_tf(syminfo.tickerid, backadjustment.on, close)", "E0205"),
     ] {

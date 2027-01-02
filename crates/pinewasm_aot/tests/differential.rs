@@ -3906,6 +3906,7 @@ fn standalone_wasm_float_negation_group_preserves_every_finite_exponent_class() 
         name: "sample".to_string(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane: None,
     });
     let main = &mut program.functions[0];
@@ -15925,6 +15926,42 @@ fn a_chart_strategy_takes_run_overrides_of_its_properties() {
     );
 }
 
+/// A native module reads a request in a fixed currency through its host. The values
+/// are the ones that the test wrote.
+#[test]
+fn requests_in_a_currency_match_in_vm_and_wasm() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Currency\")\nplot(request.financial(syminfo.tickerid, \"F\", \"FQ\", currency = currency.EUR))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = currency.USD))\n",
+    );
+    let aot = compile_program(&program).expect("lowers natively");
+    let mut data = synthetic_data(40);
+    data.syminfo.tickerid = "X:Y".into();
+    let lane = |scale: f64| {
+        (0..40)
+            .map(|bar| f64::from(bar) * scale)
+            .collect::<Vec<_>>()
+    };
+    for (name, scale) in [
+        ("financial/X:Y/F/FQ", 1.0),
+        ("currency/EUR/financial/X:Y/F/FQ", 2.0),
+        ("currency/USD/financial/X:Y/F/FQ", 3.0),
+    ] {
+        data.request_data.insert(name.into(), lane(scale));
+    }
+    for (currency, scales) in [("USD", [2.0, 1.0]), ("EUR", [1.0, 3.0])] {
+        data.syminfo.currency = currency.into();
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        for (plot, scale) in scales.into_iter().enumerate() {
+            let values: Vec<_> = lane(scale).into_iter().map(Value::Float).collect();
+            assert_eq!(expected.plots[plot].values, values, "{currency}");
+        }
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{currency}");
+        assert_outcomes_match(&expected, &actual, data.bars(), currency);
+    }
+}
+
 const CHART_FX: &str = "//@version=6
 strategy(\"FX account\", overlay=true, initial_capital=50000, currency=\"EUR\", default_qty_type=strategy.cash, default_qty_value=5000)
 if bar_index % 23 == 0
@@ -17180,6 +17217,60 @@ plot(request.security(syminfo.session == session.extended ? "" : "OTHER", "", cl
     }
 }
 
+/// A named setting and a constant choice of one compile to the request that the constant
+/// in the call gives.
+#[test]
+fn constant_merge_settings_match_the_written_ones_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    let source = |before: &str, gaps: &str, lookahead: &str| {
+        format!(
+            "//@version=6\nindicator(\"Settings\")\n{before}\
+             plot(request.security(syminfo.tickerid, \"240\", close, {gaps}, {lookahead}))\n"
+        )
+    };
+    // The close of an hour is 100 + hour % 7. `gaps_on` with `lookahead_on` shows the close
+    // of four hours on the first of them, and `gaps_on` alone on the last.
+    let expected = |shown: usize| -> Vec<f64> {
+        (0..data.bars())
+            .map(|hour| {
+                if hour % 4 == shown {
+                    100.0 + ((hour / 4 * 4 + 3) % 7) as f64
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    };
+    for (lookahead, shown) in [("on", 0), ("off", 3)] {
+        let expected: Vec<u64> = expected(shown).into_iter().map(f64::to_bits).collect();
+        let constant = format!("barmerge.lookahead_{lookahead}");
+        let named = format!("G = barmerge.gaps_on\nL = {constant}\n");
+        for (name, source) in [
+            ("written", source("", "barmerge.gaps_on", &constant)),
+            ("named", source(&named, "G", "L")),
+            (
+                "chosen",
+                source(
+                    &named,
+                    "true ? barmerge.gaps_on : barmerge.gaps_off",
+                    "1 > 2 ? barmerge.lookahead_off : L",
+                ),
+            ),
+        ] {
+            let outcome = differential_program(&compile_csil(&source), &data, name);
+            let found: Vec<u64> = outcome.plots[0]
+                .values
+                .iter()
+                .map(|value| match value {
+                    Value::Float(value) => value.to_bits(),
+                    _ => f64::NAN.to_bits(),
+                })
+                .collect();
+            assert_eq!(found, expected, "{name} {lookahead}");
+        }
+    }
+}
+
 /// Hourly UTC bars from Monday 2024-01-01 00:00 over twenty days.
 fn hourly_timeframe_feed() -> MarketData {
     let mut data = MarketData::default();
@@ -18389,4 +18480,25 @@ fn native_unique_request_limit_stops_at_the_same_call() {
     assert_eq!(host.bar_index, error.bar_index);
     assert_eq!(host.instruction_offset, error.instruction_offset);
     assert_eq!(host.message, error.message);
+}
+
+#[test]
+fn hosted_drawing_index_errors_match_the_interpreter() {
+    for op in [
+        "line.new(bar_index, close, bar_index + 501, high)",
+        "box.new(bar_index - 10001, high, bar_index, low)",
+        "v = label.new(time, high, xloc=xloc.bar_time)\n    alias = v\n    alias.xloc := xloc.bar_index",
+        "label.set_xloc(label.new(time, low, xloc=xloc.bar_time), time, xloc.bar_index)",
+        "polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 501, high)))",
+    ] {
+        let program = compile_csil(&format!("indicator(\"Range\")\nif bar_index == 2\n    {op}\nplot(close)\n"));
+        let module = compile_program_to_wasm(&program).unwrap();
+        let options = RunOptions::default();
+        let data = synthetic_data(5);
+        let reference = run(&program, &data, &options);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(actual.err_bar, 2, "{op}");
+        assert_eq!(actual.host_error.as_ref(), reference.errors.first(), "{op}");
+    }
 }

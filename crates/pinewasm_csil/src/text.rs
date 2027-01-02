@@ -141,9 +141,17 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadUserSlotDynamic { slot } => format!("READ_USER_SLOT_DYNAMIC {slot}"),
         CsilInstr::ReadInput { input } => format!("READ_INPUT {input}"),
         CsilInstr::ReadDynamicSecurity { spec } => format!("READ_DYNAMIC_SECURITY {spec:?}"),
-        CsilInstr::ReadDynamicRequest { func } => {
-            format!("READ_DYNAMIC_REQUEST {}", func.member())
-        }
+        CsilInstr::ReadDynamicRequest { func, currency } => format!(
+            "READ_DYNAMIC_REQUEST {}{}",
+            func.member(),
+            match currency {
+                pinewasm_hir::CurrencyOperand::Absent => "",
+                pinewasm_hir::CurrencyOperand::Given => " currency",
+                pinewasm_hir::CurrencyOperand::GivenForFixedIdentifiers => {
+                    " currency of fixed identifiers"
+                }
+            }
+        ),
         CsilInstr::ReadSecurity {
             selector,
             symbol_input,

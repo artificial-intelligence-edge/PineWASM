@@ -53,10 +53,10 @@ pub use validate::{
 
 use pinewasm_hir::{default_max_bars_back, BuiltinSeries, HtfExpr};
 pub use pinewasm_hir::{
-    CalendarField, CellAttr, CollectionFunc, DisplayKind, DisplayStyle, DrawKind, DrawingCaps,
-    ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect, InputActiveExpr,
-    InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind, InputValue,
-    InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
+    CalendarField, CellAttr, CollectionFunc, CurrencyOperand, DisplayKind, DisplayStyle, DrawKind,
+    DrawingCaps, ExternalSourceRef, InputActive, InputActiveBinaryOp, InputActiveDirect,
+    InputActiveExpr, InputActiveUnaryOp, InputConstraints, InputDecl, InputDisplay, InputKind,
+    InputValue, InputWidget, Lane, LogLevel, ObjectTypeDecl, OrderKind, PivotSystem, PlotColorRole,
     PlotDisplay, PlotLineStyle, PlotStyleKind, PureFunc, RequestFunc, RequestProgram, StrategyInfo,
     TaFunc, TaStateDecl, TickerFunc, TradeAccessor,
 };
@@ -119,6 +119,9 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
+/// Per-field rollback for user-defined objects. It includes everything the
+/// lower ones allow.
+pub const VARIP_FIELDS_ABI_VERSION: u32 = 13;
 
 /// A TA call that reads a numeric parameter each time it runs
 /// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
@@ -132,9 +135,9 @@ pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
 /// other parameters there.
 pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
 
-/// A scalar `request.*` call that reads its identifiers from the stack, and a run
-/// that lists the host series it asked for. It includes everything the lower
-/// versions allow.
+/// A scalar `request.*` call that reads its identifiers or its currency from the
+/// stack, or whose selector names a currency, and a run that lists the host series it
+/// asked for. It includes everything the lower versions allow.
 pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,6 +512,55 @@ pub struct CsilProgram {
     pub functions: Vec<CsilFunction>,
     /// Script declaration and runtime sizing metadata.
     pub metadata: ProgramMetadata,
+}
+
+/// Whether the rollback of `program` follows the fields of user-defined
+/// objects: a field is marked, or a `varip` slot can hold such an object.
+pub fn rolls_back_fields(program: &CsilProgram) -> bool {
+    program.series_slots.iter().any(|slot| slot.user_objects)
+        || program
+            .object_types
+            .iter()
+            .any(|ty| !ty.varip_fields.is_empty())
+}
+
+/// Validate the persistence masks and the marked slots before considering them
+/// as rollback roots.
+/// The VM also applies this check when a host borrows a program directly.
+pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> {
+    let has_user_type = program
+        .object_types
+        .iter()
+        .any(ObjectTypeDecl::is_user_defined);
+    if program
+        .series_slots
+        .iter()
+        .any(|slot| slot.user_objects && !(slot.varip && has_user_type))
+    {
+        return Err("invalid user object slot");
+    }
+    for ty in &program.object_types {
+        if ty.varip_fields.is_empty() {
+            continue;
+        }
+        if !ty.is_user_defined()
+            || usize::try_from(ty.field_count) != Ok(ty.varip_fields.len())
+            || !ty.varip_fields.contains(&true)
+        {
+            return Err("invalid varip field mask");
+        }
+    }
+    let abi = program.header.runtime_abi_version;
+    // Another feature can need a higher ABI, which includes this one.
+    let agrees = if rolls_back_fields(program) {
+        abi >= VARIP_FIELDS_ABI_VERSION
+    } else {
+        abi != VARIP_FIELDS_ABI_VERSION
+    };
+    if !agrees {
+        return Err("varip fields and runtime ABI do not agree");
+    }
+    Ok(())
 }
 
 impl CsilProgram {
@@ -1294,10 +1346,13 @@ pub enum CsilInstr {
         expression: u32,
     },
 
-    /// Pop a bool, then the strings of [`RequestFunc::identifiers`], last one first.
-    /// Push the current bar's value of the host series that they name.
+    /// Pop the currency if there is one, a bool, then the strings of
+    /// [`RequestFunc::identifiers`], last one first. Push the current bar's value of
+    /// the host series that they name.
     ReadDynamicRequest {
         func: RequestFunc,
+        #[serde(default, skip_serializing_if = "CurrencyOperand::is_absent")]
+        currency: CurrencyOperand,
     },
 }
 
@@ -1390,8 +1445,8 @@ impl CsilInstr {
             CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::EmaSimpleDynamic { .. }
             | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
-            CsilInstr::ReadDynamicRequest { func } => Fixed {
-                pops: func.identifiers().len() as u32 + 1,
+            CsilInstr::ReadDynamicRequest { func, currency } => Fixed {
+                pops: func.identifiers().len() as u32 + 1 + u32::from(currency.is_given()),
                 pushes: 1,
             },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },

@@ -83,8 +83,8 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    // 116, 10 `IntAggregate` overloads and `ArrayAbsInt`.
-    assert_eq!(seen, 127);
+    // 116, 10 `IntAggregate` overloads, `ArrayAbsInt` and `ArrayView`.
+    assert_eq!(seen, 128);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -175,6 +175,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
         },
         I::ReadDynamicRequest {
             func: pinewasm_hir::RequestFunc::Financial,
+            currency: pinewasm_hir::CurrencyOperand::Absent,
         },
         I::CallPivotPointLevels { argc: 3 },
         I::BuildFootprintRequest,
@@ -549,7 +550,8 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::ArrayFirst) => CollectionFunc::ArrayLast,
         Some(CollectionFunc::ArrayLast) => CollectionFunc::ArrayConcat,
         Some(CollectionFunc::ArrayConcat) => CollectionFunc::ArraySlice,
-        Some(CollectionFunc::ArraySlice) => CollectionFunc::ArrayCopy,
+        Some(CollectionFunc::ArraySlice) => CollectionFunc::ArrayView,
+        Some(CollectionFunc::ArrayView) => CollectionFunc::ArrayCopy,
         Some(CollectionFunc::ArrayCopy) => CollectionFunc::ArrayFill,
         Some(CollectionFunc::ArrayFill) => CollectionFunc::ArrayJoin,
         Some(CollectionFunc::ArrayJoin) => CollectionFunc::ArraySum,
@@ -801,7 +803,7 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::ArrayFirst => "1:Other[]",
         CollectionFunc::ArrayLast => "1:Other[]",
         CollectionFunc::ArrayConcat => "2:Other[]",
-        CollectionFunc::ArraySlice => "3:Other[1,2]",
+        CollectionFunc::ArraySlice | CollectionFunc::ArrayView => "3:Other[1,2]",
         CollectionFunc::ArrayCopy => "1:Other[]",
         CollectionFunc::ArrayFill => "2:Other[1] 3:Other[1,2] 4:Other[1,2,3]",
         CollectionFunc::ArrayJoin => "1:Other[] 2:Other[]",

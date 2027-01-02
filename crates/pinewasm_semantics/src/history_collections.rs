@@ -205,7 +205,7 @@ impl Check<'_, '_> {
                 }
                 // Pine also restricts slices of historical arrays. A copy
                 // or a transformation producing a new collection is writable.
-                historical && *func == CollectionFunc::ArraySlice
+                historical && matches!(func, CollectionFunc::ArraySlice | CollectionFunc::ArrayView)
             }
             _ => {
                 expr_children(value, &mut |child| {

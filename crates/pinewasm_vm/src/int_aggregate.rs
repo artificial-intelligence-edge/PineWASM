@@ -39,11 +39,8 @@ impl Vm {
             | I::ArrayRange
             | I::ArrayMin
             | I::ArrayMax
-            | I::ArraySum => match self.heap.get(h) {
-                Some(HeapObj::Array {
-                    elem_ty: ElemType::Int,
-                    items,
-                }) => items.as_slice(),
+            | I::ArraySum => match self.heap.array(h) {
+                Some((ElemType::Int, items)) => items,
                 _ => return Err(invalid()),
             },
             I::MatrixMin | I::MatrixMax | I::MatrixMode | I::MatrixTrace => {

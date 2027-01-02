@@ -94,6 +94,7 @@ impl Analyzer<'_> {
             if element.ty.is_text_format()
                 || element.ty.is_ticker_option()
                 || element.ty.is_output_option()
+                || element.ty.is_merge_mode()
                 || matches!(element.ty, Type::Plot | Type::Hline)
             {
                 self.error(

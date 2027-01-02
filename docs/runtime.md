@@ -1332,8 +1332,47 @@ it is structural data, not a resumable identity-preserving VM snapshot.
 
 **Realtime rollback.** The realtime segment (see below) snapshots mutable
 per-bar state before each re-executed tick. The VM clones the bar-start heap.
-On rollback it preserves the transitive object graph reachable from all
-`varip` reference-valued slot cells, overlays mutations to preexisting objects
+The roots include `varip` references and bar-start objects with marked
+fields reachable through ordinary variables. Before tracing these roots,
+the interpreter restores ordinary user-defined fields to their bar-start
+values. A reference restored this way retains its identity. Its target's
+mutations survive only when an independent persistent edge reaches it.
+For an object created during the open bar, the first write records the
+field's construction value. A newly allocated collection without committed
+contents remains reachable through that baseline. A kept request program
+that frees its garbage between two ticks treats the marked owners of the bar's
+start and these construction values as reachable. Built-in objects,
+collections and older programs, which mark no field and no slot, keep their
+transitive behavior. An ordinary field of an object made on the open bar returns to
+the collection that it was constructed with, and that collection keeps what
+the earlier ticks put in it. The first-write log and traversal scratch space share the
+snapshot's exclusion from `max_vm_bytes_per_run`.
+
+So an object made on the open bar has no bar-start values to return to. On
+each later tick of the bar, its ordinary fields have the values it was
+constructed with, not the values that the script assigned afterwards:
+
+```pine
+type Level
+    float price
+    float seen
+    varip float touched
+
+varip Level last = na
+if barstate.isnew
+    last := Level.new(close, 0)
+    last.seen := 1
+    last.touched := 1
+```
+
+On the bar's first tick `last.seen` and `last.touched` are both 1. On its second
+tick `last.price` is still the close of the first tick, `last.seen` is 0 again
+and `last.touched` is 1. To keep a value, pass it to the constructor, as
+`price` does, or mark the field `varip`. The values that the fields have when
+the bar closes are the bar-start values of the next one
+([`an_object_made_on_the_open_bar_returns_to_its_construction_values`](../crates/pinewasm_compiler/tests/varip_fields.rs)).
+
+On rollback the VM preserves the resulting graph, overlays mutations to preexisting objects
 at their stable handles, and packs reachable post-snapshot objects into a dense
 suffix while rewriting their nested references. Other non-`varip` heap
 mutations are rolled back, and unreachable tick-local allocations are dropped.
@@ -1351,7 +1390,7 @@ type checker rejects them with `E0234` (tracked in the coverage matrix).
 **User-defined-type objects** are the fourth `HeapObj` shape,
 `Object { type_id, fields, table_identity }`, and are **reference values on the same heap** — so
 they inherit every property above for free. A `type Name` declaration records one
-`ObjectTypeDecl { name, field_count }` in the program's `object_types` table;
+`ObjectTypeDecl { name, field_count, field_lanes, varip_fields }` in the program's `object_types` table;
 `Name.new(...)` allocates a fresh `Object` whose `fields` vector holds the field
 values in declaration (slot) order and pushes a `Value::Ref`. Because objects are
 handles: assignment copies the handle (two variables alias one object — a
@@ -1634,7 +1673,41 @@ authoritative shape). **Verified**:
 `table_cell_out_of_range_is_structured_error_no_panic` in
 `crates/pinewasm_vm/src/tests.rs`.
 
+### Horizontal drawing coordinates
+
+When a label, line, box or polyline uses `xloc.bar_index`, each supplied
+horizontal coordinate must lie between `bar_index - 10000` and
+`bar_index + 500`, inclusive, on the bar that creates or updates it.
+An out-of-range index stops execution with an `Unsupported` runtime error.
+A missing coordinate (`na`) is allowed. The range does not apply to
+`xloc.bar_time` timestamps or to a free-standing `chart.point`.
+
+Creating a drawing checks both endpoints of lines and boxes and every
+available polyline vertex. `line.copy()`, `box.copy()` and `label.copy()` are
+not checked: the copy keeps coordinates that were checked when they were
+written, however far back they lie by now. Replacing a polyline's points or
+switching its anchor to bar indices checks the entire array, charging one
+extra work unit per element. A setter that replaces only one endpoint checks
+only that endpoint.
+Older drawings can remain on the chart as the window moves. A setter that
+replaces both coordinates and the anchor checks against the new anchor.
+Assigning `xloc` directly rechecks all stored coordinates in index mode.
+
+Programs from earlier compilers write the coordinates of `set_xloc` before or
+after its anchor. The VM recognizes the writes of one call and checks the new
+coordinates against the new anchor, so they need no recompilation.
+
 ### Polyline vertices
+
+A polyline owns a snapshot of its array and each chart point. Setting
+`points` takes a new snapshot. Reading `points` returns a separate snapshot,
+so editing that array or its vertices does not edit the drawing. Assign
+the edited array back to update the drawing and recheck its indices.
+Each snapshot consumes heap space and four extra work units per element, so
+a loop that reads `pl.points` on every turn copies all points every time.
+Read the array once before such a loop. An expression that takes only the
+size or a number of one point, such as `pl.points.size()`,
+`pl.points.get(i).price` or `pl.points.last().index`, copies nothing.
 
 A `polyline`'s `points` field holds an `array<chart.point>` handle, and
 `Value::Ref` crosses the wire as `null` — hosts could not reconstruct the
@@ -2553,8 +2626,8 @@ bar-close values.
 current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
-draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. An update to an open bar also keeps the alerts that have fired
+draw counter. Rollback restores these while retaining the graph selected by
+`varip` slots and marked user-defined fields. An update to an open bar also keeps the alerts that have fired
 and the alert-dedup set; only a re-run of a committed bar restores them. When
 the script calculates again on the closing tick, the close-only alerts of the
 calculation before it are removed (**Fired alerts**, below). The start a re-run restores is the same snapshot, kept after
@@ -2886,6 +2959,10 @@ selector.
   `false` for a bool
   (`security_close_weekly_gaps_off_lookahead_off_repeats_completed_htf_close`,
   `security_close_weekly_gaps_on_yields_na_between_closes`).
+  The setting can also be a constant that the compiler works out: a name for it, a `?:` with
+  a condition that it works out too, or the result or a parameter of a function that holds
+  these (`constant_settings_equal_the_ones_written_in_the_call`). The same is true of
+  `lookahead`. **Validation** below names the limits.
 - **`lookahead`.** `barmerge.lookahead_off` (default) exposes only COMPLETED HTF
   buckets — no future leak; `barmerge.lookahead_on` exposes the still-forming
   bucket's final value on its earlier chart bars and therefore **REPAINTS**, as
@@ -2902,8 +2979,17 @@ selector.
   selector (`security_external_symbol_reads_host_request_data`); a missing host
   table reads `na` (`security_external_symbol_defaults_to_na_without_host_data`).
   A requested timeframe lower than the chart's is a same-feed runtime error
-  (`security_lower_timeframe_is_a_clean_runtime_error`). The `barmerge.*`
-  constants are registered (`fa1_barmerge_constants_are_const_string`). `gaps`
+  (`security_lower_timeframe_is_a_clean_runtime_error`). `gaps` and `lookahead` each take
+  [values of a type of their own](language-support.md#merge-settings-of-requests)
+  (`merge_modes_have_types_of_their_own`): text, another type and the other setting are
+  `E0205`, and a value that changes from bar to bar, or in a loop around the call, is
+  `E0206`. Pine also takes a choice by an input or by a property of the chart here.
+  PineWASM does not: a setting that is not known when the script is compiled is `E0242`.
+  That includes a variable that `:=` assigns to, the value of an `if` or a `switch`, a
+  component of a tuple, and a `var` passed to a function, also where they hold only
+  constants. A condition is not worked out either when it calls most built-in functions,
+  such as `str.length()`, `math.round()` or `na()`, also with constant arguments
+  (`a_choice_that_the_compiler_does_not_know_is_refused_in_security_only`). `gaps`
   and `lookahead` are honored only for same-feed requests. A host-backed
   external price uses the default merge modes. Requesting either as `_on`
   for a plain price of an external literal symbol is
@@ -2983,7 +3069,8 @@ does not spend another request. Changing its symbol or timeframe can.
 - The compiler reports `E0242` if unconditional plots require more than
   64 distinct calls. For example, summing 65 prices for different explicit
   exchange-qualified symbols exceeds the limit. The same request in an
-  imported source counts separately. Tuple fields belong to one call.
+  imported source counts separately. Tuple fields belong to one call, and a
+  currency is a part of it.
 - The VM also checks executed reads, including changing prices, changing
   names of data, and selectors supplied by inputs. It stops at the call that first establishes
   an excess (`Unsupported`). The counter starts afresh on each run of a
@@ -3665,7 +3752,7 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, another request, a drawing, `log.*`,
+  `for`, a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`,
   `alert`, `math.random`, `strategy.*`, a value that the host supplies for the chart's
   bars alone (`bid`, `ask`, `dividends.future_*`, `earnings.future_*`,
   `chart.*_visible_bar_time`), or a result of another type.
@@ -3876,10 +3963,18 @@ for i = 1 to 3
   them, such as `for tf in array.from("1W", "1D")`, which [reads the string each time the
   call runs](#prices-selected-on-each-execution)
   (`the_advice_about_a_changed_fixed_string_works`).
-- **The Pine manual.** It does not allow a requested expression that depends on the
-  variables of a loop. It does not say what happens with a variable from outside the loop
-  that the loop changes, or with a symbol or a timeframe that the loop changes below the
-  call. The rules above for these cases are **assumed**.
+- **The merge settings of a fixed or a
+  changing request.** `gaps` and `lookahead` are read before the run. One that
+  the loop changes is refused (`E0206`), in the body, in the condition of a
+  `while` and in the end of a `for`
+  (`a_setting_that_changes_in_the_run_is_refused`,
+  `a_loop_changes_a_setting_through_a_branch`,
+  `the_end_of_a_for_does_not_keep_the_first_setting`).
+- **The Pine manual.** It does not allow a requested expression that depends
+  on the variables of a loop. It does not say what happens with a variable from
+  outside the loop that the loop changes, or with a symbol or a timeframe that
+  the loop changes below the call. The rules above for these cases are
+  **assumed**.
 
 ## `request.*` external-data interfaces
 
@@ -3900,11 +3995,20 @@ VM resolves it against the chart's actual symbol for each run. Any other string 
 the compiler does not know is [read each time the call
 runs](#identifiers-read-on-each-execution). Positional and named arguments bind against each
 function's parameter list in the coverage matrix, including maximum arity and scalar
-types. Optional merge/invalid-symbol/currency/history-cap arguments are
+types. The `currency` of dividends, earnings and financials [is a part of the
+name](#currency-of-dividends-earnings-and-financials). Optional
+merge/invalid-symbol/history-cap arguments are
 type-checked but otherwise remain host concerns: this interface returns the
 host value or `na` without fetching, merging, or converting data. So
 `ignore_invalid_symbol = false` and `ignore_invalid_currency = false` do not
 stop the run when the data is missing.
+
+**Merge settings.** `gaps` and `lookahead` take [values of their own
+types](language-support.md#merge-settings-of-requests) that are the same on every bar,
+such as a constant or a choice by an input. They are checked but not applied. The host's
+series is returned as supplied, so `barmerge.gaps_on` puts no `na` into it, and the name of
+the series does not hold the setting (`data_requests_return_the_series_as_supplied`). A host
+that wants gaps supplies them.
 
 **Host-table backed.** At runtime the VM reads the per-bar value from the
 optional table `MarketData::request_data: HashMap<String, Vec<f64>>`, keyed by
@@ -3963,17 +4067,19 @@ identifiers have a slash: it has more parts than its function has identifiers.
 other, and a string declared as `string s = na` is empty. `na` written as the identifier is `E0242`. One that is `na` in the run
 names no data: the run stops at that bar with `Unsupported`, or the call gives `na` when
 its `ignore_invalid_symbol` (`ignore_invalid_currency`) is true. A series that the
-host did not supply is `na` in both cases, as for a constant name. The other
-optional arguments are type-checked and stay host concerns. Two equal currencies give 1
+host did not supply is `na` in both cases, as for a constant name. The merge
+settings are checked and [not applied](#request-external-data-interfaces). Two equal currencies give 1
 and need no series.
 
 **Discovery.** `RunResult::requested_data` lists the names that these calls put
 together, in historical first-use order and each one once, with `supplied = false`
 for a series that `request_data` does not have. Supply it under that name and [run
 the program again](browser.md#supplying-named-series-on-demand). A call with a fixed
-name is not listed. A run lists at most 4,096 names, and a name takes at most 64
-KiB. More of either stops the run with `Unsupported`, and the memory limit of the
-run counts each name.
+name is not listed, unless the name has a
+[currency](#currency-of-dividends-earnings-and-financials). A run lists at most 4,096
+names, and a name that a call puts together takes at most 64 KiB. More of either stops
+the run with `Unsupported`. The memory limit of the run counts each name, and is the only
+limit on the length of a fixed one.
 
 **Realtime.** A live bar can read any name that a scalar request read on a historical
 bar, whether a call put it together or has fixed identifiers
@@ -3992,6 +4098,103 @@ does not settle them: that a missing identifier counts as an invalid symbol, tha
 strings are compared as they are (`"usd"` and `"USD"` are two currencies), and that a
 live bar may use a name that only another call has read. A read of
 `request.security` does not count as one.
+
+### Currency of dividends, earnings and financials
+
+`request.dividends`, `request.earnings` and `request.financial` take a `currency`, a
+`series string` that says in which currency the script wants the values
+([currency](https://www.tradingview.com/pine-script-docs/concepts/other-timeframes-and-data/#currency)).
+PineWASM does not convert anything. It asks the host for a series of its own:
+
+```pine
+//@version=6
+indicator("Revenue in euros")
+plot(request.financial("NASDAQ:AAPL", "TOTAL_REVENUE", "FQ", currency = currency.EUR))
+```
+
+reads `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`
+(`a_currency_reads_its_own_series`). When the host did not supply that series, the call
+gives `na`. It never gives the series without a currency instead, and it uses no
+`currency_rate/...` series, so a value in another currency cannot pass for the one that
+the script asked for (`a_missing_currency_is_na_and_never_another_series`). Earlier
+compilers ignored the argument.
+
+**Which name.** The plain name is the one that the call has without the argument, such
+as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+
+| Currency | Symbol | Name |
+| --- | --- | --- |
+| none, or `currency.NONE` | any | the plain name |
+| the chart's `syminfo.currency`, as itself or as its text | the chart's own | the plain name |
+| any other case | any | `currency/<CODE>/<plain name>` |
+
+The chart's own symbol is `syminfo.tickerid`, `syminfo.ticker`, their texts,
+`syminfo.prefix + ":" + syminfo.ticker` and `""`. The same symbol in another spelling, or
+with modifiers, counts as another symbol. Each run decides it again, so one program
+serves charts in different currencies.
+
+**What the host answers.** The amounts in a plain series must be in the currency of the
+symbol's prices. For the chart's symbol that is `syminfo.currency`, not the currency in
+which the company reports. A request for the chart's own currency reads this plain
+series, and PineWASM cannot see a wrong unit in it. PineWASM also does not know which
+metrics are amounts of money. A currency on a number of employees or on a ratio asks for a
+`currency/...` name as well, and the host decides what it answers.
+
+**Valid currencies.** A currency is one of the codes of `currency.*`, as the constant or
+as its text, or any other text of three capital letters, such as `"DOP"`
+(`a_code_outside_the_constants_reads_its_own_series`). The text counts exactly as written:
+`"usd"` and `""` are none. A constant that is not a code is `E0219`. `na` written as the
+currency is `E0242`. A currency that is known only in the run and is `na` or no code stops
+the run at that call with `Unsupported`, also when `ignore_invalid_symbol` is true, which is about the symbol
+(`a_computed_currency_that_is_no_code_stops_the_run`). A string declared as
+`string c = na` is empty, and so it is no code. The chart's own `syminfo.currency`
+is valid even if it is not written like a code, such as `"GBp"`. For another symbol it must
+not be empty or have a slash. Written as a constant, such a text is still `E0219`,
+because the compiler does not know the chart. Pass `syminfo.currency` instead
+(`an_unlisted_currency_of_the_chart_is_accepted`).
+
+**The host must supply `syminfo.currency`.** It is `""` by default. Then
+`currency = currency.USD` on the chart's symbol cannot be seen as the chart's own currency
+and reads `currency/USD/...`, and `currency = syminfo.currency` on another symbol stops
+the run.
+
+**The omitted argument.** The reference gives `syminfo.currency` as the default. A
+call without the argument reads the plain name for every symbol, and the host answers in
+that symbol's own currency. A call with `currency = syminfo.currency` on another symbol
+asks for the chart's currency. PineWASM keeps the two apart because it does not know the
+currency of another symbol, and a script that names no currency must not lose its data.
+
+**Discovery.** `RunResult::requested_data` lists every name with a currency that a
+historical bar reads, also when all arguments are constants
+(`names_are_listed_once_and_in_order`). A plain name is listed when the call puts it
+together in the run: when an [identifier](#identifiers-read-on-each-execution) or the
+currency is known only then, or when a call with a constant currency or
+`syminfo.currency` has a written symbol and a slash in one of its identifiers.
+
+**Realtime.** A call whose identifiers are fixed can run for the first time on a live
+bar. It reads a series that the host supplied. A `currency/...` series that the host did
+not supply stops the run with `Unsupported`, because a live bar cannot list it
+(`a_live_bar_reads_supplied_data_and_stops_without_it`). A missing plain series is `na`, as
+without the argument (`a_live_bar_reads_a_missing_plain_series_as_na`). So is a missing
+`currency/...` series that a historical bar asked for, because it is in the list. A call
+with an identifier that is known only in the run keeps the [rule for
+those](#identifiers-read-on-each-execution).
+
+**Without dynamic requests.** A currency that can change from bar to bar is `E0242`. One
+that is fixed for the run, such as an `input.string()`, is accepted.
+
+A constant currency and `syminfo.currency` work on the compiled chart routes when the
+identifiers are fixed too. Those routes report no `requested_data`. A currency from an
+input or a calculation needs the interpreter, and so does a currency on a written symbol
+when the symbol or another identifier has a slash. Every program that names a currency
+needs runtime ABI 10, except where the argument changes nothing: `currency.NONE`, and
+`syminfo.currency` on `syminfo.tickerid` or `syminfo.ticker`.
+
+These points are *assumed*: that any three capital letters are a currency and that an
+unknown one reads `na`, that codes are compared as they are, that a wrong currency
+stops the run whatever `ignore_invalid_symbol` says, the meaning of the omitted argument
+for another symbol, the spellings that count as the chart's symbol, and that
+`dynamic_requests = false` applies to the currency.
 
 ### `request.seed` and `request.security_lower_tf`
 

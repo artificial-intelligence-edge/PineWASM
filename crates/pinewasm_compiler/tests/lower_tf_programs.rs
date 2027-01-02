@@ -874,6 +874,7 @@ fn a_refusal_names_what_the_expression_uses() {
         ("x = L(L(close).size())", "uses another request".into()),
         ("x = L(L(close * 2).size())", "uses another request".into()),
         ("f() =>\n    varip int n = 0\n    n += 1\n    n\nx = L(f())", "uses the `varip` variable `n`".into()),
+        ("type T\n    varip int n = 0\nf() =>\n    var t = T.new()\n    t.n += 1\n    t.n\nx = L(f())", "uses an object with the `varip` field `n`".into()),
         ("f() =>\n    log.info(\"up\")\n    close * 2\nx = L(f())", "uses `log.info`".into()),
         ("f() =>\n    alert(\"up\")\n    close * 2\nx = L(f())", "uses `alert`".into()),
         ("f() =>\n    label.new(bar_index, close)\n    close * 2\nx = L(f())", "uses a `label` drawing".into()),

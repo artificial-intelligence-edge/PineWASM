@@ -495,7 +495,9 @@ fn a_collection_gives_its_memory_back_as_it_shrinks() {
             (items.len(), items.capacity())
         }
         HeapObj::Map { entries, .. } => (entries.len(), entries.capacity()),
-        HeapObj::Object { .. } => unreachable!("no object is made"),
+        HeapObj::Object { .. } | HeapObj::ArrayView { .. } => {
+            unreachable!("no object or slice is made")
+        }
     };
     let first = [Value::Int(0)];
     for (func, collection, args) in [

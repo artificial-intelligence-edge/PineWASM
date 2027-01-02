@@ -436,6 +436,7 @@ fn conditional_intrabar_and_compound_calls_share_the_limit() {
         "array.sum(request.security_lower_tf('','5',bar_index+1))",
         "array.sum(request.security_lower_tf('','5',close,calc_bars_count=1))",
         "request.security(syminfo.tickerid,'D',close,calc_bars_count=1)",
+        "request.dividends('X:T0',currency=currency.EUR)",
         "request.security('X:T','D',high-low)",
         "request.security(syminfo.tickerid,'D',ta.ema(close,2))",
     ] {
@@ -539,6 +540,40 @@ fn data_named_in_the_run_counts_each_series_once() {
         let request = "request.dividends('X:T'+str.tostring(bar_index))";
         let p = program(&format!("{}\nplot(close)", body.replace('q', request)));
         check(&run_program(&p, &data(80), &RunOptions::default()), None);
+    }
+}
+
+#[test]
+fn a_currency_is_a_part_of_the_call() {
+    let eur = "currency=currency.EUR";
+    for (symbols, second, over) in [
+        (32, "currency=currency.GBP", false),
+        (33, "currency=currency.GBP", true),
+        (33, eur, false),
+        (32, "currency=currency.NONE", false),
+        (33, "currency=currency.NONE", true),
+    ] {
+        let p = program(&format!(
+            "float total=0.
+for i=1 to {symbols}
+    s='X:T'+str.tostring(i)
+    total+=nz(request.dividends(s,{eur}))
+    total+=nz(request.dividends(s,{second}))
+plot(total)"
+        ));
+        let out = run_program(&p, &data(2), &RunOptions::default());
+        check(&out, over.then_some(0));
+    }
+    // A currency that the run reads.
+    for (code, over) in [("EUR", false), ("GBP", true)] {
+        let p = program(&format!(
+            "c=bar_index==0?'EUR':'{code}'
+plot({}+request.dividends('X:T0',{eur}))
+plot(request.dividends('X:T0',currency=c))",
+            dividends(63)
+        ));
+        let out = run_program(&p, &data(2), &RunOptions::default());
+        check(&out, over.then_some(1));
     }
 }
 

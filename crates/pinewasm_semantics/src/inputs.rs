@@ -2147,9 +2147,13 @@ impl<'r> Analyzer<'r> {
         // This expression is discarded after the fixed manifest value is folded.
         self.defer_temporal_fixedness_at(&hir, "constant metadata", "value", expr.span());
         let _metadata_only = std::mem::replace(&mut self.pending_stmts, saved_pending);
-        // Internal formatting, display and ticker options use the string wire lane.
+        // Internal formatting, display, ticker and merge options use the string wire lane.
         // They must not be inferred as generic/string input defaults.
-        if hir.ty.is_text_format() || hir.ty.is_plot_display() || hir.ty.is_ticker_option() {
+        if hir.ty.is_text_format()
+            || hir.ty.is_plot_display()
+            || hir.ty.is_ticker_option()
+            || hir.ty.is_merge_mode()
+        {
             return (None, hir.ty, hir.qualifier);
         }
         // Nor may the styles of `plot()` and `hline()`.

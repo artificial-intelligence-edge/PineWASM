@@ -381,7 +381,10 @@ export interface RequestedFeed {
   readonly supplied: boolean;
 }
 
-/** One `requestData` series that a request named while the script ran. */
+/**
+ * One `requestData` series that a request named while the script ran, or a series in a
+ * currency, such as `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+ */
 export interface RequestedData {
   readonly name: string;
   readonly supplied: boolean;
@@ -534,7 +537,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number; readonly varipFields: number };
 }
 
 export type DisplayKind =

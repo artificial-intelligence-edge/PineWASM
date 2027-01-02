@@ -7641,18 +7641,18 @@ fn d2_full_position_and_alert_freq_member_lists_are_registered() {
 }
 
 // -----------------------------------------------------------------------
-// `barmerge.*` merge-behavior constants for `request.security`.
-// Opaque string tokens (gap and lookahead modes), same model as the
-// enum-like constant namespaces above.
+// `barmerge.*` merge settings of requests. The two families have types of
+// their own, and the values keep their member names.
 // -----------------------------------------------------------------------
 
 #[test]
-fn fa1_barmerge_constants_are_const_string() {
-    for member in [
-        "barmerge.gaps_on",
-        "barmerge.gaps_off",
-        "barmerge.lookahead_on",
-        "barmerge.lookahead_off",
+fn merge_modes_have_types_of_their_own() {
+    use pinewasm_hir::Type::{BarmergeGaps, BarmergeLookahead};
+    for (member, ty) in [
+        ("barmerge.gaps_on", BarmergeGaps),
+        ("barmerge.gaps_off", BarmergeGaps),
+        ("barmerge.lookahead_on", BarmergeLookahead),
+        ("barmerge.lookahead_off", BarmergeLookahead),
     ] {
         let src = format!("indicator(\"D\")\ns = {member}\nplot(str.length(s))\n");
         let (dump, diagnostics) = check(&src);
@@ -7661,14 +7661,14 @@ fn fa1_barmerge_constants_are_const_string() {
             "{member}: unexpected diagnostics: {diagnostics:?}"
         );
         assert!(
-            dump.contains(&format!("ConstString {member:?} : const string")),
-            "{member}: dump did not carry the const string token:\n{dump}"
+            dump.contains(&format!("ConstString {member:?} : const {}", ty.describe())),
+            "{member}: dump did not carry the typed constant:\n{dump}"
         );
         let registry = crate::BuiltinRegistry::standard();
         let c = registry
             .lookup_constant(member)
             .unwrap_or_else(|| panic!("{member} not registered"));
-        assert_eq!(c.ty, pinewasm_hir::Type::String);
+        assert_eq!(c.ty, ty);
         assert_eq!(c.string_value, Some(member));
     }
 }
@@ -10546,6 +10546,22 @@ fn currency_constants_fold_to_their_iso_codes() {
         assert_eq!(c.ty, pinewasm_hir::Type::String);
         assert_eq!(c.string_value, Some(code));
     }
+    // Strategies and requests accept exactly the values of these constants. The list
+    // is in order, because it is searched by halves.
+    let mut codes: Vec<_> = registry
+        .constants()
+        .filter(|constant| constant.name.starts_with("currency."))
+        .map(|constant| {
+            let code = constant.name.trim_start_matches("currency.");
+            assert_eq!(constant.string_value, Some(code));
+            code
+        })
+        .collect();
+    codes.sort_unstable();
+    assert_eq!(codes, pinewasm_hir::CURRENCY_CODES);
+    assert!(codes
+        .iter()
+        .all(|code| pinewasm_hir::is_currency_code(code)));
     // And it is usable as the strategy `currency` argument, folding to the code.
     let result = analyze_src("strategy(\"S\", currency=currency.EUR)\nplot(close)\n");
     assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);

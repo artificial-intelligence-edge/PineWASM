@@ -156,6 +156,25 @@ fn formatting_history_charges_the_same_work_and_bytes_as_the_current_array() {
     }
 }
 
+#[test]
+fn a_polyline_from_an_earlier_reference_owns_its_points() {
+    let program = compile(
+        r#"//@version=6
+indicator("Polyline history", overlay = true)
+var pts = array.new<chart.point>()
+pts.push(chart.point.from_index(bar_index, close))
+if bar_index == 2
+    polyline.new(pts[1])
+plot(close)
+"#,
+    );
+    let data = data_from_close(&[1., 2., 3., 4., 5., 6.]);
+    let out = run(&program, &data, &RunOptions::default());
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let line = &out.drawings.polylines[0];
+    assert_eq!(line.points.len(), 3);
+}
+
 /// A formatted message reads an array through a previous bar's reference as it
 /// reads the current one, in `str.format` and in a formatted log.
 #[test]
@@ -224,4 +243,54 @@ plot(c.get(0))
         floats(&out.plots[1].values),
         [0., 0., 1., 2., 3., 4., 5., 6.].map(Some)
     );
+}
+
+/// The rollback of an object's fields keeps an earlier bar's collection alive
+/// and read-only.
+#[test]
+fn field_rollback_keeps_the_restriction_of_a_stored_reference() {
+    for (write, stops) in [("h.items.size()", false), ("h.items.push(5)", true)] {
+        let program = compile(&format!(
+            r#"//@version=6
+indicator("Field rollback")
+type Holder
+    array<int> items
+    varip int ticks = 0
+var a = array.from(3)
+shift = input.int(1)
+varip Holder h = na
+if barstate.isnew and bar_index > 0
+    h := Holder.new(a[shift])
+if bar_index > 0
+    h.ticks += 1
+    if h.ticks == 1
+        h.items := a[shift]
+if barstate.isrealtime and h.ticks == 3
+    {write}
+plot(bar_index > 0 ? h.ticks : 0)
+plot(bar_index > 0 ? h.items.get(0) : 0)
+"#
+        ));
+        let ticks = vec![
+            super::tick(2, 1.0, false),
+            super::tick(2, 1.0, false),
+            super::tick(2, 1.0, true),
+        ];
+        let out = run(
+            &program,
+            &data_from_close(&[1.0; 2]),
+            &RunOptions {
+                realtime: Some(crate::RealtimeSim { ticks }),
+                ..RunOptions::default()
+            },
+        );
+        if stops {
+            assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+            assert!(out.errors[0].message.contains("previous-bar ID"));
+        } else {
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert_eq!(floats(&out.plots[0].values), [0., 1., 3.].map(Some));
+            assert_eq!(floats(&out.plots[1].values), [0., 3., 3.].map(Some));
+        }
+    }
 }

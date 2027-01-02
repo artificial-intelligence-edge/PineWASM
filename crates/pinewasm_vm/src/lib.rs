@@ -457,9 +457,11 @@ pub struct MarketData {
     pub syminfo: SymInfo,
     /// Optional per-run host tables backing the scalar `request.*` interfaces
     /// (`request.dividends/splits/earnings/financial/economic/
-    /// currency_rate`). Keyed by the request's compile-time selector (e.g.
-    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`); the
-    /// value is a per-bar float series. A missing key (the default: an empty
+    /// currency_rate`). Keyed by the name that the run looks up, with the chart's
+    /// symbol and currency in it where the request asks for them (e.g.
+    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`, or
+    /// `"currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ"` for a request in a
+    /// currency); the value is a per-bar float series. A missing key (the default: an empty
     /// map) makes the interface return `na` every bar, so the language surface
     /// is complete without the VM needing a second data feed. A present series
     /// shorter than the bar count reads `na` on the uncovered bars.
@@ -2718,14 +2720,15 @@ pub struct RequestedFeed {
 }
 
 /// One series that a scalar `request.*` call named while the script ran, such as
-/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`, or a series in a currency, such as
+/// `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
 ///
 /// A host can supply a missing one under this name in [`MarketData::request_data`]
 /// and rerun the program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestedData {
-    /// The key of [`MarketData::request_data`], as constant identifiers give it.
+    /// The key of [`MarketData::request_data`], as constant arguments give it.
     pub name: String,
     /// Whether the host supplied the series. A bar of it can still be `na`.
     pub supplied: bool,
@@ -2737,7 +2740,8 @@ pub struct RunOutcome {
     /// Unique per-bar request contexts in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
-    /// Host series that requests named in the run, in historical first-use order.
+    /// Host series that requests named in the run or in a currency, in historical
+    /// first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_data: Vec<RequestedData>,
     /// Numeric plot outputs in compiled slot order.
@@ -3639,6 +3643,8 @@ struct Vm {
     /// committed run has filled and placed the bar's orders and sampled its
     /// equity, and the per-tick rollback deliberately leaves the broker alone.
     committed_bar_start: Option<CommittedBarStart>,
+    // Only objects created after the bar snapshot need an undo log.
+    field_undo: Option<udt_rollback::FieldUndo>,
     /// The broker's start of the open realtime bar, recorded when its first
     /// tick opens it and moved into `committed_bar_start` when it commits.
     /// Ticks on the open bar do not restore it: orders, fills and the
@@ -3780,6 +3786,9 @@ struct Vm {
     /// How far the feed has been checked against its day session, for a chart
     /// bar past its end ([`Vm::session_bar_open`]).
     session_scan: resample::SessionScan,
+    /// Reads of a polyline's points that need no copy, by instruction
+    /// ([`Vm::only_reads_a_number`]).
+    number_reads: HashMap<usize, bool>,
     /// Memoized compiled regex patterns for `str.match`.
     regex_memo: regex_pattern::RegexMemo,
     /// Cumulative runtime string bytes reserved during this run. This is an
@@ -4057,6 +4066,8 @@ impl DrawingRegistry {
 /// [`RunOptions::max_vm_bytes_per_run`].
 #[derive(Clone)]
 struct StateSnapshot {
+    /// Objects visible at bar start whose `varip` fields survive rollback.
+    field_roots: Vec<HandleId>,
     base: vm_rollback::Snapshot<Value, ta::TaStates, Heap, DrawingRegistry, HashSet<usize>>,
     // Dynamic EMA state is restored alongside the other non-cell state; keep the
     // extracted rollback kernel's generic interface intact while restoring it.
@@ -4077,12 +4088,14 @@ struct CommittedBarStart {
     magnified: Option<BarMagnifierReport>,
 }
 
+mod udt_rollback;
+
 /// The bodies of `Vm::snapshot` and `Vm::restore` as free functions, generic
 /// over the cell type and over the non-cell state (`Vm` itself is outside the
 /// Aeneas subset: it holds `f64`, `String`, `BTreeMap` and `dyn` state, and
 /// inherent methods cannot be extraction roots). `Vm::snapshot`/`Vm::restore`
-/// only pass their fields; the mask, the ring cell, the cell kernels and the
-/// non-cell restore are here.
+/// handle UDT field persistence separately. The slot mask, ring cell, cell
+/// kernels and non-cell restore are here.
 /// Extracted by Aeneas.
 pub(crate) mod vm_rollback {
     use crate::vm_snapshot::{self, CellSnapshot};
@@ -6369,6 +6382,9 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
         bytes = bytes.checked_add(constant.len())?;
     }
     bytes = bytes.checked_add(std::mem::size_of_val(program.series_slots.as_slice()))?;
+    for ty in &program.object_types {
+        bytes = bytes.checked_add(std::mem::size_of_val(ty.varip_fields.as_slice()))?;
+    }
     bytes = bytes.checked_add(std::mem::size_of_val(program.plots.as_slice()))?;
     bytes = bytes.checked_add(std::mem::size_of_val(program.visuals.as_slice()))?;
     bytes = bytes.checked_add(std::mem::size_of_val(program.fills.as_slice()))?;
@@ -6482,6 +6498,15 @@ impl Vm {
         data: &MarketData,
         options: &RunOptions,
     ) -> Result<Self, RuntimeError> {
+        if let Err(message) = pinewasm_csil::validate_varip_fields(program) {
+            return Err(RuntimeError {
+                kind: RuntimeErrorKind::InvalidProgram,
+                message: message.into(),
+                bar_index: None,
+                instruction_offset: None,
+                span: None,
+            });
+        }
         if vm_program_bytes(program).is_none_or(|bytes| bytes > options.max_vm_bytes_per_run) {
             return Err(vm_memory_limit_error(
                 options.max_vm_bytes_per_run,
@@ -6652,6 +6677,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            field_undo: None,
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: 0,
@@ -6717,6 +6743,7 @@ impl Vm {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
+            number_reads: HashMap::new(),
             regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: state_bytes,
@@ -6843,6 +6870,7 @@ impl Vm {
 
     /// Start `bar`, a bar that has not run yet: its cells, then the heap.
     fn begin_bar(&mut self, bar: usize) {
+        self.field_undo = None;
         self.alert_fired_sites.clear();
         // Per-bar slot preamble. Persistent slots carry the previous
         // bar's value forward; everything else starts the bar as na.
@@ -10708,8 +10736,8 @@ impl Vm {
         h: HandleId,
         pc: usize,
     ) -> Result<(ElemType, usize), RuntimeError> {
-        match self.heap.get(h) {
-            Some(HeapObj::Array { elem_ty, items }) => Ok((*elem_ty, items.len())),
+        match self.heap.array(h) {
+            Some((elem_ty, items)) => Ok((*elem_ty, items.len())),
             _ => Err(self.fail(
                 RuntimeErrorKind::InvalidProgram,
                 format!("`{}` receiver is not an array", func.name()),
@@ -10903,7 +10931,10 @@ impl Vm {
     /// * `broker` holds no `Value` at all.
     /// * A [`StateSnapshot`] carries its own `Heap` clone, so a realtime
     ///   rollback restores a self-consistent heap and its slot cells are not
-    ///   roots of the live one.
+    ///   roots of the live one. Its `field_roots` and [`Vm::field_undo`] do name
+    ///   objects of the live heap. A bar boundary drops both, so a collection
+    ///   there needs neither; one while the bar can still run again adds them
+    ///   ([`Vm::push_rollback_roots`]).
     fn gc_roots(&self) -> Vec<HandleId> {
         let mut roots = Vec::new();
         // Mark only cells a future instruction can read. Collection slots
@@ -11018,11 +11049,43 @@ impl Vm {
         // length, matrix cell count, or map entry count), or 1 if `v` is not a
         // live collection handle.
         let recv_len = |v: &Value| -> u64 {
+            if let Some((_, items)) = v.as_ref().and_then(|h| self.heap.array(h)) {
+                return items.len() as u64;
+            }
             match v.as_ref().and_then(|h| self.heap.get(h)) {
                 Some(obj) => obj.element_count() as u64,
                 _ => 1,
             }
         };
+        // A resize through a small window can move a long parent suffix.
+        // Charge for the backing array once, including for push and pop.
+        if matches!(
+            func,
+            F::ArrayPush
+                | F::ArrayPop
+                | F::ArrayShift
+                | F::ArrayUnshift
+                | F::ArrayInsert
+                | F::ArrayRemove
+                | F::ArrayClear
+                | F::ArrayConcat
+        ) {
+            if let Some(HeapObj::ArrayView { parent, .. }) = args
+                .first()
+                .and_then(Value::as_ref)
+                .and_then(|h| self.heap.get(h))
+            {
+                let other = if func == F::ArrayConcat {
+                    args.get(1).map_or(0, recv_len)
+                } else {
+                    0
+                };
+                return recv_len(parent).saturating_add(other);
+            }
+            if !func.is_linear_cost() {
+                return 1;
+            }
+        }
         // The (rows, columns) of the live matrix `v` refers to, if any. Used
         // by the superlinear matrix costs below; a non-matrix operand falls
         // back to the linear cost (the op aborts with a structured error).
@@ -11124,7 +11187,12 @@ impl Vm {
                 if historical
                     && matches!(
                         self.heap.get(id),
-                        Some(HeapObj::Array { .. } | HeapObj::Matrix { .. } | HeapObj::Map { .. })
+                        Some(
+                            HeapObj::Array { .. }
+                                | HeapObj::ArrayView { .. }
+                                | HeapObj::Matrix { .. }
+                                | HeapObj::Map { .. }
+                        )
                     ) =>
             {
                 Value::HistoricalRef(id)
@@ -11168,7 +11236,10 @@ impl Vm {
             ));
         }
         let result = self.dispatch_collection(func, args, pc, budget)?;
-        Ok(self.collection_history(result, historical && matches!(func, F::ArraySlice)))
+        Ok(self.collection_history(
+            result,
+            historical && matches!(func, F::ArraySlice | F::ArrayView),
+        ))
     }
 
     fn dispatch_collection(
@@ -12059,10 +12130,8 @@ impl Vm {
                         )
                     })?;
                 self.reserve_cells(h, width, pc)?;
-                let clone_bytes = match line_h.and_then(|line_h| self.heap.get(line_h)) {
-                    Some(HeapObj::Array { items, .. }) => {
-                        self.projected_string_clone_bytes(items.iter(), pc)?
-                    }
+                let clone_bytes = match line_h.and_then(|line_h| self.heap.array(line_h)) {
+                    Some((_, items)) => self.projected_string_clone_bytes(items.iter(), pc)?,
                     _ => 0,
                 };
                 if let Err(error) = self.reserve_string_bytes(clone_bytes, pc) {
@@ -12143,14 +12212,9 @@ impl Vm {
                 // cell plus every inserted column cell.
                 let clone_bytes = match (
                     self.heap.get(h),
-                    line_h.and_then(|line_h| self.heap.get(line_h)),
+                    line_h.and_then(|line_h| self.heap.array(line_h)),
                 ) {
-                    (
-                        Some(HeapObj::Matrix { items, .. }),
-                        Some(HeapObj::Array {
-                            items: line_items, ..
-                        }),
-                    ) => self
+                    (Some(HeapObj::Matrix { items, .. }), Some((_, line_items))) => self
                         .projected_string_clone_bytes(items.iter().chain(line_items.iter()), pc)?,
                     (Some(HeapObj::Matrix { items, .. }), None) => {
                         self.projected_string_clone_bytes(items.iter(), pc)?
@@ -12528,13 +12592,8 @@ impl Vm {
             // ---- mult (matrix by column vector) -------------------------
             F::MatrixMultVectorInt | F::MatrixMultVectorFloat => {
                 let vector = self.receiver_handle(func, &args[1], pc)?;
-                let (
-                    Some(HeapObj::Matrix { items: cells, .. }),
-                    Some(HeapObj::Array {
-                        elem_ty: vector_ty,
-                        items: values,
-                    }),
-                ) = (self.heap.get(h), self.heap.get(vector))
+                let (Some(HeapObj::Matrix { items: cells, .. }), Some((vector_ty, values))) =
+                    (self.heap.get(h), self.heap.array(vector))
                 else {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,
@@ -13017,10 +13076,8 @@ impl Vm {
             Value::Int(index) => usize::try_from(*index).unwrap_or(usize::MAX),
             _ => usize::MAX,
         };
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => {
-                self.object_sort_keys(func, items.iter(), None, field, pc)
-            }
+        match self.heap.array(h) {
+            Some((_, items)) => self.object_sort_keys(func, items.iter(), None, field, pc),
             _ => Ok(Vec::new()),
         }
     }
@@ -13136,11 +13193,11 @@ impl Vm {
         pc: usize,
     ) -> Result<Vec<Value>, RuntimeError> {
         let h = self.receiver_handle(func, value, pc)?;
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => {
+        match self.heap.array(h) {
+            Some((_, items)) => {
                 let mut out = Vec::with_capacity(items.len());
-                for v in items.clone() {
-                    out.push(self.coerce_element(func, elem_ty, v, pc)?);
+                for v in items {
+                    out.push(self.coerce_element(func, elem_ty, v.clone(), pc)?);
                 }
                 Ok(out)
             }
@@ -13181,6 +13238,16 @@ impl Vm {
         }
     }
 
+    /// Only edits made through this handle change its saved upper bound.
+    /// An edit on a sibling view is equivalent to editing the backing array.
+    fn resize_view(&mut self, h: HandleId, added: usize, removed: usize) {
+        if matches!(self.heap.get(h), Some(HeapObj::ArrayView { .. })) {
+            if let Some(HeapObj::ArrayView { end, .. }) = self.heap.get_mut(h) {
+                *end = end.saturating_add(added).saturating_sub(removed);
+            }
+        }
+    }
+
     /// The receiver-taking array operations (everything except the
     /// constructors). Split out to keep `call_collection` readable.
     fn call_array_op(
@@ -13193,6 +13260,69 @@ impl Vm {
         let h = self.receiver_handle(func, &args[0], pc)?;
         let (elem_ty, len) = self.array_meta(func, h, pc)?;
 
+        let (root, span) = self.heap.array_span(h).expect("validated array");
+        if root != h {
+            if matches!(
+                func,
+                F::ArrayPush | F::ArrayUnshift | F::ArrayInsert | F::ArrayConcat
+            ) && matches!(self.heap.get(h), Some(HeapObj::ArrayView { start, .. }) if *start > span.start)
+            {
+                return Err(self.fail(
+                    RuntimeErrorKind::CollectionIndexOutOfBounds,
+                    "array slice starts beyond the end of its parent".to_owned(),
+                    pc,
+                ));
+            }
+            if matches!(
+                func,
+                F::ArrayPush | F::ArrayUnshift | F::ArrayInsert | F::ArraySet
+            ) {
+                let local = match func {
+                    F::ArrayPush => len,
+                    F::ArrayUnshift => 0,
+                    F::ArraySet if args[1].is_na() => return Ok(Value::Na),
+                    F::ArraySet => self.resolve_access_index(
+                        func,
+                        self.index_arg(func, &args[1], pc)?,
+                        len,
+                        pc,
+                    )?,
+                    _ => {
+                        let idx = self.index_arg(func, &args[1], pc)?;
+                        crate::array_get::insertion_index(idx, len).ok_or_else(|| {
+                            self.heap_op_error(
+                                func,
+                                vm_heap_ops::HeapOpError::OutOfBounds { index: idx, len },
+                                args,
+                                2,
+                                pc,
+                            )
+                        })?
+                    }
+                };
+                let index = Value::Int((span.start + local) as i64);
+                let receiver = Value::Ref(root);
+                let value = args.len() - 1;
+                let write = if func == F::ArraySet {
+                    vm_heap_ops::array_set
+                } else {
+                    vm_heap_ops::array_insert
+                };
+                write(
+                    &mut self.heap,
+                    &mut self.string_bytes_allocated,
+                    self.options.max_string_bytes_per_run,
+                    &receiver,
+                    &index,
+                    &args[value],
+                )
+                .map_err(|error| self.heap_op_error(func, error, args, value, pc))?;
+                if func != F::ArraySet {
+                    self.resize_view(h, 1, 0);
+                }
+                return Ok(Value::Na);
+            }
+        }
         match func {
             F::InternalDistanceScanEligible | F::InternalDistanceScan | F::IntAggregate(_) => {
                 unreachable!("handled by the collection dispatcher")
@@ -13225,28 +13355,30 @@ impl Vm {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    let value = items.pop().unwrap_or(Value::Na);
+                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    let value = items.remove(span.end - 1);
                     give_back_room(items);
                     value
                 } else {
                     Value::Na
                 };
                 self.heap.release(1);
+                self.resize_view(h, 0, 1);
                 Ok(out)
             }
             F::ArrayShift => {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    let value = items.remove(0);
+                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    let value = items.remove(span.start);
                     give_back_room(items);
                     value
                 } else {
                     Value::Na
                 };
                 self.heap.release(1);
+                self.resize_view(h, 0, 1);
                 Ok(out)
             }
             F::ArrayGet => {
@@ -13256,15 +13388,15 @@ impl Vm {
                 }
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_repeated_string_clone_bytes(&items[i], 1, pc)?
                     }
                     _ => 0,
                 };
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                Ok(match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[i].clone(),
+                Ok(match self.heap.array(h) {
+                    Some((_, items)) => items[i].clone(),
                     _ => Value::Na,
                 })
             }
@@ -13300,37 +13432,39 @@ impl Vm {
             F::ArrayRemove => {
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.resolve_access_index(func, idx, len, pc)?;
-                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    let value = items.remove(i);
+                let out = if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    let value = items.remove(span.start + i);
                     give_back_room(items);
                     value
                 } else {
                     Value::Na
                 };
                 self.heap.release(1);
+                self.resize_view(h, 0, 1);
                 Ok(out)
             }
             F::ArrayClear => {
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.clear();
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    items.drain(span.clone());
                     give_back_room(items);
                 }
                 self.heap.release(len);
+                self.resize_view(h, 0, len);
                 Ok(Value::Na)
             }
             F::ArrayFirst => {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_repeated_string_clone_bytes(&items[0], 1, pc)?
                     }
                     _ => 0,
                 };
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                Ok(match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[0].clone(),
+                Ok(match self.heap.array(h) {
+                    Some((_, items)) => items[0].clone(),
                     _ => Value::Na,
                 })
             }
@@ -13338,20 +13472,20 @@ impl Vm {
                 if len == 0 {
                     return Err(self.empty_error(func, pc));
                 }
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_repeated_string_clone_bytes(&items[len - 1], 1, pc)?
                     }
                     _ => 0,
                 };
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                Ok(match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[len - 1].clone(),
+                Ok(match self.heap.array(h) {
+                    Some((_, items)) => items[len - 1].clone(),
                     _ => Value::Na,
                 })
             }
             F::ArrayReverse => {
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                if let Some(items) = self.heap.array_mut(h) {
                     items.reverse();
                 }
                 Ok(Value::Na)
@@ -13360,10 +13494,8 @@ impl Vm {
                 let clone_bytes = self.projected_repeated_string_clone_bytes(&args[1], 1, pc)?;
                 let target = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let found = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
-                        items.iter().any(|v| values_equal(v, &target))
-                    }
+                let found = match self.heap.array(h) {
+                    Some((_, items)) => items.iter().any(|v| values_equal(v, &target)),
                     _ => false,
                 };
                 Ok(Value::Bool(found))
@@ -13372,8 +13504,8 @@ impl Vm {
                 let clone_bytes = self.projected_repeated_string_clone_bytes(&args[1], 1, pc)?;
                 let target = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let idx = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let idx = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .position(|v| values_equal(v, &target))
                         .map_or(-1, |i| i as i64),
@@ -13386,15 +13518,15 @@ impl Vm {
             // Empty arrays follow the vacuous-truth convention (`every` → true,
             // `some` → false); the na/empty rules are defined in docs/ir.md.
             F::ArrayEvery => {
-                let all = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items.iter().all(element_is_true),
+                let all = match self.heap.array(h) {
+                    Some((_, items)) => items.iter().all(element_is_true),
                     _ => true,
                 };
                 Ok(Value::Bool(all))
             }
             F::ArraySome => {
-                let any = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items.iter().any(element_is_true),
+                let any = match self.heap.array(h) {
+                    Some((_, items)) => items.iter().any(element_is_true),
                     _ => false,
                 };
                 Ok(Value::Bool(any))
@@ -13403,8 +13535,8 @@ impl Vm {
                 let clone_bytes = self.projected_repeated_string_clone_bytes(&args[1], 1, pc)?;
                 let target = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let idx = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let idx = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .rposition(|v| values_equal(v, &target))
                         .map_or(-1, |i| i as i64),
@@ -13414,16 +13546,14 @@ impl Vm {
             }
             F::ArrayCopy => {
                 self.check_capacity(CollectionKind::Array, len, pc)?;
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
-                        self.projected_string_clone_bytes(items.iter(), pc)?
-                    }
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => self.projected_string_clone_bytes(items.iter(), pc)?,
                     _ => 0,
                 };
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let items = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items.clone(),
+                let items = match self.heap.array(h) {
+                    Some((_, items)) => items.to_vec(),
                     _ => Vec::new(),
                 };
                 // `alloc` charges the copied elements against the budget.
@@ -13434,25 +13564,48 @@ impl Vm {
                 )?;
                 Ok(Value::Ref(new_h))
             }
+            F::ArrayView => {
+                let from = self.index_arg(func, &args[1], pc)?;
+                let to = self.index_arg(func, &args[2], pc)?;
+                if from >= to {
+                    return Err(self.fail(
+                        RuntimeErrorKind::CollectionIndexOutOfBounds,
+                        format!(
+                            "`{}` needs `index_from` below `index_to`, found {from} and {to}",
+                            func.name()
+                        ),
+                        pc,
+                    ));
+                }
+                let (from, to) = crate::array_get::checked_range(from, to, len)
+                    .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
+                let id = self
+                    .heap
+                    .alloc(HeapObj::ArrayView {
+                        parent: Value::Ref(root),
+                        start: span.start + from,
+                        end: span.start + to,
+                    })
+                    .map_err(|e| self.heap_limit_err(e, pc))?;
+                Ok(Value::Ref(id))
+            }
             F::ArraySlice => {
                 let from = self.index_arg(func, &args[1], pc)?;
                 let to = self.index_arg(func, &args[2], pc)?;
-                if from < 0 || to < 0 || from > to || to as usize > len {
-                    return Err(self.slice_error(func, from, to, len, pc));
-                }
-                let (from, to) = (from as usize, to as usize);
+                let (from, to) = crate::array_get::checked_range(from, to, len)
+                    .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
                 let count = to - from;
                 self.check_capacity(CollectionKind::Array, count, pc)?;
-                let clone_bytes = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let clone_bytes = match self.heap.array(h) {
+                    Some((_, items)) => {
                         self.projected_string_clone_bytes(items[from..to].iter(), pc)?
                     }
                     _ => 0,
                 };
                 let charged_before = self.string_bytes_allocated;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                let items: Vec<Value> = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items[from..to].to_vec(),
+                let items: Vec<Value> = match self.heap.array(h) {
+                    Some((_, items)) => items[from..to].to_vec(),
                     _ => Vec::new(),
                 };
                 // `alloc` charges the sliced elements against the budget.
@@ -13465,8 +13618,8 @@ impl Vm {
             }
             F::ArrayConcat => {
                 let src = self.receiver_handle(func, &args[1], pc)?;
-                let (src_len, clone_bytes) = match self.heap.get(src) {
-                    Some(HeapObj::Array { items, .. }) => (
+                let (src_len, clone_bytes) = match self.heap.array(src) {
+                    Some((_, items)) => (
                         items.len(),
                         self.projected_string_clone_bytes(items.iter(), pc)?,
                     ),
@@ -13478,17 +13631,18 @@ impl Vm {
                         ));
                     }
                 };
-                self.reserve_cells(h, src_len, pc)?;
+                self.reserve_cells(root, src_len, pc)?;
                 if let Err(error) = self.reserve_string_bytes(clone_bytes, pc) {
                     self.heap.release(src_len);
                     return Err(error);
                 }
-                let src_items = match self.heap.get(src) {
-                    Some(HeapObj::Array { items, .. }) => items.clone(),
+                let src_items = match self.heap.array(src) {
+                    Some((_, items)) => items.to_vec(),
                     _ => Vec::new(),
                 };
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
-                    items.extend(src_items);
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(root) {
+                    items.splice(span.end..span.end, src_items);
+                    self.resize_view(h, src_len, 0);
                 }
                 // concat returns the (mutated) receiver handle.
                 Ok(Value::Ref(h))
@@ -13505,10 +13659,8 @@ impl Vm {
                     Some(value) if !value.is_na() => self.index_arg(func, value, pc)?,
                     _ => len as i64,
                 };
-                if from < 0 || to < 0 || from > to || to as usize > len {
-                    return Err(self.slice_error(func, from, to, len, pc));
-                }
-                let (from, to) = (from as usize, to as usize);
+                let (from, to) = crate::array_get::checked_range(from, to, len)
+                    .ok_or_else(|| self.slice_error(func, from, to, len, pc))?;
                 // One clone creates the temporary `v`; the loop clones it
                 // once per assigned cell. Account for both allocation paths.
                 let copies = to.saturating_sub(from).saturating_add(1);
@@ -13516,7 +13668,7 @@ impl Vm {
                     self.projected_repeated_string_clone_bytes(&args[1], copies, pc)?;
                 let v = self.coerce_element(func, elem_ty, args[1].clone(), pc)?;
                 self.reserve_string_bytes(clone_bytes, pc)?;
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                if let Some(items) = self.heap.array_mut(h) {
                     for slot in items.iter_mut().take(to).skip(from) {
                         *slot = v.clone();
                     }
@@ -13537,8 +13689,8 @@ impl Vm {
                 // charge even for elements we can borrow. Direct string
                 // cells use their exact byte length; floats are counted without
                 // allocation. Remaining scalar variants fit in 64 bytes.
-                let (item_count, rendered_bytes) = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => {
+                let (item_count, rendered_bytes) = match self.heap.array(h) {
+                    Some((_, items)) => {
                         let rendered = items.iter().try_fold(0usize, |bytes, value| {
                             let len = match value {
                                 Value::String(s) => s.len(),
@@ -13583,7 +13735,7 @@ impl Vm {
                 // it grows, without collecting temporary copies of the array.
                 let byte_limit = format::MAX_STRING_CHARS * 4;
                 let mut joined = String::with_capacity(joined_bytes.min(byte_limit));
-                if let Some(HeapObj::Array { items, .. }) = self.heap.get(h) {
+                if let Some((_, items)) = self.heap.array(h) {
                     for (index, item) in items.iter().enumerate() {
                         let rendered;
                         let text = match item {
@@ -13690,8 +13842,8 @@ impl Vm {
             F::ArrayPercentRank => {
                 let idx = self.index_arg(func, &args[1], pc)?;
                 let i = self.check_access_index(func, idx, len, pc)?;
-                let out = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => percentrank(items, i),
+                let out = match self.heap.array(h) {
+                    Some((_, items)) => percentrank(items, i),
                     _ => f64::NAN,
                 };
                 Ok(Value::from_f64(out))
@@ -13722,8 +13874,8 @@ impl Vm {
                     // A non-numeric / `na` target: nothing can match it.
                     None => return Ok(Value::Int(-1)),
                 };
-                let idx = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => binary_search(items, target, mode),
+                let idx = match self.heap.array(h) {
+                    Some((_, items)) => binary_search(items, target, mode),
                     _ => -1,
                 };
                 Ok(Value::Int(idx))
@@ -13731,11 +13883,7 @@ impl Vm {
 
             // ---- numeric transforms --------------------------------------
             F::ArrayAbsInt => {
-                let Some(HeapObj::Array {
-                    elem_ty: ElemType::Int,
-                    items,
-                }) = self.heap.get(h)
-                else {
+                let Some((ElemType::Int, items)) = self.heap.array(h) else {
                     return Err(self.fail(
                         RuntimeErrorKind::TypeMismatch,
                         "`array.abs` requires an integer array for this overload".to_owned(),
@@ -13766,8 +13914,8 @@ impl Vm {
                     .map_err(|e| self.heap_limit_err(e, pc))
             }
             F::ArrayAbs => {
-                let items: Vec<Value> = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let items: Vec<Value> = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .map(|v| match value_as_f64(v) {
                             Some(x) => Value::from_f64(x.abs()),
@@ -13787,8 +13935,8 @@ impl Vm {
                 }
                 let m = mean(&xs);
                 let sd = variance(&xs).sqrt();
-                let items: Vec<Value> = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
+                let items: Vec<Value> = match self.heap.array(h) {
+                    Some((_, items)) => items
                         .iter()
                         .map(|v| match value_as_f64(v) {
                             Some(x) if sd.is_finite() && sd != 0.0 => Value::from_f64((x - m) / sd),
@@ -13806,20 +13954,21 @@ impl Vm {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
                 if let Some(field) = args.get(2) {
                     let order = self.object_sort_order(func, h, field, descending, pc)?;
-                    if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                    if let Some(items) = self.heap.array_mut(h) {
                         // The elements are handles: this moves references.
-                        *items = order.iter().map(|&i| items[i].clone()).collect();
+                        let sorted: Vec<Value> = order.iter().map(|&i| items[i].clone()).collect();
+                        items.clone_from_slice(&sorted);
                     }
-                } else if let Some(HeapObj::Array { items, .. }) = self.heap.get_mut(h) {
+                } else if let Some(items) = self.heap.array_mut(h) {
                     sort_values(items, descending);
                 }
                 Ok(Value::Na)
             }
             F::ArraySortIndices => {
                 let descending = matches!(&args[1], Value::Int(i) if *i != 0);
-                let indices = match (args.get(2), self.heap.get(h)) {
+                let indices = match (args.get(2), self.heap.array(h)) {
                     (Some(field), _) => self.object_sort_order(func, h, field, descending, pc)?,
-                    (None, Some(HeapObj::Array { items, .. })) => sort_indices(items, descending),
+                    (None, Some((_, items))) => sort_indices(items, descending),
                     _ => Vec::new(),
                 };
                 let items: Vec<Value> = indices.into_iter().map(|i| Value::Int(i as i64)).collect();
@@ -13916,8 +14065,8 @@ impl Vm {
     /// The non-`na` numeric elements of array `h` as `f64`s (int elements
     /// widen). Used by the aggregate functions, which skip `na`.
     fn numeric_elements(&self, h: HandleId) -> Vec<f64> {
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => items.iter().filter_map(value_as_f64).collect(),
+        match self.heap.array(h) {
+            Some((_, items)) => items.iter().filter_map(value_as_f64).collect(),
             _ => Vec::new(),
         }
     }
@@ -13926,8 +14075,8 @@ impl Vm {
     /// for `na`/non-numeric). Used by `array.covariance`, which pairs the two
     /// arrays by index.
     fn optional_elements(&self, h: HandleId) -> Vec<Option<f64>> {
-        match self.heap.get(h) {
-            Some(HeapObj::Array { items, .. }) => items.iter().map(value_as_f64).collect(),
+        match self.heap.array(h) {
+            Some((_, items)) => items.iter().map(value_as_f64).collect(),
             _ => Vec::new(),
         }
     }
@@ -14291,6 +14440,10 @@ impl Vm {
                         _ => 1,
                     };
                     match self.heap.get(*handle) {
+                        Some(HeapObj::ArrayView { .. }) => self
+                            .heap
+                            .array(*handle)
+                            .map_or(0, |(_, items)| items.len().saturating_mul(per_element)),
                         Some(HeapObj::Array { items, .. } | HeapObj::Matrix { items, .. }) => {
                             items.len().saturating_mul(per_element)
                         }
@@ -15308,6 +15461,10 @@ impl Vm {
         };
         let mut out = String::new();
         let complete = match self.heap.get(handle) {
+            Some(HeapObj::ArrayView { .. }) => self
+                .heap
+                .array(handle)
+                .is_some_and(|(_, items)| write_line(&mut out, items)),
             Some(HeapObj::Array { items, .. }) => write_line(&mut out, items),
             // As in `collection_string_len`: every row writes at least three
             // bytes, so reject taller matrices without writing.
@@ -15363,6 +15520,7 @@ impl Vm {
             Some(bytes)
         };
         match self.heap.get(handle)? {
+            HeapObj::ArrayView { .. } => line(self.heap.array(handle)?.1),
             HeapObj::Array { items, .. } => line(items),
             HeapObj::Matrix {
                 rows, cols, items, ..
@@ -15499,11 +15657,10 @@ impl Vm {
     }
 
     fn format_array(&self, handle: HandleId, pc: usize) -> Result<&[Value], RuntimeError> {
-        match self.heap.get(handle) {
-            Some(HeapObj::Array {
-                elem_ty: ElemType::Float | ElemType::Int | ElemType::Bool | ElemType::String,
-                items,
-            }) => Ok(items),
+        match self.heap.array(handle) {
+            Some((ElemType::Float | ElemType::Int | ElemType::Bool | ElemType::String, items)) => {
+                Ok(items)
+            }
             _ => Err(self.fail(
                 RuntimeErrorKind::TypeMismatch,
                 "format substitution expects an array of numbers, bools or strings".into(),
@@ -16490,8 +16647,8 @@ impl Vm {
             CsilInstr::ReadDynamicSecurity { spec } => {
                 self.exec_dynamic_security(*spec, pc, budget)?;
             }
-            CsilInstr::ReadDynamicRequest { func } => {
-                self.exec_dynamic_request(*func, pc, budget)?;
+            CsilInstr::ReadDynamicRequest { func, currency } => {
+                self.exec_dynamic_request(*func, *currency, pc, budget)?;
             }
             CsilInstr::ReadSecurity {
                 selector,
@@ -16564,8 +16721,8 @@ impl Vm {
                     budget,
                 )?;
             }
-            CsilInstr::ReadRequest { func: _, selector } => {
-                self.exec_read_request(selector, pc, budget)?;
+            CsilInstr::ReadRequest { func, selector } => {
+                self.exec_read_request(*func, selector, pc, budget)?;
             }
             CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
                 let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
@@ -16822,11 +16979,11 @@ impl Vm {
             }
 
             CsilInstr::GetField { field_idx } => {
-                self.exec_get_field(*field_idx, pc)?;
+                self.exec_get_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::SetField { field_idx } => {
-                self.exec_set_field(*field_idx, pc)?;
+                self.exec_set_field(*field_idx, pc, budget)?;
             }
 
             CsilInstr::RegisterDrawing { kind } => {
@@ -17401,7 +17558,7 @@ impl Vm {
         let (Value::Ref(handle) | Value::HistoricalRef(handle)) = points else {
             return Vec::new();
         };
-        let Some(HeapObj::Array { items, .. }) = self.heap.get(*handle) else {
+        let Some((_, items)) = self.heap.array(*handle) else {
             return Vec::new();
         };
         items
@@ -17532,7 +17689,7 @@ impl Vm {
         out
     }
 
-    fn snapshot(&self, bar: usize) -> StateSnapshot {
+    fn snapshot(&mut self, bar: usize) -> StateSnapshot {
         // varip cells are NOT captured: they survive rollback. The kernel
         // stores a placeholder `Na` so indices line up; restore skips them.
         let base = vm_rollback::snapshot_state(
@@ -17554,6 +17711,7 @@ impl Vm {
             &self.alert_fired_sites,
         );
         StateSnapshot {
+            field_roots: self.snapshot_fields(),
             base,
             dynamic_ema: self.dynamic_ema.clone(),
             sma: self.sma.clone(),
@@ -17569,17 +17727,11 @@ impl Vm {
         self.distance_cache = distance_scan::Cache::default();
         // Prepare the merged heap and every root rewrite before changing any
         // VM field. A dangling edge or budget failure therefore leaves the
-        // pre-restore state intact. `varip` references survive rollback, and
-        // the objects reachable through them keep their state:
-        // only that graph is merged into the bar-start heap
-        // ([`pinewasm_mir::heap::restore_varip_heap`]).
-        let (restored_heap, remapped_roots) = pinewasm_mir::heap::restore_varip_heap(
-            &snap.base.heap,
-            &self.heap,
-            &vm_rollback::varip_mask(&self.program.series_slots),
-            &self.user_slots,
-        )
-        .map_err(|error| self.heap_restore_error(bar, error))?;
+        // pre-restore state intact. A `varip` slot preserves the reference,
+        // while UDT fields follow their individual declarations.
+        let (restored_heap, remapped_roots) = self
+            .restore_field_heap(snap)
+            .map_err(|error| self.heap_restore_error(bar, error))?;
         // Once a live event fires, restoring the script on the next tick
         // or after a fill must keep both the stream and its once-per-bar
         // markers. Close-only alerts are the exception: the calculation that
@@ -19139,6 +19291,7 @@ impl Vm {
             realtime_bar: None,
             realtime_driver: RealtimeDriverState::default(),
             committed_bar_start: None,
+            field_undo: None,
             open_bar_broker_start: None,
             realtime_alias_undo: BTreeMap::new(),
             last_table_identity: st.last_table_identity,
@@ -19173,6 +19326,7 @@ impl Vm {
             pivot_states: std::mem::take(&mut st.pivot_states),
             time_func_memo: std::mem::take(&mut st.time_func_memo),
             session_scan: st.session_scan,
+            number_reads: HashMap::new(),
             regex_memo: std::mem::take(&mut st.regex_memo),
             string_bytes_allocated: st.string_bytes_allocated,
             bytes_reserved: st.bytes_reserved,

@@ -841,18 +841,19 @@ fn scalar_request_string_limits_precede_flattening_and_currency_folding() {
     let long = format!("{part}/{part}");
     data.syminfo.tickerid = long.clone();
     data.syminfo.ticker = long.clone();
-    // Trailing feed controls are type-checked only.
-    let controls =
-        format!(r#"plot(request.financial("{part}", "{part}/EPS", "FY", currency="{long}"))"#);
-    assert_eq!(plot(&controls, &data), vec![Some(7.0); 3]);
     for request in [
         format!(r#"request.financial("{long}", "EPS", "FY")"#),
         format!(r#"request.financial("X", "{long}", "FY")"#),
         r#"request.financial(syminfo.ticker, "EPS", "FY")"#.into(),
+        format!(r#"request.financial("{long}", "EPS", "FY", currency = "EUR")"#),
+        r#"request.financial(syminfo.ticker, "EPS", "FY", currency = "EUR")"#.into(),
+        format!(r#"request.financial(syminfo.ticker, "{long}", "FY", currency = c)"#),
         "request.dividends(syminfo.tickerid, dividends.gross)".into(),
         format!(r#"request.currency_rate("{long}", "{long}")"#),
     ] {
-        let source = format!("{HEAD}plot(bar_index == 2 ? {request} : 0.0)\n");
+        let source = format!(
+            "{HEAD}c = bar_index > 0 ? 'EUR' : 'JPY'\nplot(bar_index == 2 ? {request} : 0.0)\n"
+        );
         let program = compile(&source);
         let options = RunOptions::default();
         assert!(run(&program, &days(2), &options).errors.is_empty());
@@ -1775,7 +1776,9 @@ fn a_malformed_symbol_stops_the_run() {
             "its text is not in hex",
         ),
     ] {
-        let error = vm.read_host_series(selector, input, 0).expect_err(selector);
+        let error = vm
+            .read_host_series(selector, input, None, 0)
+            .expect_err(selector);
         assert_eq!(error.kind, RuntimeErrorKind::InvalidProgram, "{selector}");
         assert_eq!(
             error.message,

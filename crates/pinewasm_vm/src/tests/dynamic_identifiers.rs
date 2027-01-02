@@ -620,7 +620,7 @@ fn the_instruction_requires_its_runtime_version() {
     // Only a function with identifiers can be in it.
     let mut program = script("plot(request.financial(input.string('A'), 'F', 'FQ'))");
     for instr in &mut program.functions[0].code {
-        if let CsilInstr::ReadDynamicRequest { func } = instr {
+        if let CsilInstr::ReadDynamicRequest { func, .. } = instr {
             *func = pinewasm_hir::RequestFunc::Quandl;
         }
     }
