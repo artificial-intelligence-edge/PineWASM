@@ -1635,7 +1635,25 @@ creation and `array.pop`/`array.shift`/`array.remove` — may stand alone withou
 the warning. A call that returns a tuple may stand alone too, without a warning
 (see [Tuples](#tuples)): it runs, and nothing reads its values. The last expression of an `if`, `switch`,
 `for` or `while` block is that block's value, not a discarded one, and never
-warns.
+gives `W0002`.
+
+**Unused requests** — a `request.*` call runs also when nothing reads its
+result, and the compiler warns with `W0017` in place of `W0002`. It looks at a
+statement that is the call, and at one that calculates its value from the call
+with an operator, `?:` or `[]`, as `request.security(...) + 1` and
+`request.security(...)[1]` do. It also looks at a statement that calls a function
+by its name, such as `f()` or `alias.f()`, when the last expression of the
+function is one of these. The
+warning is also given at the end of an `if`, `switch`, `for`, `while` or `once`
+block whose value nothing reads, and for a function that returns the tuple of a
+request
+([`a_request_statement_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs),
+[`a_value_that_comes_from_a_request_is_one_warning`](../crates/pinewasm_compiler/tests/unused_requests.rs)).
+Any other unused value keeps `W0002`: a variable that holds the result, a method
+call such as `x.f()`, and a call that has the request as an argument, such as
+`math.max(request.security(...), 1)`. Assign the result to `_` to run a request
+without the warning. A request of a tuple such as `[open, close]` cannot be a
+statement (`E0225`); write `[_, _] = request.security(...)`.
 
 **`if` / `else if` / `else`** — the condition must be `bool` (`E0208`;
 there is no implicit float→bool conversion, so `if close` is an error).
@@ -4328,7 +4346,7 @@ assignment.
 | E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
-| W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. |
+| W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017` |
 | W0003 | warning | `//@version=` value above 6 (treated as 6), in the script or in a library it imports |
 | W0004 | warning | A materialized history site, a stateful builtin, or a function reading its parameter or local history can miss bars. Inside a **series-controlled** conditional branch (an `if`/`switch` **statement or expression** branch), a slot-based site stores nothing on bars where the branch does not execute: `[n]`, `ta.change`, `ta.mom` and `ta.roc` read the last value stored as of the requested bar (before the first one, `false` for Boolean results and `na` otherwise), and `ta.sma` gets no observation. An engine-backed site's state freezes on those bars (see [`runtime.md`](runtime.md)). Input/simple-controlled branches are run-stable and do not warn. Inside a `var` initializer the construct executes only once. Inside a [loop body](#stateful-calls-in-a-loop-body) it can execute several times on a bar, or not at all. Series-controlled ternary (`?:`) branches warn too, because only the selected arm runs (see [the ternary conditional operator](#the-ternary-conditional-operator)) |
 | W0005 | warning | A repeated `//@version=` directive, which is ignored (the first one applies) |
@@ -4343,6 +4361,7 @@ assignment.
 | W0014 | warning | `request.quandl` refers to a retired data feed. Evaluating the call stops the script unless `ignore_invalid_symbol` is true. |
 | W0015 | warning | A constant title of an output other than `plot`, or the `shorttitle` of `indicator`, whose text the compiler does not know, such as `string(5)`, `"a" + na`, the result of an `if` or `switch`, or a variable that `:=` changes. The output has the name that it has without a title |
 | W0016 | warning | A loop changes a variable that the fixed symbol or timeframe of a `request.security(...)` call in it comes from, after the request. Every pass requests the value from before the loop, so the new value is not requested. Copy the value to a variable before the loop to keep it, or write a request for each value (see [requests in loops](runtime.md#requests-in-loops)). Reported once for each request and variable |
+| W0017 | warning | A statement gives the result of a `request.*` call to nothing. The call still runs. Use the result, remove the call, or assign it to `_` (see unused requests in [statements](#statements-and-scoping)). It takes the place of `W0002`, and is reported once for each statement |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,

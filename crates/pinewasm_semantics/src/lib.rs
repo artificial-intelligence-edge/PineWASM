@@ -35,6 +35,7 @@ mod suggestions;
 mod ta;
 mod ta_input_rows;
 mod uncalled_functions;
+mod unused_requests;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -590,6 +591,8 @@ struct Analyzer<'r> {
     /// The `W0016` warnings given so far. Each call of a helper in a loop would
     /// repeat the one about a request in the helper.
     looped_argument_warnings: ReportedOnce,
+    /// The `W0017` warnings given so far, which each call of a helper would repeat too.
+    unused_request_warnings: ReportedOnce,
     /// Input-display verdict (`input_display_bits`) of the initializer of a
     /// const `plot_display` alias. The folded set alone cannot tell
     /// `display.all - display.data_window - display.status_line` (valid for
@@ -1681,6 +1684,7 @@ impl<'r> Analyzer<'r> {
             for_ends: Vec::new(),
             input_default_warnings: ReportedOnce::default(),
             looped_argument_warnings: ReportedOnce::default(),
+            unused_request_warnings: ReportedOnce::default(),
             held_input_display_bits: HashMap::new(),
             default_display_masks: HashMap::new(),
             display_set_ops: HashMap::new(),

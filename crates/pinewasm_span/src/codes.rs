@@ -257,3 +257,5 @@ pub const W0015: &str = "W0015";
 /// A loop changes what the fixed symbol or timeframe of a request in it comes
 /// from, after the request. Every pass requests the value from before the loop.
 pub const W0016: &str = "W0016";
+/// A statement gives the result of a `request.*` call to nothing. The call still runs.
+pub const W0017: &str = "W0017";

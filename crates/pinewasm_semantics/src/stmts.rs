@@ -3210,6 +3210,8 @@ impl<'r> Analyzer<'r> {
             _ if expr_hir.ty.is_error() => Some(DiscardedTuple::Failed),
             _ => from_body,
         };
+        let returns_tuple = matches!(expr_hir.kind, HirExprKind::Tuple { .. })
+            && !matches!(returned, Some(DiscardedTuple::Failed));
         match returned {
             Some(tuple) => self.discarded_tuples.insert(expr.span(), tuple),
             None => self.discarded_tuples.remove(&expr.span()),
@@ -3253,11 +3255,24 @@ impl<'r> Analyzer<'r> {
                     ..
                 }
         );
-        if !expr_hir.ty.is_error()
-            && expr_hir.ty != Type::Void
-            && !ignored_result_is_intentional
-            && !is_block_tail
-        {
+        let has_result =
+            !expr_hir.ty.is_error() && expr_hir.ty != Type::Void && !ignored_result_is_intentional;
+        // A statement at the end of a block gives its value to nothing either. It has no
+        // `W0002`, so only the request is reported there.
+        let request = (has_result || returns_tuple)
+            .then(|| self.unused_request(expr))
+            .flatten();
+        if let Some(request) = request {
+            let message = format!("the result of `{request}` is not used");
+            if self.unused_request_warnings.insert((span, message.clone())) {
+                self.warning(
+                    codes::W0017,
+                    message,
+                    span,
+                    "the request still runs, but nothing reads its value",
+                );
+            }
+        } else if has_result && !is_block_tail {
             self.warning(
                 codes::W0002,
                 "expression result is discarded",
