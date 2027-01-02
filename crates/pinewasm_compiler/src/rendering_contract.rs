@@ -571,6 +571,10 @@ pub fn rendering_contract() -> serde_json::Value {
                     "RequestedFeed",
                     json(domain::<pinewasm_vm::RequestedFeed>()),
                 ),
+                (
+                    "RequestedData",
+                    json(domain::<pinewasm_vm::RequestedData>()),
+                ),
                 ("RunResult", json(domain::<crate::RunResult>())),
                 (
                     "CompileResult",
@@ -596,6 +600,10 @@ pub fn rendering_contract() -> serde_json::Value {
                 (
                     "StrategyOutcome",
                     json(domain::<pinewasm_vm::StrategyOutcome>()),
+                ),
+                (
+                    "BarMagnifierReport",
+                    json(domain::<pinewasm_vm::BarMagnifierReport>()),
                 ),
                 (
                     "StrategyTrade",
@@ -743,6 +751,15 @@ pub fn rendering_contract() -> serde_json::Value {
                     "taRuntimeParameters",
                     json(pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION),
                 ),
+                (
+                    "taRuntimeLengths",
+                    json(pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION),
+                ),
+                (
+                    "dynamicRequests",
+                    json(pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION),
+                ),
+                ("varipFields", json(pinewasm_csil::VARIP_FIELDS_ABI_VERSION)),
             ]),
         ),
         (
@@ -1154,6 +1171,7 @@ mod tests {
                 "plots",
                 "profile",
                 "realtimeTrace",
+                "requestedData",
                 "requestedFeeds",
                 "runMs",
                 "runtimeErrors",
@@ -1201,6 +1219,18 @@ mod tests {
                 "pnl",
                 "qty",
                 "sign",
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(fields("StrategyOutcome").contains("barMagnifier"));
+        assert_eq!(
+            fields("BarMagnifierReport"),
+            [
+                "barsMagnified",
+                "barsNotMatching",
+                "barsWithoutData",
+                "timeframe"
             ]
             .into_iter()
             .collect()
@@ -1326,7 +1356,10 @@ mod tests {
                 "requestPrograms": pinewasm_csil::REQUEST_PROGRAM_ABI_VERSION,
                 "requestSelectors": pinewasm_csil::REQUEST_SELECTOR_ABI_VERSION,
                 "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
-                "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION
+                "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
+                "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION,
+                "dynamicRequests": pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION,
+                "varipFields":pinewasm_csil::VARIP_FIELDS_ABI_VERSION
             })
         );
         assert_eq!(

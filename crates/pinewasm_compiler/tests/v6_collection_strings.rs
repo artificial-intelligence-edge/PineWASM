@@ -122,12 +122,12 @@ fn only_documented_element_types_are_accepted() {
 
 #[test]
 fn formatting_a_collection_is_charged_per_element_and_pattern_length() {
-    // 10,000 elements, each formatted with a 100,000-character pattern: the
+    // 10,000 elements, each formatted with a 40,960-character pattern: the
     // work is charged up front and exceeds the per-bar instruction budget,
     // instead of running uncharged.
     let source = "//@version=6\nindicator(\"Charged\")\n\
         values = array.new<int>(10000, 1)\n\
-        text = str.tostring(values, str.repeat(\"#\", 100000))\n\
+        text = str.tostring(values, str.repeat(\"#\", 40960))\n\
         plot(str.length(text))\n";
     let market = MarketData {
         open: vec![10.0],

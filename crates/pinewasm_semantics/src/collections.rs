@@ -3,6 +3,27 @@
 //! collection argument helpers.
 
 use crate::*;
+use pinewasm_hir::IntAggregate;
+
+fn integer_aggregate(func: CollectionFunc, elem: &Type) -> Option<CollectionFunc> {
+    if *elem != Type::Int {
+        return None;
+    }
+    let kind = match func {
+        CollectionFunc::ArrayMode => IntAggregate::ArrayMode,
+        CollectionFunc::ArrayPercentileNearestRank => IntAggregate::ArrayPercentileNearestRank,
+        CollectionFunc::MatrixMin => IntAggregate::MatrixMin,
+        CollectionFunc::MatrixMax => IntAggregate::MatrixMax,
+        CollectionFunc::MatrixMode => IntAggregate::MatrixMode,
+        CollectionFunc::ArrayRange => IntAggregate::ArrayRange,
+        CollectionFunc::MatrixTrace => IntAggregate::MatrixTrace,
+        CollectionFunc::ArrayMin => IntAggregate::ArrayMin,
+        CollectionFunc::ArrayMax => IntAggregate::ArrayMax,
+        CollectionFunc::ArraySum => IntAggregate::ArraySum,
+        _ => return None,
+    };
+    Some(CollectionFunc::IntAggregate(kind))
+}
 
 impl<'r> Analyzer<'r> {
     /// Check an `array.*` collection call. Collection functions have
@@ -855,8 +876,8 @@ impl<'r> Analyzer<'r> {
                                 format!(
                                     "`{}` expects an {}, found {}",
                                     func.name(),
-                                    want_arr.describe(),
-                                    arr.ty.describe()
+                                    want_arr.describe_beside(&arr.ty),
+                                    arr.ty.describe_beside(&want_arr)
                                 ),
                                 values.value.span(),
                                 format!("the inserted line must be an {}", want_arr.describe()),
@@ -902,8 +923,8 @@ impl<'r> Analyzer<'r> {
                         format!(
                             "`{}` requires two matrices of the same element type, found {} and {}",
                             func.name(),
-                            mat_ty.describe(),
-                            other.ty.describe()
+                            mat_ty.describe_beside(&other.ty),
+                            other.ty.describe_beside(&mat_ty)
                         ),
                         rest[0].value.span(),
                         "both matrices must share their element type",
@@ -942,7 +963,7 @@ impl<'r> Analyzer<'r> {
                             codes::E0234,
                             format!(
                                 "`matrix.mult` second operand must be {}, a numeric array or a compatible scalar, found {}",
-                                mat_ty.describe(), other.ty.describe()
+                                mat_ty.describe_beside(&other.ty), other.ty.describe_beside(&mat_ty)
                             ),
                             rest[0].value.span(),
                             "use a matrix of the same element type, a numeric vector, or a scalar",
@@ -978,6 +999,11 @@ impl<'r> Analyzer<'r> {
             },
             _ => unreachable!("non-matrix function routed to analyze_matrix_operation"),
         }
+
+        let (selected, result) = match integer_aggregate(func, &elem_ty) {
+            Some(overload) => (overload, Type::Int),
+            None => (selected, result),
+        };
 
         let qualifier = final_args
             .iter()
@@ -1103,8 +1129,8 @@ impl<'r> Analyzer<'r> {
                         codes::E0234,
                         format!(
                             "`map.put_all` requires two maps of the same key/value types, found {} and {}",
-                            want_ty.describe(),
-                            other.ty.describe()
+                            want_ty.describe_beside(&other.ty),
+                            other.ty.describe_beside(&want_ty)
                         ),
                         rest[0].value.span(),
                         "both maps must share key and value types",
@@ -1323,6 +1349,8 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        let obj_ty = Type::Object(type_name.to_string());
+        let type_name = ObjectTypeDecl::display_name(type_name);
         let Some(args) =
             self.bind_array_constructor_args(&format!("array.new<{type_name}>"), args, span)
         else {
@@ -1344,7 +1372,6 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        let obj_ty = Type::Object(type_name.to_string());
         let mut ok = true;
 
         // size argument (int, default 0).
@@ -1374,8 +1401,9 @@ impl<'r> Analyzer<'r> {
                 self.error(
                     codes::E0234,
                     format!(
-                        "`array.new<{type_name}>` initial must be `{type_name}` or na, found {}",
-                        hir.ty.describe()
+                        "`array.new<{type_name}>` initial must be `{}` or na, found {}",
+                        obj_ty.describe_beside(&hir.ty),
+                        hir.ty.describe_beside(&obj_ty)
                     ),
                     arg.value.span(),
                     format!("expected a `{type_name}` value"),
@@ -1432,8 +1460,9 @@ impl<'r> Analyzer<'r> {
             self.error(
                 codes::E0204,
                 format!(
-                    "`map.new<{}, {val_name}>` expects 0 arguments, found {}",
+                    "`map.new<{}, {}>` expects 0 arguments, found {}",
                     key_ty.describe(),
+                    ObjectTypeDecl::display_name(val_name),
                     args.len()
                 ),
                 span,
@@ -1628,12 +1657,15 @@ impl<'r> Analyzer<'r> {
                 continue;
             }
             let hir = self.analyze_expr(&arg.value);
-            if hir.ty.is_text_format() {
+            if hir.ty.is_text_format() || hir.ty.is_ticker_option() || hir.ty.is_merge_mode() {
                 self.error(
                     codes::E0234,
-                    "array elements cannot have built-in text_format type",
+                    format!(
+                        "array elements cannot have built-in {} type",
+                        hir.ty.describe()
+                    ),
                     arg.value.span(),
-                    "formatting constants are not string or numeric array elements",
+                    "these constants are not string or numeric array elements",
                 );
                 ok = false;
             }
@@ -1643,6 +1675,18 @@ impl<'r> Analyzer<'r> {
                     "array elements cannot have built-in plot_display type",
                     arg.value.span(),
                     "display constants are not string or numeric array elements",
+                );
+                ok = false;
+            }
+            if hir.ty.is_output_style() {
+                self.error(
+                    codes::E0234,
+                    format!(
+                        "array elements cannot have built-in {} type",
+                        hir.ty.describe()
+                    ),
+                    arg.value.span(),
+                    "style constants are not string or numeric array elements",
                 );
                 ok = false;
             }
@@ -1667,8 +1711,8 @@ impl<'r> Analyzer<'r> {
                             codes::E0234,
                             format!(
                                 "`array.from` elements must share one type, found {} and {}",
-                                prev.describe(),
-                                hir.ty.describe()
+                                prev.describe_beside(&hir.ty),
+                                hir.ty.describe_beside(prev)
                             ),
                             arg.value.span(),
                             "use elements of the same type",
@@ -1865,7 +1909,15 @@ impl<'r> Analyzer<'r> {
             .iter()
             .fold(Qualifier::Const, |q, a| q.join(a.qualifier))
             .join(Qualifier::Series);
-        let result = HirExpr {
+        let (func, ty) = match integer_aggregate(func, &elem_ty) {
+            Some(overload) => (overload, Type::Int),
+            None if func == CollectionFunc::ArrayAbs && elem_ty == Type::Int => (
+                CollectionFunc::ArrayAbsInt,
+                Type::Array(Box::new(Type::Int)),
+            ),
+            None => (func, ty),
+        };
+        HirExpr {
             kind: HirExprKind::CallCollection {
                 func,
                 args: final_args,
@@ -1873,26 +1925,6 @@ impl<'r> Analyzer<'r> {
             ty,
             qualifier,
             span,
-        };
-        // The runtime aggregate uses a numeric lane, so an integer min, max
-        // or sum is cast back to int to keep its int result.
-        if elem_ty == Type::Int
-            && matches!(
-                func,
-                CollectionFunc::ArrayMin | CollectionFunc::ArrayMax | CollectionFunc::ArraySum
-            )
-        {
-            HirExpr {
-                kind: HirExprKind::CallPure {
-                    func: PureFunc::CastInt,
-                    args: vec![result],
-                },
-                ty: Type::Int,
-                qualifier,
-                span,
-            }
-        } else {
-            result
         }
     }
 
@@ -1927,7 +1959,7 @@ impl<'r> Analyzer<'r> {
             F::ArrayRemove => (1, elem_ty.clone()),
             F::ArraySet | F::ArrayInsert => (2, Type::Void),
             F::ArrayConcat => (1, Type::Array(Box::new(elem_ty.clone()))),
-            F::ArraySlice => (2, Type::Array(Box::new(elem_ty.clone()))),
+            F::ArraySlice | F::ArrayView => (2, Type::Array(Box::new(elem_ty.clone()))),
             // fill: (value[, from[, to]]); join: () or (separator).
             F::ArrayFill => (usize::MAX, Type::Void),
             F::ArrayJoin => (usize::MAX, Type::String),
@@ -2010,13 +2042,14 @@ impl<'r> Analyzer<'r> {
                 if other.ty.is_error() {
                     return None;
                 }
-                if other.ty != Type::Array(Box::new(elem_ty.clone())) {
+                let want_ty = Type::Array(Box::new(elem_ty.clone()));
+                if other.ty != want_ty {
                     self.error(
                         codes::E0234,
                         format!(
                             "`array.concat` requires two arrays of the same element type, found {} and {}",
-                            Type::Array(Box::new(elem_ty.clone())).describe(),
-                            other.ty.describe()
+                            want_ty.describe_beside(&other.ty),
+                            other.ty.describe_beside(&want_ty)
                         ),
                         rest[0].value.span(),
                         "both arrays must hold the same element type",
@@ -2027,7 +2060,7 @@ impl<'r> Analyzer<'r> {
             }
 
             // (from: int, to: int).
-            F::ArraySlice => {
+            F::ArraySlice | F::ArrayView => {
                 let from = self.check_int_arg(func, "index_from", &rest[0])?;
                 let to = self.check_int_arg(func, "index_to", &rest[1])?;
                 final_args.push(from);
@@ -2311,7 +2344,10 @@ impl<'r> Analyzer<'r> {
         let shown = type_name
             .strip_prefix("@lib")
             .and_then(|rest| rest.split_once('.'))
-            .map_or(type_name, |(_, declared)| declared);
+            .map_or_else(
+                || ObjectTypeDecl::display_name(type_name),
+                |(_, declared)| declared,
+            );
         let field_span = arg.map_or(span, |arg| arg.value.span());
         let sort_field = if let Some(arg) = arg {
             let field = self.analyze_expr(&arg.value);
@@ -2319,7 +2355,7 @@ impl<'r> Analyzer<'r> {
                 return None;
             }
             self.defer_temporal_fixedness_at(&field, callee, "sort_field", arg.value.span());
-            if field.qualifier != Qualifier::Const {
+            if self.limited_qualifier(&field, Qualifier::Const) != Qualifier::Const {
                 self.error(
                     codes::E0234,
                     format!("`{callee}` argument `sort_field` must be const"),
@@ -2625,8 +2661,8 @@ impl<'r> Analyzer<'r> {
             codes::E0234,
             format!(
                 "`{name}` element must be {}, found {}",
-                elem_ty.describe(),
-                hir.ty.describe()
+                elem_ty.describe_beside(&hir.ty),
+                hir.ty.describe_beside(elem_ty)
             ),
             span,
             format!("expected {}", elem_ty.describe()),
@@ -2800,11 +2836,10 @@ impl<'r> Analyzer<'r> {
 
     /// `W0004` for series-materializing constructs (materialized history
     /// sites, `ta.*` call sites) that do not execute on every bar. Inside a
-    /// `var` initializer the construct executes only once, so its hidden
-    /// series records a single bar and reads over it are permanently `na`;
-    /// inside a conditional branch its hidden series is stored only on bars
-    /// where the branch executes, so history reads see `na` gaps. A loop can
-    /// run it several times on a bar, which keeps the last value, or not at all.
+    /// `var` initializer the construct executes only once. Inside a branch
+    /// it might skip bars and see older values than an unconditional site. A
+    /// loop can run it several times on a bar, which keeps the last value, or
+    /// not at all.
     pub(crate) fn warn_if_not_executed_every_bar(&mut self, what: &str, storage: &str, span: Span) {
         if self.in_var_initializer {
             // The run-once case subsumes the conditional-branch case: a
@@ -2812,7 +2847,7 @@ impl<'r> Analyzer<'r> {
             self.warning(
                 codes::W0004,
                 format!(
-                    "{what} inside a `var` initializer executes only once; the series it records will be permanently `na` after the first bar"
+                    "{what} inside a `var` initializer executes only once and cannot build a history across bars"
                 ),
                 span,
                 format!("{storage} records only the first bar it executes on"),
@@ -2835,7 +2870,7 @@ impl<'r> Analyzer<'r> {
                     "{what} inside a conditional branch should be executed on every bar for consistent results"
                 ),
                 span,
-                format!("bars where this branch does not execute record `na` in {storage}"),
+                format!("bars that skip this branch add no new value to {storage}"),
             );
         }
     }
