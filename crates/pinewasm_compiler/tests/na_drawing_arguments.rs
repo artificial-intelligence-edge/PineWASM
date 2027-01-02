@@ -212,6 +212,12 @@ fn point_constructors_take_a_bare_na_point() {
             "line.new(first_point=p, second_point=p)",
             "line.new(first_point=na, second_point=na)",
         ),
+        // The named point selects the point form, so the first `na` is a point.
+        (
+            "line.new(p, second_point=q)",
+            "line.new(na, second_point=q)",
+        ),
+        ("box.new(p, bottom_right=q)", "box.new(na, bottom_right=q)"),
         ("line.new(q, p)", "line.new(q, na)"),
         ("line.new(q, p)", "line.new(q, (na))"),
         ("line.new(q, p)", "line.new(q, close > 11 ? na : na)"),
