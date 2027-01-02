@@ -464,15 +464,23 @@ fn dynamic_input_offsets_and_values_bind_independently_on_each_run() {
     let fractional = source("float lag = input.float(1.9)\nplot((1.0 + 2.0)[lag])");
     let compiled = compile(&fractional, CompileOptions::default());
     assert!(compiled.success, "{:?}", compiled.diagnostics);
-    assert_run(
-        &run_program(
-            &compiled.program.unwrap(),
-            &market(),
-            &RunOptions::default(),
+    let program = compiled.program.unwrap();
+    // An override of the same input: -0.5 rounds down to -1.
+    let mut below_zero = RunOptions::default();
+    below_zero.inputs.insert(0, InputValue::Float(-0.5));
+    for (options, expected) in [
+        (
+            RunOptions::default(),
+            [None, Some(3.0), Some(3.0), Some(3.0)],
         ),
-        &[&[None, Some(3.0), Some(3.0), Some(3.0)]],
-        "fractional offset truncates toward zero",
-    );
+        (below_zero, [None; 4]),
+    ] {
+        assert_run(
+            &run_program(&program, &market(), &options),
+            &[&expected],
+            "a fractional offset rounds down",
+        );
+    }
 }
 
 #[test]
@@ -826,18 +834,18 @@ fn forbidden_source_targets_stay_rejected_at_static_dynamic_and_zero_offsets() {
 }
 
 #[test]
-fn newly_materialized_weak_values_keep_loop_and_buffer_limits() {
+fn newly_materialized_weak_values_warn_in_a_loop_and_keep_buffer_limits() {
     for offset in ["1", "lag"] {
         let text = source(&format!(
             "lag = input.int(1)\nfor i = 0 to 1\n    value = (1 + 2)[{offset}]\nplot(1)"
         ));
         let result = compile(&text, CompileOptions::default());
-        assert!(!result.success);
+        assert!(result.success, "{:?}", result.diagnostics);
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.code.as_deref() == Some("E0222")),
+                .any(|d| d.code.as_deref() == Some("W0004")),
             "{:?}",
             result.diagnostics
         );
