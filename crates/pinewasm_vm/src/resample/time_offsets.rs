@@ -3,13 +3,12 @@
 //! calendar can tell where a period starts.
 
 use super::{
-    week_bucket_of_day, BarDates, BucketOpens, CalendarAlignment, MarketData, SessionShape,
-    TimeframeBuckets, DAY_MS,
+    BarDates, BucketOpens, CalendarAlignment, MarketData, SessionShape, TimeframeBuckets, DAY_MS,
 };
 use crate::session::{timeframe_in_seconds, utc_from_local_ms};
 use pinewasm_tz::{
-    civil_from_days, days_from_civil, midnight_grid_end, month_start, week_end, CalendarPeriod,
-    DaySession, TimeZone,
+    civil_from_days, days_from_civil, midnight_grid_end, month_start, CalendarPeriod, DaySession,
+    TimeZone,
 };
 
 /// The local date range of a calendar bucket, end excluded.
@@ -31,8 +30,7 @@ impl TimeframeBuckets {
         )
     }
 
-    /// A week id counts weeks from Monday 1970-01-05. Every block of
-    /// multiple weeks stops at the first Monday of the following year.
+    /// Weekly buckets are identified by the local date that begins them.
     fn dates(self, id: i64) -> Option<Dates> {
         match self {
             Self::Fixed {
@@ -41,9 +39,11 @@ impl TimeframeBuckets {
                 start: id,
                 end: id + 1,
             }),
-            Self::Weeks { weeks, .. } => Some(Dates {
-                start: id * 7 + 4,
-                end: week_end(id, weeks),
+            Self::Weeks {
+                weeks, calendar, ..
+            } => Some(Dates {
+                start: id,
+                end: calendar.bounds(id, weeks).1,
             }),
             Self::Months { months, .. } => {
                 let index = id * months;
@@ -85,11 +85,15 @@ impl TimeframeBuckets {
                     end: month_start(start, months),
                 })
             }
-            Self::Weeks { weeks: 1, .. } => Some(Dates {
+            Self::Weeks {
+                weeks: 1, calendar, ..
+            } if !calendar.changes() => Some(Dates {
                 start: period.start + steps * 7,
                 end: period.end + steps * 7,
             }),
-            Self::Weeks { weeks, .. } => {
+            Self::Weeks {
+                weeks, calendar, ..
+            } => {
                 // The short final block of a year counts as one step too.
                 let mut range = period;
                 for _ in 0..steps.unsigned_abs() {
@@ -98,7 +102,7 @@ impl TimeframeBuckets {
                     } else {
                         range.end
                     };
-                    range = self.dates(week_bucket_of_day(day, weeks))?;
+                    range = self.dates(calendar.bounds(day, weeks).0)?;
                 }
                 Some(range)
             }
@@ -312,6 +316,10 @@ impl TimeframeBuckets {
         } else if let Self::Months {
             dates: BarDates::Covered(hours),
             ..
+        }
+        | Self::Weeks {
+            dates: BarDates::Covered(hours),
+            ..
         } = self
         {
             hours.date_of(zone, open)
@@ -319,7 +327,7 @@ impl TimeframeBuckets {
             shape.last_date(zone, open, period)
         } else {
             // Use the same fallback as an observed bar.
-            let fallback = shape.chart_close(zone, open, width, None)?;
+            let fallback = shape.span_end(zone, open, width, None)?;
             let close = if data.time_close.is_empty() {
                 fallback
             } else if width == DAY_MS {
@@ -340,7 +348,9 @@ impl TimeframeBuckets {
             grid.local(instant).div_euclid(DAY_MS)
         };
         match self {
-            Self::Weeks { weeks, .. } => Some(week_bucket_of_day(day, weeks)),
+            Self::Weeks {
+                weeks, calendar, ..
+            } => Some(calendar.bounds(day, weeks).0),
             Self::Months { months, .. } => {
                 let (year, month, _) = civil_from_days(day);
                 Some(super::month_bucket_id(year, month, months))

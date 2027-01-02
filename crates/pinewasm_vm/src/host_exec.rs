@@ -11,7 +11,6 @@
 //! has already charged the 1-unit dispatch cost; methods charge only their
 //! documented extras.
 
-use crate::format::format_placeholders;
 use crate::{
     timeframe_from_seconds, AlertEvent, DrawingRegistry, LogEntry, RuntimeError, RuntimeErrorKind,
     SecurityReadSpec, TableCell, Vm, INLINE_CALL_ARGS, MAX_STRING_LEN,
@@ -184,7 +183,7 @@ impl Vm {
             CsilInstr::SetCell { attrs } => self.exec_set_cell(attrs, pc),
             CsilInstr::ClearCells => self.exec_clear_cells(pc),
             CsilInstr::MergeCells => self.exec_merge_cells(pc, budget),
-            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc),
+            CsilInstr::Log { level, argc } => self.exec_log(*level, *argc, pc, budget),
             CsilInstr::Alert => self.exec_alert(pc),
             CsilInstr::AlertCondition => self.exec_alert_condition(pc),
             CsilInstr::StrConcat => self.exec_str_concat(pc, budget),
@@ -198,6 +197,14 @@ impl Vm {
             CsilInstr::ReadDynamicSecurity { .. } => Err(self.fail(
                 RuntimeErrorKind::Unsupported,
                 "per-bar request.security requires the interpreter".into(),
+                pc,
+            )),
+            CsilInstr::ReadDynamicRequest { func } => Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "request.{} with per-bar identifiers requires the interpreter",
+                    func.member()
+                ),
                 pc,
             )),
             CsilInstr::ReadSecurity {
@@ -265,15 +272,27 @@ impl Vm {
                 pc,
                 budget,
             ),
-            CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
-            CsilInstr::BuildFootprint { selector } => {
-                let value = self.build_footprint(selector, pc)?;
+            CsilInstr::ReadRequest { func: _, selector } => {
+                self.exec_read_request(selector, pc, budget)
+            }
+            CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
+                let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
+                let value = self.build_footprint(selector, levels, pc, budget)?;
+                self.push(value, pc)
+            }
+            CsilInstr::BuildFootprintRequest => {
+                let value = self.build_requested_footprint(pc, budget)?;
                 self.push(value, pc)
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
+                self.count_intrabars(selector, pc, budget)?;
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)
             }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)
+            }
+            CsilInstr::LimitRequest { expression } => self.exec_limit_request(*expression, pc),
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,
@@ -299,7 +318,7 @@ impl Vm {
             }
             CsilInstr::ReadBuiltin { source, offset } => {
                 let value = self.read_builtin(*source, *offset);
-                self.push(value, pc)
+                self.push_unlimited_text(value, pc)
             }
             CsilInstr::ReadBuiltinDynamic { source } => self.exec_read_builtin_dynamic(*source, pc),
             // A strategy chart module's orders: the host's broker is the
@@ -322,7 +341,7 @@ impl Vm {
         let offset = self.pop(pc)?;
         let value = match Self::runtime_history_offset(offset) {
             Some(offset) => {
-                let offset = self.check_dynamic_history_offset(offset, pc)?;
+                let offset = self.check_dynamic_history_offset(Some(source), offset, pc)?;
                 self.read_builtin(source, offset)
             }
             _ => Value::Na,
@@ -363,31 +382,40 @@ impl Vm {
         let value = if n <= INLINE_CALL_ARGS {
             let mut buf: [Value; INLINE_CALL_ARGS] = std::array::from_fn(|_| Value::Na);
             self.fill_call_args(&mut buf, n);
-            let projected = self.charge_pure_string_work(func, &buf[..n], pc, budget)?;
-            let value = self.call_pure(func, &buf[..n], pc, budget)?;
-            if projected.is_none() {
-                if let Value::String(s) = &value {
-                    self.reserve_string_bytes(s.len(), pc)?;
-                }
-            }
-            value
+            self.call_pure_charged(func, &buf[..n], pc, budget)?
         } else {
             let args = self.take_call_args(n);
-            let result = self
-                .charge_pure_string_work(func, &args, pc, budget)
-                .and_then(|projected| {
-                    let value = self.call_pure(func, &args, pc, budget)?;
-                    if projected.is_none() {
-                        if let Value::String(s) = &value {
-                            self.reserve_string_bytes(s.len(), pc)?;
-                        }
-                    }
-                    Ok(value)
-                });
+            let result = self.call_pure_charged(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
         self.push(value, pc)
+    }
+
+    fn call_pure_charged(
+        &mut self,
+        func: PureFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        let projected = self.charge_pure_string_work(func, args, pc, budget)?;
+        let value = self.call_pure(func, args, pc, budget)?;
+        if let Value::String(text) = &value {
+            match projected {
+                // A wide fixed-point value or long month can exceed the
+                // estimate even for a single placeholder.
+                Some(bytes) if func == PureFunc::StrFormat => {
+                    let extra = text.len().saturating_sub(bytes);
+                    self.charge_extra_work(budget, extra as u64, pc)?;
+                    self.reserve_string_bytes(extra, pc)?;
+                }
+                Some(_) => {}
+                // `format_message` has charged the work of an array expansion.
+                None => self.reserve_string_bytes(text.len(), pc)?,
+            }
+        }
+        Ok(value)
     }
 
     pub(crate) fn exec_call_pivot_point_levels(
@@ -545,14 +573,14 @@ impl Vm {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            self.call_collection(func, args, pc)?
+            self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
             if func.is_linear_cost() {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
-            let result = self.call_collection(func, &args, pc);
+            let result = self.call_collection_with_budget(func, &args, pc, budget);
             self.restore_call_args(args);
             result?
         };
@@ -626,21 +654,36 @@ impl Vm {
         Ok(())
     }
 
-    /// Whether the write at `pc` belongs to a call that writes the drawing's
-    /// anchor after it, as `set_xloc` does in programs that do not first
-    /// switch to the time anchor. The instructions of one call share its
-    /// span, and no other call writes both a coordinate and an anchor.
-    fn anchor_follows(&self, kind: DrawKind, pc: usize) -> bool {
+    /// Whether the call that holds the write at `pc` also writes one of these
+    /// fields after it. The instructions of one call share its span.
+    fn call_writes_later(&self, pc: usize, field: impl Fn(u32) -> bool) -> bool {
         let main = self.program.main();
         let Some(call) = main.source_map.get(pc) else {
             return false;
         };
-        let anchor = kind.field_index("xloc");
         call.end > call.start
             && main.code.iter().zip(&main.source_map).skip(pc + 1).any(|(instruction, span)| {
                 span == call
-                    && matches!(instruction, CsilInstr::SetField { field_idx } if Some(*field_idx) == anchor)
+                    && matches!(instruction, CsilInstr::SetField { field_idx } if field(*field_idx))
             })
+    }
+
+    /// Whether a later write judges a coordinate at `pc` by the new anchor.
+    /// Only `set_xloc` writes both. Earlier compilers stored it without the
+    /// first switch to the time anchor.
+    fn anchor_follows(&self, kind: DrawKind, pc: usize) -> bool {
+        let anchor = kind.field_index("xloc");
+        self.call_writes_later(pc, |field| Some(field) == anchor)
+    }
+
+    /// Whether the call that writes the anchor at `pc` replaces every
+    /// coordinate after it, as some stored programs do. Each of those writes
+    /// then checks its own coordinate against the new anchor.
+    fn coordinates_follow(&self, kind: DrawKind, pc: usize) -> bool {
+        (0_u32..)
+            .zip(kind.fields())
+            .filter(|(index, _)| horizontal_field(kind, *index as usize))
+            .all(|(index, _)| self.call_writes_later(pc, |field| field == index))
     }
 
     /// Whether the array that the `GetField` at `pc` reads serves only for its
@@ -921,10 +964,13 @@ impl Vm {
                 } else if kind.field_index("xloc") == Some(field_idx) && !time_mode(&value) {
                     // Old CSIL and a direct `drawing.xloc := ...` both use
                     // ordinary field writes. Validate the stored pair here.
-                    self.check_drawing_endpoints(kind, fields, pc)?;
+                    let checked = self.check_drawing_endpoints(kind, fields, pc);
+                    if checked.is_err() && !self.coordinates_follow(kind, pc) {
+                        return checked;
+                    }
                 } else if horizontal_field(kind, idx) && !time_anchored(kind, fields) {
                     let checked = self.check_drawing_index(kind, &value, pc);
-                    // The anchor that this call writes last judges the pair.
+                    // The anchor that this call writes later judges the pair.
                     if checked.is_err() && !self.anchor_follows(kind, pc) {
                         return checked;
                     }
@@ -1256,7 +1302,8 @@ impl Vm {
                 .min(history.len() - 1);
             for offset in 0..=depth {
                 let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
-                if let Some(Value::Ref(handle)) = history.get(index) {
+                if let Some(Value::Ref(handle) | Value::HistoricalRef(handle)) = history.get(index)
+                {
                     roots.push(*handle);
                     if realtime_active
                         && index != current_index
@@ -1269,7 +1316,7 @@ impl Vm {
             }
         }
         for value in self.stack.iter().chain(&self.call_args) {
-            if let Value::Ref(handle) = value {
+            if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 roots.push(*handle);
             }
         }
@@ -1525,6 +1572,7 @@ impl Vm {
         level: LogLevel,
         argc: u8,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         // Pop the argc operands (top-first), reverse to argument
         // order (format string first), then render the message with
@@ -1546,7 +1594,12 @@ impl Vm {
             Value::Na | Value::DisplacedTable(_) => String::new(),
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
-            Value::String(f) => format_placeholders(f, subs, self.data.mintick),
+            Value::String(f) => {
+                if subs.iter().any(|v| v.as_ref().is_some()) {
+                    self.charge_extra_work(budget, f.len() as u64, pc)?;
+                }
+                self.format_message(f, subs, pc, budget)?
+            }
             other => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -1601,6 +1654,10 @@ impl Vm {
                 ))
             }
         };
+        if self.realtime_active && !self.bar_is_confirmed && freq == "alert.freq_once_per_bar_close"
+        {
+            return Ok(());
+        }
         let once_per_bar = freq != "alert.freq_all";
         // Dedup per call site (keyed by this instruction's pc), not
         // globally: distinct `alert()` calls each fire, while one
@@ -1616,6 +1673,9 @@ impl Vm {
             )?;
             if once_per_bar {
                 self.alert_fired_sites.insert(pc);
+            }
+            if self.realtime_active && freq == "alert.freq_once_per_bar_close" {
+                self.closing_alerts.push((self.alerts.len(), pc));
             }
             self.alerts.push(AlertEvent {
                 bar: self.bar as u32,
@@ -1634,6 +1694,10 @@ impl Vm {
         let msg_val = self.pop(pc)?;
         let _title = self.pop(pc)?;
         let cond_val = self.pop(pc)?;
+        if self.realtime_active && (!self.bar_is_confirmed || self.alert_fired_sites.contains(&pc))
+        {
+            return Ok(());
+        }
         let fires = matches!(cond_val, Value::Bool(true));
         if fires {
             let message = match msg_val {
@@ -1657,6 +1721,13 @@ impl Vm {
                 std::mem::size_of::<AlertEvent>().saturating_add(text_bytes),
                 pc,
             )?;
+            // Mark the site only after both reservations succeeded. If the
+            // strategy recalculates on the closing tick, the rollback removes
+            // the event and the mark.
+            if self.realtime_active {
+                self.alert_fired_sites.insert(pc);
+                self.closing_alerts.push((self.alerts.len(), pc));
+            }
             self.alerts.push(AlertEvent {
                 bar: self.bar as u32,
                 message,
@@ -1681,28 +1752,26 @@ impl Vm {
                 Ok(None) => Value::Na,
                 Ok(Some((l, r))) => {
                     let combined = l.len().saturating_add(r.len());
-                    // Hard cap (like `str_repeat`): refuse to build a
-                    // string past MAX_STRING_LEN, so a doubling loop
-                    // (`s := s + s`) yields `na` instead of allocating
-                    // gigabytes.
+                    // Two strings of the script stay below this cap, and `push`
+                    // checks their characters. Long host texts can pass it:
+                    // refuse those before the result is allocated.
                     if combined > MAX_STRING_LEN {
-                        Value::Na
-                    } else {
-                        // Honest metering (like `WindowMean`): `+`
-                        // allocates `combined` bytes, so charge budget
-                        // proportional to that length. Without this a
-                        // loop of large-but-capped concatenations could
-                        // do unbounded work for a flat 1-unit cost.
-                        let extra = (combined as u64).saturating_sub(1);
-                        self.charge_extra_work(budget, extra, pc)?;
-                        self.reserve_string_bytes(combined, pc)?;
-                        // The charge already established the exact UTF-8
-                        // length. Build the result in one allocation.
-                        let mut text = String::with_capacity(combined);
-                        text.push_str(l);
-                        text.push_str(r);
-                        Value::String(text)
+                        return Err(self.string_length_error(pc));
                     }
+                    // Honest metering (like `WindowMean`): `+`
+                    // allocates `combined` bytes, so charge budget
+                    // proportional to that length. Without this a
+                    // loop of large-but-capped concatenations could
+                    // do unbounded work for a flat 1-unit cost.
+                    let extra = (combined as u64).saturating_sub(1);
+                    self.charge_extra_work(budget, extra, pc)?;
+                    self.reserve_string_bytes(combined, pc)?;
+                    // The charge already established the exact UTF-8
+                    // length. Build the result in one allocation.
+                    let mut text = String::with_capacity(combined);
+                    text.push_str(l);
+                    text.push_str(r);
+                    Value::String(text)
                 }
                 Err(crate::vm_ops::OpMismatch) => {
                     return Err(self.fail(
@@ -1723,6 +1792,14 @@ impl Vm {
     pub(crate) fn exec_cmp_eq(&mut self, negate: bool, pc: usize) -> Result<(), RuntimeError> {
         let rhs = self.pop(pc)?;
         let lhs = self.pop(pc)?;
+        // Deletion or eviction leaves stale handles in aliases and history.
+        // As with na(id), consult the live list. Either missing operand makes
+        // both equality and inequality false, even for the same stale handle.
+        if matches!((&lhs, &rhs), (Value::Ref(_), Value::Ref(_)))
+            && (self.drawing_retired(&lhs) || self.drawing_retired(&rhs))
+        {
+            return self.push(Value::Bool(false), pc);
+        }
         let value = match crate::vm_ops::cmp_eq(negate, lhs.na_observation(), rhs.na_observation())
         {
             Ok(value) => value,
@@ -1779,10 +1856,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
             if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                Some(source),
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security(
@@ -1812,10 +1899,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
             if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                None,
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
@@ -1839,7 +1936,9 @@ impl Vm {
         &mut self,
         selector: &str,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
+        self.prepare_request_counts(pc, budget)?;
         let value = self.read_host_series(selector, None, pc)?;
         self.push(value.unwrap_or(Value::Na), pc)
     }
@@ -1860,12 +1959,16 @@ impl Vm {
         let timeframe =
             self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(timeframe.0, pc)?;
+        self.prepare_request_counts(pc, budget)?;
+        self.count_chart_price(None, timeframe.0, timeframe.1, gaps_on, lookahead_on, pc)?;
         let (program, output) = read;
+        let limit = self.request_limit(timeframe, pc)?;
         let read = crate::request_program::RequestProgramRead {
             program,
             timeframe,
             gaps_on,
             lookahead_on,
+            limit,
         };
         self.read_request_program(read, output, pc, budget)
     }

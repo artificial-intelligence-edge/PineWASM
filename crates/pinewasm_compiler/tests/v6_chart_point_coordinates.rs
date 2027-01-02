@@ -529,6 +529,48 @@ fn changing_anchor_evaluates_coordinates_then_mode_once() {
 }
 
 #[test]
+fn set_xloc_leaves_the_anchor_and_the_coordinates_of_the_call() {
+    for (new, set, fields) in [
+        (
+            "line.new(1, 10, 3, 14)",
+            "line.set_xloc(d, d.get_x2(), d.get_x1(), xloc.bar_index)",
+            json!({"x1": 3, "x2": 1, "xloc": "xloc.bar_index"}),
+        ),
+        (
+            "line.new(time, 10, time + 1, 14, xloc=xloc.bar_time)",
+            "line.set_xloc(d, 2, 4, xloc.bar_index)",
+            json!({"x1": 2, "x2": 4, "xloc": "xloc.bar_index"}),
+        ),
+        (
+            "line.new(1, 10, 3, 14)",
+            "line.set_xloc(d, 1000000, 2000000, xloc.bar_time)",
+            json!({"x1": 1_000_000, "x2": 2_000_000, "xloc": "xloc.bar_time"}),
+        ),
+        (
+            "box.new(time, 14, time + 1, 10, xloc=xloc.bar_time)",
+            "box.set_xloc(d, 2, 4, xloc.bar_index)",
+            json!({"left": 2, "right": 4, "xloc": "xloc.bar_index"}),
+        ),
+        (
+            "label.new(time, 14, xloc=xloc.bar_time)",
+            "label.set_xloc(d, 2, xloc.bar_index)",
+            json!({"x": 2, "xloc": "xloc.bar_index"}),
+        ),
+    ] {
+        let result = run(&format!(
+            "var d = {new}\nif bar_index == 5\n    {set}\nplot(close)"
+        ));
+        let drawings = serde_json::to_value(&result.drawings).unwrap();
+        let kind = format!("{}s", new.split('.').next().unwrap());
+        let kind = if kind == "boxs" { "boxes" } else { &kind };
+        let actual = &drawings[kind][0]["fields"];
+        for (name, value) in fields.as_object().unwrap() {
+            assert_eq!(&actual[name], value, "{set}: {name} in {drawings}");
+        }
+    }
+}
+
+#[test]
 fn unchanged_old_endpoints_copies_and_retired_drawings_are_left_alone() {
     run("var l = line.new(-10000, high, 0, low)\nl.set_y1(high)\nl.set_x2(bar_index)\nv = label.new(bar_index, close)\nv.delete()\nv.set_x(bar_index + 501)\nplot(close)");
     // The script gives a copy no coordinate. It keeps the ones that were
@@ -563,7 +605,7 @@ fn unchanged_old_endpoints_copies_and_retired_drawings_are_left_alone() {
 }
 
 /// The form in which earlier compilers stored `set_xloc`: one plain write per
-/// field in argument order, the anchor last, all with the span of the call.
+/// field, the anchor last or first, all with the span of the call.
 /// Each group of assignments in `body` becomes such a call.
 fn stored_program(body: &str, groups: usize) -> pinewasm_compiler::Program {
     use pinewasm_csil::CsilInstr::{ReadUserSlot, SetField};
@@ -590,7 +632,7 @@ fn stored_program(body: &str, groups: usize) -> pinewasm_compiler::Program {
 }
 
 #[test]
-fn a_stored_program_that_writes_the_anchor_last_checks_the_new_pair() {
+fn a_stored_set_xloc_checks_the_new_pair_wherever_it_writes_the_anchor() {
     let bars = 4_usize;
     let market = MarketData {
         open: vec![10.0; bars],
@@ -634,6 +676,30 @@ fn a_stored_program_that_writes_the_anchor_last_checks_the_new_pair() {
         assert_eq!(error.kind, pinewasm_compiler::RuntimeErrorKind::Unsupported);
         assert_eq!(error.bar_index, Some(0), "{new}");
     }
+    // With the anchor first, each coordinate after it is checked against it.
+    for (kind, new, [a, b]) in [
+        ("line", "time, low, time, high", ["x1", "x2"]),
+        ("box", "time, high, time, low", ["left", "right"]),
+        ("label", "time, high", ["x", "x"]),
+    ] {
+        for (x, stops) in [("bar_index + 500", false), ("bar_index + 501", true)] {
+            for fields in [[a, b], [b, a]] {
+                let [last, first] = fields;
+                let body = format!("d = {kind}.new({new}, xloc=xloc.bar_time)\nd.xloc := xloc.bar_index\nd.{first} := bar_index\nd.{last} := {x}\nplot(d.{last} - bar_index)\n");
+                let r = run(&stored_program(&body, 1));
+                assert_eq!(r.runtime_errors.len(), usize::from(stops), "{body}");
+                if !stops {
+                    assert_eq!(r.plots[0].values, vec![Value::Float(500.0); 4], "{body}");
+                }
+            }
+        }
+    }
+    // An anchor that only one of two coordinates follows checks the other.
+    let one = "d = line.new(time, low, time, high, xloc=xloc.bar_time)\nd.xloc := xloc.bar_index\nd.x2 := bar_index\nplot(close)\n";
+    assert_eq!(
+        run(&stored_program(one, 1)).runtime_errors[0].bar_index,
+        Some(0)
+    );
     // A write of one call never relies on the anchor of another.
     let two = "d = line.new(bar_index, low, bar_index, high)\nd.x1 := time\nd.x2 := bar_index\nd.x1 := bar_index\nd.xloc := xloc.bar_time\nplot(close)\n";
     assert_eq!(
