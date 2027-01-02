@@ -1176,7 +1176,9 @@ grouped into alias classes (a value that provably cannot be a heap handle,
 such as a number read from an object field every write to which is a number,
 joins none), and `runtime.error`, a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) holds one,
-`math.random` and unknown opcodes are always live. A `ta.sma` or `ta.change` call
+`math.random` and unknown opcodes are always live. The error that the compiler adds
+to `line.get_price`, for a line with `xloc.bar_time`, is live only when the price is
+(`a_display_price_of_a_line_leaves_the_module_with_its_check`). A `ta.sma` or `ta.change` call
 of the chart whose length follows inputs stays in place, with the check of that length,
 unless the call reads the length on each bar. What else only erased code read goes with
 it: a request, also one that the module cannot serve, a pivot whose widths are read on

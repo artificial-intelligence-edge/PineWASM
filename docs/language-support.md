@@ -2781,7 +2781,10 @@ the call, so `l.set_xy2(x, l.get_price(x))` extends a line along its slope
   `set_bottom_right_point` read the point's `index`→x-field and `price`→y-field.
 - **`line.get_price(id, x)`** returns the interpolated price on the line at bar
   `x`: `y1 + (x - x1) * (y2 - y1) / (x2 - x1)` (extrapolating outside the
-  segment).
+  segment). The line must use `xloc.bar_index` at the time of the call. For a
+  line that uses `xloc.bar_time` the call stops the run with a runtime error, as the
+  [reference](https://www.tradingview.com/pine-script-reference/v6/#fun_line.get_price)
+  says. An `na` or deleted line gives `na`, whichever `xloc` it had.
 - **Box text/extent & label metadata** — the `box` schema now carries
   `extend`/`xloc`/`text`/`text_color`/`text_size`/`text_halign`/`text_valign`/
   `text_font_family`/`text_wrap`/`text_formatting`, and `label` carries

@@ -1927,6 +1927,21 @@ fn input_feature(program: &CsilProgram, input: u32) -> &'static str {
     }
 }
 
+/// Whether `pc` raises the error that the compiler adds to `line.get_price`
+/// for a line with times. Its text has the span of the call. The text of a
+/// `runtime.error` in the script has a span of its own.
+pub(crate) fn is_line_price_error(program: &CsilProgram, pc: usize) -> bool {
+    let main = program.main();
+    let Some(text) = pc.checked_sub(1) else {
+        return false;
+    };
+    matches!(main.code.get(pc), Some(CsilInstr::RuntimeError))
+        && matches!(main.code.get(text), Some(CsilInstr::PushStr(text))
+            if program.constants.get(*text as usize).map(String::as_str)
+                == Some(pinewasm_hir::LINE_PRICE_ANCHOR_ERROR))
+        && main.source_map.get(text) == main.source_map.get(pc)
+}
+
 /// Only report the source call that requires a host. A compiler-supplied
 /// argument or drawing guard shares the span of that call. An explicit
 /// argument or `na` test has its own span.
@@ -1955,6 +1970,18 @@ fn implicit_host_site(program: &CsilProgram, analysis: &analysis::Analysis, pc: 
             let field = (*target as usize).saturating_add(1);
             matches!(main.code.get(field), Some(CsilInstr::GetField { .. })) && shared(field)
         }
+        // `line.get_price` compares the anchor of its line with two texts
+        // and stops the run for a line with times.
+        (Some(CsilInstr::CmpEq), _) => {
+            let Some(field) = pc.checked_sub(2) else {
+                return false;
+            };
+            matches!(main.code.get(field), Some(CsilInstr::GetField { .. }))
+                && matches!(main.code.get(field + 1), Some(CsilInstr::PushStr(_)))
+                && main.source_map.get(field + 1) == Some(span)
+                && shared(field)
+        }
+        (Some(CsilInstr::RuntimeError), _) => is_line_price_error(program, pc),
         _ => false,
     }
 }

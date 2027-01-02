@@ -3353,6 +3353,10 @@ pub struct DynamicSecurity {
 /// Both forms of a counted loop report the same runtime step error.
 pub const LOOP_STEP_ERROR: &str = "'step' in loop must be greater than zero.";
 
+/// `line.get_price` reports this for a line whose x-coordinates are times.
+pub const LINE_PRICE_ANCHOR_ERROR: &str =
+    "line.get_price() needs a line with xloc.bar_index, and this line uses xloc.bar_time.";
+
 /// A positive literal step needs no runtime guard, whether the loop stays
 /// a `For` or uses a `While` to run its end's statements at each check.
 pub fn positive_literal_step(expr: &HirExpr) -> bool {
@@ -3798,8 +3802,9 @@ pub enum HirExprKind {
     /// receiver is not re-registered) and its four endpoint fields
     /// (`x1`,`y1`,`x2`,`y2`) are read from the captured handle; the result is
     /// `y1 + (x - x1) * (y2 - y1) / (x2 - x1)` (linear interpolation,
-    /// extrapolating outside the segment). `ty` is `Type::Float`. An `na`
-    /// receiver is a structured runtime error.
+    /// extrapolating outside the segment). A line whose x-coordinates are
+    /// times stops the run with [`LINE_PRICE_ANCHOR_ERROR`]. `ty` is
+    /// `Type::Float`. An `na` or deleted line gives `na`.
     LineGetPrice {
         obj: Box<HirExpr>,
         recv_slot: SeriesSlot,

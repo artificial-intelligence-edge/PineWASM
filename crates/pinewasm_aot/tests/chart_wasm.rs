@@ -998,6 +998,33 @@ fn hosted_instructions_match_the_interpreter() {
     }
 }
 
+/// `line.get_price` stops a linked module as it stops the interpreter when the
+/// line has bar times, and gives the price for a line with bar indices.
+#[test]
+fn the_price_of_a_line_with_bar_times_stops_a_linked_module() {
+    for (body, stop) in [
+        ("var l = line.new(0, 1.0, 10, 11.0)\nif bar_index == 5\n    l.set_xloc(time, time + 1000, xloc.bar_time)\nplot(l.get_price(bar_index))\n", Some(5)),
+        ("l = line.new(time, low, time + 1000, high, xloc = xloc.bar_time)\nplot(close)\nplot(line.get_price(l, bar_index))\n", Some(0)),
+        ("l = line.new(time, low, time + 1000, high, xloc = xloc.bar_time)\nl.delete()\nplot(l.get_price(bar_index))\n", None),
+        ("var l = line.new(0, 1.0, 10, 11.0)\nplot(l.copy().get_price(bar_index))\n", None),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Price\", overlay=true)\n{body}");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let data = synthetic_data(37);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        let expected = if stop.is_some() {
+            Agreement::Stopped
+        } else {
+            Agreement::Finished
+        };
+        assert_eq!(assert_agrees(&reference, &chart, body), expected, "{body}");
+        assert_eq!(reference.errors.first().and_then(|e| e.bar_index), stop, "{body}");
+    }
+}
+
 #[test]
 fn array_insertion_uses_the_full_index_in_the_linked_host() {
     let options = RunOptions::default();
