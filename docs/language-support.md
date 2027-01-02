@@ -674,10 +674,9 @@ EXPONENT ::= ( "e" | "E" ) [ "+" | "-" ] DIGITS
   round (e.g. `9007199254740993 % 2` is `1`). Float-form literals are not
   range-checked.
 - There are no hex/binary number literals or digit separators.
-- History offsets are numeric: an int-form literal (`close[1]`) or an `int`- or
-  `float`-typed expression (`close[n]`, `close[1.5]`). A fractional offset
-  truncates toward zero. A string or `bool` offset is `E0210`.
-  See [History references](#history-references).
+- A history offset is any `int` or `float` value: `close[1]`, `close[1.0]` or
+  `close[n]`. A fraction rounds down, so `close[1.8]` is `close[1]`. A string or
+  `bool` offset is `E0210`. See [History references](#history-references).
 
 **String literals**: single- or double-quoted, or triple-quoted multiline:
 
@@ -1053,10 +1052,11 @@ sign = switch          // subjectless: arms are bool conditions
   `math.floor`/`math.round`. The quotient is accepted in
   an `int` variable or argument; the VM preserves the fraction until an operation
   explicitly discards it. Anything that can only use a whole number reads
-  the whole part (truncated toward zero): a history offset, an array or
-  matrix index or size, a length, a value stored in an `int` array, matrix,
+  the whole part (truncated toward zero): an array or matrix index or
+  size, a length, a value stored in an `int` array, matrix,
   map or object field, a drawing coordinate, a precision, a table cell (see
-  "Integer-only consumers" below). A constant folded for an integer-only
+  "Integer-only consumers" below). A history offset rounds down instead (see
+  [History references](#history-references)). A constant folded for an integer-only
   setting (an `input.int` default) is whole in the same way. Native WebAssembly lowers the quotient
   exactly in some shapes and carries any other kept quotient as float code,
   on the chart tier and in standalone export alike
@@ -1137,8 +1137,10 @@ history regardless of their value qualifier:
   5000) — or an
   `int`- or `float`-typed expression (`close[n]` with `n` a numeric
   variable, `close[bar_index - 1]`, `close[1.5]`) resolved at run time;
-  fractional values truncate toward zero. A nonnumeric offset such as
-  `close["x"]` is `E0210`. For a dynamic offset the
+  fractional values round down, as the
+  [reference](https://www.tradingview.com/pine-script-reference/v6/) says for
+  `[]`, so `close[1.8]` is `close[1]` and `close[-0.5]` is `close[-1]`. A
+  nonnumeric offset such as `close["x"]` is `E0210`. For a dynamic offset the
   referenced bar is `current_bar - n`. A negative offset (future bar), an
   offset beyond the available history, or an `na` offset is unavailable:
   Boolean history yields `false`, while non-Boolean history yields `na`
@@ -1156,7 +1158,7 @@ history regardless of their value qualifier:
   `float(2)[1]`, `close[1][2]` — allocates a **hidden series slot** for the syntactic
   site: the expression is evaluated, stored into the hidden slot for the
   current bar, and the slot is read back at offset `n` (a literal read, or
-  a dynamic `READ_USER_SLOT_DYNAMIC` when `n` is an int expression —
+  a dynamic `READ_USER_SLOT_DYNAMIC` when `n` is a numeric expression —
   `(close - open)[i]`). Hidden slots carry compiler-generated names (`%h0`,
   `%h1`, ...) that no source identifier can collide with; they appear in
   slot tables and debug dumps but never participate in name lookup, and
@@ -1912,8 +1914,8 @@ Other rules:
   When a series condition can skip a call on the right of `and` or `or`,
   `W0008` points to the call that would skip those stores. For example,
   given `f(x) => x[1]`, move `f(close)` before `enabled and f(close) > 0`
-  and use its saved result. A fixed offset that truncates to zero needs
-  only the current bar. An input default of zero can still be overridden
+  and use its saved result. A fixed offset that rounds down to zero or
+  less needs no earlier bar. An input default of zero can still be overridden
   ([`lazy_function_history_warns_once_at_the_skipped_call`](../crates/pinewasm_semantics/src/tests.rs),
   [`imported_history_warnings_point_to_the_skipped_call_in_its_own_source`](../crates/pinewasm_compiler/tests/libraries.rs)).
 
@@ -3728,7 +3730,7 @@ assignment.
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format` value, or one of these, other than a number, is the `var` of `max_bars_back`; computed weak-qualifier values can materialize history |
-| E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets truncate toward zero |
+| E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
 | E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
@@ -3889,8 +3891,8 @@ status.
    5000 bars back, or 10,000 on `open`, `high`, `low`, `close` and `time`,
    `E0233` beyond, raising the effective `max_bars_back`
    ceiling to its depth); an `int`- or `float`-typed
-   expression (`close[n]`) is resolved at run time, truncating fractional
-   offsets toward zero, and checked against that effective ceiling.
+   expression (`close[n]`) is resolved at run time, rounding fractional
+   offsets down, and checked against that effective ceiling.
    A non-negative dynamic offset above the ceiling raises
    `HistoryBufferLimitExceeded`. When the ceiling is 5000, the limit for
    `open`, `high`, `low`, `close` and `time` is 10,000. Unavailable history,

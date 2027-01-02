@@ -12464,8 +12464,8 @@ fn kept_integer_division_runs_natively_on_the_chart_tier() {
             compared += 1;
         }
     }
-    // 59 of the 60 shapes at 8 input values.
-    assert_eq!(compared + failed_in_both, 59 * 8);
+    // 60 of the 61 shapes at 8 input values.
+    assert_eq!(compared + failed_in_both, 60 * 8);
     assert!(fractional > 400, "only {fractional} fractional samples");
     eprintln!(
         "{compared} scripts compared, {fractional} fractional samples, {failed_in_both} failed in both"

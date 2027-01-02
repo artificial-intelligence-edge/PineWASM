@@ -3223,14 +3223,14 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             .instruction(&I::Select);
     }
 
-    /// Before the `int(...)` a chart-tier carry put in front of a history
-    /// offset (`Carried::offset_casts`), with the offset on the stack as an
+    /// Before the `math.floor` a chart-tier carry put in front of a history
+    /// offset (`Carried::offset_floors`), with the offset on the stack as an
     /// f64: hand the run back when the offset is one the interpreter reads
-    /// and the cast's cell cannot hold. The interpreter takes a float offset
+    /// and the cell it fills cannot hold. The interpreter takes a float offset
     /// below 2^64 as that many bars (`vm_f64_ops::history_offset`), and every
     /// one from 2^63 up is past `max_bars_back`, where it stops the run. The
-    /// cast would make it `na`, which reads as `na` and lets the run go on.
-    /// Any other value is left to the cast: the two agree on it. Uses `tf0`.
+    /// conversion would make it `na`, which reads as `na` and lets the run go
+    /// on. The two agree on every other value. Uses `tf0`.
     ///
     /// Only a linked chart module carries the guard. Its stops are the
     /// interpreter's errors or hand-backs (docs/aot.md §14); a module that
@@ -3240,7 +3240,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
             || !self
                 .ctx
                 .carry
-                .is_some_and(|carry| carry.offset_casts.contains(&pc))
+                .is_some_and(|carry| carry.offset_floors.contains(&pc))
         {
             return;
         }

@@ -3116,11 +3116,11 @@ impl<'r> Analyzer<'r> {
             _ => None,
         };
         let Some(offset_value) = offset_value else {
-            // Not a literal. A numeric offset, including a float, truncates
-            // toward zero when the read executes. Non-numeric
-            // offsets are still `E0210`. The read is resolved at run time against the
-            // slot's history (out-of-range / `na` offset → `na`), so the
-            // static `E0233` limit does not apply.
+            // Not a literal. A numeric offset, including a float, rounds down
+            // when the read executes. Non-numeric offsets are still `E0210`.
+            // The read is resolved at run time against the slot's history
+            // (out-of-range / `na` offset → `na`), so the static `E0233`
+            // limit does not apply.
             return self.analyze_history_dynamic(target, offset, span);
         };
 
@@ -3206,7 +3206,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `expr[offset]` where `offset` is not an integer literal. The offset must
-    /// be a numeric expression; fractional values truncate toward zero at
+    /// be a numeric expression; fractional values round down at
     /// run time (`current_bar - offset`, out-of-range / `na` → `na`). A
     /// nonnumeric offset is `E0210`.
     pub(crate) fn analyze_history_dynamic(

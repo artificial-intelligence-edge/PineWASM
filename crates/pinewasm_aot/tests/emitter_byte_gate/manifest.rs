@@ -14913,13 +14913,13 @@ chart	native	5dbe9fd865e2	6	da7f6f7be4c6
 strategy	ok	5e54dcdc6c96	242	83df3c0e3c60
 indicator	ok	011122ad03ed	242	21fba0f00eac
 P	matrix:int.quotient|close[v]|float
-chart	native	93cbf18a0bc0	6	c52da2f9b4f9
-strategy	ok	cb22e3e5681d	242	2c105d60bc74
-indicator	ok	ecef9cac0b91	242	ee2497b0b75a
+chart	native	256e446853a2	6	4efa27733350
+strategy	ok	5ba56df7e69d	242	e1d2d4d16e66
+indicator	ok	6bd5a7f717f3	242	16dd8d896d2e
 P	matrix:int.quotient|close[v]|direct
-chart	native	69f1ce0b0840	6	15eff91786eb
-strategy	ok	406c3606225d	242	1bb08174cca2
-indicator	ok	97565b369ad3	242	14162326cab9
+chart	native	89693cc93364	6	c023ba9345cc
+strategy	ok	337a088f67e6	242	ea7d3fecdd93
+indicator	ok	44bd62aa5f57	242	4e5b5179bad5
 P	matrix:int.quotient|int(v/2)|widen
 chart	native	438c0ba6def0	6	5428ac5d09e0
 strategy	ok	3897db020fba	242	4c3334957bd6
@@ -15685,13 +15685,13 @@ chart	native	a8a6a41a2709	6	98ac4787873c
 strategy	ok	3b3a39b677a5	242	c3b5330d1527
 indicator	ok	10f2773433a5	242	6ca40564136b
 P	matrix:int.quotient.var|close[v]|float
-chart	native	fcff52185a24	6	1acde866de54
-strategy	ok	4e4edfe9212b	242	92c4193bff78
-indicator	ok	ebc857a3ff52	242	ef315fd7373c
+chart	native	b20db5da1000	6	0689f32439d0
+strategy	ok	7fb22682ffef	242	c79d16289d3d
+indicator	ok	47e84e3c2d17	242	a4f01652623d
 P	matrix:int.quotient.var|close[v]|direct
-chart	native	f5c8af85da02	6	9323f4e07874
-strategy	ok	52cd3e9066f2	242	133ef7c96a9c
-indicator	ok	d37d422418d0	242	aae3a4215456
+chart	native	845d9c354d8a	6	09128e43f87c
+strategy	ok	4c6a612413b5	242	02d8a412f11d
+indicator	ok	d6bd784da2ed	242	b3a73517e711
 P	matrix:int.quotient.var|int(v/2)|widen
 chart	native	1fb67dd2359e	6	019fd439ba53
 strategy	ok	4ccb045c1ba1	242	aebd0bac1998

@@ -2545,7 +2545,8 @@ impl UnOp {
 }
 
 /// A run-constant numeric history index. Arithmetic retains fractional Pine
-/// integer division; truncation happens only at an explicit cast or index use.
+/// integer division until an explicit cast (whole part) or the index use
+/// (rounded down).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HtfHistoryOffset {
     Int(i64),
@@ -2797,7 +2798,7 @@ pub enum HtfExpr {
         source: Box<HtfExpr>,
     },
     /// History whose offset is run-constant numeric input arithmetic.
-    /// Binds and truncates the index before evaluating requested bars.
+    /// Binds and rounds down the index before evaluating requested bars.
     HistoryInput {
         history_slot: u32,
         offset: HtfHistoryOffset,

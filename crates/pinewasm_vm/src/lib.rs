@@ -4726,8 +4726,8 @@ pub(crate) mod vm_offset {
         Cell(usize),
     }
 
-    /// Decode the whole-integer payload; Pine int division may also carry a
-    /// fractional runtime value, which the VM truncates before this kernel.
+    /// Decode the whole-integer payload. A fractional runtime value does not
+    /// come here: `vm_f64_ops::history_offset` rounds it down.
     #[inline]
     pub(crate) fn decode_offset(raw: Option<i64>) -> Option<u64> {
         match raw {
@@ -7482,6 +7482,15 @@ impl Vm {
     /// Non-finite input data is normalized to `na` at the read boundary.
     fn runtime_history_offset(value: Value) -> Option<u64> {
         vm_ops::history_offset(&value)
+    }
+
+    /// A run-time window length: the whole part of the number, unlike a
+    /// history offset, which rounds down.
+    fn runtime_window_length(value: Value) -> Option<u64> {
+        vm_ops::history_offset(&match value {
+            Value::Float(x) => Value::Float(x.trunc()),
+            other => other,
+        })
     }
 
     /// `source` is the built-in series the offset reads, if it reads one.
@@ -16102,7 +16111,7 @@ impl Vm {
             }
             CsilInstr::WindowMeanDynamic { slot } => {
                 let value = self.pop(pc)?;
-                let length = Self::runtime_history_offset(value).ok_or_else(|| {
+                let length = Self::runtime_window_length(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
                         format!("ta.sma length must be an integer from 1 to {MAX_WINDOW_LENGTH}"),
@@ -16120,7 +16129,7 @@ impl Vm {
             }
             CsilInstr::WindowExtremumDynamic { slot, highest } => {
                 let value = self.pop(pc)?;
-                let length = Self::runtime_history_offset(value).ok_or_else(|| {
+                let length = Self::runtime_window_length(value).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::InvalidTaLength,
                         format!(

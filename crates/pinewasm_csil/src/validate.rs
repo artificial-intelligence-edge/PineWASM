@@ -2609,7 +2609,7 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
             vec![Req::Numeric, Req::Numeric]
         }
         CsilInstr::F64Neg | CsilInstr::PlotF64 { .. } => vec![Req::Exact(F64)],
-        // Numeric offsets are accepted and fractional values are truncated at
+        // Numeric offsets are accepted and fractional values round down at
         // runtime; dynamic numeric windows likewise accept numeric lengths.
         CsilInstr::ReadBuiltinDynamic { .. }
         | CsilInstr::ReadUserSlotDynamic { .. }
