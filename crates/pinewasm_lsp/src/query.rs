@@ -291,7 +291,7 @@ pub fn checked_rename(
             "`{new_name}` is reserved by the compiler as a built-in callable"
         ));
     }
-    if is_builtin_series_name(new_name) {
+    if symbol.kind != LocalSymbolKind::Function && is_builtin_series_name(new_name) {
         return Err(format!(
             "`{new_name}` is reserved by the compiler as a built-in series"
         ));
@@ -930,6 +930,26 @@ indicator("😀")
             let result = query(fixture(fixture_name)).unwrap();
             let markdown = result.data["markdown"].as_str().unwrap();
             assert!(markdown.contains(expected), "{fixture_name}: {markdown}");
+        }
+    }
+
+    #[test]
+    fn hover_shows_a_series_symbol_and_timeframe_for_request_security() {
+        let request = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "document": {
+                "id": "main",
+                "version": "1",
+                "source": "//@version=6\nindicator(\"Request\")\nplot(request.security(syminfo.tickerid, \"1W\", close))\n",
+            },
+            "capability": "hover",
+            "position": { "line": 2, "character": 15 },
+        }))
+        .unwrap();
+        let result = query(request).unwrap();
+        let markdown = result.data["markdown"].as_str().unwrap();
+        for expected in ["symbol: series string", "timeframe: series string"] {
+            assert!(markdown.contains(expected), "{markdown}");
         }
     }
 

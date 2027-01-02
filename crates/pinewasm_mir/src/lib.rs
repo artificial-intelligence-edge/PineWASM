@@ -124,6 +124,7 @@ pub enum MirInstr {
     ReadDynamicRequest {
         dst: ValueId,
         func: pinewasm_hir::RequestFunc,
+        currency: pinewasm_hir::CurrencyOperand,
         args: Vec<ValueId>,
         span: Span,
     },
@@ -694,6 +695,12 @@ pub struct SlotDef {
     /// the field existed deserialize as plain `var`/non-persistent slots.
     #[serde(default)]
     pub varip: bool,
+    /// True only for a `varip` slot whose type can hold a user-defined object,
+    /// directly or in a collection. The rollback of such an object follows its
+    /// fields. Omitted from the serialized form when false, so other programs
+    /// serialize exactly as they did before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_objects: bool,
     /// Declared lane: every value stored here is na or has this runtime tag.
     /// `None` means no claim; the slot is dynamically typed. Omitted from the
     /// serialized form when `None`, so a program without declarations
@@ -916,11 +923,19 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                     );
                 }
                 MirInstr::ReadDynamicRequest {
-                    dst, func, args, ..
+                    dst,
+                    func,
+                    currency,
+                    args,
+                    ..
                 } => {
+                    let named = match currency {
+                        pinewasm_hir::CurrencyOperand::Absent => String::new(),
+                        named => format!("{named:?} "),
+                    };
                     let _ = writeln!(
                         out,
-                        "  v{} = read_dynamic_request {} {args:?}",
+                        "  v{} = read_dynamic_request {} {named}{args:?}",
                         dst.0,
                         func.member()
                     );

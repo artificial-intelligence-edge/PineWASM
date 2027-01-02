@@ -1613,6 +1613,58 @@ mod tests {
     }
 
     #[test]
+    fn a_function_named_like_a_built_in_variable_keeps_both_meanings() {
+        let hover = |body: &str| {
+            editor_request(body, "hover")["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        for body in [
+            "hi|gh(k) => high + k\nplot(high(1))",
+            "high(k) => high + k\nplot(hi|gh(1))",
+        ] {
+            assert!(hover(body).contains("Declared on line 3"), "{body}");
+        }
+        for body in [
+            "high(k) => hi|gh + k\nplot(high(1))",
+            "high(k) => high + k\nplot(hi|gh)",
+        ] {
+            assert!(hover(body).contains("series float"), "{body}");
+        }
+        let result = editor_request("high(k) => high + k\nplot(hi|)", "completion");
+        let inserts: Vec<_> = (result.as_array().unwrap().iter())
+            .filter(|item| item["label"] == "high")
+            .map(|item| item["insertText"].as_str().unwrap())
+            .collect();
+        assert_eq!(inserts, ["high(", "high"]);
+        // A variable of the name takes the built-in's place.
+        let result = editor_request("high = 1\nhigh(k) => k\nplot(hi|)", "completion");
+        let items = result.as_array().unwrap();
+        let found = items.iter().filter(|item| item["label"] == "high");
+        assert_eq!(found.count(), 2);
+        let result = editor_request("high(k) => high + k\nplot(high(|))", "signature");
+        let label = result["signatures"][0]["label"].as_str().unwrap();
+        assert!(label.starts_with("high(k"), "{label}");
+    }
+
+    #[test]
+    fn semantic_tokens_tell_such_a_function_from_the_built_in_variable() {
+        let (sandbox, root) = scratch_workspace("tokens");
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        state.update_document(uri.clone(), 1, "high() => high\nx = high()\n".to_string());
+        let params = json!({"textDocument":{"uri":uri}});
+        let tokens = semantic_tokens(&state, serde_json::from_value(params).unwrap()).unwrap();
+        let kinds: Vec<_> = (tokens["data"].as_array().unwrap().chunks(5))
+            .map(|token| token[3].as_u64().unwrap())
+            .collect();
+        // Function, variable; variable `x`, function.
+        assert_eq!(kinds, [2, 3, 3, 2]);
+        std::fs::remove_dir_all(sandbox).unwrap();
+    }
+
+    #[test]
     fn drawing_signatures_keep_overloads_named_parameters_and_method_arguments() {
         let result = editor_request(
             "a = line.new(first_point=chart.point.from_index(0, 1.0), second_point=|)",
@@ -2160,7 +2212,7 @@ mod tests {
         let uri = Url::from_file_path(&file).unwrap();
         state.update_document(uri.clone(), 1, source.to_string());
 
-        for new_name in ["plot", "color"] {
+        for new_name in ["plot", "color", "time"] {
             let params = RenameParams {
                 text_document_position: TextDocumentPositionParams::new(
                     TextDocumentIdentifier::new(uri.clone()),

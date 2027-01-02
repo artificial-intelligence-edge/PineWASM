@@ -1239,7 +1239,9 @@ impl<'r> Analyzer<'r> {
             // or a const-folding concatenation) is known at compile time:
             // validate it as the literal would be, and pass it as one.
             let folded = match &tf_stmt {
-                Some(HirStmt::Assign { value, .. }) if !self.temporal_dependencies(value) => {
+                Some(HirStmt::Assign { value, .. })
+                    if value.ty == Type::String && !self.temporal_dependencies(value) =>
+                {
                     match self.const_input_value_from_hir(value) {
                         Some(InputValue::String(literal)) => Some(literal),
                         _ => None,

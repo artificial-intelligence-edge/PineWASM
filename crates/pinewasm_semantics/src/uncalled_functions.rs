@@ -313,7 +313,7 @@ impl<'r> Analyzer<'r> {
                 type_name,
                 member,
                 span,
-            } => self.report_unknown_type_member(&type_name, member, span),
+            } => self.report_unknown_type_member(&type_name, member, span, None),
             Finding::UnknownListMethod { kind, method, span } => {
                 let list = Type::Array(Box::new(Type::Object(kind.type_name().to_string())));
                 self.report_unknown_method(&list.describe(), "array", method, span);
@@ -779,7 +779,13 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((prefix, member)) = name.rsplit_once('.') {
             let find = |name: &str| analyzer.object_type_name(name);
             if let Some(type_name) = found_once(&self.names.types, prefix, find) {
-                if !matches!(member, "new" | "copy") && !self.is_variable(head_segment(name)) {
+                if matches!(member, "new" | "copy") {
+                    return;
+                }
+                if self.is_variable(head_segment(name)) {
+                    // A variable can have the name of its type.
+                    self.own_method_edge(prefix, member, span);
+                } else {
                     self.findings.push(Finding::UnknownTypeMember {
                         type_name,
                         member,

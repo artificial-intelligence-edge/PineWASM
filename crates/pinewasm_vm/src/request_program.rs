@@ -347,8 +347,12 @@ impl KeptRuns {
             if run.tidy {
                 continue;
             }
-            // Between two bars nothing but the roots refers to an object.
-            let roots = run.vm.gc_roots();
+            // Between two bars nothing but the roots refers to an object, and what
+            // the next tick on the last bar goes back to.
+            let mut roots = run.vm.gc_roots();
+            if let Some(start) = run.last.as_ref().and_then(|last| last.start.as_ref()) {
+                run.vm.push_rollback_roots(start, &mut roots);
+            }
             let before = run.vm.heap.stored_elements();
             run.vm.heap.free_ahead(&roots);
             self.elements -= before - run.vm.heap.stored_elements();

@@ -4105,6 +4105,93 @@ fn builtin_function_names_cannot_be_redefined() {
     );
 }
 
+/// Exactly the built-in variables that are not also functions give their name to a
+/// user function.
+#[test]
+fn a_user_function_may_have_the_name_of_a_built_in_that_is_only_a_variable() {
+    let registry = crate::registry::BuiltinRegistry::standard();
+    let mut names: Vec<_> = registry
+        .series()
+        .map(|(name, _)| name)
+        .filter(|n| !n.contains('.'))
+        .collect();
+    names.sort_unstable();
+    let mut accepted = Vec::new();
+    for name in names {
+        let (_dump, diagnostics) = check(&format!(
+            "indicator(\"F\")\n{name}() => 1\nplot({name}())\nplot(close)\n"
+        ));
+        let errors = error_codes(&diagnostics);
+        if registry.lookup_function(name).is_some() {
+            assert!(errors.contains(&"E0211"), "{name}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+            accepted.push(name);
+        }
+    }
+    assert_eq!(
+        accepted,
+        [
+            "ask",
+            "bar_index",
+            "bid",
+            "close",
+            "high",
+            "hl2",
+            "hlc3",
+            "hlcc4",
+            "last_bar_index",
+            "last_bar_time",
+            "low",
+            "ohlc4",
+            "open",
+            "time_tradingday",
+            "timenow",
+            "volume",
+        ]
+    );
+}
+
+/// A field of a built-in object wins over a built-in value, so in a variable with the
+/// name of its namespace no field may hide one.
+#[test]
+fn no_field_of_a_built_in_object_has_the_name_of_a_value_of_its_namespace() {
+    use pinewasm_hir::footprint::{FOOTPRINT_FIELDS, VOLUME_ROW_FIELDS};
+    let registry = crate::registry::BuiltinRegistry::standard();
+    let mut names: Vec<String> = Vec::new();
+    for kind in pinewasm_hir::DrawKind::all() {
+        let fields = kind.fields().iter();
+        names.extend(fields.map(|field| format!("{}.{}", kind.type_name(), field.name)));
+    }
+    names.extend(
+        FOOTPRINT_FIELDS
+            .iter()
+            .map(|f| format!("footprint.{}", f.name)),
+    );
+    names.extend(
+        VOLUME_ROW_FIELDS
+            .iter()
+            .map(|f| format!("volume_row.{}", f.name)),
+    );
+    for name in names {
+        assert_ne!(name.split('.').next_back(), Some("all"), "{name}");
+        assert!(registry.lookup_series(&name).is_none(), "{name}");
+        assert!(registry.lookup_constant(&name).is_none(), "{name}");
+        assert!(registry.lookup_function(&name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_guard_function_named_like_a_built_in_gives_the_same_qualifiers() {
+    for name in ["guard", "volume"] {
+        let (_dump, diagnostics) = check(&format!(
+            "indicator(\"F\")\n{name}() => true\nvar int shift = 1\n\
+             plot(close, offset = shift)\nif {name}()\n    shift := 2\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), ["E0206"], "{diagnostics:?}");
+    }
+}
+
 #[test]
 fn calling_a_stateful_function_at_top_level_does_not_warn() {
     let (_dump, diagnostics) = check("indicator(\"x\")\nsm(s) => ta.sma(s, 2)\nplot(sm(close))\n");
@@ -5515,6 +5602,316 @@ fn declaration_format_that_does_not_fold_is_an_error_and_is_not_dropped() {
                 "{declaration}: {before}{value}"
             );
         }
+    }
+}
+
+/// A chosen and a rejected value for each `indicator()` argument that the
+/// compiler reads, except the ints and `title`, `scale` and `format`, which have
+/// checks of their own. The chosen value is not the default.
+const READ_ARGUMENTS: [(&str, &str, &str); 5] = [
+    ("shorttitle", "\"S\"", "\"T\""),
+    ("overlay", "true", "false"),
+    ("explicit_plot_zorder", "true", "false"),
+    ("behind_chart", "false", "true"),
+    ("dynamic_requests", "false", "true"),
+];
+
+/// Ways to give `F` the value `chosen` that the compiler does not work out.
+fn values_from_blocks(chosen: &str, other: &str) -> [String; 5] {
+    [
+        format!("const bool P = true\nF = if P\n    {chosen}\nelse\n    {other}\n"),
+        format!("F = switch\n    1 > 2 => {other}\n    => {chosen}\n"),
+        format!("F = switch 2\n    1 => {other}\n    2 => {chosen}\n    => {other}\n"),
+        format!("F = {other}\nF := {chosen}\n"),
+        format!("f() => [{chosen}, 1]\n[F, G] = f()\n"),
+    ]
+}
+
+fn error_codes_and_messages(src: &str) -> Vec<(String, String)> {
+    analyze_src(src)
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+        .collect()
+}
+
+/// The one warning of a source that compiles.
+fn only_warning(source: &str) -> (String, String) {
+    let diagnostics = analyze_ok(source).diagnostics;
+    let [warning] = diagnostics.as_slice() else {
+        panic!("{source}: {diagnostics:?}");
+    };
+    assert_eq!(warning.severity, Severity::Warning, "{source}");
+    (
+        warning.code.clone().unwrap_or_default(),
+        warning.message.clone(),
+    )
+}
+
+fn unknown(code: &str, declaration: &str, name: &str) -> (String, String) {
+    (
+        code.to_string(),
+        format!("`{declaration}` {name} cannot be worked out before the run"),
+    )
+}
+
+#[test]
+fn indicator_values_that_do_not_fold_keep_the_default_with_a_warning() {
+    for (position, (name, chosen, other)) in READ_ARGUMENTS.into_iter().enumerate() {
+        let code = if name == "shorttitle" {
+            "W0015"
+        } else {
+            "W0018"
+        };
+        for before in values_from_blocks(chosen, other) {
+            let mut calls = vec![format!("\"I\", {name}=F")];
+            match position {
+                0 => calls.push("\"I\", F".to_string()),
+                1 => calls.push("\"I\", \"S\", F".to_string()),
+                _ => {}
+            }
+            if name != "shorttitle" {
+                calls.push(format!("\"I\", {name}=not F"));
+                calls.push(format!("\"I\", {name}=(F ? true : false)"));
+            }
+            for arguments in calls {
+                let source = format!("{before}indicator({arguments})\nplot(close)\n");
+                assert_eq!(
+                    only_warning(&source),
+                    unknown(code, "indicator", name),
+                    "{source}"
+                );
+                let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+                assert!(
+                    name != "shorttitle" || info.shorttitle.is_none(),
+                    "{source}"
+                );
+                assert!(!info.overlay && !info.explicit_plot_zorder, "{source}");
+                assert!(info.behind_chart, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_indicator_keeps_dynamic_requests_when_the_setting_is_not_known() {
+    let source = "F = if true\n    false\nelse\n    true\nindicator(\"I\", dynamic_requests=F)\n\
+                  float x = na\nif close > open\n    x := request.security(syminfo.tickerid, \"1W\", close)\nplot(x)\n";
+    assert_eq!(
+        analyze_ok(source)
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W0018"))
+            .count(),
+        1
+    );
+}
+
+/// Ways to give the bool `F` the value `na` by a `switch`.
+const MISSING_BOOLS: [&str; 5] = [
+    "F = switch\n    true => na\n    => true\n",
+    "F = switch\n    false => true\n    true => na\n",
+    "F = switch 2\n    2 => na\n    => false\n",
+    "const bool P = true\nF = switch\n    P => na\n    => true\n",
+    "F = switch\n    false => true\n",
+];
+
+#[test]
+fn a_declaration_bool_that_a_switch_leaves_missing_keeps_the_default() {
+    for before in MISSING_BOOLS {
+        for (declaration, name, tail) in [
+            ("indicator", "overlay", "plot(close)\n"),
+            ("indicator", "explicit_plot_zorder", "plot(close)\n"),
+            ("indicator", "behind_chart", "plot(close)\n"),
+            ("indicator", "dynamic_requests", "plot(close)\n"),
+            ("library", "overlay", "export g() => 1\n"),
+            ("library", "dynamic_requests", "export g() => 1\n"),
+        ] {
+            for value in ["F", "(true ? F : true)"] {
+                let source = format!("{before}{declaration}(\"I\", {name}={value})\n{tail}");
+                assert_eq!(
+                    only_warning(&source),
+                    unknown("W0018", declaration, name),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn indicator_values_that_fold_are_recorded() {
+    for (name, chosen, other) in READ_ARGUMENTS {
+        for (before, value) in [
+            (String::new(), chosen.to_string()),
+            (format!("F = {chosen}\nG = F\n"), "G".to_string()),
+            (
+                "const bool P = true\n".to_string(),
+                format!("P ? {chosen} : {other}"),
+            ),
+            (format!("f() => {chosen}\nF = f()\n"), "F".to_string()),
+            (format!("var F = {chosen}\n"), "F".to_string()),
+        ] {
+            let source = format!("{before}indicator(\"I\", {name}={value})\nplot(close)\n");
+            let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+            let recorded = match name {
+                "shorttitle" => info.shorttitle.as_deref() == Some("S"),
+                "overlay" => info.overlay,
+                "explicit_plot_zorder" => info.explicit_plot_zorder,
+                "behind_chart" => !info.behind_chart,
+                _ => {
+                    // The value is not in the output. It refuses a local request.
+                    let local = "if close > open\n    x = request.security(syminfo.tickerid, \"1W\", close)\n";
+                    let errors = error_codes_and_messages(&format!("{source}{local}"));
+                    matches!(errors.as_slice(), [(code, _)] if code == "E0242")
+                }
+            };
+            assert!(recorded, "{source}: {info:?}");
+        }
+    }
+}
+
+#[test]
+fn indicator_values_with_an_error_of_their_own_are_reported_once() {
+    for (name, _, _) in READ_ARGUMENTS {
+        for (before, value, code) in [
+            ("F = format.unknown\n", "F", "E0201"),
+            ("", "close", "E0205"),
+            ("", "5", "E0205"),
+        ] {
+            let errors = error_codes_and_messages(&format!(
+                "{before}indicator(\"I\", {name}={value})\nplot(close)\n"
+            ));
+            let codes: Vec<_> = errors.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [code], "{name}={value}: {errors:?}");
+        }
+    }
+    for call in [
+        "indicator(\"I\", overlay=F)\nplot(close)\n",
+        "library(\"L\", dynamic_requests=F)\nexport g() => 1\n",
+    ] {
+        let errors = error_codes_and_messages(&format!("bool F = na\n{call}"));
+        assert!(
+            matches!(errors.as_slice(), [(code, _)] if code == "E0220"),
+            "{call}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_indicator_shorttitle_is_no_short_title() {
+    for value in ["true ? na : \"a\"", "1 > 2 ? \"a\" : na"] {
+        let source = format!("indicator(\"I\", shorttitle={value})\nplot(close)\n");
+        let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+        assert_eq!(info.shorttitle, None, "{value}");
+    }
+    // The result of a `switch` without a chosen branch is `na` too.
+    let source = "F = switch\n    false => \"a\"\nindicator(\"I\", shorttitle=F)\nplot(close)\n";
+    let info = analyze_ok(source).hir.indicator.expect("the declaration");
+    assert_eq!(info.shorttitle, None);
+    // An `na` that has the type string is an empty text.
+    for value in ["F", "string(na)", "true ? F : \"a\""] {
+        let source = format!("string F = na\nindicator(\"I\", shorttitle={value})\nplot(close)\n");
+        let info = analyze_ok(&source).hir.indicator.expect("the declaration");
+        assert_eq!(info.shorttitle.as_deref(), Some(""), "{value}");
+    }
+}
+
+#[test]
+fn scale_none_is_not_reported_with_an_overlay_that_is_not_known() {
+    for declaration in ["indicator", "strategy"] {
+        for (before, value, code) in [
+            ("F = if true\n    true\nelse\n    false\n", "F", ""),
+            (MISSING_BOOLS[0], "F", ""),
+            (MISSING_BOOLS[1], "F", ""),
+            ("", "bool(na)", ""),
+            ("", "\"yes\"", "E0205"),
+            ("", "input.bool(true)", "E0206"),
+            ("", "close > open", "E0206"),
+        ] {
+            let errors = error_codes_and_messages(&format!(
+                "{before}{declaration}(\"I\", overlay={value}, scale=scale.none)\nplot(close)\n"
+            ));
+            // `strategy()` refuses a value that the compiler does not know.
+            let code = match (code, declaration) {
+                ("", "indicator") => {
+                    assert!(errors.is_empty(), "{value}: {errors:?}");
+                    continue;
+                }
+                ("", _) => "E0219",
+                _ => code,
+            };
+            assert!(
+                matches!(errors.as_slice(), [(found, message)]
+                    if found == code && message.contains("`overlay`")),
+                "{declaration} {value}: {errors:?}"
+            );
+        }
+        // Without an overlay, and with one that is known to be false.
+        for overlay in ["", "overlay=false, ", "overlay=1 > 2, "] {
+            assert_eq!(
+                error_codes_and_messages(&format!(
+                    "{declaration}(\"I\", {overlay}scale=scale.none)\nplot(close)\n"
+                )),
+                [(
+                    "E0219".to_string(),
+                    format!(
+                        "invalid `{declaration}` argument `scale`: scale.none is only valid when overlay is true"
+                    )
+                )],
+                "{declaration} {overlay}"
+            );
+        }
+    }
+}
+
+#[test]
+fn library_flags_that_do_not_fold_keep_the_default_with_a_warning() {
+    let export = "export g() => 1\n";
+    for before in values_from_blocks("false", "true") {
+        for (arguments, name) in [
+            ("\"L\", dynamic_requests=F", "dynamic_requests"),
+            ("\"L\", false, F", "dynamic_requests"),
+            ("\"L\", overlay=F", "overlay"),
+        ] {
+            let source = format!("{before}library({arguments})\n{export}");
+            assert_eq!(
+                only_warning(&source),
+                unknown("W0018", "library", name),
+                "{source}"
+            );
+        }
+    }
+    for (before, value) in [
+        ("", "false"),
+        ("F = false\n", "F"),
+        ("", "1 > 2"),
+        ("", "not true"),
+    ] {
+        let source = format!("{before}library(\"L\", dynamic_requests={value})\n{export}");
+        assert!(analyze_ok(&source).diagnostics.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn a_declaration_value_from_a_long_string_reports_its_length_once() {
+    // Each line doubles the text, up to more than the compiler joins.
+    let mut before = "s0 = \"abcdefgh\"\n".to_string();
+    for i in 0..20 {
+        before.push_str(&format!("s{} = s{i} + s{i}\n", i + 1));
+    }
+    for (call, tail) in [
+        ("indicator(\"I\", overlay=s20 == \"x\")", "plot(close)\n"),
+        ("indicator(\"I\", shorttitle=s20)", "plot(close)\n"),
+        (
+            "library(\"L\", dynamic_requests=s20 == \"x\")",
+            "export g() => 1\n",
+        ),
+    ] {
+        let errors = error_codes_and_messages(&format!("{before}{call}\n{tail}"));
+        assert_eq!(errors.len(), 1, "{call}: {errors:?}");
+        assert!(errors[0].1.contains("longer than"), "{call}: {errors:?}");
     }
 }
 
@@ -7641,18 +8038,18 @@ fn d2_full_position_and_alert_freq_member_lists_are_registered() {
 }
 
 // -----------------------------------------------------------------------
-// `barmerge.*` merge-behavior constants for `request.security`.
-// Opaque string tokens (gap and lookahead modes), same model as the
-// enum-like constant namespaces above.
+// `barmerge.*` merge settings of requests. The two families have types of
+// their own, and the values keep their member names.
 // -----------------------------------------------------------------------
 
 #[test]
-fn fa1_barmerge_constants_are_const_string() {
-    for member in [
-        "barmerge.gaps_on",
-        "barmerge.gaps_off",
-        "barmerge.lookahead_on",
-        "barmerge.lookahead_off",
+fn merge_modes_have_types_of_their_own() {
+    use pinewasm_hir::Type::{BarmergeGaps, BarmergeLookahead};
+    for (member, ty) in [
+        ("barmerge.gaps_on", BarmergeGaps),
+        ("barmerge.gaps_off", BarmergeGaps),
+        ("barmerge.lookahead_on", BarmergeLookahead),
+        ("barmerge.lookahead_off", BarmergeLookahead),
     ] {
         let src = format!("indicator(\"D\")\ns = {member}\nplot(str.length(s))\n");
         let (dump, diagnostics) = check(&src);
@@ -7661,14 +8058,14 @@ fn fa1_barmerge_constants_are_const_string() {
             "{member}: unexpected diagnostics: {diagnostics:?}"
         );
         assert!(
-            dump.contains(&format!("ConstString {member:?} : const string")),
-            "{member}: dump did not carry the const string token:\n{dump}"
+            dump.contains(&format!("ConstString {member:?} : const {}", ty.describe())),
+            "{member}: dump did not carry the typed constant:\n{dump}"
         );
         let registry = crate::BuiltinRegistry::standard();
         let c = registry
             .lookup_constant(member)
             .unwrap_or_else(|| panic!("{member} not registered"));
-        assert_eq!(c.ty, pinewasm_hir::Type::String);
+        assert_eq!(c.ty, ty);
         assert_eq!(c.string_value, Some(member));
     }
 }
@@ -10546,6 +10943,22 @@ fn currency_constants_fold_to_their_iso_codes() {
         assert_eq!(c.ty, pinewasm_hir::Type::String);
         assert_eq!(c.string_value, Some(code));
     }
+    // Strategies and requests accept exactly the values of these constants. The list
+    // is in order, because it is searched by halves.
+    let mut codes: Vec<_> = registry
+        .constants()
+        .filter(|constant| constant.name.starts_with("currency."))
+        .map(|constant| {
+            let code = constant.name.trim_start_matches("currency.");
+            assert_eq!(constant.string_value, Some(code));
+            code
+        })
+        .collect();
+    codes.sort_unstable();
+    assert_eq!(codes, pinewasm_hir::CURRENCY_CODES);
+    assert!(codes
+        .iter()
+        .all(|code| pinewasm_hir::is_currency_code(code)));
     // And it is usable as the strategy `currency` argument, folding to the code.
     let result = analyze_src("strategy(\"S\", currency=currency.EUR)\nplot(close)\n");
     assert!(!has_errors(&result.diagnostics), "{:?}", result.diagnostics);

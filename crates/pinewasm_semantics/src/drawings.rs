@@ -75,6 +75,45 @@ impl<'r> Analyzer<'r> {
         self.read_object_field(receiver, &field.name, span)
     }
 
+    /// Whether `name`, whose first part is a variable of type `type_name` and the
+    /// rest `path`, is a value of a built-in namespace: the type is a built-in one
+    /// without such a field, and the whole name is a built-in variable, a constant or
+    /// a drawing list. A variable of a user-defined type hides the namespace.
+    pub(crate) fn names_built_in_value_behind(
+        &self,
+        type_name: &str,
+        path: &str,
+        name: &str,
+    ) -> bool {
+        let field = path.split('.').next().unwrap_or(path);
+        !self.is_declared_type(type_name)
+            && (self.types.get(type_name)).is_some_and(|info| info.field(field).is_none())
+            && (self.builtin_receiver_type(name).is_some()
+                || name
+                    .strip_suffix(".all")
+                    .and_then(DrawKind::from_tag)
+                    .is_some_and(DrawKind::is_registered))
+    }
+
+    /// Whether a script or library declares the object type. Built-in types
+    /// (`label`, `footprint`) have no place in a source.
+    fn is_declared_type(&self, type_name: &str) -> bool {
+        (self.types.get(type_name)).is_some_and(|info| info.name_span != Span::dummy())
+    }
+
+    /// The type whose own function `prefix.member(...)` calls, if `prefix` names an
+    /// object type. A variable with the name of a user-defined type takes every
+    /// member but `new` and `copy`: `foo.run()` is then a method call on `foo`. Under
+    /// the name of a built-in namespace (`type math`), `math.max()` would be unclear.
+    pub(crate) fn type_called_by(&self, prefix: &str, member: &str) -> Option<String> {
+        let type_name = self.object_type_name(prefix)?;
+        let on_variable = !matches!(member, "new" | "copy")
+            && self.lookup_variable(prefix).is_some()
+            && self.is_declared_type(&type_name)
+            && !self.registry.is_builtin_type_or_namespace(prefix);
+        (!on_variable).then_some(type_name)
+    }
+
     fn read_object_field(&mut self, current: HirExpr, segment: &str, span: Span) -> HirExpr {
         if current.ty.is_error() {
             return current;
@@ -221,6 +260,7 @@ impl<'r> Analyzer<'r> {
                 name: name.clone(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types
                 .insert(name.clone(), TypeInfo::new(type_id, fields, Span::dummy()));
@@ -264,6 +304,7 @@ impl<'r> Analyzer<'r> {
                 name: name.to_string(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types.insert(
                 name.to_string(),
@@ -1115,16 +1156,36 @@ impl<'r> Analyzer<'r> {
         };
         let obj = self.analyze_drawing_receiver(kind, member, &args[0].value);
         let mut writes = Vec::with_capacity(fields.len());
+        let mut anchor_args = Vec::new();
         let mut any_error = obj.ty.is_error();
         for ((field_idx, field_ty), arg) in fields.iter().zip(&args[1..]) {
             let hir = self.analyze_expr_expecting(&arg.value, Some(field_ty));
             match self.coerce_to_field(hir, field_ty, arg.value.span(), Span::dummy()) {
+                Some(v) if member == "set_xloc" => {
+                    let arg = self.capture_drawing_operand(v, &mut anchor_args);
+                    writes.push((*field_idx, arg));
+                }
                 Some(v) => writes.push((*field_idx, v)),
                 None => any_error = true,
             }
         }
         if any_error {
             return self.error_expr(span);
+        }
+        if !anchor_args.is_empty() {
+            // Stage both coordinates under the unrestricted time anchor. The
+            // final xloc write checks the new pair together, just like a
+            // direct field write. The last write of the list runs first, so
+            // the list holds them backwards, and its first value evaluates
+            // every argument once, in signature order.
+            let field = kind.field_index("xloc").expect("set_xloc anchor");
+            let time =
+                self.drawing_field_default(&DrawDefault::Str("xloc.bar_time"), &Type::String);
+            writes.reverse();
+            let (anchor, value) = writes.remove(0);
+            let value = Self::drawing_eval_sequence(anchor_args, value);
+            writes.insert(0, (anchor, value));
+            writes.push((field, time));
         }
         let recv_slot =
             self.allocate_synthetic_slot(Type::Object(kind.type_name().to_string()), span);

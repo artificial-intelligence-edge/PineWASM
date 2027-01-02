@@ -75,6 +75,13 @@ fn join_checks_rendered_text_instead_of_the_allocation_estimate() {
 }
 
 #[test]
+fn join_reads_and_limits_only_the_cells_of_a_slice() {
+    let wide = "a = array.new_int(40962, 1)\n";
+    check(&format!("{wide}s = a.slice(1, 40961).join()"), true);
+    check(&format!("{wide}s = a.slice(1, 40962).join()"), false);
+}
+
+#[test]
 fn growth_stops_at_the_first_overlong_bar() {
     let source = "//@version=6\nindicator(\"Length\")\nvar string s = \"\"\ns += str.repeat(\"x\", 20480)\nplot(str.length(s))\n";
     let out = run_outcome(source, &[1.0; 4], &RunOptions::default());

@@ -147,20 +147,13 @@ impl<'r> Analyzer<'r> {
             let Some(arg) = bound[index] else {
                 return default;
             };
-            let before = self.diagnostics.mark();
-            match self.const_declaration_argument("library", name, ConstArgType::Bool, arg) {
-                Some(InputValue::Bool(value)) => value,
-                _ => {
-                    if !self.diagnostics.errors_since(before) {
-                        self.error(
-                            codes::E0206,
-                            format!("cannot evaluate library argument `{name}` at compile time"),
-                            arg.span(),
-                            "expected a constant boolean",
-                        );
-                    }
+            match self.checked_declaration_argument("library", name, ConstArgType::Bool, arg) {
+                Ok(Some(InputValue::Bool(value))) => value,
+                Ok(_) => {
+                    self.report_unknown_flag("library", name, default, arg.span());
                     default
                 }
+                Err(()) => default,
             }
         };
         let overlay = flag(1, "overlay", false);
@@ -304,13 +297,14 @@ impl<'r> Analyzer<'r> {
         // (`false`, the default). Fold the boolean literal for the host;
         // a wrong-typed value is still reported by the general type-check
         // below as `E0205`, so this only reads the value and never diagnoses.
-        let overlay = idx("overlay")
-            .and_then(|i| bound.get(i).copied().flatten())
-            .and_then(|arg| match self.eval_const_input_expr(arg) {
+        // `None` means that the value of a given argument is not known.
+        let overlay = match idx("overlay").and_then(|i| bound.get(i).copied().flatten()) {
+            Some(arg) => match self.eval_const_input_expr(arg) {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
-            })
-            .unwrap_or(false);
+            },
+            None => Some(false),
+        };
         // `scale.*` values are const-string tokens, not numeric enum values.
         // Keep raw strings invalid so misspelled tokens cannot be accepted as
         // display metadata that a host later interprets differently.
@@ -356,7 +350,7 @@ impl<'r> Analyzer<'r> {
                     }
                 }
             });
-        if scale.as_deref() == Some("scale.none") && !overlay {
+        if scale.as_deref() == Some("scale.none") && overlay == Some(false) {
             self.e0219(
                 "indicator",
                 "scale",
@@ -423,6 +417,13 @@ impl<'r> Analyzer<'r> {
             {
                 // A text that is too long is reported where the value is read below.
                 self.report_unknown_title("indicator", "shorttitle", arg.span());
+            } else if *pty == Type::Bool
+                // Nothing reads this one.
+                && pname != "timeframe_gaps"
+                && self.fold_const(&hir) == Err(Unfolded::Other)
+            {
+                let default = matches!(pname.as_str(), "behind_chart" | "dynamic_requests");
+                self.report_unknown_flag("indicator", pname, default, arg.span());
             }
         }
         if let Some(limit) = max_bars_back {
@@ -477,7 +478,7 @@ impl<'r> Analyzer<'r> {
             max_boxes_count,
             max_polylines_count,
             calc_on_every_tick,
-            overlay,
+            overlay: overlay.unwrap_or(false),
             span: decl.span,
         });
     }
@@ -554,9 +555,9 @@ impl<'r> Analyzer<'r> {
         let shorttitle = arg("shorttitle")
             .and_then(|e| self.declaration_const_string("strategy", "shorttitle", e))
             .unwrap_or_else(|| title.clone());
-        let overlay = arg("overlay")
-            .and_then(|e| self.strategy_const_bool("overlay", e))
-            .unwrap_or(false);
+        // `None` means that the argument was refused, so its value is not known.
+        let overlay =
+            arg("overlay").map_or(Some(false), |e| self.strategy_const_bool("overlay", e));
         let format = arg("format")
             .and_then(|e| {
                 self.declaration_const_token("strategy", "format", e, &DECLARATION_FORMATS)
@@ -583,7 +584,7 @@ impl<'r> Analyzer<'r> {
                 )
             }
         });
-        if scale.as_deref() == Some("scale.none") && !overlay {
+        if scale.as_deref() == Some("scale.none") && overlay == Some(false) {
             self.e0219(
                 "strategy",
                 "scale",
@@ -753,7 +754,7 @@ impl<'r> Analyzer<'r> {
         self.strategy = Some(StrategyInfo {
             title,
             shorttitle,
-            overlay,
+            overlay: overlay.unwrap_or(false),
             format,
             precision,
             scale,
@@ -1080,15 +1081,8 @@ impl<'r> Analyzer<'r> {
     /// Validate an account currency code against the supported code list;
     /// any other text is rejected.
     pub(crate) fn strategy_const_currency(&mut self, arg: &ast::Expr) -> Option<String> {
-        const CODES: &[&str] = &[
-            "AED", "ARS", "AUD", "BDT", "BHD", "BRL", "BTC", "CAD", "CHF", "CLP", "CNY", "COP",
-            "CZK", "DKK", "EGP", "ETH", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK",
-            "JPY", "KES", "KRW", "KWD", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NONE", "NZD",
-            "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB",
-            "TND", "TRY", "TWD", "USD", "USDT", "VES", "VND", "ZAR",
-        ];
         let value = self.declaration_const_string("strategy", "currency", arg)?;
-        if CODES.contains(&value.as_str()) {
+        if pinewasm_hir::is_currency_code(&value) {
             Some(value)
         } else {
             self.e0219(
@@ -1102,7 +1096,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Collect the top-level function definitions into [`Self::functions`],
-    /// validating each: redefining a built-in is `E0211`, a second definition
+    /// validating each: redefining a built-in function or a cast is `E0211` (a
+    /// built-in variable is no function, so `high() => ...` is allowed and
+    /// `high` alone stays the built-in), a second definition
     /// with the same name and the same signature (parameter count and
     /// declared types) is `E0224`, and a duplicate parameter name within one
     /// definition is `E0224`. Definitions whose signatures differ are
@@ -1126,7 +1122,6 @@ impl<'r> Analyzer<'r> {
                 continue;
             }
             if self.registry.lookup_function(&def.name.name).is_some()
-                || self.registry.lookup_series(&def.name.name).is_some()
                 || self.registry.lookup_constant(&def.name.name).is_some()
                 || is_cast_name(&def.name.name)
             {
@@ -1447,6 +1442,7 @@ impl<'r> Analyzer<'r> {
             }
 
             let mut fields: Vec<FieldInfo> = Vec::new();
+            let mut varip_fields = Vec::new();
             let mut seen: HashMap<&str, Span> = HashMap::new();
             for field in &decl.fields {
                 if let Some(first) = seen.get(field.name.name.as_str()) {
@@ -1478,6 +1474,7 @@ impl<'r> Analyzer<'r> {
                     .default
                     .as_ref()
                     .and_then(|expr| self.analyze_field_default(expr, &field_ty, field.name.span));
+                varip_fields.push(field.varip);
                 fields.push(FieldInfo {
                     name: field.name.name.clone(),
                     ty: field_ty,
@@ -1487,13 +1484,36 @@ impl<'r> Analyzer<'r> {
             }
 
             let type_id = self.object_types.len() as u32;
+            let field_count = fields.len() as u32;
+            self.types.insert(
+                type_name.clone(),
+                TypeInfo::new(type_id, fields, decl.name.span),
+            );
+            // Resolve self-referential collections before checking their fields.
+            for (i, &persistent) in varip_fields.iter().enumerate() {
+                if !persistent {
+                    continue;
+                }
+                let field = &self.types[&type_name].fields[i];
+                if let Some(kind) = self.varip_drawing(&field.ty) {
+                    self.error(
+                        codes::E0226,
+                        format!("a `varip` field cannot store `{}` IDs", kind.type_name()),
+                        field.span,
+                        "omit `varip` from this field",
+                    );
+                }
+            }
             self.object_types.push(ObjectTypeDecl {
-                name: type_name.clone(),
-                field_count: fields.len() as u32,
+                name: type_name,
+                field_count,
                 field_lanes: Vec::new(),
+                varip_fields: if varip_fields.contains(&true) {
+                    varip_fields
+                } else {
+                    Vec::new()
+                },
             });
-            self.types
-                .insert(type_name, TypeInfo::new(type_id, fields, decl.name.span));
         }
     }
 
@@ -1704,7 +1724,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// [`Self::analyze_stmt_into`] for the statement that `analyze` makes.
-    fn analyze_into(
+    pub(crate) fn analyze_into(
         &mut self,
         out: &mut Vec<HirStmt>,
         analyze: impl FnOnce(&mut Self) -> Option<HirStmt>,
@@ -1778,7 +1798,19 @@ impl<'r> Analyzer<'r> {
                 targets,
                 value,
                 span,
-            } => self.analyze_destructure(targets, value, *span),
+            } => {
+                let (statement, declared) = self.analyze_destructure(targets, value, *span);
+                if self.discarded_tails.contains(span) {
+                    let types = declared.iter().map(|id| &self.symbols[id.0 as usize].ty);
+                    let tuple = if types.clone().any(Type::is_error) {
+                        DiscardedTuple::Failed
+                    } else {
+                        DiscardedTuple::Declared(types.cloned().collect())
+                    };
+                    self.discarded_tuples.insert(*span, tuple);
+                }
+                statement
+            }
             ast::Stmt::Expr { expr, span } => self.analyze_expr_stmt(expr, *span, is_block_tail),
             ast::Stmt::If(if_stmt) => self.analyze_if(if_stmt),
             ast::Stmt::Once(once) => self.analyze_once(once),
@@ -1968,6 +2000,40 @@ impl<'r> Analyzer<'r> {
         });
     }
 
+    /// A `varip` variable can hold a UDT reference, but a `varip`
+    /// collection must also satisfy the restriction through its elements'
+    /// fields. Follow resolved names (including imports) and visit recursive
+    /// UDTs once. A chart point carries only coordinate data.
+    fn varip_drawing(&self, declared: &Type) -> Option<DrawKind> {
+        let collection = declared.is_collection();
+        if !collection && !matches!(declared, Type::Object(_)) {
+            return None;
+        }
+        let mut pending = vec![declared];
+        let mut visited = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                // Map keys were checked as scalars or enum members.
+                Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => pending.push(item),
+                Type::Object(name) => {
+                    if let Some(&kind) =
+                        DrawKind::all().iter().find(|kind| kind.type_name() == name)
+                    {
+                        if kind != DrawKind::Point {
+                            return Some(kind);
+                        }
+                    } else if collection && visited.insert(name) {
+                        if let Some(info) = self.types.get(name) {
+                            pending.extend(info.fields.iter().rev().map(|field| &field.ty));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Declare the variable of an analyzed `analyze_assign` initializer.
     ///
     /// Kept out of `analyze_assign`, which is on the stack while its
@@ -2148,9 +2214,7 @@ impl<'r> Analyzer<'r> {
             self.request_input_expr_origin(&value_hir, &input_active_origin);
         let current_feed_symbol = self
             .chart_symbol_origin_for_expr(&value_hir)
-            .filter(|series| {
-                *series != BuiltinSeries::SyminfoBasecurrency || (!is_var && !is_varip)
-            });
+            .filter(|series| Self::is_feed_symbol(*series) || (!is_var && !is_varip));
         // A `var` can retain a later `:=` value on the next bar, even when
         // that reassignment appears after this request in source order.
         let current_chart_timeframe =
@@ -2729,12 +2793,14 @@ impl<'r> Analyzer<'r> {
     /// - A user tuple function's result is N independent element expressions
     ///   (bound to the call site's result slots), so each target becomes an
     ///   ordinary [`HirStmt::Assign`] declaration — no multi-push needed.
+    ///
+    /// Also returns the declared variables, one for each target.
     pub(crate) fn analyze_destructure(
         &mut self,
         targets: &[ast::Ident],
         value: &ast::Expr,
         span: Span,
-    ) -> Option<HirStmt> {
+    ) -> (Option<HirStmt>, Vec<SymbolId>) {
         let names = self.names_found();
         // Resolve the RHS to a tuple. A direct call to a tuple `ta.*` function
         // becomes a multi-push CallTaState; a user-function call is expanded
@@ -2753,13 +2819,14 @@ impl<'r> Analyzer<'r> {
                     .map(|t| self.declare_target(t, elem_ty.clone(), Qualifier::Series, names))
                     .collect();
                 if !self.check_tuple_arity(targets, arity, value.span()) {
-                    return None;
+                    return (None, target_ids);
                 }
-                Some(HirStmt::Destructure {
-                    targets: target_ids,
+                let statement = HirStmt::Destructure {
+                    targets: target_ids.clone(),
                     value: call,
                     span,
-                })
+                };
+                (Some(statement), target_ids)
             }
             TupleRhs::Elements(elements) => {
                 // Declare each target with its matching element's type (or
@@ -2778,7 +2845,7 @@ impl<'r> Analyzer<'r> {
                     })
                     .collect();
                 if !self.check_tuple_arity(targets, elements.len() as u32, value.span()) {
-                    return None;
+                    return (None, target_ids);
                 }
                 // Retain the source tuple origin for OHLC presentation metadata.
                 // The actual element expressions, qualifiers, symbols and stores
@@ -2788,7 +2855,7 @@ impl<'r> Analyzer<'r> {
                 // Each element is an independent value: emit an ordinary
                 // declaration store per target. The pending block (the expanded
                 // function body) already ran before this statement.
-                for (id, element) in target_ids.into_iter().zip(elements) {
+                for (&id, element) in target_ids.iter().zip(elements) {
                     self.parameter_source(id, &element);
                     self.pending_stmts.push(HirStmt::Assign {
                         symbol: id,
@@ -2800,15 +2867,13 @@ impl<'r> Analyzer<'r> {
                 // The declarations were pushed as pending statements (so they
                 // run in order after the function body); there is no single
                 // trailing HIR statement.
-                None
+                (None, target_ids)
             }
             TupleRhs::Error => {
                 // The RHS failed; still declare the targets as error
                 // placeholders so later references do not cascade.
-                for t in targets {
-                    let _ = self.declare_target(t, Type::Error, Qualifier::Series, names);
-                }
-                None
+                let declare = |t| self.declare_target(t, Type::Error, Qualifier::Series, names);
+                (None, targets.iter().map(declare).collect())
             }
         }
     }
@@ -3186,9 +3251,14 @@ impl<'r> Analyzer<'r> {
         // that is called so.
         // There the other branches can still give an `na` element its type.
         let discarded_tail = self.discarded_tails.contains(&expr.span());
+        // Elsewhere in a local block nothing reads a tuple literal either. It
+        // runs and is dropped, so an `na` in it needs no type.
+        let literal = matches!(expr, ast::Expr::Tuple { .. });
+        let unread_tuple = literal && !discarded_tail && self.in_local_scope();
         self.allow_tuple_expr =
-            discarded_call.is_some() || (matches!(expr, ast::Expr::Tuple { .. }) && discarded_tail);
-        let saved_defer = std::mem::replace(&mut self.defer_tuple_na, discarded_tail);
+            discarded_call.is_some() || unread_tuple || (literal && discarded_tail);
+        let saved_defer =
+            std::mem::replace(&mut self.defer_tuple_na, discarded_tail || unread_tuple);
         self.statement_body_tuple = None;
         let mut expr_hir = self.analyze_expr(expr);
         self.defer_tuple_na = saved_defer;
@@ -3272,7 +3342,7 @@ impl<'r> Analyzer<'r> {
                     "the request still runs, but nothing reads its value",
                 );
             }
-        } else if has_result && !is_block_tail {
+        } else if (has_result && !is_block_tail) || (unread_tuple && !expr_hir.ty.is_error()) {
             self.warning(
                 codes::W0002,
                 "expression result is discarded",
@@ -4852,6 +4922,7 @@ impl<'r> Analyzer<'r> {
 fn has_carried_floor(ty: &Type) -> bool {
     ty.is_ticker_option()
         || ty.is_output_style()
+        || ty.is_merge_mode()
         || matches!(
             ty,
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Color | Type::Enum(_)

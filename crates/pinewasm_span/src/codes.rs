@@ -71,8 +71,9 @@ pub const E0208: &str = "E0208";
 pub const E0209: &str = "E0209";
 /// History offset is not an `int`.
 pub const E0210: &str = "E0210";
-/// Duplicate declaration in the same scope, or shadowing a built-in variable
-/// the script also uses.
+/// Duplicate declaration in the same scope, shadowing a built-in variable the
+/// script also uses, or a user function with the name of a built-in function or
+/// a cast.
 pub const E0211: &str = "E0211";
 /// Void misuse: assigning a void value, or an effect call inside an
 /// expression.
@@ -157,7 +158,7 @@ pub const E0240: &str = "E0240";
 /// Strategy primitive/getter used without a `strategy(...)` declaration.
 pub const E0241: &str = "E0241";
 /// `request.security(...)` restriction: non-constant symbol/timeframe,
-/// out-of-range timeframe, bad `barmerge.*` flag, lookahead-on with an
+/// out-of-range timeframe, a merge setting that is not known when the script is compiled, lookahead-on with an
 /// external symbol.
 pub const E0242: &str = "E0242";
 /// Library/import/export error: unresolved import, `export` outside a
@@ -207,6 +208,8 @@ pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
 /// plot handle as a ternary operand.
 pub const E0254: &str = "E0254";
+/// An indicator or strategy lacks an output or a strategy order placement.
+pub const E0255: &str = "E0255";
 
 // -- internal ------------------------------------------------------------------
 
@@ -259,3 +262,6 @@ pub const W0015: &str = "W0015";
 pub const W0016: &str = "W0016";
 /// A statement gives the result of a `request.*` call to nothing. The call still runs.
 pub const W0017: &str = "W0017";
+/// The compiler does not know the value of a constant bool setting of
+/// `indicator` or `library`, so the setting keeps its default.
+pub const W0018: &str = "W0018";

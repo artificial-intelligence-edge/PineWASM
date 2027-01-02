@@ -447,7 +447,7 @@ impl<'r> Analyzer<'r> {
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
-                    _ => return self.unknown_type_function(type_name, method, args, callee, span),
+                    _ => return self.analyze_type_member_call(type_name, callee, args, span),
                 }
             }
         }
@@ -635,6 +635,37 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Analyze `Type.member(...)` with a member other than `new` and `copy`: a method
+    /// call on a variable with the name of the type, or an error. Not part of
+    /// `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_type_member_call(
+        &mut self,
+        type_name: &str,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        let (prefix, member) = callee.name.rsplit_once('.').unwrap_or_default();
+        if self.type_called_by(prefix, member).is_none() {
+            if let Some(result) = self.try_method_call(callee, args, span) {
+                return result;
+            }
+        }
+        let in_namespace = self.lookup_variable(prefix).is_some()
+            && self.registry.is_builtin_type_or_namespace(prefix);
+        self.report_unknown_type_member(
+            type_name,
+            member,
+            callee.span,
+            in_namespace.then_some(prefix),
+        );
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
+    }
+
     /// Report a call of a name that no function has (`E0202`). `declared_below`
     /// tells that a global of that name is declared below the calling function.
     pub(crate) fn report_unknown_function(&mut self, callee: &ast::Ident, declared_below: bool) {
@@ -653,16 +684,32 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Report a call `Type.member(...)` other than `new` and `copy` (`E0237`).
-    pub(crate) fn report_unknown_type_member(&mut self, type_name: &str, member: &str, span: Span) {
-        self.error(
+    /// `namespace` is the name of a variable and of a built-in namespace, if the
+    /// type has such a name.
+    pub(crate) fn report_unknown_type_member(
+        &mut self,
+        type_name: &str,
+        member: &str,
+        span: Span,
+        namespace: Option<&str>,
+    ) {
+        let mut diag = Diagnostic::error(
             codes::E0237,
             format!(
                 "type `{}` has no method `{member}`",
                 ObjectTypeDecl::display_name(type_name)
             ),
+        )
+        .with_label(
             span,
             "a user-defined type supports `.new(...)` and `.copy(obj)`",
         );
+        if let Some(name) = namespace {
+            diag = diag.with_note(format!(
+                "`{name}` is also the name of a built-in namespace; rename the variable to call its methods"
+            ));
+        }
+        self.diagnostics.push(diag);
     }
 
     /// Report an output call outside the global scope (`E0254`).
@@ -964,7 +1011,7 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         span: Span,
     ) -> HirExpr {
-        self.report_unknown_type_member(type_name, function, callee.span);
+        self.report_unknown_type_member(type_name, function, callee.span, None);
         for arg in args {
             let _ = self.analyze_expr(&arg.value);
         }
@@ -2650,7 +2697,9 @@ impl<'r> Analyzer<'r> {
                     value.qualifier = qualifier;
                 }
             }
-            let current_feed_symbol = self.current_feed_symbol_for_expr(&value);
+            let current_feed_symbol = self
+                .chart_symbol_origin_for_expr(&value)
+                .filter(|series| *series != BuiltinSeries::SyminfoBasecurrency);
             let current_chart_timeframe = self.current_chart_timeframe_for_expr(&value);
             let input_origin = if matches!(&value.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent)
@@ -3058,7 +3107,9 @@ impl<'r> Analyzer<'r> {
     /// expression or an assignment must end in a tuple of the same size, with
     /// elements of matching types. The branches of `body` have just been
     /// analyzed one by one, as statements; this compares what they returned. A
-    /// branch that ends in a loop is left out, and so is a missing `else`.
+    /// branch that ends in a loop is left out, and so is a missing `else`. A
+    /// branch that ends in a tuple declaration is not compared either, but it can
+    /// give an `na` element its type.
     ///
     /// Returns what the body ends in, or `None` when that is no tuple.
     fn check_discarded_branches(&mut self, body: &[ast::Stmt]) -> Option<DiscardedTuple> {
@@ -3071,12 +3122,20 @@ impl<'r> Analyzer<'r> {
         if returned.contains(&Some(DiscardedTuple::Failed)) {
             return Some(DiscardedTuple::Failed);
         }
-        let mut types = returned.iter().find_map(|tuple| match tuple {
+        let (declared, compared): (Vec<_>, Vec<_>) = tails
+            .into_iter()
+            .zip(returned)
+            .partition(|(_, tuple)| matches!(tuple, Some(DiscardedTuple::Declared(_))));
+        let mut declared = declared.into_iter().filter_map(|(_, tuple)| tuple);
+        let Some(mut types) = compared.iter().find_map(|(_, tuple)| match tuple {
             Some(DiscardedTuple::Elements(types)) => Some(types.clone()),
             _ => None,
-        })?;
-        let conditional = tails.len() > 1;
-        for (&tail, tuple) in tails.iter().zip(returned) {
+        }) else {
+            return declared.next();
+        };
+        let conditional = compared.len() > 1;
+        let first = compared[0].0;
+        for (tail, tuple) in compared {
             let (code, message, label) = match tuple {
                 Some(DiscardedTuple::Elements(elements)) if elements.len() == types.len() => {
                     if Self::join_element_types(&mut types, elements) {
@@ -3102,11 +3161,24 @@ impl<'r> Analyzer<'r> {
             self.error(code, message, tail, label);
             return Some(DiscardedTuple::Failed);
         }
+        for tuple in declared {
+            match tuple {
+                DiscardedTuple::Declared(other) if other.len() == types.len() => {
+                    for (ty, other) in types.iter_mut().zip(other) {
+                        // An `na` is no `bool`.
+                        if ty.is_none() && other != Type::Bool {
+                            *ty = Some(other);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if conditional && types.contains(&None) {
             self.error(
                 codes::E0220,
                 "conditional tuple component has no type; every branch is `na`",
-                tails[0],
+                first,
                 "give at least one branch a typed value",
             );
             return Some(DiscardedTuple::Failed);
@@ -3132,14 +3204,16 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// The last expression or assignment of `stmts`, or of each branch of the
-    /// `if` or `switch` that `stmts` ends in.
+    /// The last expression, assignment or tuple declaration of `stmts`, or of
+    /// each branch of the `if` or `switch` that `stmts` ends in.
     fn branch_tails(stmts: &[ast::Stmt], tails: &mut Vec<Span>) {
         match stmts.last() {
             Some(ast::Stmt::Expr { expr, .. }) => tails.push(expr.span()),
-            Some(ast::Stmt::Assign { span, .. } | ast::Stmt::Reassign { span, .. }) => {
-                tails.push(*span);
-            }
+            Some(
+                ast::Stmt::Assign { span, .. }
+                | ast::Stmt::Reassign { span, .. }
+                | ast::Stmt::Destructure { span, .. },
+            ) => tails.push(*span),
             Some(ast::Stmt::If(branch)) => {
                 Self::branch_tails(&branch.then_branch, tails);
                 if let Some(otherwise) = &branch.else_branch {
@@ -3637,11 +3711,13 @@ impl<'r> Analyzer<'r> {
                         !matches!(hir.ty, Type::Void | Type::Bool)
                             && !hir.ty.is_text_format()
                             && !hir.ty.is_ticker_option()
+                            && !hir.ty.is_merge_mode()
                     }
                     ParamTypeRule::StringOnly => {
                         // Keep str.length on built-in option names for compatibility.
                         hir.ty == Type::String
-                            || (pure == PureFunc::StrLength && hir.ty.is_ticker_option())
+                            || (pure == PureFunc::StrLength
+                                && (hir.ty.is_ticker_option() || hir.ty.is_merge_mode()))
                     }
                     ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
                         format_substitution(&hir.ty)

@@ -432,7 +432,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `8` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, and [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `10`, `13` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`, [TA lengths read on each call](#ta-parameters-read-on-each-call) `9`, [per-execution identifiers and currencies](#per-execution-identifiers-and-currencies) `10`, and [per-field rollback](#user-defined-field-persistence) `13`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -534,13 +534,15 @@ inline, group, confirm, display, active, defval, constraints }` in `inputs`
 lowers its every read to `READ_INPUT id`. The VM resolves the value from the
 host override map (`RunOptions.inputs`, keyed by id) or the declared default;
 `input.source` reads the selected builtin series' current-bar sample. Its
-validated domain is exactly open/high/low/close/hl2/hlc3/ohlc4/hlcc4; the four
-derived averages retain their first-class `BuiltinSeries` identities through
+validated domain is exactly open/high/low/close/hl2/hlc3/ohlc4/hlcc4/volume; the
+four derived averages retain their first-class `BuiltinSeries` identities through
 HIR, CSIL validation, interpreter execution, and native AOT source lanes. A host
 may provide a matching external plot lane in `RunOptions.external_sources`;
 that is runtime data, never an `InputDecl` default or constraint. Native AOT
-uses its own source lanes for the eight declared defaults and reroutes a
-selected external lane to the interpreter. The
+uses its own source lanes for the nine possible defaults and reroutes a
+selected external lane to the interpreter. `volume` joined the domain in
+compiler 107.2.0, without a new ABI number: the validator of an older runtime
+rejects a program with a `volume` default. The
 `input.time`/`input.price`/`input.enum` kinds and the generic
 `input(defval, ...)` overload reuse the **same** `READ_INPUT` opcode and
 `InputDecl` shape — no new opcode. `input.enum` records `InputKind::Enum` with
@@ -578,11 +580,15 @@ abstract-stack checks (a new abstract type, `Ref`, never unifies with a
 scalar). The **metering** is: O(1) operations cost 1 unit
 (`push`/`pop`/`get`/`set`/`size`/`first`/`last`); O(n) operations that scan or
 duplicate the array cost their element count
-(`from`/`new_*`/`slice`/`copy`/`concat`/`fill`/`reverse`/`clear`/`shift`/
+(`from`/`new_*`/`copy`/`concat`/`fill`/`reverse`/`clear`/`shift`/
 `unshift`/`insert`/`remove`/`includes`/`indexof`/`lastindexof`/`join`, plus the
 aggregate, transform, and sort functions `sum`/`avg`/`min`/`max`/`median`/`range`/`mode`/
 `variance`/`stdev`/`abs`/`standardize`/`sort`/`sort_indices`, each charged the
-receiver's element count). The numeric aggregates skip `na` elements
+receiver's element count). `ArrayView`, which `array.slice` compiles to, costs
+1 unit. It returns a window into the receiver, and an insertion or removal
+through a window also moves the parent's later elements, so it costs the
+parent's element count. `slice` remains for programs compiled earlier: it
+copies, at one unit per element. The numeric aggregates skip `na` elements
 and give `na` for an empty (or all-`na`) array. The plain functions return
 `float` for either element type. For a receiver declared with `int` elements,
 the compiler instead emits `IntAggregate(..)` for `array.sum`, `min`, `max`,
@@ -1009,7 +1015,7 @@ An `CsilProgram` contains:
   entry needs at least runtime ABI 5. Other requests in the same program
   may require [ABI 6](#symbols-and-timeframes-that-are-worked-out-in-the-run),
   [ABI 7](#per-execution-price-requests) or
-  [ABI 10](#per-execution-identifiers). The field is absent when empty.
+  [ABI 10](#per-execution-identifiers-and-currencies). The field is absent when empty.
   Bare `time_close` uses the existing `READ_BUILTIN` or
   `READ_BUILTIN_DYNAMIC` instruction on the requested clock. Older validators
   that disallow this series in a request reject these programs even at ABI 5.
@@ -1196,7 +1202,8 @@ needs no newer ABI.
 
 A program with a call that reads a length, or the `occurrence` of `ta.valuewhen`,
 requires runtime ABI 9 (`TaStateDecl::reads_length_on_call`). One whose calls read
-only other parameters requires ABI 8. The validator rejects either number on a
+only other parameters requires ABI 8. Both can be higher when another part of
+the program needs it. The validator rejects either number on a
 program that does not need it. A reader that knows only ABI 8 takes no lengths
 there, so it reports the first kind as too new. The versions are exposed as
 `renderingContract().programRuntimeAbi.taRuntimeLengths` and
@@ -1224,6 +1231,23 @@ also rejects ABI 7 without this instruction. The version is exposed as
 linked chart and standalone WebAssembly compilers reject this opcode. Use
 the interpreter, including `runProgram` in the browser.
 
+#### User-defined field persistence
+
+`ObjectTypeDecl.varip_fields` is absent on ordinary declarations. A nonempty
+mask has one boolean per declared field in order, with at least one true
+entry. It is valid only on a user-defined type. `SlotDef.user_objects` is
+true, and otherwise absent, on a `varip` slot whose declared type can hold a
+user-defined object, directly or as the element of an array, a matrix or a
+map. A program needs runtime ABI 13 when it has a mask or such a slot, and the
+validator rejects ABI 13 without one.
+An ordinary `varip` counter, collection or chart point does not need it, also
+where the script uses user-defined types elsewhere. The validator refuses any
+other combination, and a marked slot that is not `varip` or that has no
+user-defined type to hold. Older programs have neither field and keep their
+transitive rollback behavior. The rendering contract publishes
+`programRuntimeAbi.varipFields`. Native and WebAssembly AOT reject such
+a program, whatever its ABI, until their rollback implementations support it.
+
 #### Scalar request interfaces
 
 The scalar request interfaces use the single `READ_REQUEST { func, selector }` opcode for
@@ -1243,22 +1267,41 @@ intrabar decomposition, so a missing host entry yields an empty array. An expres
 is more than a price runs over these rows as an entry of `request_programs`, and
 `READ_LOWER_TF_PROGRAM` reads it.
 
-#### Per-execution identifiers
+The selector of `request.dividends`, `request.earnings` and `request.financial` can name a
+currency in front of what it is without one: `currency/<CODE>/` with a code of
+`currency.*` other than `NONE` or three other capital letters, or `currency_chart/` for
+the chart's `syminfo.currency`.
+When a run finds that both the currency and the symbol are the chart's own, it reads the
+name without a currency, and otherwise `currency/<CODE>/<name>`. The validator refuses a
+currency in the selector of any other instruction or function, a malformed code, and a
+selector in which the symbol or an identifier behind it has a slash, unless the
+symbol is the chart's. The [runtime
+contract](runtime.md#currency-of-dividends-earnings-and-financials) has the rules.
 
-`READ_DYNAMIC_REQUEST { func }` (`ReadDynamicRequest` in a serialized program) is
-the form of `READ_REQUEST` for a call with an identifier that the compiler does not
-know. It consumes the strings that name the data, pushed in parameter order (three for
+#### Per-execution identifiers and currencies
+
+`READ_DYNAMIC_REQUEST { func, currency }` (`ReadDynamicRequest` in a serialized program) is
+the form of `READ_REQUEST` for a call with an identifier or a currency that the compiler
+does not know. It consumes the strings that name the data, pushed in parameter order (three for
 `request.financial`, two for the others), and then a bool that says whether a missing
-one gives `na` instead of an error. It joins the strings to the key that `READ_REQUEST`
-has for the same constants, and returns a float or `na`. The [runtime
+one gives `na` instead of an error. `currency` is `absent`, which a serialized program
+leaves out, `given`, or `given_for_fixed_identifiers`. With the last two the currency is a
+string on top of the others, and the function must be one with a currency. The last one
+says that the identifiers are the same whenever the call runs. A live bar can then read
+a supplied series that no historical bar read, and a missing series without a currency is
+`na` there. The instruction joins the strings to the key that `READ_REQUEST` has for the
+same constants, and returns a float or `na`. The [runtime
 contract](runtime.md#identifiers-read-on-each-execution) covers discovery and the
 limits.
 
-A program containing this instruction requires runtime ABI 10 or later, also when it
-has a per-execution price request or a TA parameter that is read on each call. The
-validator rejects ABI 10 without this instruction. The
+A program containing this instruction, or a selector with a currency, requires
+runtime ABI 10 or later, also when it has a per-execution price request or a TA
+parameter that is read on each call. An older runtime takes a selector
+with a currency for the name of a series and gives `na` where the chart's
+currency must give the plain series. The validator rejects ABI 10 without either. The
 version is exposed as `renderingContract().programRuntimeAbi.dynamicRequests`. The
 native AOT, linked chart and standalone WebAssembly compilers reject this opcode.
+The first two accept a selector with a currency.
 
 ### Opcode table (version 2)
 
@@ -1286,10 +1329,10 @@ Semantics are as implemented by `pinewasm_vm`.
 | `READ_INPUT input` | input id | 0→1 | Push the value of `inputs[input]`, resolved from the host override map (`RunOptions.inputs`, keyed by id) or the declared default. The pushed abstract type is fixed by the declaration's kind (`Int`/`F64`/`Bool`/`Str`/`Color`, `F64` for `input.source`, `Int` for `input.time` and `input.enum`, `F64` for `input.price`); the validator reads it from the `inputs` table. An out-of-range `input` is rejected by the validator and is `InvalidProgram` at runtime. For `input.source` the value is the selected builtin series' current-bar sample. **Metering:** costs a push (no window scan). |
 | `READ_SECURITY selector source htf_seconds gaps_on lookahead_on` | optional host selector, builtin series, HTF length (s), two mode flags | 0→1 | Push the `request.security` value for the current bar. With no selector, read builtin series `source` over the chart feed resampled to `htf_seconds`, mapped back onto this chart bar honoring `gaps_on`/`lookahead_on`; `gaps_on` yields `na` between HTF closes and `lookahead_on` reads the still-forming bucket (repaints). With a selector, read `MarketData::request_data[selector]` for the current bar (`security/<symbol>/<timeframe>/<source>`), using `na` for missing/non-finite/out-of-range host samples; a symbol that is worked out to be the chart's reads the chart feed. Always a float. Only a float-producing `source` reaches here (the analyzer rejects the rest). The VM memoizes same-feed back-mapped series per `(source, htf_seconds, gaps_on, lookahead_on)` site, so same-feed resampling runs once per run. **Metering:** costs 1 unit. |
 | `READ_DYNAMIC_SECURITY spec` | price source, symbol kind, chart timeframe and two mode flags | 2→1 | Read the selected price at the current bar. Operand text, retained contexts and host bar mapping count against the run budgets. |
-| `READ_DYNAMIC_REQUEST func` | `request.*` interface tag | 3→1 or 4→1 | Read the current bar's value of the host series that the strings on the stack name. The text of the name counts against the execution budget at each call, and against the memory limit when it is new. |
+| `READ_DYNAMIC_REQUEST func currency` | `request.*` interface tag, whether a currency is on the stack | 3→1, 4→1 or 5→1 | Read the current bar's value of the host series that the strings on the stack name. The text of the name counts against the execution budget at each call, and against the memory limit when it is new. |
 | `READ_SECURITY_EXPR selector expr htf_seconds gaps_on lookahead_on` | optional host selector, `HtfExpr` tree, HTF length (s), two mode flags | 0→1 | Evaluate the checked compound tree once per resampled bucket in a secondary context with independent TA and history slots, then map the results back to chart bars. Supports direct and stateful-expression history through `HtfExpr::History`; pushes float-or-`na`, or a bool for a `BoolResult` root (`false` where there is no value). A selector is present when the run works the symbol out: another symbol than the chart's reads the host's series. **Metering:** costs 1 unit after the per-run memo is built. |
 | `READ_REQUEST_PROGRAM program.output htf_seconds gaps_on lookahead_on` | request program and its output, HTF length (s), two mode flags | 0→1 | Push the output's value for the current chart bar. The first read runs `request_programs[program]` over the resampled bars, with its own variables and state, and keeps every output for the run. After a live tick, the next read runs only the resampled bars that changed. The results map back to chart bars as for `READ_SECURITY`, but a bool output is `false` where there is no value. The pushed type is the output's. An int output that an uneven `int / int` can reach carries the `fraction` mark, which the validator recomputes, and pushes the fraction. An int whose absolute value is 2^53 or more stops the run (`Unsupported`), because the program's float does not hold every int from there on. **Metering:** costs 1 unit after that first read, which costs what the program spent plus the mapping. |
-| `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run. Missing, short, or non-finite host data yields `na`. The compiler lowers retired `request.quandl` calls to control flow, with a runtime error unless the call ignores invalid symbols. It emits no host request for these calls. **Metering:** costs 1 unit. |
+| `READ_REQUEST func selector` | `request.*` interface tag, selector string | 0→1 | Push the current bar's value from `MarketData::request_data` for scalar external-data calls, `request.seed`, or an external-symbol compound security expression. Selectors are canonical keys; corporate-action and financial requests may encode `syminfo.ticker`/`tickerid` for resolution against the current chart symbol per run, and dividends, earnings and financials a currency. A name with a currency is listed in `RunResult::requested_data` and counts against the memory limit there too. Missing, short, or non-finite host data yields `na`. The compiler lowers retired `request.quandl` calls to control flow, with a runtime error unless the call ignores invalid symbols. It emits no host request for these calls. **Metering:** costs 1 unit. |
 | `BUILD_FOOTPRINT_ROWS selector` | selector string | 0→1 | Allocate a `volume_row` object per host row, the rows array and a `footprint` object from `MarketData::footprint_data`. Fields 0–3 hold aggregates, 4–6 hold the selected POC, VAH and VAL row handles, and field 7 holds the array. A missing sample yields missing aggregates and levels and an empty array. See the [host selection rules](runtime.md). Field access on an `na` receiver raises `NaFieldAccess`. Allocation is subject to the collection limit. Costs 1 unit plus 1 per host row. |
 | `BUILD_FOOTPRINT selector` | selector string | 0→1 | Earlier programs use numeric prices in fields 4–6. This opcode retains those fields and costs 1 unit. |
 | `READ_SECURITY_LOWER_TF selector` | canonical host selector | 0→1 | Allocate and push the current bar's `array<float>` from `MarketData::security_lower_tf_data`. A missing selector or bar yields an empty array; the VM does not fabricate intrabar data. Allocation charges the collection budget. **Metering:** costs 1 unit. |

@@ -166,10 +166,10 @@ fn a_variable_or_an_import_with_the_name_of_the_namespace() {
     let missing = "type Rows\n    float x\nf(Rows box) => box.all.size()\n\
                    plot(f(Rows.new(1)))\n";
     assert_eq!(errors(missing, &[]), ["E0237"]);
-    // A variable that holds a drawing has no such field either.
+    // A drawing has no such field, so `line.all` stays the list.
     let drawing = "line = line.new(0, 1, 1, 2)\nplot(line.all.size())\n";
-    assert_eq!(errors(drawing, &[]), ["E0237"]);
-    // A number has no fields, so `line.all` stays the list.
+    assert_eq!(plots(drawing, &[]), [[1., 2., 3., 4.]]);
+    // A number has no fields either.
     let number = "line = 5\nline.new(0, 1, 1, 2)\nplot(line.all.size() + line)\n";
     assert_eq!(plots(number, &[]), [[6., 7., 8., 9.]]);
     // Exported names have no dot, so an import does not hide the list. An

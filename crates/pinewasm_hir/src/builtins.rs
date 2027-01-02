@@ -164,11 +164,14 @@ pub enum BuiltinSeries {
     StrategyClosedTrades,
     /// `strategy.opentrades` — count of currently open lots, `series int`.
     StrategyOpenTrades,
-    /// `strategy.max_drawdown` — largest realized-equity peak-to-trough drop so
-    /// far (>= 0), `series float`.
+    /// `strategy.max_drawdown` — largest fall (>= 0) from the highest equity of
+    /// the closed trades so far to equity with all open trades at a bar's worst
+    /// price, before their entry fees, `series float`.
     StrategyMaxDrawdown,
-    /// `strategy.max_runup` — largest realized-equity trough-to-peak rise so far
-    /// (>= 0), `series float`.
+    /// `strategy.max_runup` — largest rise (>= 0) of any trade, open trades
+    /// included: from the lowest equity of the trades closed before its entry to
+    /// equity at the entry plus the trade's best open profit, before its entry
+    /// fee, `series float`.
     StrategyMaxRunup,
     /// `strategy.avg_trade` — `netprofit / closedtrades` (`na` when none), `series float`.
     StrategyAvgTrade,
@@ -429,20 +432,12 @@ pub enum BuiltinSeries {
 impl BuiltinSeries {
     /// Whether Pine Script allows this builtin as an `input.source` default or
     /// host selection. The public surface is intentionally narrower than the
-    /// full numeric-series registry: volume, time, bar index, strategy state,
-    /// and context series are not source-input choices.
+    /// full numeric-series registry: time, bar index, strategy state, and
+    /// context series are not source-input choices. The choices are the series
+    /// that `request.security` can resample, so a selected source also works
+    /// on requested bars.
     pub fn is_input_source(self) -> bool {
-        matches!(
-            self,
-            BuiltinSeries::Open
-                | BuiltinSeries::High
-                | BuiltinSeries::Low
-                | BuiltinSeries::Close
-                | BuiltinSeries::Hl2
-                | BuiltinSeries::Hlc3
-                | BuiltinSeries::Ohlc4
-                | BuiltinSeries::Hlcc4
-        )
+        self.is_price_source()
     }
 
     /// Canonical Pine source name for this built-in series.
@@ -2349,8 +2344,8 @@ pub enum CollectionFunc {
     /// `array.concat(id1, id2)` — append `id2`'s elements to `id1`; returns
     /// `id1` (the mutated receiver handle).
     ArrayConcat,
-    /// `array.slice(id, index_from, index_to)` — a shallow copy of the range
-    /// `[from, to)` as a new `array<T>`.
+    /// Legacy `array.slice` instruction. Retain independent copies for
+    /// programs compiled before the introduction of `ArrayView`.
     ArraySlice,
     /// `array.copy(id)` — a shallow copy as a new `array<T>`.
     ArrayCopy,
@@ -2637,6 +2632,9 @@ pub enum CollectionFunc {
     /// Absolute values of an integer array, as a new integer array that
     /// keeps missing cells.
     ArrayAbsInt,
+    /// A live window into an array. The older `ArraySlice` instruction
+    /// keeps its original independent-copy semantics for cached programs.
+    ArrayView,
 }
 
 impl CollectionFunc {
@@ -2705,7 +2703,7 @@ impl CollectionFunc {
             CollectionFunc::ArrayFirst => "array.first",
             CollectionFunc::ArrayLast => "array.last",
             CollectionFunc::ArrayConcat => "array.concat",
-            CollectionFunc::ArraySlice => "array.slice",
+            CollectionFunc::ArraySlice | CollectionFunc::ArrayView => "array.slice",
             CollectionFunc::ArrayCopy => "array.copy",
             CollectionFunc::ArrayFill => "array.fill",
             CollectionFunc::ArrayJoin => "array.join",
@@ -2865,7 +2863,7 @@ impl CollectionFunc {
                 (&["id", "val", "sort_field"], 2)
             }
             F::ArrayConcat => (&["id1", "id2"], 2),
-            F::ArraySlice => (&["id", "index_from", "index_to"], 3),
+            F::ArraySlice | F::ArrayView => (&["id", "index_from", "index_to"], 3),
             F::ArrayFill => (&["id", "value", "index_from", "index_to"], 2),
             F::ArrayJoin => (&["id", "separator"], 1),
             F::ArrayMin
@@ -3034,7 +3032,7 @@ impl CollectionFunc {
             // (id, index, value) ternary operations.
             CollectionFunc::ArraySet | CollectionFunc::ArrayInsert => (3, 3),
             // slice: (id, from, to) — both indices materialized.
-            CollectionFunc::ArraySlice => (3, 3),
+            CollectionFunc::ArraySlice | CollectionFunc::ArrayView => (3, 3),
             // fill: (id, value[, from[, to]]). The VM resolves an omitted
             // end from the already-evaluated receiver's length.
             CollectionFunc::ArrayFill => (2, 4),
@@ -3348,7 +3346,7 @@ impl CollectionFunc {
             // (id, index:int, value:elem). Top is value.
             CollectionFunc::ArraySet | CollectionFunc::ArrayInsert => vec![Elem, Int, Ref],
             // slice: (id, from:int, to:int). Top is `to`.
-            CollectionFunc::ArraySlice => vec![Int, Int, Ref],
+            CollectionFunc::ArraySlice | CollectionFunc::ArrayView => vec![Int, Int, Ref],
             // fill: (id, value[, from[, to]]).
             CollectionFunc::ArrayFill => match argc {
                 4 => vec![Int, Int, Elem, Ref],
@@ -3474,7 +3472,7 @@ impl CollectionFunc {
             | CollectionFunc::ArrayFrom
             | CollectionFunc::ArrayFromTyped(_)
             | CollectionFunc::StrSplit
-            | CollectionFunc::ArraySlice
+            | CollectionFunc::ArraySlice | CollectionFunc::ArrayView
             | CollectionFunc::ArrayCopy
             // concat returns the (mutated) receiver handle.
             | CollectionFunc::ArrayConcat

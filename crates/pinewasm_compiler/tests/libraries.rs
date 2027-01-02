@@ -267,6 +267,17 @@ fn first_plot(main: &str, libs: &[(String, String)]) -> Value {
     run.plots[0].values[0].clone()
 }
 
+/// An exported function takes a source input like any other series.
+#[test]
+fn an_exported_function_reads_a_volume_source() {
+    let lib = "//@version=6\nlibrary(\"Lib\")\nexport twice(series float source) => source * 2 + nz(source[1])\n";
+    let main = "//@version=6\nindicator(\"t\")\nimport audit/Lib/1 as lib\nsrc = input.source(volume)\nplot(lib.twice(src))\n";
+    assert_eq!(
+        first_plot(main, &[("audit/Lib/1".into(), lib.into())]),
+        Value::Float(flat_data().volume[0] * 2.0)
+    );
+}
+
 /// A library whose exported `foo` calls a PRIVATE helper `bar`.
 const PRIVATE_SIBLING_LIB: &str = r#"//@version=6
 library("SibLib")

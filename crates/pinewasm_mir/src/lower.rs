@@ -296,6 +296,7 @@ impl crate::slot_table::SlotTableHost<pinewasm_hir::Symbol, SlotDef> for SlotDef
             name: s.name.clone(),
             persistent: s.persistent,
             varip: s.varip,
+            user_objects: s.varip && s.ty.holds_user_object(),
             lane: None,
         }
     }
@@ -305,6 +306,7 @@ impl crate::slot_table::SlotTableHost<pinewasm_hir::Symbol, SlotDef> for SlotDef
             name: format!("%t{index}"),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }
     }
@@ -1143,9 +1145,11 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         HirExprKind::ReadDynamicSecurity { spec, args } => {
             (CallKind::ReadDynamicSecurity(*spec), args.len())
         }
-        HirExprKind::ReadDynamicRequest { func, args } => {
-            (CallKind::ReadDynamicRequest(*func), args.len())
-        }
+        HirExprKind::ReadDynamicRequest {
+            func,
+            currency,
+            args,
+        } => (CallKind::ReadDynamicRequest(*func, *currency), args.len()),
         HirExprKind::ReadSecurity {
             selector,
             symbol_input,

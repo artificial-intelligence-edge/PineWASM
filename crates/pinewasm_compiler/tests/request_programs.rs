@@ -291,6 +291,11 @@ fn the_code_before_the_call_runs_on_the_requested_bars() {
             "n = input.int(4)\nsrc = input.source(hl2)",
             "ta.stdev(src, n)",
         ),
+        ("src = input.source(volume)", "src + src[1]"),
+        (
+            "n = input.int(4)\nsrc = input.source(volume)",
+            "ta.stdev(src, n)",
+        ),
         ("float s = 0.0\nfor i = 0 to 3\n    s += nz(close[i])", "s"),
         (
             "float s = 0.0\nfor i = 0 to 9\n    if i == 1\n        continue\n    if i > 3\n        break\n    s += nz(close[i])",
@@ -435,6 +440,10 @@ fn a_refusal_names_what_the_expression_uses() {
             "the `varip` variable `n`",
         ),
         (
+            "type T\n    float v\n    varip int n = 0\nf() =>\n    var t = T.new()\n    t.n += 1\n    t.n\nplot(R(f()))",
+            "an object with the `varip` field `n`",
+        ),
+        (
             "f() =>\n    if close > open\n        log.info(\"up\")\n    close\nplot(R(f()))",
             "`log.info`",
         ),
@@ -482,6 +491,23 @@ fn errors(code: &str) -> Vec<(String, String)> {
     errors
         .map(|error| (error.code.unwrap_or_default(), error.message))
         .collect()
+}
+
+/// A source input can change with the run. A request whose symbol or timeframe is
+/// read each time that it runs and one for another symbol refuse it, whatever its
+/// default is. The first one takes the same series by name.
+#[test]
+fn requests_that_take_no_source_input() {
+    let changing = "tf = bar_index % 2 == 0 ? \"60\" : \"120\"\nplot(request.security(syminfo.tickerid, tf, src))";
+    for series in ["close", "volume"] {
+        for request in [changing, "plot(request.security(\"X:Y\", \"60\", src))"] {
+            let found = errors(&format!("src = input.source({series})\n{request}"));
+            let codes: Vec<&str> = found.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, ["E0244"], "{series}: {request}");
+        }
+        let plain = errors(&format!("src = {series}\n{changing}"));
+        assert!(plain.is_empty(), "{series}: {plain:?}");
+    }
 }
 
 /// `code` has one error: the request in it uses `name`, which a loop changes.

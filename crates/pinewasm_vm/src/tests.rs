@@ -34,7 +34,7 @@ mod store_read;
 mod string_length_tests;
 mod table_displacement;
 
-fn compile(source: &str) -> CsilProgram {
+pub(super) fn compile(source: &str) -> CsilProgram {
     let parsed = parse(source);
     assert!(
         !has_errors(&parsed.diagnostics),
@@ -54,7 +54,7 @@ fn compile(source: &str) -> CsilProgram {
 }
 
 /// Market data where only `close` matters; other series mirror close.
-fn data_from_close(close: &[f64]) -> MarketData {
+pub(super) fn data_from_close(close: &[f64]) -> MarketData {
     MarketData {
         open: close.to_vec(),
         high: close.to_vec(),
@@ -9689,7 +9689,7 @@ fn input_source_override_selects_series() {
 }
 
 #[test]
-fn input_source_derived_override_uses_first_class_series_and_rejects_volume() {
+fn input_source_derived_override_uses_first_class_series_and_rejects_time() {
     use pinewasm_hir::{BuiltinSeries, InputValue};
 
     let program = compile("indicator(\"I\")\nsrc = input.source(close)\nplot(src)\n");
@@ -9712,7 +9712,7 @@ fn input_source_derived_override_uses_first_class_series_and_rejects_volume() {
     let mut invalid = RunOptions::default();
     invalid
         .inputs
-        .insert(0, InputValue::Source(BuiltinSeries::Volume));
+        .insert(0, InputValue::Source(BuiltinSeries::Time));
     let fallback = run(&program, &data, &invalid);
     assert!(fallback.errors.is_empty(), "{:?}", fallback.errors);
     assert_eq!(
@@ -11090,6 +11090,38 @@ fn strategy_with_realtime_ticks_executes_against_the_appended_feed() {
     assert_eq!(strategy.open_profit, 1.0);
 }
 
+/// Two historical bars, then one live bar with four ticks. The order of the
+/// last historical bar fills on the first live tick in every case.
+#[test]
+fn calc_on_every_tick_runs_a_strategy_on_every_live_tick() {
+    for (setting, runs) in [
+        ("", [1.0, 2.0, 3.0]),
+        (", calc_on_every_tick=false", [1.0, 2.0, 3.0]),
+        (", calc_on_every_tick=true", [1.0, 2.0, 6.0]),
+    ] {
+        let program = compile(&format!(
+            "//@version=6\nstrategy(\"S\"{setting})\nvarip int runs = 0\nruns += 1\nif bar_index == 1\n    strategy.entry(\"L\", strategy.long)\nplot(runs)\n"
+        ));
+        let options = RunOptions {
+            realtime: Some(RealtimeSim {
+                ticks: [12.0, 13.0, 14.0, 15.0]
+                    .map(|price| tick(2, price, price == 15.0))
+                    .to_vec(),
+            }),
+            ..RunOptions::default()
+        };
+        let outcome = run(&program, &data_from_close(&[10.0, 11.0]), &options);
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(
+            floats(&outcome.plots[0].values),
+            runs.map(Some).to_vec(),
+            "{setting}"
+        );
+        let strategy = outcome.strategy.expect("strategy outcome");
+        assert_eq!(strategy.position.avg_price, 12.0, "{setting}");
+    }
+}
+
 #[test]
 fn request_security_memo_is_invalidated_on_a_realtime_appended_bar() {
     // Regression: request.security memoizes the back-mapped
@@ -11145,6 +11177,7 @@ mod lower_tf_runs;
 mod pivots_runtime;
 #[path = "tests/random_seed.rs"]
 mod random_seed;
+mod request_currency;
 #[path = "tests/request_limits.rs"]
 mod request_limits;
 #[path = "tests/request_runs.rs"]
@@ -11868,15 +11901,237 @@ fn array_concat_appends_and_aliases_receiver() {
 }
 
 #[test]
-fn array_slice_is_shallow_copy_of_range() {
-    // a=[1,2,3,4]; slice(1,3) -> [2,3]; mutating the slice does not touch a.
-    let src = "indicator(\"C\")\n\
-               a = array.from(1.0, 2.0, 3.0, 4.0)\n\
-               s = array.slice(a, 1, 3)\n\
-               array.set(s, 0, 99.0)\n\
-               plot(array.get(s, 0) + array.get(a, 1) + array.size(s))\n";
-    // s=[99,3], a[1] still 2, size(s)=2 -> 99+2+2=103.
+fn array_slice_writes_through_and_tracks_the_live_range() {
+    let src = r#"indicator("Views")
+a = array.from(1, 2, 3, 4)
+s = array.slice(a, 1, 3)
+s.set(0, 9)
+a.set(2, 8)
+s.push(7)
+s.reverse()
+plot(a.get(1) * 1000 + s.get(1) * 100 + a.get(3) * 10 + a.get(4))
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(7894.0)]);
+}
+
+#[test]
+fn array_slice_shrinks_and_recovers_after_parent_resize() {
+    let src = r#"indicator("Views")
+a = array.from(0, 1, 2, 3)
+s = a.slice(1, 4)
+a.pop()
+n = s.size()
+a.clear()
+empty = s.size()
+a.push(4)
+a.push(5)
+plot(n * 1000 + empty * 100 + s.size() * 10 + s.first())
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(2015.0)]);
+}
+
+#[test]
+fn array_slice_edits_only_its_own_span() {
+    let setup = r#"indicator("Slice")
+a = array.from(7, 3, 1, 2, 8)
+s = a.slice(1, 4)
+b = s.copy()
+s.sort()
+s.insert(2, 4)
+s.unshift(6)
+s.set(-1, 5)
+s.remove(1)
+s.pop()
+s.shift()
+"#;
+    // s contains [2, 4], a contains [7, 2, 4, 8] and b contains [3, 1, 2].
+    let src = format!("{setup}plot(a.first()*1000 + s.get(0)*100 + a.get(2)*10 + a.last())");
+    assert_eq!(run_plot(&src, &[1.0]), vec![Some(7248.0)]);
+    let src =
+        format!("{setup}s.concat(s)\ns.fill(9, 1, 3)\nplot(a.sum()*100 + s.mode()*10 + b.first())");
+    assert_eq!(run_plot(&src, &[1.0]), vec![Some(3993.0)]);
+    let src = format!("{setup}s.clear()\nplot(a.size()*100 + a.last()*10 + s.size())");
+    assert_eq!(run_plot(&src, &[1.0]), vec![Some(280.0)]);
+}
+
+#[test]
+fn array_slice_keeps_the_backing_array_and_formats_visible_values() {
+    let src = r#"indicator("Slice")
+a = array.from(0, 1, 2, 3)
+s = a.slice(1, 4)
+t = s.slice(1, 3)
+a := array.from(5, 6)
+t.set(0, 8)
+plot(str.tostring(t) == "[8, 3]" and s.get(1) == 8 and a.first() == 5 ? 1 : 0)
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+    let src = r#"indicator("Slice")
+a = array.from("x", "y", "z", "w")
+s = a.slice(1, 3)
+s.reverse()
+plot(s.join(",") == "z,y" and a.join("") == "xzyw" ? 1 : 0)
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+}
+
+#[test]
+fn array_slice_matrix_consumers_use_only_the_selected_cells() {
+    let src = r#"indicator("Rows")
+a = array.from(8.0, 1.0, 3.0, 9.0)
+s = a.slice(1, 3)
+m = matrix.new<float>(1, 2, 2.0)
+m.add_row(1, s)
+plot(m.get(1, 0) * 100 + m.get(1, 1))
+"#;
     assert_eq!(run_plot(src, &[1.0]), vec![Some(103.0)]);
+}
+
+#[test]
+fn array_slice_checks_both_ends_and_keeps_legacy_copy_semantics() {
+    for (lo, hi) in [
+        (1, 1),
+        (-1, 1),
+        (2, 1),
+        (0, 4),
+        (0, 4_294_967_297),
+        (4_294_967_296_i64, 4_294_967_298_i64),
+    ] {
+        let src =
+            format!("indicator('M')\na = array.from(1, 2, 3)\nplot(a.slice({lo}, {hi}).size())\n");
+        let out = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert_eq!(
+            out.errors[0].kind,
+            RuntimeErrorKind::CollectionIndexOutOfBounds
+        );
+    }
+    let src = "indicator('M')\na = array.from(1, 2, 3)\ns = a.slice(0, 2)\ns.set(0, 8)\nplot(a.first())\n";
+    let current = compile(src);
+    let json = serde_json::to_string(&current).unwrap();
+    assert!(json.contains("ArrayView"));
+    let legacy = serde_json::from_str(&json.replace("ArrayView", "ArraySlice")).unwrap();
+    for (program, expected) in [(&current, 8.0), (&legacy, 1.0)] {
+        let out = run(program, &data_from_close(&[1.0]), &RunOptions::default());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values), [Some(expected)]);
+    }
+}
+
+#[test]
+fn array_slice_overlap_copies_the_visible_source_before_moving_the_suffix() {
+    let src = r#"indicator("Overlap")
+a = array.from(0, 1, 2, 3, 4)
+left = a.slice(1, 3)
+right = a.slice(2, 5)
+alias = left.concat(right)
+alias.set(2, 9)
+plot(a.join("") == "01293434" and left.join("") == "12934" and right.join("") == "293" ? 1 : 0)
+"#;
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1.0)]);
+    for edit in ["push(1)", "unshift(2)", "insert(0, 3)", "concat(a)"] {
+        let src = format!("indicator('Gap')\na = array.from(1,2,3)\ns = a.slice(2,3)\na.clear()\ns.{edit}\nplot(a.size())\n");
+        let out = run_outcome(&src, &[1.0], &RunOptions::default());
+        assert_eq!(
+            out.errors[0].kind,
+            RuntimeErrorKind::CollectionIndexOutOfBounds,
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn array_slice_reserves_only_the_edge_and_failed_writes_are_atomic() {
+    use CollectionFunc as F;
+    let program = compile("indicator('Meter')\nplot(close)\n");
+    let data = data_from_close(&[1.0]);
+    let options = RunOptions {
+        max_collection_elements: 8,
+        max_string_bytes_per_run: 4,
+        ..RunOptions::default()
+    };
+    let mut vm = crate::Vm::new(&program, &data, &options).unwrap();
+    let values = [Value::String("a".into()), Value::String("中".into())];
+    let parent = vm.call_collection(F::ArrayFrom, &values, 0).unwrap();
+    let view = vm
+        .call_collection(
+            F::ArrayView,
+            &[parent.clone(), Value::Int(1), Value::Int(2)],
+            0,
+        )
+        .unwrap();
+    let before = vm.heap.clone();
+    for (func, args) in [
+        (F::ArrayPush, vec![view.clone(), values[0].clone()]),
+        (
+            F::ArraySet,
+            vec![view.clone(), Value::Int(0), values[0].clone()],
+        ),
+        (F::ArrayConcat, vec![view.clone(), parent]),
+        (F::ArrayCopy, vec![view.clone()]),
+        (F::ArrayGet, vec![view.clone(), Value::Int(0)]),
+    ] {
+        let error = vm.call_collection(func, &args, 0).unwrap_err();
+        assert_eq!(
+            error.kind,
+            RuntimeErrorKind::StringLimitExceeded,
+            "{func:?}"
+        );
+        assert_eq!(vm.heap, before);
+        assert_eq!(vm.heap.live_elements(), 3);
+        assert_eq!(vm.string_bytes_allocated, 4);
+    }
+}
+
+#[test]
+fn array_slice_cannot_move_a_large_parent_for_the_price_of_one_cell() {
+    let src = r#"indicator("Meter")
+a = array.new_int(1000, 1)
+s = a.slice(0, 1)
+for i = 1 to 10
+    s.push(7)
+    s.pop()
+plot(a.size())
+"#;
+    let options = RunOptions {
+        max_instructions_per_bar: 5000,
+        ..RunOptions::default()
+    };
+    let outcome = run_outcome(src, &[1.0], &options);
+    assert_eq!(
+        outcome.errors[0].kind,
+        RuntimeErrorKind::InstructionLimitExceeded
+    );
+    assert_eq!(run_plot(src, &[1.0]), vec![Some(1000.0)]);
+}
+
+/// Every function that reads an array reads the cells of a slice, and a write
+/// reaches the parent.
+#[test]
+fn array_slice_works_in_every_array_consumer() {
+    for (body, expected) in [
+        // Sorting and searching by a field of the elements.
+        ("s = objects.slice(0, 3)\ns.sort(order.ascending, \"k\")\nn = objects.get(0).k * 1000 + objects.get(1).k * 100 + objects.get(2).k * 10 + objects.get(3).k", 1230.0),
+        ("n = objects.slice(0, 3).sort_indices(order.ascending, \"k\").get(0)", 1.0),
+        ("s = objects.slice(0, 3)\ns.sort(order.ascending, \"k\")\nn = s.binary_search(3, \"k\")", 2.0),
+        // Formatting.
+        ("n = str.format(\"{0}\", ints.slice(0, 3)) == \"[-3, 1, 2]\" ? 1 : 0", 1.0),
+        // A column vector.
+        ("m = matrix.new<int>(1, 3, 2)\nn = m.mult(ints.slice(0, 3)).get(0)", 0.0),
+        ("m = matrix.new<float>(1, 2, 2.0)\nn = m.mult(ints.slice(1, 3)).get(0)", 6.0),
+        // The integer forms of the aggregates.
+        ("n = ints.slice(0, 3).sum()", 0.0),
+        ("n = ints.slice(0, 3).max()", 2.0),
+        ("n = ints.slice(0, 3).max(1)", 1.0),
+        ("n = ints.slice(1, 3).min()", 1.0),
+        ("n = ints.slice(0, 3).range()", 5.0),
+        ("n = ints.slice(1, 3).mode()", 1.0),
+        ("n = ints.slice(0, 3).percentile_nearest_rank(50)", 1.0),
+        ("b = ints.slice(0, 2).abs()\nb.set(1, 8)\nn = b.get(0) * 10 + ints.get(1)", 31.0),
+        // A negative insertion position counts from the end of the slice.
+        ("s = ints.slice(0, 3)\ns.insert(-1, 7)\nn = ints.get(2) * 100 + ints.get(3) * 10 + s.size()", 724.0),
+    ] {
+        let src = format!("indicator(\"Slices\")\ntype P\n    int k\nobjects = array.from(P.new(3), P.new(1), P.new(2), P.new(0))\nints = array.from(-3, 1, 2, 9)\n{body}\nplot(n)\n");
+        assert_eq!(run_plot(&src, &[1.0]), vec![Some(expected)], "{body}");
+    }
 }
 
 #[test]
@@ -18093,6 +18348,42 @@ fn polyline_new_snapshots_array_and_point_coordinates() {
     );
 }
 
+/// A polyline takes the points that a slice shows, and checks only those.
+#[test]
+fn a_polyline_takes_the_points_of_a_slice() {
+    let setup = "indicator(\"slice\")\n\
+        far = chart.point.from_index(bar_index + 501, 9.0)\n\
+        points = array.from(far, chart.point.from_index(0, 1.0), chart.point.from_index(1, 2.0), far)\n";
+    for (body, expected) in [
+        ("shape = polyline.new(points.slice(1, 3))\n", vec![1.0, 2.0]),
+        (
+            "shape = polyline.new(array.from(chart.point.from_index(0, 5.0)))\n\
+             shape.set_points(points.slice(1, 3))\n\
+             point = array.get(points, 1)\n\
+             point.price := 7.0\n",
+            vec![1.0, 2.0],
+        ),
+    ] {
+        let outcome = run_outcome(&format!("{setup}{body}"), &[1.0], &RunOptions::default());
+        assert!(outcome.errors.is_empty(), "{body}: {:?}", outcome.errors);
+        let prices: Vec<Value> = outcome.drawings.polylines[0]
+            .points
+            .iter()
+            .map(|point| point.price.clone())
+            .collect();
+        let expected: Vec<Value> = expected.into_iter().map(Value::Float).collect();
+        assert_eq!(prices, expected, "{body}");
+    }
+    for body in [
+        "shape = polyline.new(points.slice(1, 4))\n",
+        "shape = polyline.new(points.slice(1, 3))\nshape.set_points(points.slice(0, 2))\n",
+    ] {
+        let outcome = run_outcome(&format!("{setup}{body}"), &[1.0], &RunOptions::default());
+        assert_eq!(outcome.errors.len(), 1, "{body}");
+        assert_eq!(outcome.errors[0].bar_index, Some(0), "{body}");
+    }
+}
+
 #[test]
 fn polyline_new_preserves_curved_flag() {
     let src = "indicator(\"Curved polyline\")\n\
@@ -20088,6 +20379,152 @@ fn opening_margin_affordability_is_directional_and_honors_disabled_sides() {
         vec![Some(0.0), Some(0.0)],
         "the enabled short margin must still enforce available funds"
     );
+}
+
+/// A capital of 100 covers one unit at 100. At 150 the short has lost 50, so
+/// equity of 50 no longer covers a margin of 150.
+#[test]
+fn margin_defaults_to_100_and_zero_turns_it_off() {
+    let prices = |p: [f64; 4]| p.map(|price| (price, price, price, price));
+    let strategy = |setting: &str, side: &str, qty: u32, bars: [f64; 4]| {
+        run_strategy(
+            &format!(
+                "//@version=6\nstrategy(\"S\", initial_capital=100{setting})\nif bar_index == 0\n    strategy.entry(\"E\", strategy.{side}, qty={qty})\nplot(close)\n"
+            ),
+            &prices(bars),
+        )
+    };
+    let rising = [100.0, 100.0, 150.0, 150.0];
+    for setting in ["", ", margin_short=100"] {
+        let called = strategy(setting, "short", 1, rising);
+        assert_eq!((called.margin_calls, called.position.size), (1, 0.0));
+        assert_eq!(called.trades[0].exit_price, 150.0);
+    }
+    let open = strategy(", margin_short=0", "short", 1, rising);
+    assert_eq!((open.margin_calls, open.position.size), (0, -1.0));
+
+    let falling = [100.0, 100.0, 40.0, 1.0];
+    let long = strategy("", "long", 1, falling);
+    assert_eq!((long.margin_calls, long.position.size), (0, 1.0));
+    assert_eq!(strategy("", "long", 2, falling).position.size, 0.0);
+    let unlimited = strategy(", margin_long=0", "long", 2, falling);
+    assert_eq!((unlimited.margin_calls, unlimited.position.size), (0, 2.0));
+
+    // At 11, equity is 90 and the margin 110. The shortfall of 20 takes one
+    // whole unit to cover, so the margin call closes four.
+    let partly = strategy("", "short", 10, [10.0, 10.0, 11.0, 11.0]);
+    assert_eq!((partly.margin_calls, partly.position.size), (1, -6.0));
+}
+
+#[test]
+fn margin_calls_close_at_the_price_that_was_checked() {
+    let flat = (100.0, 100.0, 100.0, 100.0);
+    let exits = |settings: &str, order: &str, bars: &[(f64, f64, f64, f64)]| {
+        let outcome = run_strategy(
+            &format!(
+                "//@version=6\nstrategy(\"S\", initial_capital=100{settings})\nif bar_index == 0\n    strategy.entry(\"E\", {order})\nplot(close)\n"
+            ),
+            bars,
+        );
+        assert_eq!(outcome.margin_calls as usize, outcome.trades.len());
+        outcome
+            .trades
+            .iter()
+            .map(|trade| (trade.exit_bar, trade.exit_price, trade.qty))
+            .collect::<Vec<_>>()
+    };
+    // A gap to 150 is a shortfall at the open, before the high of 170.
+    let gap = [flat, flat, (150.0, 170.0, 145.0, 160.0)];
+    let short = "strategy.short, qty=1";
+    assert_eq!(exits("", short, &gap), [(2, 150.0, 1.0)]);
+    // Without a gap the open is covered and the high is not.
+    let no_gap = [flat, flat, (100.0, 170.0, 100.0, 160.0)];
+    assert_eq!(exits("", short, &no_gap), [(2, 170.0, 1.0)]);
+    // Equity of 40 misses a margin of 70 at the open. The shortfall rounds down
+    // to zero units, so one unit closes. The low closes the other one.
+    assert_eq!(
+        exits(
+            ", margin_long=50",
+            "strategy.long, qty=2",
+            &[flat, flat, (70.0, 71.0, 40.0, 65.0)]
+        ),
+        [(2, 70.0, 1.0), (2, 40.0, 1.0)]
+    );
+    // The entry fills at the close of bar 0 and its fee leaves equity at 90.
+    // The next open closes the trade, not the low of 50.
+    assert_eq!(
+        exits(
+            ", process_orders_on_close=true, commission_type=strategy.commission.cash_per_order, commission_value=10",
+            "strategy.long, qty=1",
+            &[flat, (95.0, 95.0, 50.0, 95.0)]
+        ),
+        [(1, 95.0, 1.0)]
+    );
+}
+
+/// Equity of 100 covers one unit, so five units short are never covered.
+#[test]
+fn an_uncovered_reversal_closes_the_old_position_except_for_a_market_entry() {
+    for (order, size) in [
+        ("strategy.order(\"R\", strategy.short, qty=5)", 0.0),
+        (
+            "strategy.entry(\"R\", strategy.short, qty=5, limit=90)",
+            0.0,
+        ),
+        ("strategy.entry(\"R\", strategy.short, qty=5)", 1.0),
+    ] {
+        let outcome = run_strategy(
+            &format!(
+                "//@version=6\nstrategy(\"S\", initial_capital=100)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=1)\nif bar_index == 1\n    {order}\nplot(close)\n"
+            ),
+            &[(100.0, 100.0, 100.0, 100.0); 4],
+        );
+        assert_eq!(outcome.position.size, size, "{order}");
+    }
+}
+
+#[test]
+fn strategy_settings_for_exits_limits_and_runs_are_honored() {
+    let last = |settings: &str, body: &str, value: &str, bars: &[(f64, f64, f64, f64)]| {
+        let outcome = run_strategy_full(
+            &format!("//@version=6\nstrategy(\"S\"{settings})\n{body}\nplot({value})\n"),
+            bars,
+        );
+        floats(&outcome.plots[0].values).last().copied().flatten()
+    };
+    let bars = [10.0, 11.0, 12.0, 13.0].map(|price| (price, price, price, price));
+
+    let close_b = "if bar_index == 0\n    strategy.entry(\"A\", strategy.long)\nif bar_index == 1\n    strategy.entry(\"B\", strategy.long)\nif bar_index == 2\n    strategy.close(\"B\")";
+    for (rule, entry) in [
+        ("", 11.0),
+        (", close_entries_rule=\"FIFO\"", 11.0),
+        (", close_entries_rule=\"ANY\"", 12.0),
+    ] {
+        let settings = format!(", pyramiding=2{rule}");
+        let price = last(
+            &settings,
+            close_b,
+            "strategy.closedtrades.entry_price(0)",
+            &bars,
+        );
+        assert_eq!(price, Some(entry), "{rule}");
+    }
+
+    let limit = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long, limit=9)";
+    let touch = [(10.0, 10.0, 10.0, 10.0), (10.0, 10.0, 9.0, 10.0)];
+    for (setting, size) in [("", 1.0), (", backtest_fill_limits_assumption=3", 0.0)] {
+        let position = last(setting, limit, "strategy.position_size", &touch);
+        assert_eq!(position, Some(size), "{setting}");
+    }
+
+    let count = "varip int runs = 0\nruns += 1";
+    for (setting, runs) in [
+        ("", 4.0),
+        (", calc_on_every_history_tick=true", 16.0),
+        (", calc_bars_count=2", 2.0),
+    ] {
+        assert_eq!(last(setting, count, "runs", &bars), Some(runs), "{setting}");
+    }
 }
 
 #[test]
@@ -30601,6 +31038,48 @@ fn security_helper_history_preserves_input_source_overrides_and_constant_offsets
         }
         assert_eq!(floats(&outcome.plots[0].values)[18], Some(expected));
         assert_eq!(floats(&outcome.plots[2].values)[18], Some(expected - 7.0));
+    }
+}
+
+/// A source input set to `volume` reads the requested bar's volume: the sum of
+/// the volumes of its chart bars.
+#[test]
+fn security_reads_a_volume_selection_on_the_requested_bars() {
+    use pinewasm_hir::{BuiltinSeries, InputValue};
+    let mut data = nineteen_daily_closes();
+    data.volume = (1..=19).map(f64::from).collect();
+    // The weeks end on bars 6, 13 and 18.
+    let week = |bars: std::ops::Range<usize>| data.volume[bars].iter().sum::<f64>();
+    let weeks = [week(0..7), week(7..14), week(14..19)];
+    for (default, chosen) in [("volume", None), ("close", Some(BuiltinSeries::Volume))] {
+        let program = compile(&format!(
+            "//@version=6\nindicator(\"S\")\nsrc = input.source({default})\nplot(request.security(syminfo.tickerid, \"1W\", src))\nplot(request.security(syminfo.tickerid, \"1W\", ta.sma(src, 2)))\nplot(request.security(syminfo.tickerid, \"1W\", src[1]))\n"
+        ));
+        let mut options = RunOptions::default();
+        if let Some(series) = chosen {
+            options.inputs.insert(0, InputValue::Source(series));
+        }
+        let outcome = run(&program, &data, &options);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let at_week_ends = |plot: usize| {
+            let values = floats(&outcome.plots[plot].values);
+            [values[6], values[13], values[18]]
+        };
+        assert_eq!(at_week_ends(0), weeks.map(Some), "{default}");
+        assert_eq!(
+            at_week_ends(1),
+            [
+                None,
+                Some(f64::midpoint(weeks[0], weeks[1])),
+                Some(f64::midpoint(weeks[1], weeks[2]))
+            ],
+            "{default}"
+        );
+        assert_eq!(
+            at_week_ends(2),
+            [None, Some(weeks[0]), Some(weeks[1])],
+            "{default}"
+        );
     }
 }
 

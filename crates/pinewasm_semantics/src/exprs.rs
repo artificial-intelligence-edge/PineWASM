@@ -206,10 +206,11 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Analyze a tuple expression `[e0, e1, ...]`. Legal only when
-    /// `allow_tuple` (a destructuring RHS or a function-body tail); anywhere
-    /// else is `E0225`. Elements are analyzed as ordinary scalar expressions,
-    /// and none may be a tuple itself: a method or library call that returns
-    /// one is `E0225` here. An element may be a call that returns nothing
+    /// `allow_tuple` (the last statement of a function or value block, a
+    /// statement in a local block or a request expression); anywhere else is
+    /// `E0225`. Elements are analyzed as ordinary scalar expressions, and none
+    /// may be a tuple itself: a method or library call that returns one is
+    /// `E0225` here. An element may be a call that returns nothing
     /// (`[array.push(a, x), x]`); it runs in its place, and reading the target
     /// it is destructured into is an error. The node's `ty` is
     /// `Void` — a tuple has no scalar type — and its qualifier is the join of
@@ -224,8 +225,9 @@ impl<'r> Analyzer<'r> {
             self.diagnostics.push(
                 Diagnostic::error(
                     codes::E0225,
-                    "a tuple `[...]` is only allowed as the right-hand side of a \
-                     destructuring declaration or the last statement of a function body",
+                    "a tuple `[...]` is only allowed as the last statement of a function or \
+                     a value block, as a statement in a local block, or in a supported \
+                     `request` expression",
                 )
                 .with_label(span, "tuple not allowed here"),
             );
@@ -324,6 +326,16 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            // The branch that gives none may also be missing from the source.
+            Some(ty) if ty.is_merge_mode() => {
+                self.error(
+                    codes::E0220,
+                    format!("a {} value cannot be missing", ty.describe()),
+                    span,
+                    "use one of its two constants; a choice needs a value on every branch",
+                );
+                self.error_expr(span)
+            }
             Some(ty) => HirExpr {
                 kind: HirExprKind::ConstNa,
                 ty: ty.clone(),
@@ -410,12 +422,15 @@ impl<'r> Analyzer<'r> {
         }
         // Object field read `obj.field` (and chained `obj.child.field`): the head
         // segment names an object-typed variable; each following segment is a
-        // field access. Detected before the series/constant lookups so a dotted
-        // name whose head is a local object never collides with a namespace.
+        // field access. Detected before the series/constant lookups, so a field
+        // wins over a built-in value. A drawing named like a namespace does not
+        // hide the values of that namespace (`label.style_label_left`).
         if let Some((head, rest)) = ident.name.split_once('.') {
             if let Some(id) = self.lookup_variable(head) {
-                let head_ty = self.symbols[id.0 as usize].ty.clone();
-                if matches!(head_ty, Type::Object(_)) {
+                let head_ty = &self.symbols[id.0 as usize].ty;
+                if matches!(head_ty, Type::Object(type_name)
+                    if !self.names_built_in_value_behind(type_name, rest, &ident.name))
+                {
                     return self.analyze_field_read(id, rest, offset, ident.span);
                 }
             }
@@ -1447,6 +1462,8 @@ impl<'r> Analyzer<'r> {
                                 | Type::TextFormat
                                 | Type::BackAdjustment
                                 | Type::Settlement
+                                | Type::BarmergeGaps
+                                | Type::BarmergeLookahead
                                 | Type::Color
                                 | Type::Enum(_)
                         ))
@@ -1650,8 +1667,9 @@ impl<'r> Analyzer<'r> {
 
     /// Let a hidden slot keep what is known before the run about the value it
     /// captures, as a variable declared with it would: its constant, the
-    /// inputs and constants it is calculated from, and whether the script's
-    /// own values fix it. Metadata such as `active =`, a request timeframe,
+    /// inputs and constants it is calculated from, whether the script's own
+    /// values fix it, and what it reads, which a loop around it can change.
+    /// Metadata such as `active =`, a request timeframe,
     /// and a request under an `if` it decides read these instead of the
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
@@ -1965,7 +1983,8 @@ impl<'r> Analyzer<'r> {
     /// Analyze one branch/arm **value block**: the block's leading statements
     /// (executed for effect, in a fresh scope) plus a trailing expression or
     /// assignment that supplies the branch's value. A final variable
-    /// declaration or reassignment supplies its assigned value, and a final
+    /// declaration or reassignment supplies its assigned value, a final tuple
+    /// declaration the tuple of its values, and a final
     /// loop the value of its latest iteration that has one. Returns the
     /// block's HIR statements and the analyzed value expression. The value
     /// expression's `na` literal (if any) adopts `expected`. Returns `None`
@@ -2015,6 +2034,7 @@ impl<'r> Analyzer<'r> {
         // `switch` or loop written in statement position. An assignment must execute
         // before its target is read, including declarations local to the block.
         let assignment_tail = matches!(last, ast::Stmt::Assign { .. } | ast::Stmt::Reassign { .. });
+        let mut declared_tuple = None;
         let value_expr: ast::Expr = match last {
             ast::Stmt::Expr { expr, .. } => expr.clone(),
             // `_` is never read, so a discard has no value to give.
@@ -2033,6 +2053,26 @@ impl<'r> Analyzer<'r> {
             }
             ast::Stmt::Assign { name, .. } | ast::Stmt::Reassign { name, .. } => {
                 ast::Expr::Ident(name.clone())
+            }
+            ast::Stmt::Destructure {
+                targets,
+                value,
+                span,
+            } => {
+                declared_tuple = Some((targets, value, *span));
+                // `_` cannot be read by name, but its value is part of the
+                // tuple. No script can write the name that stands for it here.
+                let read = |(index, target): (usize, &ast::Ident)| {
+                    let mut target = target.clone();
+                    if target.name == DISCARD_NAME {
+                        target.name = unnamed_element(index);
+                    }
+                    ast::Expr::Ident(target)
+                };
+                ast::Expr::Tuple {
+                    elements: targets.iter().enumerate().map(read).collect(),
+                    span: *span,
+                }
             }
             ast::Stmt::If(if_stmt) => ast::Expr::If(Box::new(ast::IfExpr {
                 cond: if_stmt.cond.clone(),
@@ -2066,6 +2106,18 @@ impl<'r> Analyzer<'r> {
         }
         if assignment_tail {
             self.analyze_stmt_into(last, &mut block);
+        }
+        if let Some((targets, value, span)) = declared_tuple {
+            self.analyze_into(&mut block, |this| {
+                let (statement, declared) = this.analyze_destructure(targets, value, span);
+                for (index, (target, id)) in targets.iter().zip(declared).enumerate() {
+                    if target.name == DISCARD_NAME {
+                        let scope = this.scopes.last_mut().expect("the scope of the block");
+                        scope.insert(unnamed_element(index), id);
+                    }
+                }
+                statement
+            });
         }
         // The value expression may itself desugar nested if/switch-expressions;
         // capture their pending statements into this block, ahead of the read.
@@ -2591,6 +2643,9 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         }
+        if result_ty.is_merge_mode() && !has_default {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
 
         if !has_default && self.refuse_missing_type(&result_ty, "`switch` has no default arm", span)
         {
@@ -2957,7 +3012,9 @@ impl<'r> Analyzer<'r> {
     ) -> HirExpr {
         // A missing tuple default already has the component type, while
         // an explicit `na` arm only acquires it during unification.
-        if result_ty.is_ticker_option() && (is_na || matches!(value.kind, HirExprKind::ConstNa)) {
+        if (result_ty.is_ticker_option() || result_ty.is_merge_mode())
+            && (is_na || matches!(value.kind, HirExprKind::ConstNa))
+        {
             return self.analyze_na_literal(value.span, Some(result_ty));
         }
         if is_na {
@@ -3022,8 +3079,15 @@ impl<'r> Analyzer<'r> {
             return None;
         }
         for value in [&then_val, &else_val] {
-            if value.ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
-                self.analyze_na_literal(value.span, Some(&value.ty));
+            let at = if value.ty.is_merge_mode() {
+                span
+            } else {
+                value.span
+            };
+            if (value.ty.is_output_option() || value.ty.is_merge_mode())
+                && matches!(value.kind, HirExprKind::ConstNa)
+            {
+                self.analyze_na_literal(at, Some(&value.ty));
                 return None;
             }
         }
@@ -3113,14 +3177,21 @@ impl<'r> Analyzer<'r> {
             );
             return true;
         }
-        if !value.ty.is_text_format() {
+        let label = if value.ty.is_text_format() {
+            "compute the formatting flags for the current bar"
+        } else if value.ty.is_merge_mode() {
+            "use the value of the current bar"
+        } else {
             return false;
-        }
+        };
         self.error(
             codes::E0209,
-            "history references are not defined for built-in text_format values",
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
             span,
-            "compute the formatting flags for the current bar",
+            label,
         );
         true
     }
@@ -3517,4 +3588,10 @@ pub(crate) fn declared_below_note(name: &str) -> String {
     format!(
         "the global `{name}` is declared below this function; a function can read only the globals declared above its definition"
     )
+}
+
+/// The name under which a block that ends in a tuple declaration reads the
+/// value of its target number `index`, which the script calls `_`.
+fn unnamed_element(index: usize) -> String {
+    format!("{DISCARD_NAME} {index}")
 }

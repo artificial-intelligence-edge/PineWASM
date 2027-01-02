@@ -120,6 +120,10 @@ pub enum Type {
     PlotStyle,
     /// Built-in `hline.style_*` constants, encoded by member name.
     HlineStyle,
+    /// Built-in `barmerge.gaps_*` constants, encoded by member name.
+    BarmergeGaps,
+    /// Built-in `barmerge.lookahead_*` constants, encoded by member name.
+    BarmergeLookahead,
     /// An RGBA color (`#RRGGBB`/`#RRGGBBAA` literals, `color.*` constants and
     /// functions). Values are `Value::Color { r, g, b, t }`.
     Color,
@@ -162,6 +166,16 @@ pub enum Type {
 }
 
 impl Type {
+    /// Whether a value of this type can be, or can lead to, a user-defined
+    /// object. The fields of a built-in object never hold one.
+    pub fn holds_user_object(&self) -> bool {
+        match self {
+            Type::Object(name) => is_user_object(name),
+            Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => item.holds_user_object(),
+            _ => false,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Type::Bool => "bool".into(),
@@ -175,6 +189,8 @@ impl Type {
             Type::PlotSimpleDisplay => "plot_simple_display".into(),
             Type::PlotStyle => "plot_style".into(),
             Type::HlineStyle => "hline_style".into(),
+            Type::BarmergeGaps => "barmerge_gaps".into(),
+            Type::BarmergeLookahead => "barmerge_lookahead".into(),
             Type::Color => "color".into(),
             Type::Void => "void".into(),
             Type::Plot => "plot".into(),
@@ -243,6 +259,12 @@ impl Type {
     /// display set. An `na` cannot stand for one, and a choice needs every branch.
     pub fn is_output_option(&self) -> bool {
         self.is_plot_display() || self.is_output_style()
+    }
+
+    /// The nominal types of the two merge settings of a request. Neither is a
+    /// string or a valid explicit Pine type keyword, and neither is ever `na`.
+    pub fn is_merge_mode(&self) -> bool {
+        matches!(self, Type::BarmergeGaps | Type::BarmergeLookahead)
     }
 
     /// True for the reference-typed collection shapes (`array`/`matrix`/`map`).
@@ -1096,8 +1118,9 @@ impl LogLevel {
 /// by the semantic analyzer. Selectors are constant except for chart-symbol
 /// references in corporate-action and financial requests, which the VM binds
 /// to the run's market metadata. Identifiers that are known only in the run
-/// travel as operands of `ReadDynamicRequest` instead. Trailing feed controls
-/// are not executed, so these interfaces are only partially implemented.
+/// travel as operands of `ReadDynamicRequest` instead. A currency is a part of the
+/// key. The other feed controls are not executed, so these interfaces are only
+/// partially implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestFunc {
@@ -1213,6 +1236,108 @@ impl RequestFunc {
             | RequestFunc::Seed => 2,
         };
         &self.param_names()[..count]
+    }
+
+    /// Whether the script can choose the currency of the values.
+    pub fn takes_currency(self) -> bool {
+        matches!(
+            self,
+            RequestFunc::Dividends | RequestFunc::Earnings | RequestFunc::Financial
+        )
+    }
+}
+
+/// The currencies of `currency.*`, in order. `NONE` stands for no currency.
+pub const CURRENCY_CODES: [&str; 56] = [
+    "AED", "ARS", "AUD", "BDT", "BHD", "BRL", "BTC", "CAD", "CHF", "CLP", "CNY", "COP", "CZK",
+    "DKK", "EGP", "ETH", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK", "JPY", "KES",
+    "KRW", "KWD", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NONE", "NZD", "PEN", "PHP", "PKR",
+    "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB", "TND", "TRY", "TWD", "USD",
+    "USDT", "VES", "VND", "ZAR",
+];
+
+/// The code that stands for no currency.
+pub const NO_CURRENCY: &str = "NONE";
+
+/// Whether `text` is one of [`CURRENCY_CODES`].
+pub fn is_currency_code(text: &str) -> bool {
+    CURRENCY_CODES.binary_search(&text).is_ok()
+}
+
+/// Whether a request can name `text` as its currency: one of [`CURRENCY_CODES`], or
+/// three capital letters. The host knows more currencies than `currency.*` has.
+pub fn is_request_currency_code(text: &str) -> bool {
+    is_currency_code(text) || (text.len() == 3 && text.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+/// The currency that the fixed selector of a request names, and the rest of the
+/// selector, which is the one of the same call without a currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrencySelector<'a> {
+    /// The code, or `None` for the chart's own currency (`syminfo.currency`).
+    pub code: Option<&'a str>,
+    pub plain: &'a str,
+}
+
+/// How the selectors and the host's names with a currency start: this, then the
+/// code and a slash.
+const CURRENCY_HEAD: &str = "currency/";
+const CHART_CURRENCY_HEAD: &str = "currency_chart/";
+
+impl<'a> CurrencySelector<'a> {
+    /// The parts of `selector`, or `None` when it names no currency.
+    pub fn parse(selector: &'a str) -> Option<Self> {
+        if let Some(plain) = selector.strip_prefix(CHART_CURRENCY_HEAD) {
+            return Some(Self { code: None, plain });
+        }
+        let rest = selector.strip_prefix(CURRENCY_HEAD)?;
+        let (code, plain) = rest.split_once('/').unwrap_or((rest, ""));
+        Some(Self {
+            code: Some(code),
+            plain,
+        })
+    }
+
+    /// The text that [`Self::parse`] takes apart. With a code and the name of a host's
+    /// series it is the name of that series in the currency.
+    pub fn text(self) -> String {
+        let plain = self.plain;
+        match self.code {
+            Some(code) => format!("{CURRENCY_HEAD}{code}/{plain}"),
+            None => format!("{CHART_CURRENCY_HEAD}{plain}"),
+        }
+    }
+
+    /// The bytes of a name in the currency `code`, besides the name without one.
+    pub fn name_bytes(code: &str) -> usize {
+        CURRENCY_HEAD.len() + code.len() + 1
+    }
+}
+
+/// What a scalar request that reads its identifiers from the stack does about a
+/// currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurrencyOperand {
+    /// The call names none.
+    #[default]
+    Absent,
+    /// The currency is the last operand.
+    Given,
+    /// The currency is the last operand, and the identifiers are the same whenever
+    /// the call runs. A live bar can then read a supplied series that no historical
+    /// bar read, and a missing one without a currency is `na`.
+    GivenForFixedIdentifiers,
+}
+
+impl CurrencyOperand {
+    pub fn is_given(self) -> bool {
+        self != Self::Absent
+    }
+
+    /// For the wire format, which leaves [`Self::Absent`] out.
+    pub fn is_absent(&self) -> bool {
+        !self.is_given()
     }
 }
 
@@ -1832,10 +1957,9 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (synthetic-chart standard OHLC and
-/// realtime tick scheduling) remain explicit metadata rather than being
-/// silently discarded; the runtime capability report documents whether the
-/// supplied feed can realize them.
+/// that require chart-host facilities (synthetic-chart standard OHLC) remain
+/// explicit metadata rather than being silently discarded; the runtime
+/// capability report documents whether the supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -1897,7 +2021,8 @@ pub struct StrategyInfo {
     /// value of `0` also permits one entry, and N >= 2 permits N entries.
     #[serde(default = "default_strategy_pyramiding")]
     pub pyramiding: u32,
-    /// Extra ticks by which price must exceed a historical limit before fill.
+    /// Extra ticks by which price must pass a limit before it fills.
+    /// **Honored** on historical bars and live ticks. Defaults to `0`.
     #[serde(default)]
     pub backtest_fill_limits_assumption: u32,
     /// `process_orders_on_close` — when true, orders are eligible to fill on
@@ -1905,26 +2030,29 @@ pub struct StrategyInfo {
     /// **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub process_orders_on_close: bool,
-    /// Exit allocation rule: `FIFO` (default) or `ANY`.
+    /// Exit allocation rule: `FIFO` (default) or `ANY`. **Honored**.
     #[serde(default = "default_strategy_close_entries_rule")]
     pub close_entries_rule: String,
-    /// `calc_on_every_tick` — recalculate on each supplied realtime update.
-    /// **Honored** by the emulator when realtime updates are present in the
-    /// execution input. Defaults to `false`.
+    /// `calc_on_every_tick` — recalculate on each supplied realtime update,
+    /// not only on the closing tick. **Honored** when realtime updates are
+    /// present in the execution input. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_tick: bool,
     /// `calc_on_order_fills` — also calculate on each tick that fills an
     /// order. **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub calc_on_order_fills: bool,
-    /// `currency` — account currency token (metadata only). Defaults to
-    /// `"NONE"`.
+    /// `currency` — account currency token. **Honored**: amounts convert from
+    /// the symbol currency with the host's rates, and 1 to 1 without them.
+    /// Defaults to `"NONE"`, which converts nothing.
     #[serde(default = "default_strategy_currency")]
     pub currency: String,
-    /// `margin_long` — long margin percent. Defaults to `100.0`.
+    /// `margin_long` — percentage of a long position's value that equity must
+    /// cover. **Honored**: limits new orders and causes margin calls. `0`
+    /// turns both off. Defaults to `100.0`.
     #[serde(default = "default_strategy_margin")]
     pub margin_long: f64,
-    /// `margin_short` — short margin percent. Defaults to `100.0`.
+    /// `margin_short` — the same for short positions. Defaults to `100.0`.
     #[serde(default = "default_strategy_margin")]
     pub margin_short: f64,
     /// Respect explicit plot call order when rendering visuals.
@@ -1940,6 +2068,7 @@ pub struct StrategyInfo {
     #[serde(default = "default_strategy_drawing_count")]
     pub max_polylines_count: Option<u32>,
     /// Initial calculation window; zero means all available history.
+    /// **Honored** by the interpreter.
     #[serde(default)]
     pub calc_bars_count: u32,
     /// Annual risk-free rate used by strategy performance ratios.
@@ -1958,9 +2087,9 @@ pub struct StrategyInfo {
     /// Draw strategy visuals behind the chart's candles.
     #[serde(default = "default_true")]
     pub behind_chart: bool,
-    /// Execute on every available historical tick. This is a host run setting,
-    /// not a `strategy()` declaration parameter; PineWASM's host run override
-    /// sets it.
+    /// `calc_on_every_history_tick` — execute on every available historical
+    /// tick. **Honored** by the interpreter. A host run override wins over the
+    /// declaration. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_history_tick: bool,
     /// The default strategy alert message from the last standalone
@@ -2103,9 +2232,9 @@ pub struct FillInfo {
 ///   `input string`), while [`InputDecl::widget`] preserves their distinct
 ///   Settings controls;
 /// - `input.source` → [`InputKind::Source`]: its compiler-authored default is
-///   one of eight price [`BuiltinSeries`] values (normally `close`); a host can
-///   select another builtin or attach another script's plot lane, and its
-///   qualifier is `series`, not `input`.
+///   one of eight price [`BuiltinSeries`] values (normally `close`) or
+///   [`BuiltinSeries::Volume`]; a host can select another of them or attach
+///   another script's plot lane, and its qualifier is `series`, not `input`.
 ///
 /// - `input.time` and `input.price` preserve their integer/float defaults for
 ///   host controls (interactive chart placement is a host concern);
@@ -3471,10 +3600,12 @@ pub enum HirExprKind {
         args: Vec<HirExpr>,
     },
     /// A scalar `request.*` call with an identifier that is read each time the call
-    /// executes. `args` are the strings of [`RequestFunc::identifiers`] and then
-    /// the bool that says whether an `na` one gives `na`.
+    /// executes, or whose currency is. `args` are the strings of
+    /// [`RequestFunc::identifiers`], the bool that says whether an `na` one gives `na`,
+    /// and the currency if `currency` says so.
     ReadDynamicRequest {
         func: RequestFunc,
+        currency: CurrencyOperand,
         args: Vec<HirExpr>,
     },
     /// `request.security(sym, tf, expr)` restricted to a plain builtin series
@@ -4213,7 +4344,7 @@ impl IntrabarFeed {
 /// The runtime layout of one user-defined type: its name (for
 /// diagnostics/dumps) and its field count in declaration order. Field values
 /// are stored positionally on the heap; scalar type checking is done statically
-/// by the checker, so the runtime only needs the arity.
+/// by the checker, so rollback needs only the arity and persistence flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectTypeDecl {
     pub name: String,
@@ -4228,6 +4359,23 @@ pub struct ObjectTypeDecl {
     /// has established it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_lanes: Vec<Option<Lane>>,
+    /// Empty for ordinary fields. Otherwise one bit per field in declaration
+    /// order, with at least one `varip` field. Only user types can opt in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub varip_fields: Vec<bool>,
+}
+
+impl ObjectTypeDecl {
+    /// Built-in objects keep their own rollback rules.
+    pub fn is_user_defined(&self) -> bool {
+        is_user_object(&self.name)
+    }
+}
+
+/// Whether the object type `name` is not one of the built-in ones.
+fn is_user_object(name: &str) -> bool {
+    !DrawKind::all().iter().any(|kind| kind.type_name() == name)
+        && !matches!(name, footprint::FOOTPRINT_TYPE | footprint::VOLUME_ROW_TYPE)
 }
 
 impl ObjectTypeDecl {
@@ -4755,8 +4903,16 @@ fn dump_expr_kind(
                 dump_expr(out, program, arg, depth + 1, annotate);
             }
         }
-        HirExprKind::ReadDynamicRequest { func, args } => {
-            let _ = writeln!(out, "ReadDynamicRequest {} : {ty}", func.member());
+        HirExprKind::ReadDynamicRequest {
+            func,
+            currency,
+            args,
+        } => {
+            let named = match currency {
+                CurrencyOperand::Absent => String::new(),
+                named => format!(" {named:?}"),
+            };
+            let _ = writeln!(out, "ReadDynamicRequest {}{named} : {ty}", func.member());
             for arg in args {
                 dump_expr(out, program, arg, depth + 1, annotate);
             }

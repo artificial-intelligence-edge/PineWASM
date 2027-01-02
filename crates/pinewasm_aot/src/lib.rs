@@ -96,7 +96,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pinewasm_csil::{CsilInstr, CsilProgram, CSIL_VERSION, MAX_WINDOW_LENGTH};
 use pinewasm_hir::{
-    BuiltinSeries, DrawKind, InputKind, InputValue, InputWidget, RequestFunc,
+    BuiltinSeries, CurrencyOperand, DrawKind, InputKind, InputValue, InputWidget, RequestFunc,
     MAX_INPUT_ACTIVE_STRING_BYTES,
 };
 use thiserror::Error;
@@ -266,9 +266,14 @@ const WINDOW_SIZED_ON_CALL: &str =
     "CallTa: its length sizes a window and is read when the call runs";
 
 /// Why no compiled module can hold a `ReadDynamicRequest` instruction.
-fn changing_identifiers(func: RequestFunc) -> String {
+fn changing_name(func: RequestFunc, currency: CurrencyOperand) -> String {
+    let (what, verb) = match currency {
+        CurrencyOperand::Absent => ("identifiers", "are"),
+        CurrencyOperand::Given => ("identifiers or its currency", "are"),
+        CurrencyOperand::GivenForFixedIdentifiers => ("currency", "is"),
+    };
     format!(
-        "request.{}: its identifiers are read each time the call runs",
+        "request.{}: its {what} {verb} read each time the call runs",
         func.member()
     )
 }
@@ -810,12 +815,17 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             "string literal above the character limit requires interpreter".into(),
         ));
     }
+    if pinewasm_csil::rolls_back_fields(program) {
+        return Err(AotError::UnsupportedOpcode(
+            "per-field rollback requires interpreter".into(),
+        ));
+    }
     // Until the host contract includes feed discovery, these reads need
     // the interpreter, including on paths dead to a signal slice.
     for instr in program.functions.iter().flat_map(|f| &f.code) {
         let reason = match instr {
             CsilInstr::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
-            CsilInstr::ReadDynamicRequest { func } => changing_identifiers(*func),
+            CsilInstr::ReadDynamicRequest { func, currency } => changing_name(*func, *currency),
             _ => continue,
         };
         return Err(AotError::UnsupportedOpcode(reason));
@@ -1877,7 +1887,7 @@ fn host_site_feature(program: &CsilProgram, instr: &CsilInstr) -> String {
             selector: Some(_), ..
         } => format!("request.{}", RequestFunc::SecurityExpression.member()),
         I::ReadDynamicSecurity { .. } => CHANGING_REQUEST.into(),
-        I::ReadDynamicRequest { func } => changing_identifiers(*func),
+        I::ReadDynamicRequest { func, currency } => changing_name(*func, *currency),
         I::ReadSecurity { .. } | I::ReadSecurityExpr { .. } | I::ReadRequestProgram { .. } => {
             "request.security".to_string()
         }

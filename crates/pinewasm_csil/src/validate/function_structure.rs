@@ -344,6 +344,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
+                && program.header.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -380,10 +381,22 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 output: *output,
             });
         }
-        CsilInstr::ReadDynamicRequest { func } if func.identifiers().is_empty() => {
-            issues.push(StructureIssue::RequestSymbol {
-                problem: "takes no identifiers from the script",
-            });
+        CsilInstr::ReadDynamicRequest { func, currency } => {
+            if func.identifiers().is_empty() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "takes no identifiers from the script",
+                });
+            }
+            if currency.is_given() && !func.takes_currency() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "takes no currency",
+                });
+            }
+        }
+        CsilInstr::ReadRequest { func, selector } => {
+            if let Some(problem) = crate::request_selectors::currency_problem(*func, selector) {
+                issues.push(StructureIssue::RequestSymbol { problem });
+            }
         }
         CsilInstr::ReadDynamicSecurity { spec } => {
             if !spec.source.is_price_source() {
@@ -1052,6 +1065,7 @@ mod tests {
             pinewasm_hir::CollectionFunc::ArrayLast,
             pinewasm_hir::CollectionFunc::ArrayConcat,
             pinewasm_hir::CollectionFunc::ArraySlice,
+            pinewasm_hir::CollectionFunc::ArrayView,
             pinewasm_hir::CollectionFunc::ArrayCopy,
             pinewasm_hir::CollectionFunc::ArrayFill,
             pinewasm_hir::CollectionFunc::ArrayJoin,
@@ -1190,6 +1204,7 @@ mod tests {
             name: "sample".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         p
@@ -1551,6 +1566,7 @@ mod tests {
             name: "T".into(),
             field_count: 2,
             field_lanes: Vec::new(),
+            varip_fields: Vec::new(),
         }];
         assert_eq!(
             messages(

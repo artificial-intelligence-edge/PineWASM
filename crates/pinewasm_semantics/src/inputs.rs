@@ -410,7 +410,7 @@ impl<'r> Analyzer<'r> {
                     codes::E0230,
                     "`input` could not infer the input type from its `defval`",
                     defval_arg.span(),
-                    "use a const int/float/bool/string/color expression, one of the eight price source series, or a namespaced form like input.enum(...)",
+                    "use a const int/float/bool/string/color expression, a source series such as close, hl2 or volume, or a namespaced form like input.enum(...)",
                 );
             }
             return self.error_expr(span);
@@ -1402,6 +1402,23 @@ impl<'r> Analyzer<'r> {
         );
     }
 
+    /// Warn about a constant bool setting of a declaration without a known value.
+    /// The declaration keeps the value that it has without the setting.
+    pub(crate) fn report_unknown_flag(
+        &mut self,
+        callee: &str,
+        parameter: &str,
+        default: bool,
+        span: Span,
+    ) {
+        self.warning(
+            codes::W0018,
+            format!("`{callee}` {parameter} cannot be worked out before the run"),
+            span,
+            format!("PineWASM does not know this value, so it uses the default, `{default}`; write `true` or `false` directly"),
+        );
+    }
+
     /// Whether the value of `expr` depends on a call of a text function, by itself or
     /// by a name. The arm that a constant condition does not choose has no part in it.
     pub(crate) fn reads_text_call(&self, expr: &HirExpr) -> bool {
@@ -2147,9 +2164,13 @@ impl<'r> Analyzer<'r> {
         // This expression is discarded after the fixed manifest value is folded.
         self.defer_temporal_fixedness_at(&hir, "constant metadata", "value", expr.span());
         let _metadata_only = std::mem::replace(&mut self.pending_stmts, saved_pending);
-        // Internal formatting, display and ticker options use the string wire lane.
+        // Internal formatting, display, ticker and merge options use the string wire lane.
         // They must not be inferred as generic/string input defaults.
-        if hir.ty.is_text_format() || hir.ty.is_plot_display() || hir.ty.is_ticker_option() {
+        if hir.ty.is_text_format()
+            || hir.ty.is_plot_display()
+            || hir.ty.is_ticker_option()
+            || hir.ty.is_merge_mode()
+        {
             return (None, hir.ty, hir.qualifier);
         }
         // Nor may the styles of `plot()` and `hline()`.
@@ -2950,14 +2971,14 @@ impl<'r> Analyzer<'r> {
                         self.input_type_error(
                             callee,
                             field,
-                            "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4",
+                            "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4/volume",
                             expr,
                         )
                     }),
                 _ => self.input_type_error(
                     callee,
                     field,
-                    "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4",
+                    "one of open/high/low/close/hl2/hlc3/ohlc4/hlcc4/volume",
                     expr,
                 ),
             };
@@ -3017,9 +3038,10 @@ impl<'r> Analyzer<'r> {
     }
 
     /// Resolve an `input.source` default/override name to a [`BuiltinSeries`].
-    /// Exactly eight price series are eligible builtins. Compound sources are
-    /// first-class [`BuiltinSeries`] variants; no source is approximated by a
-    /// different lane, and `volume`/time/bool/context series are rejected.
+    /// The eight price series and `volume` are the eligible builtins. Compound
+    /// sources are first-class [`BuiltinSeries`] variants; no source is
+    /// approximated by a different lane, and time/bool/context series are
+    /// rejected.
     pub(crate) fn resolve_input_source(&self, name: &str) -> Option<BuiltinSeries> {
         self.registry
             .lookup_series(name)

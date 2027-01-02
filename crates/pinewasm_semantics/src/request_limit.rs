@@ -4,7 +4,7 @@
 use crate::temporal_fixedness::loop_written_symbols;
 use crate::*;
 
-use pinewasm_hir::{IntAggregate, MAX_UNIQUE_REQUESTS};
+use pinewasm_hir::{CurrencySelector, IntAggregate, MAX_UNIQUE_REQUESTS};
 
 /// The checker has already resolved defaults and equivalent timeframe
 /// spellings. Omit unknown dimensions so they cannot prove distinctness.
@@ -47,6 +47,12 @@ impl Site {
             RequestFunc::Economic | RequestFunc::CurrencyRate | RequestFunc::Seed => (false, 2),
             RequestFunc::Quandl | RequestFunc::SecurityExpression => return None,
         };
+        // The code of a currency is a part of the call. The chart's own currency can be
+        // the one that another call names.
+        let (code, selector) = match CurrencySelector::parse(selector) {
+            Some(parts) if func.takes_currency() => (Some(parts.code?), parts.plain),
+            _ => (None, selector),
+        };
         // Reusing a large constant at many call sites must not multiply
         // its retained text. Literal components fit the written call.
         if selector
@@ -70,6 +76,9 @@ impl Site {
         }
         if parts.next().is_some() {
             return None;
+        }
+        if let Some(code) = code {
+            key = format!("{code}/{key}");
         }
         Some(Self {
             feed: Feed::External(func, key),

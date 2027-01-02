@@ -759,6 +759,7 @@ pub fn rendering_contract() -> serde_json::Value {
                     "dynamicRequests",
                     json(pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION),
                 ),
+                ("varipFields", json(pinewasm_csil::VARIP_FIELDS_ABI_VERSION)),
             ]),
         ),
         (
@@ -1357,7 +1358,8 @@ mod tests {
                 "dynamicSecurity":pinewasm_csil::DYNAMIC_SECURITY_ABI_VERSION,
                 "taRuntimeParameters": pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
                 "taRuntimeLengths": pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION,
-                "dynamicRequests": pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION
+                "dynamicRequests": pinewasm_csil::DYNAMIC_REQUEST_ABI_VERSION,
+                "varipFields":pinewasm_csil::VARIP_FIELDS_ABI_VERSION
             })
         );
         assert_eq!(

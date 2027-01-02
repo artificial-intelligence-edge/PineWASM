@@ -667,8 +667,9 @@ pub const GENERIC_INPUT_SOURCE_PARAM_NAMES: [&str; 7] = [
 ];
 
 /// Parameter taxonomy shared by the host-backed `request.*` analyzer and the
-/// public compiler metadata generator. Selector strings are compile-time host
-/// lookup keys; the other parameters are ordinary series-capable values.
+/// public compiler metadata generator. Selector strings and the currency name the
+/// host's series, and a merge setting is fixed for the run; the other parameters are
+/// ordinary series-capable values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestParamKind {
     Selector,
@@ -676,18 +677,32 @@ pub(crate) enum RequestParamKind {
     Bool,
     Int,
     Numeric,
+    Currency,
+    Gaps,
+    Lookahead,
+}
+
+impl RequestParamKind {
+    /// The type of a `barmerge.*` setting, or `None` for another parameter.
+    pub(crate) fn merge_mode(self) -> Option<Type> {
+        match self {
+            Self::Gaps => Some(Type::BarmergeGaps),
+            Self::Lookahead => Some(Type::BarmergeLookahead),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn request_param_signature(func: RequestFunc) -> &'static [RequestParamKind] {
-    use RequestParamKind::{Bool, Int, Numeric, Selector, String};
+    use RequestParamKind::{Bool, Currency, Gaps, Int, Lookahead, Numeric, Selector, String};
 
-    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool, String];
-    const SPLITS: &[RequestParamKind] = &[Selector, Selector, String, String, Bool];
-    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, String, Bool, String];
-    const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, String, Bool];
+    const DIVIDENDS: &[RequestParamKind] = &[Selector, Selector, Gaps, Lookahead, Bool, Currency];
+    const SPLITS: &[RequestParamKind] = &[Selector, Selector, Gaps, Lookahead, Bool];
+    const FINANCIAL: &[RequestParamKind] = &[Selector, Selector, Selector, Gaps, Bool, Currency];
+    const ECONOMIC: &[RequestParamKind] = &[Selector, Selector, Gaps, Bool];
     const CURRENCY_RATE: &[RequestParamKind] = &[Selector, Selector, Bool];
     const SEED: &[RequestParamKind] = &[Selector, Selector, Numeric, Bool, Int];
-    const QUANDL: &[RequestParamKind] = &[String, String, Int, Bool];
+    const QUANDL: &[RequestParamKind] = &[String, Gaps, Int, Bool];
 
     match func {
         RequestFunc::SecurityExpression => {
@@ -1436,6 +1451,10 @@ impl BuiltinRegistry {
                 Type::PlotStyle
             } else if name.starts_with("hline.style_") {
                 Type::HlineStyle
+            } else if name.starts_with("barmerge.gaps_") {
+                Type::BarmergeGaps
+            } else if name.starts_with("barmerge.lookahead_") {
+                Type::BarmergeLookahead
             } else {
                 Type::String
             },
@@ -1568,7 +1587,7 @@ impl BuiltinRegistry {
             "strategy.oca.none",
             "strategy.oca.reduce",
             // `barmerge.*` — `request.security` merge-behavior tokens.
-            // Opaque string tokens like the blocks above; the security
+            // Two types of their own over the member names; the security
             // analyzer maps `gaps_on`/`gaps_off` to a gap mode and
             // `lookahead_on`/`lookahead_off` to a lookahead mode (see
             // `pinewasm_vm::resample`).
@@ -2026,11 +2045,16 @@ fn order_params(kind: OrderKind) -> Vec<ParamSpec> {
 
 fn security_params() -> Vec<ParamSpec> {
     vec![
-        declared_param("symbol", Type::String, Qualifier::Simple, true),
-        declared_param("timeframe", Type::String, Qualifier::Const, true),
+        declared_param("symbol", Type::String, Qualifier::Series, true),
+        declared_param("timeframe", Type::String, Qualifier::Series, true),
         numeric_or_bool_qualified_param("expression", Qualifier::Series, true),
-        declared_param("gaps", Type::String, Qualifier::Const, false),
-        declared_param("lookahead", Type::String, Qualifier::Const, false),
+        declared_param("gaps", Type::BarmergeGaps, Qualifier::Const, false),
+        declared_param(
+            "lookahead",
+            Type::BarmergeLookahead,
+            Qualifier::Const,
+            false,
+        ),
         declared_param(
             "ignore_invalid_symbol",
             Type::Bool,
@@ -2096,8 +2120,14 @@ fn request_params(func: RequestFunc) -> Vec<ParamSpec> {
                 RequestParamKind::Selector => {
                     declared_param(name, Type::String, Qualifier::Const, required)
                 }
-                RequestParamKind::String => {
+                RequestParamKind::String | RequestParamKind::Currency => {
                     declared_param(name, Type::String, Qualifier::Series, required)
+                }
+                RequestParamKind::Gaps => {
+                    declared_param(name, Type::BarmergeGaps, Qualifier::Simple, required)
+                }
+                RequestParamKind::Lookahead => {
+                    declared_param(name, Type::BarmergeLookahead, Qualifier::Simple, required)
                 }
                 RequestParamKind::Bool => {
                     declared_param(name, Type::Bool, Qualifier::Series, required)
@@ -3729,8 +3759,8 @@ fn collection_functions() -> Vec<BuiltinFunction> {
         ArrayMode, ArrayNewBool, ArrayNewColor, ArrayNewFloat, ArrayNewInt, ArrayNewString,
         ArrayPercentRank, ArrayPercentileLinearInterpolation, ArrayPercentileNearestRank, ArrayPop,
         ArrayPush, ArrayRange, ArrayRemove, ArrayReverse, ArraySet, ArrayShift, ArraySize,
-        ArraySlice, ArraySome, ArraySort, ArraySortIndices, ArrayStandardize, ArrayStdev, ArraySum,
-        ArrayUnshift, ArrayVariance, StrSplit,
+        ArraySome, ArraySort, ArraySortIndices, ArrayStandardize, ArrayStdev, ArraySum,
+        ArrayUnshift, ArrayVariance, ArrayView, StrSplit,
     };
     [
         ArrayNewFloat,
@@ -3758,7 +3788,7 @@ fn collection_functions() -> Vec<BuiltinFunction> {
         ArrayFirst,
         ArrayLast,
         ArrayConcat,
-        ArraySlice,
+        ArrayView,
         ArrayCopy,
         ArrayFill,
         ArrayJoin,
@@ -4101,8 +4131,8 @@ mod registry_cache_tests {
             .lookup_function("request.security")
             .expect("request.security metadata");
         assert_eq!(security.params[0].ty, Type::String);
-        assert_eq!(security.params[0].max_qualifier, Qualifier::Simple);
-        assert_eq!(security.params[1].max_qualifier, Qualifier::Const);
+        assert_eq!(security.params[0].max_qualifier, Qualifier::Series);
+        assert_eq!(security.params[1].max_qualifier, Qualifier::Series);
         assert_eq!(security.params[2].type_rule, ParamTypeRule::NumericOrBool);
 
         let risk = registry

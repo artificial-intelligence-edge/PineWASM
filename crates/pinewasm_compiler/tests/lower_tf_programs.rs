@@ -416,12 +416,24 @@ fn an_input_decides_which_entry_is_read() {
             "src = input.source(close)\nx = L({expression})\n{}",
             shown("x")
         );
-        let mut options = RunOptions::default();
-        assert_eq!(arrays(&run(&code, &chart, &options), 0), [vec![], vec![]]);
-        let chosen = pinewasm_compiler::BuiltinSeries::Hl2;
-        options.inputs.insert(0, InputValue::Source(chosen));
+        let volume = chart_with(&[("Volume", &[&[7.0], &[8.0, 9.0]])]);
+        for (chosen, chart) in [
+            (pinewasm_compiler::BuiltinSeries::Hl2, &chart),
+            (pinewasm_compiler::BuiltinSeries::Volume, &volume),
+        ] {
+            let mut options = RunOptions::default();
+            assert_eq!(arrays(&run(&code, chart, &options), 0), [vec![], vec![]]);
+            options.inputs.insert(0, InputValue::Source(chosen));
+            assert_eq!(
+                arrays(&run(&code, chart, &options), 0),
+                expected,
+                "{expression} {chosen:?}"
+            );
+        }
+        // The default of the input can be the volume too.
+        let code = code.replace("(close)", "(volume)");
         assert_eq!(
-            arrays(&run(&code, &chart, &options), 0),
+            arrays(&run(&code, &volume, &RunOptions::default()), 0),
             expected,
             "{expression}"
         );
@@ -874,6 +886,7 @@ fn a_refusal_names_what_the_expression_uses() {
         ("x = L(L(close).size())", "uses another request".into()),
         ("x = L(L(close * 2).size())", "uses another request".into()),
         ("f() =>\n    varip int n = 0\n    n += 1\n    n\nx = L(f())", "uses the `varip` variable `n`".into()),
+        ("type T\n    varip int n = 0\nf() =>\n    var t = T.new()\n    t.n += 1\n    t.n\nx = L(f())", "uses an object with the `varip` field `n`".into()),
         ("f() =>\n    log.info(\"up\")\n    close * 2\nx = L(f())", "uses `log.info`".into()),
         ("f() =>\n    alert(\"up\")\n    close * 2\nx = L(f())", "uses `alert`".into()),
         ("f() =>\n    label.new(bar_index, close)\n    close * 2\nx = L(f())", "uses a `label` drawing".into()),

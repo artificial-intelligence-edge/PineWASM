@@ -1490,6 +1490,89 @@ fn input_driven_requests_match_the_interpreter_on_each_run() {
     }
 }
 
+/// One linked module, whose requests name a currency. Each run decides whether that is
+/// the chart's own on the chart's own symbol.
+#[test]
+fn requests_in_a_currency_match_the_interpreter_on_each_run() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Currency\")\nplot(request.financial(syminfo.tickerid, \"F\", \"FQ\", currency = currency.EUR))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = syminfo.currency))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = currency.JPY))\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let mut data = synthetic_data(37);
+    let lane = |sign: f64| (0..37).map(|bar| sign * f64::from(bar)).collect::<Vec<_>>();
+    for (name, sign) in [
+        ("financial/X:Y/F/FQ", 1.0),
+        ("currency/EUR/financial/X:Y/F/FQ", 2.0),
+        ("currency/USD/financial/X:Y/F/FQ", 3.0),
+        ("currency/EUR/financial/X:Z/F/FQ", 4.0),
+    ] {
+        data.request_data.insert(name.into(), lane(sign));
+    }
+    for (symbol, currency, signs) in [
+        ("X:Y", "USD", [2.0, 1.0]),
+        ("X:Y", "EUR", [1.0, 1.0]),
+        ("X:Z", "USD", [4.0, 3.0]),
+    ] {
+        data.syminfo.tickerid = symbol.into();
+        (data.syminfo.prefix, data.syminfo.ticker) = ("X".into(), symbol[2..].into());
+        data.syminfo.currency = currency.into();
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        for (plot, sign) in signs.into_iter().enumerate() {
+            let host: Vec<Value> = lane(sign).into_iter().map(Value::Float).collect();
+            assert_eq!(reference.plots[plot].values, host, "{symbol} {currency}");
+        }
+        assert_eq!(reference.plots[2].values, vec![Value::Na; 37]);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), symbol);
+    }
+    // A chart without a currency stops both.
+    data.syminfo.currency.clear();
+    let reference = run(&program, &data, &RunOptions::default());
+    let chart = run_chart(&module, &program, &data, &RunOptions::default());
+    let agreement = assert_agrees(&reference, &chart, "no currency");
+    assert_eq!(agreement, Agreement::Stopped);
+}
+
+/// One linked module reads the volume through a source input, as its default or
+/// as the choice of the host, on the chart's bars and on requested ones. A
+/// choice that is no source keeps the default.
+#[test]
+fn a_volume_source_matches_the_interpreter_in_linked_charts() {
+    use pinewasm_hir::BuiltinSeries;
+
+    let mut data = synthetic_data(80);
+    data.volume[30] = f64::NAN;
+    for default in [BuiltinSeries::Volume, BuiltinSeries::Close] {
+        let script = |declared: &str| {
+            format!(
+                "//@version=6\nindicator(\"V\")\nsrc = {declared}\nplot(src)\nplot(src[2])\nplot(ta.sma(src, 4))\nplot(request.security(syminfo.tickerid, \"1W\", src))\nplot(request.security(syminfo.tickerid, \"1W\", ta.sma(src, 2)))\n"
+            )
+        };
+        let program = compile_csil(&script(&format!("input.source({})", default.name())));
+        let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+        for (chosen, read) in [
+            (None, default),
+            (Some(BuiltinSeries::Volume), BuiltinSeries::Volume),
+            (Some(BuiltinSeries::Hl2), BuiltinSeries::Hl2),
+            (Some(BuiltinSeries::Time), default),
+        ] {
+            let mut options = RunOptions::default();
+            if let Some(series) = chosen {
+                options.inputs.insert(0, InputValue::Source(series));
+            }
+            let context = format!("{} set to {chosen:?}", default.name());
+            let chart = run_chart(&module, &program, &data, &options);
+            let reference = run(&program, &data, &options);
+            assert_run_matches(&reference, &chart, data.bars(), &context);
+            // The same script without an input.
+            let plain = compile_csil(&script(read.name()));
+            let plain = run(&plain, &data, &RunOptions::default());
+            assert_run_matches(&plain, &chart, data.bars(), &context);
+        }
+    }
+}
+
 /// One linked module, whose runs work the symbol and the timeframe of its
 /// requests out: the chart's own symbol, which reads the chart's bars, another
 /// one, which reads the host's series, and strings that stop the run.
@@ -5901,4 +5984,52 @@ fn linked_unique_request_limit_follows_the_taken_branch() {
         let chart = run_chart(&module, &program, &data, &options);
         assert_eq!(assert_agrees(&reference, &chart, &source), expected);
     }
+}
+
+#[test]
+fn drawing_index_errors_and_time_switches_match_the_linked_host() {
+    for op in [
+        "line.new(bar_index, close, bar_index + 501, high)",
+        "box.new(bar_index - 10001, high, bar_index, low)",
+        "v = label.new(time, high, xloc=xloc.bar_time)\n    alias = v\n    alias.xloc := xloc.bar_index",
+        "label.set_xloc(label.new(time, low, xloc=xloc.bar_time), time, xloc.bar_index)",
+        "polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 501, high)))",
+    ] {
+        let source = format!("indicator(\"Range\")\nif bar_index == 2\n    {op}\nplot(close)\n");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).unwrap();
+        let data = synthetic_data(5);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(2));
+        assert_eq!(assert_agrees(&reference, &chart, op), Agreement::Stopped);
+    }
+    assert_source_matches("indicator(\"Time\")\nl = line.new(bar_index, low, bar_index + 500, high)\nline.set_xloc(l, time, time+1, xloc.bar_time)\nplot(close)\n", &RunOptions::default(), &[5]);
+}
+
+#[test]
+fn linked_chart_polyline_vertex_snapshots_match_the_host() {
+    assert_source_matches("indicator(\"Contour\")\na = array.from(chart.point.now(close))\npl = polyline.new(a)\npl.set_points(a)\na.push(chart.point.from_index(1500, low))\np = array.first(pl.points)\np.index := 1500\nplot(array.size(pl.points))\nplot(array.first(pl.points).index)\n", &RunOptions::default(), &[5]);
+}
+
+#[test]
+fn linked_chart_copies_and_single_point_reads_match_the_host() {
+    assert_source_matches("indicator(\"Copies\")\nvar l = line.new(-10000, high, 0, low)\nc = line.copy(l)\nc.set_x1(bar_index)\nc.set_x2(bar_index + 1)\npl = polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 2, low)))\nfloat total = 0\nfor i = 0 to pl.points.size() - 1\n    total += pl.points.get(i).price\n    p = pl.points.get(i)\n    p.price := 0\nplot(total)\nplot(pl.points.last().index)\nplot(line.get_x1(c))\n", &RunOptions::default(), &[5]);
+}
+
+#[test]
+fn array_views_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Array view")
+a = array.from(open, close, high, low)
+s = a.slice(1, 3)
+s.set(0, close + 1)
+s.push(low - 2)
+s.reverse()
+plot(a.get(1))
+plot(s.get(2))
+plot(a.size())
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 8]);
 }

@@ -22,6 +22,7 @@ fn body(blocks: Vec<MirBlock>) -> MirBody {
         name: "stackifier-edge-test".to_string(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane: None,
     });
     mir.blocks = blocks;
@@ -401,6 +402,7 @@ fn two_slots() -> Vec<crate::SlotDef> {
             name: format!("s{index}"),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         })
         .collect()
