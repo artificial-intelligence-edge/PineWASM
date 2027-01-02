@@ -1466,6 +1466,10 @@ const INDICATORS: &[(&str, &str)] = &[
     ("ta.percentrank", "ta.percentrank(close, 5)"),
     ("ta.pivothigh", "ta.pivothigh(high, 2, 1)"),
     ("ta.pivotlow", "ta.pivotlow(low, 2, 1)"),
+    (
+        "ta.pivot_point_levels",
+        "ta.pivot_point_levels(\"Traditional\", bar_index % 5 == 0).get(1)",
+    ),
     ("ta.pvi", "ta.pvi"),
     ("ta.pvt", "ta.pvt"),
     ("ta.range", "ta.range(close, 5)"),
@@ -1493,7 +1497,7 @@ const INDICATORS: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn every_indicator_has_the_values_of_the_requested_chart_or_a_named_refusal() {
+fn every_indicator_has_the_values_of_the_requested_chart() {
     let mut names = std::collections::BTreeSet::new();
     let catalog = pinewasm_compiler::builtin_catalog();
     let mut pending = vec![&catalog];
@@ -1511,11 +1515,6 @@ fn every_indicator_has_the_values_of_the_requested_chart_or_a_named_refusal() {
         names.len() > 50,
         "the catalog names the indicators: {names:?}"
     );
-    assert_eq!(
-        refusal("a = array.new_float(0)\nplot(R(array.size(ta.pivot_point_levels(\"Traditional\", timeframe.change(\"D\")))))"),
-        "uses `ta.pivot_point_levels`"
-    );
-    names.remove("ta.pivot_point_levels");
     let listed: std::collections::BTreeSet<_> = INDICATORS
         .iter()
         .map(|(name, _)| (*name).to_owned())
@@ -1531,6 +1530,422 @@ fn every_indicator_has_the_values_of_the_requested_chart_or_a_named_refusal() {
             None => matches_the_hourly_chart("", expression),
         }
     }
+}
+
+/// Twice-daily bars. Each pair makes one of these daily bars, from Monday,
+/// January 1, 2024.
+fn half_days() -> MarketData {
+    let mut data = MarketData {
+        timeframe: "720".into(),
+        ..MarketData::default()
+    };
+    data.syminfo.session_hours = "24x7".into();
+    for (day, [open, high, low, close]) in [
+        [10.0, 14.0, 8.0, 12.0],
+        [12.0, 16.0, 11.0, 15.0],
+        [15.0, 18.0, 13.0, 14.0],
+        [14.0, 20.0, 12.0, 19.0],
+        [19.0, 22.0, 17.0, 18.0],
+        [18.0, 21.0, 10.0, 11.0],
+        [11.0, 13.0, 9.0, 12.0],
+        [12.0, 15.0, 11.0, 13.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let noon = f64::midpoint(high, low);
+        data.open.extend([open, noon]);
+        data.high.extend([high, noon.max(close)]);
+        data.low.extend([open.min(noon), low]);
+        data.close.extend([noon, close]);
+        data.volume.extend([1.0, 1.0]);
+        let time = START + day as i64 * 86_400_000;
+        data.time.extend([time, time + 43_200_000]);
+    }
+    data
+}
+
+/// The levels of `ta.pivot_point_levels(arguments)` on daily bars, by chart bar of
+/// [`half_days`].
+fn daily_levels(arguments: &str) -> Vec<Vec<Option<f64>>> {
+    let list = |of: fn(usize) -> String| (0..11).map(of).collect::<Vec<_>>().join(", ");
+    let source = format!(
+        "f() =>\n    p = ta.pivot_point_levels({arguments})\n    [{}]\n[{}] = request.security(syminfo.tickerid, \"1D\", f())",
+        list(|level| format!("p.get({level})")),
+        list(|level| format!("v{level}")),
+    );
+    let plotted: Vec<_> = (0..11).map(|level| format!("v{level}")).collect();
+    let plots = plots_of(&script(&source, &plotted), &half_days());
+    (0..16)
+        .map(|bar| plots.iter().map(|plot| plot[bar]).collect())
+        .collect()
+}
+
+fn same_levels(actual: &[Option<f64>], expected: &[f64], what: &str) {
+    assert_eq!(actual.len(), 11, "{what}");
+    for (level, actual) in actual.iter().enumerate() {
+        let expected = expected.get(level);
+        let same = match (actual, expected) {
+            (Some(actual), Some(expected)) => (actual - expected).abs() < 1e-9,
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(same, "{what}, level {level}: {actual:?} for {expected:?}");
+    }
+}
+
+/// Every type gives the levels of the finished period of three requested days. The
+/// numbers follow from the formulas of the types: the first period has the prices 10, 18,
+/// 8 and 14 and a next open of 14, the second one 14, 22, 10 and 11 and a next open of 11.
+#[test]
+fn pivot_levels_are_calculated_on_the_requested_bars() {
+    let third = |thirds: f64| thirds / 3.0;
+    let cases: [(&str, Vec<f64>, Vec<f64>); 6] = [
+        (
+            "Traditional",
+            [40, 56, 26, 70, 10, 86, -4, 102, -18, 118, -32]
+                .map(|value| third(value.into()))
+                .to_vec(),
+            [43, 56, 20, 79, 7, 92, -16, 105, -39, 118, -62]
+                .map(|value| third(value.into()))
+                .to_vec(),
+        ),
+        (
+            "Fibonacci",
+            vec![
+                third(40.0),
+                third(51.46),
+                third(28.54),
+                third(58.54),
+                third(21.46),
+                third(70.0),
+                third(10.0),
+            ],
+            vec![
+                third(43.0),
+                third(56.752),
+                third(29.248),
+                third(65.248),
+                third(20.752),
+                third(79.0),
+                third(7.0),
+            ],
+        ),
+        (
+            "Woodie",
+            vec![13.5, 19.0, 9.0, 23.5, 3.5, 29.0, -1.0, 39.0, -11.0],
+            vec![13.5, 17.0, 5.0, 25.5, 1.5, 29.0, -7.0, 41.0, -19.0],
+        ),
+        (
+            "Classic",
+            [40, 56, 26, 70, 10, 100, -20, 130, -50]
+                .map(|value| third(value.into()))
+                .to_vec(),
+            [43, 56, 20, 79, 7, 115, -29, 151, -65]
+                .map(|value| third(value.into()))
+                .to_vec(),
+        ),
+        ("DM", vec![14.5, 21.0, 11.0], vec![13.25, 16.5, 4.5]),
+        (
+            "Camarilla",
+            vec![
+                third(40.0),
+                third(44.75),
+                third(39.25),
+                third(47.5),
+                third(36.5),
+                16.75,
+                11.25,
+                19.5,
+                8.5,
+                31.5,
+                -3.5,
+            ],
+            vec![
+                third(43.0),
+                12.1,
+                9.9,
+                13.2,
+                8.8,
+                14.3,
+                7.7,
+                17.6,
+                4.4,
+                24.2,
+                -2.2,
+            ],
+        ),
+    ];
+    for (name, first, second) in cases {
+        let levels = daily_levels(&format!("\"{name}\", bar_index % 3 == 0"));
+        for (bar, levels) in levels.iter().enumerate() {
+            // Days 3 and 6 close the periods. The chart has a day from its last bar on.
+            let expected: &[f64] = match bar {
+                0..=6 => &[],
+                7..=12 => &first,
+                _ => &second,
+            };
+            same_levels(levels, expected, &format!("{name}, chart bar {bar}"));
+        }
+    }
+}
+
+#[test]
+fn developing_pivots_follow_the_requested_bars() {
+    let days = [
+        [12.0, 16.0, 10.0],
+        [13.75, 19.5, 11.5],
+        [14.5, 21.0, 11.0],
+        [17.75, 23.5, 15.5],
+        [18.5, 25.0, 15.0],
+        [13.25, 16.5, 4.5],
+        [11.75, 14.5, 10.5],
+        [13.0, 17.0, 11.0],
+    ];
+    let levels = daily_levels("\"DM\", bar_index % 3 == 0, true");
+    same_levels(&levels[0], &[], "chart bar 0");
+    for (bar, levels) in levels.iter().enumerate().skip(1) {
+        same_levels(levels, &days[(bar - 1) / 2], &format!("chart bar {bar}"));
+    }
+}
+
+#[test]
+fn weekly_pivots_can_be_requested_from_daily_bars() {
+    let plotted = [0, 1, 2].map(|level| {
+        format!("request.security(syminfo.tickerid, \"1D\", ta.pivot_point_levels(\"DM\", timeframe.change(\"1W\")).get({level}))")
+    });
+    let plots = plots_of(&script("", &plotted), &half_days());
+    // The week has the prices 10, 22, 8 and 12. The next one opens on the last day.
+    for (plot, level) in plots.iter().zip([16.0, 24.0, 10.0]) {
+        assert_eq!(plot[..15], [None; 15]);
+        assert_eq!(plot[15], Some(level));
+    }
+}
+
+/// The type, the anchor and the flag may be anything that they may be on a chart, and
+/// the levels are an array like any other that the expression makes.
+#[test]
+fn every_form_of_pivot_levels_has_the_values_of_the_requested_chart() {
+    let call = "ta.pivot_point_levels(\"Traditional\", bar_index % 5 == 0)";
+    let function = |body: &str| format!("f() =>\n    p = {call}\n    {body}");
+    for (code, expression) in [
+        (String::new(), "array.get(ta.pivot_point_levels(developing = true, anchor = bar_index % 4 == 0, type = \"Fibonacci\"), 1)"),
+        (String::new(), "ta.pivot_point_levels(bar_index % 8 < 4 ? \"Classic\" : \"DM\", close > open).get(2)"),
+        (String::new(), "ta.pivot_point_levels(\"DM\", bar_index % 4 == 0, close > open).get(0)"),
+        (String::new(), "ta.pivot_point_levels(\"Camarilla\", timeframe.change(\"D\")).get(9)"),
+        (String::new(), "ta.pivot_point_levels(\"Woodie\", timeframe.change(\"240\")).get(8)"),
+        (String::new(), "ta.sma(nz(ta.pivot_point_levels(\"DM\", ta.crossover(close, open)).get(0)), 3)"),
+        (format!("p = {call}"), "p.get(3)"),
+        (format!("p = {call}\nq = p[1]"), "na(q) ? na : q.get(0)"),
+        (function("p.set(0, close)\n    p.push(1)\n    p.size() + p.get(0)"), "f()"),
+        (function("float t = 0\n    for v in p\n        t += nz(v)\n    t"), "f()"),
+        (function("p.get(0)"), "f() - f()[2]"),
+        ("f(t, a) => ta.pivot_point_levels(t, a).get(0)".into(), "f(\"DM\", close > open) - f(\"Classic\", bar_index % 3 == 0)"),
+        ("anchor = close > open\nkind = anchor ? \"DM\" : \"Woodie\"".into(), "ta.pivot_point_levels(kind, anchor).get(1)"),
+    ] {
+        let direct = run(&script(&code, &[expression.to_owned()]), &hours(&chart()));
+        let levels = direct.plots[0].values.iter().filter_map(number).count();
+        assert!(levels > 10, "{expression} has {levels} levels");
+        matches_the_hourly_chart(&code, expression);
+    }
+    // An array of eleven empty levels is an array.
+    gives(
+        "plot(R(na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2))",
+        "plot(2)",
+    );
+    gives(
+        "plot(R(ta.pivot_point_levels(\"DM\", close < 0).size()))",
+        "plot(11)",
+    );
+    let tuple = "f() =>\n    p = ta.pivot_point_levels(\"Classic\", bar_index % 5 == 0)\n    [p.get(0), p.get(1), p.size()]\n";
+    let shown = "\nplot(nz(a) * 1000 + nz(b))\n";
+    gives(
+        &format!("{tuple}[a, b, c] = R(f()){shown}"),
+        &format!("{tuple}[a, b, c] = f(){shown}"),
+    );
+    gives(
+        &format!("{tuple}[a, b, c] = R(f())\nint size = c\nplot(size)"),
+        "plot(11)",
+    );
+    assert_eq!(
+        refusal("x = R(ta.pivot_point_levels(\"DM\", close > open))\nplot(close)"),
+        "uses a result of type `array<float>`"
+    );
+}
+
+/// On the chart's own timeframe the request has the values of the call on the chart.
+#[test]
+fn pivot_levels_of_the_charts_own_timeframe_are_those_of_the_chart() {
+    let call = "ta.pivot_point_levels(\"Traditional\", timeframe.change(\"60\")).get(1)";
+    let request =
+        |timeframe: &str| format!("request.security(syminfo.tickerid, {timeframe}, {call})");
+    let plots = plots_of(
+        &script(
+            "",
+            &[call.into(), request("timeframe.period"), request("\"\"")],
+        ),
+        &chart(),
+    );
+    assert!(plots[0].iter().flatten().count() > 400);
+    assert_eq!(plots[1], plots[0]);
+    assert_eq!(plots[2], plots[0]);
+}
+
+/// The call runs on every requested bar, whatever stands around the request.
+#[test]
+fn a_request_in_a_block_or_a_loop_calculates_pivot_levels_on_every_bar() {
+    let call = "ta.pivot_point_levels(\"DM\", bar_index % 5 == 0)";
+    // The last bar of each hour takes the branch.
+    gives(
+        &format!(
+            "float x = na\nif bar_index % 3 == 2\n    p = {call}\n    x := R(p.get(0))\nplot(x)"
+        ),
+        &format!("p = {call}\nplot(p.get(0))"),
+    );
+    gives(
+        &format!("float x = 0\nfor i = 0 to 1\n    x += nz(R({call}.get(0)))\nplot(x)"),
+        &format!("p = nz({call}.get(0))\nplot(0 + p + p)"),
+    );
+    gives(
+        &format!("int n = 0\nwhile n < 2 and nz(R({call}.get(0))) > 0\n    n += 1\nplot(n)"),
+        &format!("p = nz({call}.get(0))\nplot(p > 0 ? 2 : 0)"),
+    );
+    // A direct call in a loop body is still refused, and so is a request whose anchor uses
+    // the loop counter.
+    let direct = errors(&format!(
+        "float x = 0\nfor i = 0 to 1\n    x += nz({call}.get(0))\nplot(x)"
+    ));
+    assert_eq!(direct.len(), 1, "{direct:?}");
+    assert_eq!(direct[0].0, "E0222");
+    assert_eq!(
+        refusal("float x = 0\nfor i = 0 to 1\n    x += nz(R(ta.pivot_point_levels(\"DM\", bar_index % 5 == i).get(0)))\nplot(x)"),
+        "uses `i`, which changes in the loop around the call"
+    );
+}
+
+#[test]
+fn requested_pivot_levels_follow_the_chosen_inputs() {
+    let code = "kind = input.string(\"Traditional\", options = [\"Traditional\", \"DM\", \"Camarilla\"])\ngrows = input.bool(false)";
+    let expression = "ta.pivot_point_levels(kind, bar_index % 6 == 0, grows).get(2)";
+    let (chart, request) = (
+        chart(),
+        format!("request.security(syminfo.tickerid, \"60\", {expression})"),
+    );
+    let mut seen = Vec::new();
+    for kind in [None, Some("DM"), Some("Camarilla")] {
+        for grows in [false, true] {
+            let mut options = RunOptions::default();
+            if let Some(kind) = kind {
+                options.inputs.insert(0, InputValue::String(kind.into()));
+            }
+            options.inputs.insert(1, InputValue::Bool(grows));
+            let requested = plots(
+                &script(code, std::slice::from_ref(&request)),
+                &chart,
+                &options,
+            );
+            let direct = plots(
+                &script(code, &[expression.into()]),
+                &hours(&chart),
+                &options,
+            );
+            assert_eq!(at_the_hours(&requested[0]), direct[0], "{kind:?}, {grows}");
+            assert!(!seen.contains(&direct[0]), "{kind:?}, {grows}");
+            seen.push(direct[0].clone());
+        }
+    }
+}
+
+#[test]
+fn each_request_keeps_its_own_pivot_period() {
+    let function = "f() =>\n    p = ta.pivot_point_levels(\"Traditional\", bar_index % 7 == 0)\n    p.get(0)\n";
+    let request =
+        |timeframe: &str| format!("request.security(syminfo.tickerid, \"{timeframe}\", f())");
+    let chart = chart();
+    let all = plots_of(
+        &script(function, &["f()".into(), request("60"), request("15")]),
+        &chart,
+    );
+    let direct = script(function, &["f()".into()]);
+    assert_eq!(all[0], plots_of(&direct, &chart)[0]);
+    assert_eq!(at_the_hours(&all[1]), plots_of(&direct, &hours(&chart))[0]);
+    assert_ne!(at_the_hours(&all[2]), at_the_hours(&all[1]));
+}
+
+#[test]
+fn a_library_can_give_requested_pivot_levels() {
+    let library = "//@version=6\nlibrary(\"lib\")\nexport level(bool anchor) => ta.pivot_point_levels(\"DM\", anchor).get(0)\n";
+    let libraries = [("user/lib/1".to_owned(), library.to_owned())];
+    let values = |code: &str, data: &MarketData| -> Vec<Option<f64>> {
+        let source = format!("//@version=6\nindicator(\"t\")\nimport user/lib/1 as lib\n{code}\n");
+        let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
+        assert!(result.success, "{code}\n{:?}", result.diagnostics);
+        let program = result.program.expect("a compiled program");
+        let run = run_program(&program, data, &RunOptions::default());
+        run.plots[0].values.iter().map(number).collect()
+    };
+    let call = "lib.level(bar_index % 5 == 0)";
+    let requested = format!("plot(request.security(syminfo.tickerid, \"60\", {call}))");
+    let direct = values(&format!("plot({call})"), &hours(&chart()));
+    assert!(direct.iter().flatten().count() > 30);
+    assert_eq!(at_the_hours(&values(&requested, &chart())), direct);
+}
+
+#[test]
+fn an_error_of_requested_pivot_levels_names_the_requested_bar() {
+    for (arguments, bar, message) in [
+        (
+            "\"Woodie\", close > open, true",
+            0,
+            "ta.pivot_point_levels cannot use developing=true with Woodie pivots",
+        ),
+        (
+            "\"Woodie\", close > open, bar_index == 3",
+            3,
+            "ta.pivot_point_levels cannot use developing=true with Woodie pivots",
+        ),
+        (
+            "bar_index == 2 ? \"Weekly\" : \"DM\", close > open",
+            2,
+            "ta.pivot_point_levels type must name Traditional, Fibonacci, Woodie, Classic, DM, or Camarilla",
+        ),
+    ] {
+        let source = script(
+            "",
+            &[format!("request.security(syminfo.tickerid, \"60\", ta.pivot_point_levels({arguments}).get(0))")],
+        );
+        let error = failure(&source, &chart(), &RunOptions::default());
+        assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
+        assert_eq!(
+            error.message,
+            format!("`request.security` on timeframe `60`, bar {bar}: {message}")
+        );
+        let span = error.span.expect("a span");
+        assert!(source[span.start as usize..span.end as usize]
+            .starts_with("ta.pivot_point_levels("));
+    }
+}
+
+/// The eleven levels count toward the elements that the script may hold.
+#[test]
+fn requested_pivot_levels_count_toward_the_limits_of_the_script() {
+    let source = |before: &str| {
+        script(
+            before,
+            &["request.security(syminfo.tickerid, \"60\", ta.pivot_point_levels(\"DM\", close > open).get(0))".into()],
+        )
+    };
+    let with = |limit: usize| RunOptions {
+        max_collection_elements: limit,
+        ..RunOptions::default()
+    };
+    let error = failure(&source(""), &chart(), &with(10));
+    assert_eq!(error.kind, RuntimeErrorKind::CollectionLimitExceeded);
+    let held = source("var held = array.new_float(100)");
+    let error = failure(&held, &chart(), &with(110));
+    assert_eq!(error.kind, RuntimeErrorKind::CollectionLimitExceeded);
+    let end = "That is what the script leaves of its limit of 110";
+    assert!(error.message.ends_with(end), "{}", error.message);
 }
 
 /// The plots of `source` on `data`, as numbers.
@@ -1741,6 +2156,7 @@ fn a_live_session_matches_a_fresh_run_after_every_tick() {
                 volume: data.volume[bar],
                 time: data.time[bar],
                 trading_day: None,
+                time_now: None,
                 is_bar_close,
             };
             let last = data.close[bar];
@@ -1946,8 +2362,8 @@ fn an_error_about_a_limit_names_what_the_script_leaves_and_its_own_limit() {
 #[test]
 fn a_stored_program_keeps_its_requests() {
     let source = script(
-        "f() =>\n    float r = close\n    if close > open\n        r := bar_index / 2\n    r\n[a, b] = request.security(syminfo.tickerid, \"60\", [f(), bar_index / 2])",
-        &["a".into(), "b".into()],
+        "f() =>\n    float r = close\n    if close > open\n        r := bar_index / 2\n    r\n[a, b, c] = request.security(syminfo.tickerid, \"60\", [f(), bar_index / 2, ta.pivot_point_levels(\"DM\", close > open).get(0)])",
+        &["a".into(), "b".into(), "c".into()],
     );
     let program = program(&source);
     assert_eq!(program.request_programs.len(), 1);
@@ -2944,5 +3360,43 @@ fn requested_history_warns_only_for_control_on_requested_bars() {
     ] {
         let codes = warnings(script);
         assert_eq!(codes.iter().filter(|c| *c == "W0008").count(), 1, "{script}: {codes:?}");
+    }
+}
+
+#[test]
+fn a_skipped_helper_warns_only_for_history_outside_its_request() {
+    let warnings = |body: &str, guarded: &str| {
+        let script =
+            format!("//@version=6\nindicator(\"t\")\nf(float x) =>\n{body}\nplot({guarded})\n");
+        let result = compile(&script, CompileOptions::default());
+        assert!(result.success, "{script}\n{:?}", result.diagnostics);
+        let warnings: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let span = d.primary_span().unwrap();
+                let place = &script[span.start as usize..span.end as usize];
+                (d.code.clone().unwrap_or_default(), place.to_owned())
+            })
+            .collect();
+        (script, warnings)
+    };
+    for (guarded, code) in [
+        ("close > open ? f(close) : 0", "W0004"),
+        ("close > open and f(close) > 0 ? 1 : 0", "W0008"),
+        ("close > open or f(close) > 0 ? 1 : 0", "W0008"),
+    ] {
+        // The `ta.cum` call turns the expression into a program, which is
+        // analyzed twice.
+        for value in ["x[1]", "(x + 1)[1]", "x[1] + ta.cum(x)"] {
+            let request = format!("request.security(syminfo.tickerid, \"60\", {value})");
+            let (script, found) = warnings(&format!("    {request}"), guarded);
+            assert!(found.is_empty(), "{script}: {found:?}");
+            // A later read in the function itself still depends on the call.
+            let body = format!("    r = {request}\n    r + x[1]");
+            let (script, found) = warnings(&body, guarded);
+            let expected = [(code.to_owned(), "f(close)".to_owned())];
+            assert_eq!(found, expected, "{script}");
+        }
     }
 }
