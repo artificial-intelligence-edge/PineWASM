@@ -188,6 +188,14 @@ pub enum HeapObj {
         #[serde(skip)]
         table_identity: Option<std::num::NonZeroU64>,
     },
+    /// A live half-open window into one backing array. Store its handle
+    /// as a value so collection, snapshot and rollback traverse this edge
+    /// in the same way as an object field. No array elements are duplicated.
+    ArrayView {
+        parent: Value,
+        start: usize,
+        end: usize,
+    },
 }
 
 impl HeapObj {
@@ -195,6 +203,7 @@ impl HeapObj {
     /// matrix cell count, or map entry count.
     pub fn element_count(&self) -> usize {
         match self {
+            HeapObj::ArrayView { .. } => 1,
             HeapObj::Array { items, .. } => items.len(),
             HeapObj::Matrix { items, .. } => items.len(),
             HeapObj::Map { entries, .. } => entries.len(),
@@ -207,6 +216,7 @@ impl HeapObj {
     /// type fixes how many fields it has.
     pub fn collection_kind(&self) -> Option<CollectionKind> {
         match self {
+            HeapObj::ArrayView { .. } => Some(CollectionKind::Array),
             HeapObj::Array { .. } => Some(CollectionKind::Array),
             HeapObj::Matrix { .. } => Some(CollectionKind::Matrix),
             HeapObj::Map { .. } => Some(CollectionKind::Map),
@@ -216,6 +226,7 @@ impl HeapObj {
 
     pub fn kind_name(&self) -> &'static str {
         match self {
+            HeapObj::ArrayView { .. } => "array",
             HeapObj::Array { .. } => "array",
             HeapObj::Matrix { .. } => "matrix",
             HeapObj::Map { .. } => "map",
@@ -229,6 +240,7 @@ impl HeapObj {
     /// without the compiler pointing at [`Heap::collect`]'s traversal.
     pub fn visit_values(&self, f: &mut dyn FnMut(&Value)) {
         match self {
+            HeapObj::ArrayView { parent, .. } => f(parent),
             HeapObj::Array { items, .. } | HeapObj::Matrix { items, .. } => {
                 for v in items {
                     f(v);
@@ -254,6 +266,7 @@ impl HeapObj {
     /// unmetered denial of service.
     fn visit_values_until(&self, f: &mut dyn FnMut(&Value) -> bool) -> bool {
         match self {
+            HeapObj::ArrayView { parent, .. } => return f(parent),
             HeapObj::Array { items, .. } | HeapObj::Matrix { items, .. } => {
                 for value in items {
                     if !f(value) {
@@ -283,6 +296,7 @@ impl HeapObj {
     /// operations use this when a reference becomes `na` or is remapped.
     fn visit_values_mut(&mut self, f: &mut dyn FnMut(&mut Value)) {
         match self {
+            HeapObj::ArrayView { parent, .. } => f(parent),
             HeapObj::Array { items, .. } | HeapObj::Matrix { items, .. } => {
                 for value in items {
                     f(value);
@@ -307,6 +321,7 @@ impl HeapObj {
     pub fn ref_indices(&self) -> Vec<usize> {
         let mut out = Vec::new();
         match self {
+            HeapObj::ArrayView { parent, .. } => push_ref_index(parent, &mut out),
             HeapObj::Array { items, .. } => push_ref_indices(items, &mut out),
             HeapObj::Matrix { items, .. } => push_ref_indices(items, &mut out),
             HeapObj::Map { entries, .. } => {
@@ -328,6 +343,7 @@ impl HeapObj {
     /// left as it is; the last such handle is returned.
     fn remap_refs(&mut self, remap: &[Option<usize>]) -> Option<HandleId> {
         match self {
+            HeapObj::ArrayView { parent, .. } => remap_value(parent, remap, None),
             HeapObj::Array { items, .. } => remap_values(items, remap),
             HeapObj::Matrix { items, .. } => remap_values(items, remap),
             HeapObj::Map { entries, .. } => {
@@ -639,6 +655,45 @@ impl PartialEq for Heap {
 }
 
 impl Heap {
+    /// Resolve an array or one of its views in constant time. A parent
+    /// resize changes the visible portion, not the saved upper bound.
+    /// Views created from a view refer directly to the backing array.
+    pub fn array_span(&self, h: HandleId) -> Option<(HandleId, std::ops::Range<usize>)> {
+        match self.get(h)? {
+            HeapObj::Array { items, .. } => Some((h, 0..items.len())),
+            HeapObj::ArrayView {
+                parent: Value::Ref(root),
+                start,
+                end,
+            } if start <= end => {
+                let HeapObj::Array { items, .. } = self.get(*root)? else {
+                    return None;
+                };
+                Some((*root, (*start).min(items.len())..(*end).min(items.len())))
+            }
+            _ => None,
+        }
+    }
+
+    /// Borrow the visible cells without copying strings or object handles.
+    pub fn array(&self, h: HandleId) -> Option<(&ElemType, &[Value])> {
+        let (root, span) = self.array_span(h)?;
+        let HeapObj::Array { elem_ty, items } = self.get(root)? else {
+            return None;
+        };
+        Some((elem_ty, &items[span]))
+    }
+
+    /// Mutating an existing cell through a view also invalidates any
+    /// cached distance-scan prefix of the backing array.
+    pub fn array_mut(&mut self, h: HandleId) -> Option<&mut [Value]> {
+        let (root, span) = self.array_span(h)?;
+        let HeapObj::Array { items, .. } = self.get_mut(root)? else {
+            return None;
+        };
+        Some(&mut items[span])
+    }
+
     /// A heap with the given element cap. `0` is treated as "no collections may
     /// hold any element" — every growth fails — which is a degenerate but
     /// well-defined configuration, not a panic. The object-slot cap is always
@@ -1599,6 +1654,35 @@ mod tests {
             elem_ty: ElemType::Object(0),
             items: items.into_iter().map(Value::Ref).collect(),
         }
+    }
+
+    #[test]
+    fn array_view_keeps_its_parent_alive_across_collection_and_rollback() {
+        let snapshot = Heap::new();
+        let mut heap = snapshot.clone();
+        heap.alloc(float_array(vec![Value::Na])).unwrap();
+        let root = heap
+            .alloc(float_array(vec![Value::Float(2.0), Value::Float(3.0)]))
+            .unwrap();
+        let view = heap
+            .alloc(HeapObj::ArrayView {
+                parent: Value::Ref(root),
+                start: 1,
+                end: 2,
+            })
+            .unwrap();
+        assert_eq!(heap.collect(&[view]), 1);
+        assert_eq!(heap.live_elements(), 3);
+        let token = heap.watch_array_prefix(root).unwrap();
+        heap.array_mut(view).unwrap()[0] = Value::Float(5.0);
+        assert_ne!(heap.array_prefix_revision(root), Some(token));
+        let (mut restored, remap) =
+            Heap::restore_preserving_roots(&snapshot, &heap, &[view]).unwrap();
+        let next = remap[&view];
+        assert_ne!(view, next);
+        assert_eq!(restored.array(next).unwrap().1, [Value::Float(5.0)]);
+        assert_eq!(restored.collect(&[]), 2);
+        assert_eq!(restored.live_elements(), 0);
     }
 
     #[test]

@@ -2161,7 +2161,7 @@ fn history_may_reach_write(
                                 && !matches!(func, F::InternalDistanceScan)
                                 && !stack[base + 1..].contains(&true) =>
                         {
-                            read_only = matches!(func, F::ArraySlice);
+                            read_only = matches!(func, F::ArraySlice | F::ArrayView);
                         }
                         // A pure function such as `na` or `str.tostring` only
                         // reads its arguments. `nz` can give one back.
@@ -2970,6 +2970,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                         func,
                                         pinewasm_csil::CollectionFunc::ArrayCopy
                                             | pinewasm_csil::CollectionFunc::ArraySlice
+                                            | pinewasm_csil::CollectionFunc::ArrayView
                                     ) {
                                         receiver
                                     } else {

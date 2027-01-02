@@ -1959,7 +1959,7 @@ impl<'r> Analyzer<'r> {
             F::ArrayRemove => (1, elem_ty.clone()),
             F::ArraySet | F::ArrayInsert => (2, Type::Void),
             F::ArrayConcat => (1, Type::Array(Box::new(elem_ty.clone()))),
-            F::ArraySlice => (2, Type::Array(Box::new(elem_ty.clone()))),
+            F::ArraySlice | F::ArrayView => (2, Type::Array(Box::new(elem_ty.clone()))),
             // fill: (value[, from[, to]]); join: () or (separator).
             F::ArrayFill => (usize::MAX, Type::Void),
             F::ArrayJoin => (usize::MAX, Type::String),
@@ -2060,7 +2060,7 @@ impl<'r> Analyzer<'r> {
             }
 
             // (from: int, to: int).
-            F::ArraySlice => {
+            F::ArraySlice | F::ArrayView => {
                 let from = self.check_int_arg(func, "index_from", &rest[0])?;
                 let to = self.check_int_arg(func, "index_to", &rest[1])?;
                 final_args.push(from);

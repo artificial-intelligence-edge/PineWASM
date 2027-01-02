@@ -3926,8 +3926,18 @@ See the [boundary tests](../crates/pinewasm_compiler/tests/for_bounds.rs).
 **Operations** (receiver-first): `push`, `pop`, `get`, `set`, `size`, `clear`,
 `shift`, `unshift`, `insert`, `remove`, `includes`, `indexof`, `lastindexof`,
 `reverse`, `first`, `last`, `concat`, `slice`, `copy`, `fill`, `join`.
-`slice`/`copy` return an independent
-shallow copy, `concat` mutates and returns its receiver, and out-of-bounds
+`slice` creates a live window over the nonempty range `[from, to)`. Edits
+through either handle are visible through the other. Resizing the window
+moves the parent's suffix and changes the window's upper bound. Nested
+windows retain their own coordinates in the backing array. A shorter
+parent clips the visible window until the parent grows again. Inserting
+past the end of a shortened parent raises a bounds error. Use `copy` for
+an independent shallow copy. A window that moves along a growing array, as in
+`w := w.slice(1, w.size())` with a push per bar, keeps the whole array alive:
+assign `w.slice(1, w.size()).copy()`, or use `push` and `shift`.
+Previously compiled slice instructions retain
+their original copy behavior.
+`concat` mutates and returns its receiver. Out-of-bounds
 `get`/`set`/`insert`/`remove`/`slice`/`fill` and `pop`/`shift`/`first`/`last`
 on an empty array are structured runtime errors. `get`, `set`, `insert` and
 `remove` count [negative indices](https://www.tradingview.com/pine-script-docs/migration-guides/to-pine-version-6/#negative-indices-in-arrays)

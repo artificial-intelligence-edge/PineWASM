@@ -5934,3 +5934,19 @@ fn linked_chart_polyline_vertex_snapshots_match_the_host() {
 fn linked_chart_copies_and_single_point_reads_match_the_host() {
     assert_source_matches("indicator(\"Copies\")\nvar l = line.new(-10000, high, 0, low)\nc = line.copy(l)\nc.set_x1(bar_index)\nc.set_x2(bar_index + 1)\npl = polyline.new(array.from(chart.point.now(close), chart.point.from_index(bar_index + 2, low)))\nfloat total = 0\nfor i = 0 to pl.points.size() - 1\n    total += pl.points.get(i).price\n    p = pl.points.get(i)\n    p.price := 0\nplot(total)\nplot(pl.points.last().index)\nplot(line.get_x1(c))\n", &RunOptions::default(), &[5]);
 }
+
+#[test]
+fn array_views_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Array view")
+a = array.from(open, close, high, low)
+s = a.slice(1, 3)
+s.set(0, close + 1)
+s.push(low - 2)
+s.reverse()
+plot(a.get(1))
+plot(s.get(2))
+plot(a.size())
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 8]);
+}

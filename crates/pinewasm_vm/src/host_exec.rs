@@ -569,14 +569,18 @@ impl Vm {
             // duplicate the array cost their element count (one unit was
             // already charged at dispatch); O(1) operations cost 1. See
             // docs/ir.md (CALL_COLLECTION metering).
-            if func.is_linear_cost() {
+            if func.is_linear_cost()
+                || matches!(func, CollectionFunc::ArrayPush | CollectionFunc::ArrayPop)
+            {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
             self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
-            if func.is_linear_cost() {
+            if func.is_linear_cost()
+                || matches!(func, CollectionFunc::ArrayPush | CollectionFunc::ArrayPop)
+            {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
@@ -636,11 +640,11 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let Some(HeapObj::Array { items, .. }) = self.heap.get(array) else {
+        let Some((_, items)) = self.heap.array(array) else {
             return Ok(());
         };
         self.charge_extra_work(budget, items.len() as u64, pc)?;
-        let Some(HeapObj::Array { items, .. }) = self.heap.get(array) else {
+        let Some((_, items)) = self.heap.array(array) else {
             return Ok(());
         };
         let index = DrawKind::Point.field_index("index").expect("point index") as usize;
@@ -714,8 +718,8 @@ impl Vm {
         let Some(array) = value.as_ref() else {
             return Ok(());
         };
-        let count = match self.heap.get(array) {
-            Some(HeapObj::Array { items, .. }) => items.len(),
+        let count = match self.heap.array(array) {
+            Some((_, items)) => items.len(),
             _ => {
                 return Err(self.fail(
                     RuntimeErrorKind::TypeMismatch,
@@ -725,8 +729,8 @@ impl Vm {
             }
         };
         self.charge_extra_work(budget, (count as u64).saturating_mul(4), pc)?;
-        let (elem_ty, handles) = match self.heap.get(array) {
-            Some(HeapObj::Array { elem_ty, items }) => (*elem_ty, items.clone()),
+        let (elem_ty, handles) = match self.heap.array(array) {
+            Some((elem_ty, items)) => (*elem_ty, items.to_vec()),
             _ => unreachable!(),
         };
         let mut points = Vec::with_capacity(handles.len());
