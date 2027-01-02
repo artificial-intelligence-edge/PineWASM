@@ -2868,6 +2868,121 @@ fn unterminated_triple_quoted_string_is_e0102() {
     assert_eq!(result.diagnostics[0].code.as_deref(), Some("E0102"));
 }
 
+/// Blanks and capital letters in a version line do not turn it into a comment.
+#[test]
+fn a_version_line_may_have_blanks_and_capitals() {
+    for line in [
+        "// @version=5",
+        "//@version = 5",
+        "//@version =5",
+        "//@version= 5",
+        "//@Version=5",
+        "//\t@VERSION\t=\t5 \t",
+        "//   @version=005",
+        "// @version=000000005",
+        "// @version = 5\u{a0}",
+        "//\u{a0}@version=5",
+        "//@version\u{a0} =\u{a0}\u{a0}5 \u{a0} ",
+    ] {
+        for (before, after) in [
+            ("", "\nplot(close)\n"),
+            ("  ", "\r\nplot(close)\r\n"),
+            ("plot(close)\n\t", ""),
+            ("plot(math.max(open,\n", "\n  close))\n"),
+        ] {
+            let source = format!("{before}{line}{after}");
+            let result = parse(&source);
+            assert!(
+                result.diagnostics.is_empty(),
+                "{source:?}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(result.program.items.len(), 1, "{source:?}");
+            let version = result.program.version.expect("a version");
+            let span = version.span.start as usize..version.span.end as usize;
+            assert_eq!((version.version, &source[span]), (5, line), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn a_comment_that_only_mentions_a_version_stays_a_comment() {
+    for line in [
+        "// @version",
+        "// @version=",
+        "// @version 5",
+        "// @version: 5",
+        "// @version = 1.2",
+        "// @version=5 // old",
+        "// @version=5 by the author",
+        "// @version = abc",
+        "// @version = 1234567890",
+        "// @version = 4294967296",
+        "// @version = 20261231123456",
+        "// @version = 5\u{a0}old",
+        "// @version = 5\u{e0}",
+        "//@ version=5",
+        "// @versions=5",
+        "// @my_version=5",
+        "// see @version=5",
+        "/// @version=5",
+        "x = 1 // @version=5",
+        "x = \"\"\"\n// @version=5\n\"\"\"",
+        "//",
+        "// ",
+        "// @",
+    ] {
+        for source in [format!("{line}\nplot(close)\n"), line.to_string()] {
+            let result = parse(&source);
+            assert!(
+                result.diagnostics.is_empty(),
+                "{source:?}: {:?}",
+                result.diagnostics
+            );
+            assert!(result.program.version.is_none(), "{source:?}");
+        }
+    }
+    // The exact spelling is always a directive, and must have a number.
+    let malformed = parse("//@version=5 // old\nplot(close)\n");
+    assert_eq!(malformed.diagnostics[0].code.as_deref(), Some("E0110"));
+    let too_large = parse("//@version=99999999999\nplot(close)\n");
+    assert_eq!(too_large.diagnostics[0].code.as_deref(), Some("E0110"));
+    // A long number before a version line does not hide it.
+    let stamped = parse("// @version=99999999999\n// @version=6\nplot(close)\n");
+    assert!(stamped.diagnostics.is_empty(), "{:?}", stamped.diagnostics);
+    assert_eq!(stamped.program.version.map(|v| v.version), Some(6));
+}
+
+/// A script can state its own release number in a comment. The exact
+/// `//@version=` line then says which language it is written in.
+#[test]
+fn an_exact_version_line_decides_over_other_spellings() {
+    for (source, version, warnings) in [
+        ("// @version = 2\n//@version=6\nplot(close)\n", 6, 0),
+        ("//@version=6\n// @version = 2\nplot(close)\n", 6, 0),
+        ("plot(close)\n// @version = 6\n//@version=5\n", 5, 0),
+        ("// @version=5\n//@Version=6\nplot(close)\n", 5, 1),
+        (
+            "// @version=2\n//@version=6\n//@version=5\nplot(close)\n",
+            6,
+            1,
+        ),
+    ] {
+        let result = parse(source);
+        assert_eq!(
+            result.program.version.map(|v| v.version),
+            Some(version),
+            "{source:?}"
+        );
+        let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.clone()).collect();
+        assert_eq!(
+            codes,
+            vec![Some("W0005".to_string()); warnings],
+            "{source:?}"
+        );
+    }
+}
+
 #[test]
 fn duplicate_version_directive_warns_w0005() {
     let result = parse("//@version=6\n//@version=5\nx = 1\n");

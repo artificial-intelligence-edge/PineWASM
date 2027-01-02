@@ -41,7 +41,8 @@ produced by the indentation-aware lexer (see
 ```
 program          ::= { top-item } EOF
 version-directive::= "//@version=" INTEGER            (* a line of its own, with any
-                                                           indentation, anywhere in the
+                                                           indentation, also spelled as
+                                                           `// @version = 6`, anywhere in the
                                                            script; like a comment line, it
                                                            is no part of the rules below.
                                                            A repeat is ignored with W0005 *)
@@ -286,7 +287,16 @@ Notes on the grammar:
   nothing, as for any comment line. A repeated directive is ignored with
   warning `W0005` (the first one applies). A `//@version=` comment trailing a
   statement on the same line is treated as a plain comment. A malformed
-  directive (e.g. `//@version=abc`) is `E0110`. A version below `6` is
+  directive (e.g. `//@version=abc`) is `E0110`. Blanks (spaces, tabs and no-break
+  spaces) after `//` and around `=`, and capital letters, are accepted: `// @version=6`,
+  `//@version = 6` and `//@Version=6` are version lines too (*assumed*). In
+  these spellings only a whole number of at most nine digits may follow the
+  `=`; anything else, such as `// @version = 1.2` or a long time stamp, is a
+  plain comment. They count only in a source that has no line that starts
+  with exactly `//@version=`, so a comment such as `// @version = 2` can still
+  state the release number of a script. A script whose only such line is a
+  release number below 6 needs `//@version=6` as well. A source without any version line
+  compiles as version 6 with warning `W0013`. A version below `6` is
   rejected with `E0249`, because PineWASM implements only version 6
   semantics. Rewrite older source with [`pinewasm migrate`](migration.md). A version above `6`
   compiles with warning `W0003` and version-6 semantics.
@@ -651,8 +661,10 @@ an indented effect block; it does not add a globally reserved token. See
 
 **Comments** — `//` to end of line. Ordinary comments produce no tokens.
 `//@version=N` and `//@strategy_alert_message <message>` annotations are
-recognized on lines of their own at any indentation. The alert annotation
-accepts a space, a tab, or the older `=` separator.
+recognized on lines of their own at any indentation. The version line has other
+spellings too; see the notes on the version directive in the
+[grammar](#grammar). The alert annotation accepts a space, a tab, or the older
+`=` separator.
 
 **Number literals** — decimal only:
 
@@ -3935,7 +3947,7 @@ assignment.
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |
 | E0247 | error | Reserved for `ta.pivot_point_levels` type errors; never emitted. A type that is not a string is `E0205`, and an unknown pivot system stops the run (`Unsupported`) |
 | E0248 | error | Numeric builtin argument is statically outside its valid range, such as `math.round` precision outside `[0, 100]` or a `request.footprint` row size below 1. At run time a precision is clamped and a `request.footprint` argument is an error |
-| E0249 | error | `//@version=` below 6. PineWASM implements version 6 semantics only, so the script must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)) |
+| E0249 | error | `//@version=` below 6, in any accepted spelling. PineWASM implements version 6 semantics only, so the script must be migrated first; `pinewasm migrate` rewrites older source (see [migration.md](migration.md)). If a line such as `// @version = 2` is the release number of the script itself, add `//@version=6` on a line of its own |
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
@@ -3952,6 +3964,7 @@ assignment.
 | W0009 | warning | A stateful call appears in a ternary branch. Only the selected arm runs, so the call's history can advance unevenly; evaluate it before the conditional and select its saved result. |
 | W0010 | warning | An int argument of a stateful call, such as a window length, is calculated from an input and keeps the value that the input defaults give, so a selected input value does not change it. Calculated lengths follow the selected inputs on the chart and in requests on the chart's own symbol, so this is reported only where that is not possible: inside a request for another symbol (`request.security("MARKET:ACME", "1D", ta.sma(close, n + 1))`) or for one that the run works out (there a length that the program can carry, such as `n + 1`, keeps the default only when it is another symbol than the chart's, and one such as `n / 2` always does), for a direct `ta.atr` input inside a request for another symbol, for a length such as `n / 2` or a negated `ta.atr` length (`ta.atr(-n)`) in a request that cannot run as a [program](runtime.md#requested-expressions-that-run-as-programs) because of the loop around it, and for a [pivot width](#pivot-widths) such as `n / 2`. Reported once for each argument and value, and for a request only when the script has no error. |
 | W0011 | warning | The `active` condition of an input has no description for the host, so the input always stays enabled, also where the condition is false. Examples are a value taken from a destructured tuple, from a variable that an `if` changes, and from a built-in call that hosts do not evaluate (`math.round(x, 1)`) |
+| W0013 | warning | The script has no version line, and is treated as version 6. A script for an earlier version can give other results then. Add `//@version=6`, or state the earlier version and [migrate](migration.md) the script. Not reported for an imported library, nor when the script does not parse |
 
 Every code is defined once as a constant in `pinewasm_span::codes` (with its
 canonical meaning as the doc comment); emission sites reference the constants,
@@ -4093,7 +4106,8 @@ status.
 8. **`//@version=` values below 6 are rejected (`E0249`)** because PineWASM
    implements only version 6 semantics. `pinewasm migrate` rewrites older
    source. Values above 6 compile with a warning (`W0003`) and version-6
-   semantics.
+   semantics. So does a script without a version line (`W0013`), which Pine
+   itself reads as version 1.
 9. **Current compatibility note — `varip`, realtime rollback,
    `barstate.*`, and bounded history storage are implemented.** An optional
    `RunOptions.realtime` segment replays ticks on the last bar(s) with PineWASM's

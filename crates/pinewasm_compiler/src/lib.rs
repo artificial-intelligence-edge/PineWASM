@@ -566,6 +566,16 @@ fn compile_stages(
     if has_errors(&result.diagnostics) {
         return result;
     }
+    // Said here, before the stages that can stop on old code.
+    if parsed.program.version.is_none() {
+        result.diagnostics.push(
+            Diagnostic::warning(
+                codes::W0013,
+                "script has no version line; treating as version 6",
+            )
+            .with_note("Add `//@version=6` on a line of its own. If the script was written for an earlier version, state that version instead and migrate the script: some of its code can mean something else in version 6."),
+        );
+    }
 
     // Resolve each `import` against the provided source map (no network) into a
     // flat library arena, compiling each library as an INDEPENDENT unit in its

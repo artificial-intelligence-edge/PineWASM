@@ -515,7 +515,15 @@ impl<'s> Parser<'s> {
     // -- grammar ------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
-        let mut directives = std::mem::take(&mut self.directives).into_iter().peekable();
+        let mut directives = std::mem::take(&mut self.directives);
+        // With an exact version line in the script, the other spellings are
+        // comments. They can state the release number of the script itself.
+        if directives.iter().any(|d| self.is_exact_version_line(*d)) {
+            directives.retain(|d| {
+                d.kind != TokenKind::VersionDirective || self.is_exact_version_line(*d)
+            });
+        }
+        let mut directives = directives.into_iter().peekable();
         let first = self.peek().span;
         let start_span = directives
             .peek()
@@ -566,7 +574,9 @@ impl<'s> Parser<'s> {
             }
         }
 
-        if version.as_ref().is_some_and(|v| v.version < 6) {
+        // A version line in another spelling is no reason to refuse the block
+        // here: the number can be the release of the script or library itself.
+        if version.as_ref().is_some_and(|v| v.exact && v.version < 6) {
             if let Some(span) = self.once_keyword_spans.first().copied() {
                 self.error(span, "`once` blocks require version 6");
             }
@@ -578,6 +588,10 @@ impl<'s> Parser<'s> {
             items,
             span: start_span.to(end_span),
         }
+    }
+
+    fn is_exact_version_line(&self, directive: Token) -> bool {
+        self.text(directive).starts_with("//@version=")
     }
 
     /// Take the version or the alert message from a directive line. The first
@@ -609,7 +623,7 @@ impl<'s> Parser<'s> {
 
     fn parse_version_directive(&mut self, token: Token) -> Option<VersionDirective> {
         let text = self.text(token);
-        let value = text.strip_prefix("//@version=").and_then(|rest| {
+        let value = text.split_once('=').and_then(|(_, rest)| {
             let digits: String = rest
                 .trim()
                 .chars()
@@ -624,6 +638,7 @@ impl<'s> Parser<'s> {
         match value {
             Some(version) => Some(VersionDirective {
                 version,
+                exact: self.is_exact_version_line(token),
                 span: token.span,
             }),
             None => {

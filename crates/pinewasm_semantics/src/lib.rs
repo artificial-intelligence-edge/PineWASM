@@ -2116,19 +2116,23 @@ impl<'r> Analyzer<'r> {
                 std::cmp::Ordering::Less => {
                     // Compiling earlier versions as v6 would change what
                     // unchanged-looking code computes, without any error.
-                    self.error(
+                    let label = if v.version == 5 {
+                        "run `pinewasm migrate FILE` to rewrite this script as version 6"
+                    } else {
+                        "convert the script to version 5, then run `pinewasm migrate FILE`"
+                    };
+                    let mut error = Diagnostic::error(
                         codes::E0249,
                         format!(
                             "`//@version={}` source must be migrated to version 6 before it can compile",
                             v.version
                         ),
-                        v.span,
-                        if v.version == 5 {
-                            "run `pinewasm migrate FILE` to rewrite this script as version 6"
-                        } else {
-                            "convert the script to version 5, then run `pinewasm migrate FILE`"
-                        },
-                    );
+                    )
+                    .with_label(v.span, label);
+                    if !v.exact {
+                        error = error.with_note("If this number is the release of the script itself, add `//@version=6` on a line of its own.");
+                    }
+                    self.diagnostics.push(error);
                 }
                 std::cmp::Ordering::Greater => {
                     self.warning(

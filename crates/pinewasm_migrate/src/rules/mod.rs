@@ -1430,12 +1430,11 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
     }
     // A rewrite can remove the version line, which may stand between two
     // arguments of a call. The script still declares its version: put the line
-    // on top.
-    let directives = |text: &str| text.matches("//@version=").count();
-    if directives(&state.text) < directives(source)
-        && pinewasm_parse::parse(&state.text).program.version.is_none()
-    {
-        if let Some(version) = pinewasm_parse::parse(source).program.version {
+    // on top. Without it, another line can be read as the version.
+    let version_of = |text: &str| pinewasm_parse::parse(text).program.version;
+    let declared = version_of(source);
+    if let Some(version) = declared {
+        if version_of(&state.text).map(|v| v.version) != Some(version.version) {
             let line = &source[version.span.start as usize..version.span.end as usize];
             let mut edits = EditSet::default();
             edits.insert_lines(0, format!("{line}\n"));
@@ -1445,8 +1444,7 @@ fn finish(source: &str, mut state: State, range: Option<(u32, u32)>) -> Migratio
         }
     }
     if range.is_none() {
-        let original = pinewasm_parse::parse(source).program.version;
-        if let (Some(v), Some(o)) = (pinewasm_parse::parse(&state.text).program.version, original) {
+        if let (Some(v), Some(o)) = (version_of(&state.text), declared) {
             let (s, e) = (v.span.start as usize, v.span.end as usize);
             let mut edits = EditSet::default();
             edits.replace(s, e, "//@version=6");

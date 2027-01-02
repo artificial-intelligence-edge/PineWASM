@@ -849,13 +849,10 @@ fn code_actions(state: &ServerState, params: CodeActionParams) -> RequestResult 
     to_value(actions)
 }
 
-/// Whether the first version directive in `source` is `//@version=5`.
+/// Whether the compiler reads `source` as a version 5 script.
 fn declares_version_5(source: &str) -> bool {
-    source
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("//@version="))
-        .is_some_and(|line| line.trim_start_matches("//@version=").trim() == "5")
+    let version = pinewasm_parse::parse(source).program.version;
+    version.is_some_and(|directive| directive.version == 5)
 }
 
 /// The most edits one code-action request offers as individual quick fixes.
@@ -1894,6 +1891,40 @@ mod tests {
         assert!(edits[0].new_text.contains("int(5 / 2)"), "{edits:?}");
         assert!(!edits[0].new_text.contains("@version"), "{edits:?}");
 
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    /// The editor converts exactly the documents that the compiler rejects as
+    /// version 5.
+    #[test]
+    fn conversion_is_offered_when_the_compiler_reads_version_5() {
+        let (sandbox, root) = scratch_workspace("version-spelling");
+        std::fs::write(root.join("old.pine"), "").unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.canonicalize().unwrap().join("old.pine")).unwrap();
+        for (lines, converts) in [
+            ("//@version=5", true),
+            ("// @version=5", true),
+            ("//@version = 5", true),
+            ("  //@Version=5", true),
+            ("// @version = 2\n//@version=5", true),
+            ("// @version=5\n//@version=6", false),
+            ("// @version=6", false),
+            ("// @version=4", false),
+            ("// from @version=5", false),
+            ("// @version=5\nonce\n    x = 1", true),
+            ("// @version = 20261231123456\n// @version=5", true),
+        ] {
+            let source = format!("{lines}\nindicator(\"T\")\nplot(5 / 2)\n");
+            state.update_document(uri.clone(), 1, source);
+            let document = &state.documents[&uri];
+            assert_eq!(document.migration.is_some(), converts, "{lines:?}");
+            let rejected = document.analysis.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code.as_deref() == Some("E0249")
+                    && diagnostic.message.contains("version=5")
+            });
+            assert_eq!(rejected, converts, "{lines:?}");
+        }
         let _ = std::fs::remove_dir_all(sandbox);
     }
 
