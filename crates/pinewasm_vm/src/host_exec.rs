@@ -17,9 +17,92 @@ use crate::{
     TABLE_CELL_RESERVATION_BYTES,
 };
 use pinewasm_csil::{CollectionFunc, CsilInstr};
-use pinewasm_hir::{BuiltinSeries, CellAttr, DrawKind, HtfExpr, LogLevel, PureFunc};
+use pinewasm_hir::{BuiltinSeries, CellAttr, DrawKind, HtfExpr, LogLevel, PureFunc, RequestFunc};
 use pinewasm_mir::heap::{ElemType, HeapObj};
 use pinewasm_mir::{HandleId, Heap, Value};
+
+/// Time anchors accept timestamps of any magnitude. Recognize both the
+/// Pine string and the canonical drawing token, as point selection does.
+fn time_anchored(kind: DrawKind, fields: &[Value]) -> bool {
+    kind.field_index("xloc")
+        .and_then(|i| fields.get(i as usize))
+        .is_some_and(time_mode)
+}
+
+fn time_mode(value: &Value) -> bool {
+    let Value::String(mode) = value else {
+        return false;
+    };
+    pinewasm_hir::drawing_options::DrawingOptionDomain::XLoc.canonical_value(mode)
+        == Some("xloc.bar_time")
+}
+
+fn horizontal_field(kind: DrawKind, index: usize) -> bool {
+    matches!(
+        (kind, kind.fields().get(index).map(|field| field.name)),
+        (DrawKind::Line, Some("x1" | "x2"))
+            | (DrawKind::Box, Some("left" | "right"))
+            | (DrawKind::Label, Some("x"))
+    )
+}
+
+/// Whether the array on top of the stack before `code[at]` is used up for its
+/// size or for a field of one element. A point's fields are numbers. The
+/// compiler can pass the array through a slot of its own, which must have no
+/// other use, and evaluate the element's index in between.
+fn array_gives_a_number(code: &[CsilInstr], mut at: usize) -> bool {
+    use CollectionFunc::{ArrayFirst, ArrayGet, ArrayLast, ArraySize};
+    if let Some(CsilInstr::StoreUserSlotCurrent { slot }) = code.get(at) {
+        let mut uses = (0..code.len()).filter(|&pc| pc != at && names_slot(&code[pc], *slot));
+        let (Some(read), None) = (uses.next(), uses.next()) else {
+            return false;
+        };
+        if !matches!(code[read], CsilInstr::ReadUserSlot { offset: 0, .. }) {
+            return false;
+        }
+        at = read + 1;
+    }
+    let mut index = 0;
+    while let Some(instruction) = code.get(at) {
+        match instruction {
+            CsilInstr::PushI64(_)
+            | CsilInstr::ReadUserSlot { .. }
+            | CsilInstr::ReadBuiltin { .. } => index += 1,
+            CsilInstr::IntAdd | CsilInstr::IntSub | CsilInstr::IntMul if index > 1 => index -= 1,
+            CsilInstr::CallCollection { func, .. } => {
+                let field = matches!(code.get(at + 1), Some(CsilInstr::GetField { .. }));
+                return match func {
+                    ArraySize => index == 0,
+                    ArrayFirst | ArrayLast => index == 0 && field,
+                    ArrayGet => index == 1 && field,
+                    _ => false,
+                };
+            }
+            _ => return false,
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether `instruction` can read or write `slot` or its history.
+fn names_slot(instruction: &CsilInstr, slot: u32) -> bool {
+    use CsilInstr as I;
+    matches!(
+        instruction,
+        I::ReadUserSlot { slot: named, .. }
+            | I::ReadUserSlotDynamic { slot: named, .. }
+            | I::StoreUserSlotCurrent { slot: named, .. }
+            | I::JumpIfSlotWritten { slot: named, .. }
+            | I::WindowMean { slot: named, .. }
+            | I::WindowMeanDynamic { slot: named, .. }
+            | I::WindowExtremumDynamic { slot: named, .. }
+            | I::WindowStatisticDynamic { slot: named, .. }
+            | I::WindowPivotDynamic { slot: named, .. }
+            | I::EmaSimpleDynamic { slot: named, .. }
+        if *named == slot
+    )
+}
 
 /// Resolve references through the drawing schema, rather than assigning a
 /// pair identity to missing/na boundaries or exposing heap handles to a host.
@@ -48,6 +131,29 @@ fn table_position(heap: &Heap, handle: HandleId) -> Option<&str> {
         Some(Value::String(position)) => Some(position),
         _ => None,
     }
+}
+
+/// Set in the token of a deleted table. Lifetime identities count up from 1,
+/// so no run reaches it.
+const DELETED_TABLE: u64 = 1 << 63;
+
+/// The [`Value::DisplacedTable`] token of a deleted table of this size. The
+/// size is limited to 31 bits for the columns and 32 bits for the rows.
+pub(crate) fn deleted_table_token((columns, rows): (i64, i64)) -> std::num::NonZeroU64 {
+    let columns = columns.clamp(0, i64::from(i32::MAX)) as u64;
+    let rows = rows.clamp(0, i64::from(u32::MAX)) as u64;
+    std::num::NonZeroU64::new(DELETED_TABLE | columns << 32 | rows)
+        .expect("the mark of a deleted table is not zero")
+}
+
+/// The columns and rows of a deleted table. `None` for the token of a replaced
+/// table, which is its identity.
+pub(crate) fn deleted_table_size(token: std::num::NonZeroU64) -> Option<(i64, i64)> {
+    let token = token.get();
+    (token & DELETED_TABLE != 0).then_some((
+        ((token & !DELETED_TABLE) >> 32) as i64,
+        i64::from(token as u32),
+    ))
 }
 
 impl Vm {
@@ -92,8 +198,8 @@ impl Vm {
                 field_count,
             } => self.exec_new_object(*type_id, *field_count, pc, budget),
             CsilInstr::CopyObject { type_id } => self.exec_copy_object(*type_id, pc, budget),
-            CsilInstr::GetField { field_idx } => self.exec_get_field(*field_idx, pc),
-            CsilInstr::SetField { field_idx } => self.exec_set_field(*field_idx, pc),
+            CsilInstr::GetField { field_idx } => self.exec_get_field(*field_idx, pc, budget),
+            CsilInstr::SetField { field_idx } => self.exec_set_field(*field_idx, pc, budget),
             CsilInstr::RegisterDrawing { kind } => self.exec_register_drawing(*kind, pc, budget),
             CsilInstr::ReadDrawingsAll { kind } => self.exec_read_drawings_all(*kind, pc, budget),
             CsilInstr::DeleteDrawing { kind } => self.exec_delete_drawing(*kind, pc, budget),
@@ -114,6 +220,19 @@ impl Vm {
             CsilInstr::ReadDynamicSecurity { .. } => Err(self.fail(
                 RuntimeErrorKind::Unsupported,
                 "per-bar request.security requires the interpreter".into(),
+                pc,
+            )),
+            CsilInstr::ReadDynamicRequest { func, currency } => Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "request.{} with per-bar identifiers{} requires the interpreter",
+                    func.member(),
+                    if currency.is_given() {
+                        " or a per-bar currency"
+                    } else {
+                        ""
+                    }
+                ),
                 pc,
             )),
             CsilInstr::ReadSecurity {
@@ -181,7 +300,9 @@ impl Vm {
                 pc,
                 budget,
             ),
-            CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
+            CsilInstr::ReadRequest { func, selector } => {
+                self.exec_read_request(*func, selector, pc, budget)
+            }
             CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
                 let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
                 let value = self.build_footprint(selector, levels, pc, budget)?;
@@ -192,9 +313,14 @@ impl Vm {
                 self.push(value, pc)
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
+                self.count_intrabars(selector, pc, budget)?;
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)
             }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)
+            }
+            CsilInstr::LimitRequest { expression } => self.exec_limit_request(*expression, pc),
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,
@@ -220,7 +346,7 @@ impl Vm {
             }
             CsilInstr::ReadBuiltin { source, offset } => {
                 let value = self.read_builtin(*source, *offset);
-                self.push(value, pc)
+                self.push_unlimited_text(value, pc)
             }
             CsilInstr::ReadBuiltinDynamic { source } => self.exec_read_builtin_dynamic(*source, pc),
             // A strategy chart module's orders: the host's broker is the
@@ -471,14 +597,18 @@ impl Vm {
             // duplicate the array cost their element count (one unit was
             // already charged at dispatch); O(1) operations cost 1. See
             // docs/ir.md (CALL_COLLECTION metering).
-            if func.is_linear_cost() {
+            if func.is_linear_cost()
+                || matches!(func, CollectionFunc::ArrayPush | CollectionFunc::ArrayPop)
+            {
                 let extra = self.collection_extra_cost(func, args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
             self.call_collection_with_budget(func, args, pc, budget)?
         } else {
             let args = self.take_call_args(n);
-            if func.is_linear_cost() {
+            if func.is_linear_cost()
+                || matches!(func, CollectionFunc::ArrayPush | CollectionFunc::ArrayPop)
+            {
                 let extra = self.collection_extra_cost(func, &args).saturating_sub(1);
                 self.charge_extra_work(budget, extra, pc)?;
             }
@@ -487,6 +617,198 @@ impl Vm {
             result?
         };
         self.push(value, pc)
+    }
+
+    fn check_drawing_index(
+        &self,
+        kind: DrawKind,
+        value: &Value,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        let x = match value {
+            Value::Int(x) => *x,
+            // An int division may retain a fractional value in the VM.
+            Value::Float(x) => *x as i64,
+            _ => return Ok(()),
+        };
+        let from_bar = x.saturating_sub(self.bar as i64);
+        if !(-10_000..=500).contains(&from_bar) {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "{} x-coordinate {x} is outside the xloc.bar_index range of 10000 bars back to 500 bars ahead of bar {}",
+                    kind.namespace(), self.bar
+                ),
+                pc,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_drawing_endpoints(
+        &self,
+        kind: DrawKind,
+        fields: &[Value],
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        for (idx, x) in fields.iter().take(kind.fields().len()).enumerate() {
+            if horizontal_field(kind, idx) {
+                self.check_drawing_index(kind, x, pc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate every available vertex before retaining a new index-mode
+    /// polyline or replacing its points or anchor. Meter the scan before
+    /// reading any of the point handles.
+    fn check_polyline_indices(
+        &mut self,
+        array: HandleId,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let Some((_, items)) = self.heap.array(array) else {
+            return Ok(());
+        };
+        self.charge_extra_work(budget, items.len() as u64, pc)?;
+        let Some((_, items)) = self.heap.array(array) else {
+            return Ok(());
+        };
+        let index = DrawKind::Point.field_index("index").expect("point index") as usize;
+        for handle in items.iter().filter_map(Value::as_ref) {
+            if let Some(HeapObj::Object { fields, .. }) = self.heap.get(handle) {
+                if let Some(x) = fields.get(index) {
+                    self.check_drawing_index(DrawKind::Polyline, x, pc)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the call that holds the write at `pc` also writes one of these
+    /// fields after it. The instructions of one call share its span.
+    fn call_writes_later(&self, pc: usize, field: impl Fn(u32) -> bool) -> bool {
+        let main = self.program.main();
+        let Some(call) = main.source_map.get(pc) else {
+            return false;
+        };
+        call.end > call.start
+            && main.code.iter().zip(&main.source_map).skip(pc + 1).any(|(instruction, span)| {
+                span == call
+                    && matches!(instruction, CsilInstr::SetField { field_idx } if field(*field_idx))
+            })
+    }
+
+    /// Whether a later write judges a coordinate at `pc` by the new anchor.
+    /// Only `set_xloc` writes both. Earlier compilers stored it without the
+    /// first switch to the time anchor.
+    fn anchor_follows(&self, kind: DrawKind, pc: usize) -> bool {
+        let anchor = kind.field_index("xloc");
+        self.call_writes_later(pc, |field| Some(field) == anchor)
+    }
+
+    /// Whether the call that writes the anchor at `pc` replaces every
+    /// coordinate after it, as some stored programs do. Each of those writes
+    /// then checks its own coordinate against the new anchor.
+    fn coordinates_follow(&self, kind: DrawKind, pc: usize) -> bool {
+        (0_u32..)
+            .zip(kind.fields())
+            .filter(|(index, _)| horizontal_field(kind, *index as usize))
+            .all(|(index, _)| self.call_writes_later(pc, |field| field == index))
+    }
+
+    /// Whether the array that the `GetField` at `pc` reads serves only for its
+    /// size or for a number of one element ([`array_gives_a_number`]), so that
+    /// nothing can store or change it. A loop over the points then does not
+    /// copy them on every turn. The answer is kept for the run.
+    fn only_reads_a_number(&mut self, pc: usize) -> bool {
+        let code = &self.program.main().code;
+        let known = self.number_reads.entry(pc);
+        *known.or_insert_with(|| array_gives_a_number(code, pc + 1))
+    }
+
+    pub(crate) fn is_polyline_points(&self, handle: HandleId, field_idx: u32) -> bool {
+        matches!(self.heap.get(handle), Some(HeapObj::Object { type_id, .. })
+            if self.program.object_types.get(*type_id as usize).is_some_and(|ty| ty.name == DrawKind::Polyline.type_name()))
+            && DrawKind::Polyline.field_index("points") == Some(field_idx)
+    }
+
+    /// A polyline owns its coordinates. Snapshot the array and its vertices
+    /// on input and output so an alias cannot silently edit a drawn contour
+    /// or bypass its index checks. Charge the same work as at construction.
+    fn snapshot_polyline_points(
+        &mut self,
+        value: &mut Value,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
+        let Some(array) = value.as_ref() else {
+            return Ok(());
+        };
+        let count = match self.heap.array(array) {
+            Some((_, items)) => items.len(),
+            _ => {
+                return Err(self.fail(
+                    RuntimeErrorKind::TypeMismatch,
+                    "polyline points must be an array".into(),
+                    pc,
+                ))
+            }
+        };
+        self.charge_extra_work(budget, (count as u64).saturating_mul(4), pc)?;
+        let (elem_ty, handles) = match self.heap.array(array) {
+            Some((elem_ty, items)) => (*elem_ty, items.to_vec()),
+            _ => unreachable!(),
+        };
+        let mut points = Vec::with_capacity(handles.len());
+        for point in handles {
+            let Value::Ref(handle) = point else {
+                points.push(point);
+                continue;
+            };
+            let object = match self.heap.get(handle) {
+                Some(HeapObj::Object {
+                    type_id, fields, ..
+                }) if self
+                    .program
+                    .object_types
+                    .get(*type_id as usize)
+                    .is_some_and(|ty| ty.name == DrawKind::Point.type_name())
+                    && fields.len() == DrawKind::Point.fields().len()
+                    && fields.iter().all(|field| {
+                        matches!(field, Value::Na | Value::Int(_) | Value::Float(_))
+                    }) =>
+                {
+                    HeapObj::Object {
+                        table_identity: None,
+                        type_id: *type_id,
+                        fields: fields.clone(),
+                    }
+                }
+                _ => {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "polyline vertex must be a chart point".into(),
+                        pc,
+                    ))
+                }
+            };
+            let copied = self
+                .heap
+                .alloc(object)
+                .map_err(|e| self.heap_limit_err(e, pc))?;
+            points.push(Value::Ref(copied));
+        }
+        let copied = self
+            .heap
+            .alloc(HeapObj::Array {
+                elem_ty,
+                items: points,
+            })
+            .map_err(|e| self.heap_limit_err(e, pc))?;
+        *value = Value::Ref(copied);
+        Ok(())
     }
 
     #[inline]
@@ -512,72 +834,17 @@ impl Vm {
         // Fields were pushed in declaration order; split_off keeps
         // them in that order.
         let mut fields = self.stack.split_off(self.stack.len() - n);
-        // Drawings own point coordinates at creation. A reused scratch array
-        // or a mutated chart point must not alter an earlier contour.
         if self
             .program
             .object_types
             .get(type_id as usize)
-            .is_some_and(|ty| ty.name == "polyline")
+            .is_some_and(|ty| ty.name == DrawKind::Polyline.type_name())
         {
-            let point_field = DrawKind::Polyline
-                .fields()
-                .iter()
-                .position(|field| field.name == "points");
-            if let Some(index) = point_field {
-                if let Some(Value::Ref(array)) = fields.get(index) {
-                    let count = match self.heap.get(*array) {
-                        Some(HeapObj::Array { items, .. }) => items.len(),
-                        _ => {
-                            return Err(self.fail(
-                                RuntimeErrorKind::TypeMismatch,
-                                "polyline points must be an array".into(),
-                                pc,
-                            ))
-                        }
-                    };
-                    self.charge_extra_work(budget, (count as u64).saturating_mul(4), pc)?;
-                    let (elem_ty, handles) = match self.heap.get(*array) {
-                        Some(HeapObj::Array { elem_ty, items }) => (*elem_ty, items.clone()),
-                        _ => unreachable!(),
-                    };
-                    let mut points = Vec::with_capacity(handles.len());
-                    for point in handles {
-                        let Value::Ref(handle) = point else {
-                            points.push(point);
-                            continue;
-                        };
-                        let object = match self.heap.get(handle) {
-                            Some(HeapObj::Object {
-                                type_id, fields, ..
-                            }) => HeapObj::Object {
-                                table_identity: None,
-                                type_id: *type_id,
-                                fields: fields.clone(),
-                            },
-                            _ => {
-                                return Err(self.fail(
-                                    RuntimeErrorKind::TypeMismatch,
-                                    "polyline vertex must be a chart point".into(),
-                                    pc,
-                                ))
-                            }
-                        };
-                        let copied = self
-                            .heap
-                            .alloc(object)
-                            .map_err(|e| self.heap_limit_err(e, pc))?;
-                        points.push(Value::Ref(copied));
-                    }
-                    let copied = self
-                        .heap
-                        .alloc(HeapObj::Array {
-                            elem_ty,
-                            items: points,
-                        })
-                        .map_err(|e| self.heap_limit_err(e, pc))?;
-                    fields[index] = Value::Ref(copied);
-                }
+            let points = DrawKind::Polyline
+                .field_index("points")
+                .expect("polyline points") as usize;
+            if let Some(value) = fields.get_mut(points) {
+                self.snapshot_polyline_points(value, pc, budget)?;
             }
         }
         let handle = self
@@ -599,12 +866,10 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         let src = self.pop(pc)?;
-        if self.drawing_retired(&src) {
-            return Err(self.fail(
-                RuntimeErrorKind::NaFieldAccess,
-                "cannot copy a deleted or evicted drawing".into(),
-                pc,
-            ));
+        // A copy of an `na` drawing is `na`. A deleted or evicted drawing keeps
+        // its fields while a variable holds it, so it is copied like a live one.
+        if src.is_na() && self.is_registered_drawing_type(type_id) {
+            return self.push(Value::Na, pc);
         }
         let h = self.object_handle(&src, pc)?;
         let field_count = match self.heap.get(h) {
@@ -650,11 +915,25 @@ impl Vm {
         self.push(Value::Ref(handle), pc)
     }
 
+    /// Whether objects of this type are drawings. A `chart.point` is none.
+    fn is_registered_drawing_type(&self, type_id: u32) -> bool {
+        self.program
+            .object_types
+            .get(type_id as usize)
+            .and_then(|ty| DrawKind::from_tag(&ty.name))
+            .is_some_and(DrawKind::is_registered)
+    }
+
     #[inline]
-    pub(crate) fn exec_get_field(&mut self, field_idx: u32, pc: usize) -> Result<(), RuntimeError> {
+    pub(crate) fn exec_get_field(
+        &mut self,
+        field_idx: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         let obj = self.pop(pc)?;
         let h = self.object_handle(&obj, pc)?;
-        let value = match self.heap.get(h) {
+        let mut value = match self.heap.get(h) {
             Some(HeapObj::Object { fields, .. }) => {
                 fields.get(field_idx as usize).cloned().ok_or_else(|| {
                     self.fail(
@@ -672,23 +951,81 @@ impl Vm {
                 ))
             }
         };
+        if self.is_polyline_points(h, field_idx) && !self.only_reads_a_number(pc) {
+            self.snapshot_polyline_points(&mut value, pc, budget)?;
+        }
         self.push(value, pc)
     }
 
     #[inline]
-    pub(crate) fn exec_set_field(&mut self, field_idx: u32, pc: usize) -> Result<(), RuntimeError> {
+    pub(crate) fn exec_set_field(
+        &mut self,
+        field_idx: u32,
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<(), RuntimeError> {
         // The value was pushed last (on top); the object handle is
         // below it.
-        let value = self.pop(pc)?;
+        let mut value = self.pop(pc)?;
         let obj = self.pop(pc)?;
         if self.drawing_retired(&obj) {
             return Ok(());
         }
         let h = self.object_handle(&obj, pc)?;
         let idx = field_idx as usize;
+        // Check only a newly written x. An old, unchanged endpoint can be
+        // further back now than it was on the bar that set it.
+        if let Some(HeapObj::Object {
+            type_id, fields, ..
+        }) = self.heap.get(h)
+        {
+            if let Some(kind) = self
+                .program
+                .object_types
+                .get(*type_id as usize)
+                .and_then(|ty| DrawKind::from_tag(&ty.name))
+            {
+                if kind == DrawKind::Polyline {
+                    let points = kind.field_index("points").expect("polyline points") as usize;
+                    let changed = if idx == points && !time_anchored(kind, fields) {
+                        value.as_ref()
+                    } else if kind.field_index("xloc") == Some(field_idx) && !time_mode(&value) {
+                        fields.get(points).and_then(Value::as_ref)
+                    } else {
+                        None
+                    };
+                    if let Some(array) = changed {
+                        self.check_polyline_indices(array, pc, budget)?;
+                    }
+                    if idx == points {
+                        self.snapshot_polyline_points(&mut value, pc, budget)?;
+                    }
+                } else if kind.field_index("xloc") == Some(field_idx) && !time_mode(&value) {
+                    // Old CSIL and a direct `drawing.xloc := ...` both use
+                    // ordinary field writes. Validate the stored pair here.
+                    let checked = self.check_drawing_endpoints(kind, fields, pc);
+                    if checked.is_err() && !self.coordinates_follow(kind, pc) {
+                        return checked;
+                    }
+                } else if horizontal_field(kind, idx) && !time_anchored(kind, fields) {
+                    let checked = self.check_drawing_index(kind, &value, pc);
+                    // The anchor that this call writes later judges the pair.
+                    if checked.is_err() && !self.anchor_follows(kind, pc) {
+                        return checked;
+                    }
+                }
+            }
+        }
         match self.heap.get_mut(h) {
-            Some(HeapObj::Object { fields, .. }) => match fields.get_mut(idx) {
-                Some(slot) => *slot = value,
+            Some(HeapObj::Object {
+                type_id, fields, ..
+            }) => match fields.get_mut(idx) {
+                Some(slot) => {
+                    let previous = std::mem::replace(slot, value);
+                    if let Some(undo) = &mut self.field_undo {
+                        undo.record(&self.program, h, *type_id, idx, previous);
+                    }
+                }
                 None => {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,
@@ -743,7 +1080,37 @@ impl Vm {
         // order are preserved. Neither stale deletion nor color mutation can
         // restore the replaced fill to the live registry.
         let obj = self.pop(pc)?;
+        // A copy of an `na` drawing. A constructor never gives `na`.
+        if obj.is_na() {
+            return self.push(Value::Na, pc);
+        }
         let h = self.object_handle(&obj, pc)?;
+        // Check a constructor before it can evict an older drawing from the
+        // registry. A copy keeps coordinates that were checked when they were
+        // written, however far back they lie now.
+        let copied = pc.checked_sub(1).is_some_and(|before| {
+            let code = &self.program.main().code;
+            matches!(code.get(before), Some(CsilInstr::CopyObject { .. }))
+        });
+        if !copied
+            && matches!(
+                kind,
+                DrawKind::Line | DrawKind::Label | DrawKind::Box | DrawKind::Polyline
+            )
+        {
+            if let Some(HeapObj::Object { fields, .. }) = self.heap.get(h) {
+                if !time_anchored(kind, fields) {
+                    if kind == DrawKind::Polyline {
+                        let points = kind.field_index("points").expect("polyline points") as usize;
+                        if let Some(array) = fields.get(points).and_then(Value::as_ref) {
+                            self.check_polyline_indices(array, pc, budget)?;
+                        }
+                    } else {
+                        self.check_drawing_endpoints(kind, fields, pc)?;
+                    }
+                }
+            }
+        }
         if let Some(slot) = DrawingRegistry::slot_of(kind) {
             if kind == DrawKind::Table {
                 // Registering an existing table again cannot create another
@@ -907,8 +1274,10 @@ impl Vm {
         Ok(())
     }
 
-    /// Deleting a table makes every variable and collection that refers to it
-    /// become `na`. Same-position replacement retains a runtime displacement marker.
+    /// Deleting or replacing a table makes `na(id)` true for every variable and
+    /// collection that refers to it. Each alias becomes a
+    /// [`Value::DisplacedTable`] marker: it keeps the identity of a replaced
+    /// table and the size of a deleted one.
     /// Rewrite direct VM stores, then the reachable heap graph, so
     /// `na()` and later table methods observe the same value. The roots are
     /// captured before the direct stores change, preserving paths through
@@ -923,12 +1292,12 @@ impl Vm {
         deleted_cells: usize,
         displaced: bool,
     ) -> Result<(), RuntimeError> {
-        let unavailable = if displaced {
+        let token = if displaced {
             match self.heap.get(table) {
                 Some(HeapObj::Object {
                     table_identity: Some(identity),
                     ..
-                }) => Value::DisplacedTable(*identity),
+                }) => *identity,
                 _ => {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,
@@ -938,8 +1307,9 @@ impl Vm {
                 }
             }
         } else {
-            Value::Na
+            deleted_table_token(self.table_size(table).unwrap_or_default())
         };
+        let unavailable = Value::DisplacedTable(token);
         // Charge both direct passes (root discovery and rewrite), plus the
         // cost of dropping table cells, before reading any slot value or
         // planning over the reachable heap. This keeps a low-budget delete
@@ -985,7 +1355,8 @@ impl Vm {
                 .min(history.len() - 1);
             for offset in 0..=depth {
                 let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
-                if let Some(Value::Ref(handle)) = history.get(index) {
+                if let Some(Value::Ref(handle) | Value::HistoricalRef(handle)) = history.get(index)
+                {
                     roots.push(*handle);
                     if realtime_active
                         && index != current_index
@@ -998,7 +1369,7 @@ impl Vm {
             }
         }
         for value in self.stack.iter().chain(&self.call_args) {
-            if let Value::Ref(handle) = value {
+            if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 roots.push(*handle);
             }
         }
@@ -1068,14 +1439,24 @@ impl Vm {
         for value in &mut self.call_args {
             replace(value);
         }
-        if displaced {
-            let Value::DisplacedTable(identity) = unavailable else {
-                unreachable!("displacement has an identity-bearing unavailable value")
-            };
-            self.heap
-                .apply_refs_to_displaced_table(table, &plan, identity);
-        } else {
-            self.heap.apply_refs_to_na(table, &plan);
+        self.heap.apply_refs_to_displaced_table(table, &plan, token);
+        Ok(())
+    }
+
+    /// The coordinate check of `table.cell` and `table.clear` on a table that
+    /// is gone. A deleted table still has its size. Nothing is known of the
+    /// size of a replaced table or of an `na` one.
+    fn check_retired_cell(
+        &self,
+        table: &Value,
+        column: &Value,
+        row: &Value,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        if let Value::DisplacedTable(token) = table {
+            if let Some(size) = deleted_table_size(*token) {
+                self.cell_coord(size, column, row, pc)?;
+            }
         }
         Ok(())
     }
@@ -1098,12 +1479,14 @@ impl Vm {
         let row = self.pop(pc)?;
         let column = self.pop(pc)?;
         let obj = self.pop(pc)?;
-        // Full table.cell lowers all attributes, including omitted defaults.
-        // A call on a deleted table completes without writing; a call on a
-        // never-assigned table errors. The early return below applies only
-        // when all attributes are set.
-        if matches!(obj, Value::DisplacedTable(_)) && attrs == CellAttr::all() {
-            return Ok(());
+        // `table.cell` lowers every attribute and `table.cell_set_*` one. Only
+        // `table.cell` needs a table that was assigned, and checks a deleted one.
+        match (&obj, attrs == CellAttr::all()) {
+            (Value::DisplacedTable(_), true) => {
+                return self.check_retired_cell(&obj, &column, &row, pc);
+            }
+            (Value::Na | Value::DisplacedTable(_), false) => return Ok(()),
+            _ => {}
         }
         let h = self.object_handle(&obj, pc)?;
         let (col, r) = self.table_cell_coord(h, &column, &row, pc)?;
@@ -1132,6 +1515,10 @@ impl Vm {
         let start_row = self.pop(pc)?;
         let start_col = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        if obj.is_na() {
+            self.check_retired_cell(&obj, &start_col, &start_row, pc)?;
+            return self.check_retired_cell(&obj, &end_col, &end_row, pc);
+        }
         let h = self.object_handle(&obj, pc)?;
         let (sc, sr) = self.table_cell_coord(h, &start_col, &start_row, pc)?;
         let (ec, er) = self.table_cell_coord(h, &end_col, &end_row, pc)?;
@@ -1171,6 +1558,9 @@ impl Vm {
         let start_row = self.pop(pc)?;
         let start_col = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        if obj.is_na() {
+            return Ok(());
+        }
         let h = self.object_handle(&obj, pc)?;
         let (sc, sr) = self.table_cell_coord(h, &start_col, &start_row, pc)?;
         let (ec, er) = self.table_cell_coord(h, &end_col, &end_row, pc)?;
@@ -1277,7 +1667,7 @@ impl Vm {
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
             Value::String(f) => {
-                if subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+                if subs.iter().any(|v| v.as_ref().is_some()) {
                     self.charge_extra_work(budget, f.len() as u64, pc)?;
                 }
                 self.format_message(f, subs, pc, budget)?
@@ -1434,28 +1824,26 @@ impl Vm {
                 Ok(None) => Value::Na,
                 Ok(Some((l, r))) => {
                     let combined = l.len().saturating_add(r.len());
-                    // Hard cap (like `str_repeat`): refuse to build a
-                    // string past MAX_STRING_LEN, so a doubling loop
-                    // (`s := s + s`) yields `na` instead of allocating
-                    // gigabytes.
+                    // Two strings of the script stay below this cap, and `push`
+                    // checks their characters. Long host texts can pass it:
+                    // refuse those before the result is allocated.
                     if combined > MAX_STRING_LEN {
-                        Value::Na
-                    } else {
-                        // Honest metering (like `WindowMean`): `+`
-                        // allocates `combined` bytes, so charge budget
-                        // proportional to that length. Without this a
-                        // loop of large-but-capped concatenations could
-                        // do unbounded work for a flat 1-unit cost.
-                        let extra = (combined as u64).saturating_sub(1);
-                        self.charge_extra_work(budget, extra, pc)?;
-                        self.reserve_string_bytes(combined, pc)?;
-                        // The charge already established the exact UTF-8
-                        // length. Build the result in one allocation.
-                        let mut text = String::with_capacity(combined);
-                        text.push_str(l);
-                        text.push_str(r);
-                        Value::String(text)
+                        return Err(self.string_length_error(pc));
                     }
+                    // Honest metering (like `WindowMean`): `+`
+                    // allocates `combined` bytes, so charge budget
+                    // proportional to that length. Without this a
+                    // loop of large-but-capped concatenations could
+                    // do unbounded work for a flat 1-unit cost.
+                    let extra = (combined as u64).saturating_sub(1);
+                    self.charge_extra_work(budget, extra, pc)?;
+                    self.reserve_string_bytes(combined, pc)?;
+                    // The charge already established the exact UTF-8
+                    // length. Build the result in one allocation.
+                    let mut text = String::with_capacity(combined);
+                    text.push_str(l);
+                    text.push_str(r);
+                    Value::String(text)
                 }
                 Err(crate::vm_ops::OpMismatch) => {
                     return Err(self.fail(
@@ -1540,10 +1928,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
-            if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
+            if let Some(value) = self.read_host_series(selector, spec.symbol_input, None, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                Some(source),
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security(
@@ -1573,10 +1971,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
-            if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
+            if let Some(value) = self.read_host_series(selector, spec.symbol_input, None, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                None,
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
@@ -1598,10 +2006,13 @@ impl Vm {
     #[inline]
     pub(crate) fn exec_read_request(
         &mut self,
+        func: RequestFunc,
         selector: &str,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
-        let value = self.read_host_series(selector, None, pc)?;
+        self.prepare_request_counts(pc, budget)?;
+        let value = self.read_host_series(selector, None, Some(func), pc)?;
         self.push(value.unwrap_or(Value::Na), pc)
     }
 
@@ -1621,12 +2032,16 @@ impl Vm {
         let timeframe =
             self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(timeframe.0, pc)?;
+        self.prepare_request_counts(pc, budget)?;
+        self.count_chart_price(None, timeframe.0, timeframe.1, gaps_on, lookahead_on, pc)?;
         let (program, output) = read;
+        let limit = self.request_limit(timeframe, pc)?;
         let read = crate::request_program::RequestProgramRead {
             program,
             timeframe,
             gaps_on,
             lookahead_on,
+            limit,
         };
         self.read_request_program(read, output, pc, budget)
     }

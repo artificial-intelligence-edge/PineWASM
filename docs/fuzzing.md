@@ -10,10 +10,10 @@ Run the same gate as CI with:
 cargo xtask fuzz-smoke
 ~~~
 
-The command first requires all six exact test identities to remain discoverable
-as ignored tests, then runs each identity with an exact libtest filter. A
-missing, renamed, or no-longer-ignored test therefore fails the gate instead of
-passing as a zero-test invocation. It forces 64 cases per property, fixed ChaCha
+For each of the seven exact test identities, the command first requires the test
+to remain discoverable as an ignored test, then runs it with an exact libtest
+filter. A missing, renamed, or no-longer-ignored test therefore fails the gate
+instead of passing as a zero-test invocation. It forces 64 cases per property, fixed ChaCha
 seeds, one test thread, no persisted Proptest failures, and the dependency
 versions in `Cargo.lock`. It removes every inherited Proptest configuration
 variable plus Proptest's internal `_PROPTEST_FORKFILE` replay variable, so a

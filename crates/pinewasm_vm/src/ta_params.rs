@@ -79,6 +79,16 @@ pub(crate) fn resolve_params<V: ParamValues>(
     ([p0, p1, p2, p3], len)
 }
 
+/// The range of an int parameter. The call uses its whole part.
+pub(crate) fn int_bounds(rule: pinewasm_hir::TaParamRule) -> Option<(i64, i64)> {
+    use pinewasm_hir::TaParamRule as Rule;
+    match rule {
+        Rule::IntRange { min, max } => Some((min, max)),
+        Rule::Length { min } => Some((min, i64::from(crate::MAX_WINDOW_LENGTH))),
+        _ => None,
+    }
+}
+
 /// The stored form of a parameter that a call reads each time it runs, or
 /// `None` when `rule` refuses the number. `NaN` stands for `na`.
 pub(crate) fn runtime_param_bits(rule: pinewasm_hir::TaParamRule, number: f64) -> Option<i64> {
@@ -86,13 +96,13 @@ pub(crate) fn runtime_param_bits(rule: pinewasm_hir::TaParamRule, number: f64) -
     let accepted = match rule {
         Rule::FloatBits { positive } => !positive || number > 0.0,
         Rule::Percent => (0.0..=100.0).contains(&number),
-        // The whole part, as for a length.
-        Rule::IntRange { min, max } => {
+        Rule::IntRange { .. } | Rule::Length { .. } => {
+            let (min, max) = int_bounds(rule)?;
             let whole = number.trunc();
             return (whole >= min as f64 && whole <= max as f64).then_some(whole as i64);
         }
-        // These are always fixed (`TaStateDecl::runtime_param_name`).
-        Rule::Length { .. } | Rule::Bool01 => false,
+        // A flag is 1 or 0, and its stored form is the integer.
+        Rule::Bool01 => return [0, 1].into_iter().find(|flag| *flag as f64 == number),
     };
     accepted.then_some(number.to_bits() as i64)
 }

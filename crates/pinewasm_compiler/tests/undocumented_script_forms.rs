@@ -94,7 +94,7 @@ fn a_drawing_count_above_its_limit_is_held_there_with_a_warning() {
                 assert_eq!(
                     diagnostics(&result),
                     [(
-                        "W0014".to_string(),
+                        "W0019".to_string(),
                         format!(
                             "`{declaration}` argument `{name}` is {count}, but the limit is {limit}"
                         )
@@ -117,7 +117,7 @@ fn a_drawing_count_above_its_limit_is_held_there_with_a_warning() {
 #[test]
 fn a_drawing_count_from_a_constant_is_held_too() {
     let source = "const int MANY = 300\nindicator(\"T\", max_boxes_count = MANY * 2)\nplot(close)";
-    assert_eq!(codes(source), ["W0014"]);
+    assert_eq!(codes(source), ["W0019"]);
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn linktoseries_has_no_effect_and_gives_a_warning() {
             assert_eq!(
                 diagnostics(&result),
                 [(
-                    "W0014".to_string(),
+                    "W0019".to_string(),
                     format!("`{declaration}` argument `linktoseries` has no effect")
                 )],
                 "{source}"
@@ -236,7 +236,7 @@ fn linktoseries_is_a_named_constant_bool_of_two_declarations() {
         codes(&format!(
             "indicator({listed}, true, linktoseries=true)\nplot(close)"
         )),
-        ["W0014", "E0204"]
+        ["W0019", "E0204"]
     );
     let unknown = compile_src(&format!("indicator({listed}, true, a=true)\nplot(close)"));
     assert_eq!(unknown.diagnostics[0].code.as_deref(), Some("E0228"));
@@ -477,7 +477,7 @@ fn a_cftc_code_request_keeps_the_other_rules_of_requests() {
             "E0244",
         ),
         ("1, \"\", syminfo.cftc_code", "E0242"),
-        ("\"\", \"\", syminfo.cftc_code, gaps = 1", "E0242"),
+        ("\"\", \"\", syminfo.cftc_code, gaps = 1", "E0205"),
         (
             "\"\", \"\", syminfo.cftc_code, ignore_invalid_symbol = 1",
             "E0205",

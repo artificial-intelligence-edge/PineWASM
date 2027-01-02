@@ -2,7 +2,7 @@
 //! general collection handler, so its error ordering and string metering remain
 //! authoritative.
 
-use pinewasm_mir::heap::{Heap, HeapObj};
+use pinewasm_mir::heap::Heap;
 use pinewasm_mir::Value;
 
 /// Check before narrowing to the target's pointer width. In particular, a
@@ -14,6 +14,13 @@ pub(crate) fn checked_index(index: i64, len: usize) -> Option<usize> {
     } else {
         Some(index as usize)
     }
+}
+
+/// Validate the full-width bounds before converting them to array offsets.
+pub(crate) fn checked_range(from: i64, to: i64, len: usize) -> Option<(usize, usize)> {
+    let from = usize::try_from(from).ok()?;
+    let to = usize::try_from(to).ok()?;
+    (from <= to && to <= len).then_some((from, to))
 }
 
 /// The element an `array.get`, `array.set` or `array.remove` index names. A
@@ -51,9 +58,7 @@ pub(crate) fn evaluate(heap: &Heap, args: &[Value]) -> Option<Value> {
     let [Value::Ref(handle), Value::Int(index)] = args else {
         return None;
     };
-    let HeapObj::Array { items, .. } = heap.get(*handle)? else {
-        return None;
-    };
+    let (_, items) = heap.array(*handle)?;
     let index = resolved_index(*index, items.len())?;
     let value = &items[index];
     // The general handler charges cloned scalar strings. References alias

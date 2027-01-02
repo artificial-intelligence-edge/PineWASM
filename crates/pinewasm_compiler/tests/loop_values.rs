@@ -348,7 +348,6 @@ fn a_body_without_a_value_is_refused() {
         "x = for i = 0 to 5\n    i\n    break",
         "x = for i = 0 to 5\n    _ = i",
         "x = for i = 0 to 5\n    once\n        int z = 1",
-        "x = for i = 0 to 5\n    [a, b] = [i, i]",
         "q = array.new_int()\nx = for i = 0 to 5\n    q.push(i)",
         "q = array.new_int()\n[x, y] = for i = 0 to 5\n    [q.push(i), i]",
         "i = 0\nx = while i < 5\n    i += 1\n    if i > 3\n        break\n    else\n        i",
@@ -374,6 +373,11 @@ fn a_type_without_a_missing_value_is_refused() {
         "p = hline(1)\nx = for i = 0 to 2\n    p",
         "x = for i = 0 to 2\n    text.format_bold",
         "x = for i = 0 to 2\n    display.all",
+        "x = while false\n    plot.style_line",
+        "x = for i = 0 to 2\n    hline.style_solid",
+        "x = while false\n    backadjustment.on",
+        "x = for i = 0 to 2\n    settlement_as_close.off",
+        "f() =>\n    for v in array.from(1)\n        [v, plot.style_line]\n[a, b] = f()",
         "p = plot(close)\nf() =>\n    for i = 0 to 2\n        [i, p]\n[a, b] = f()",
     ] {
         let (code, message) = first_error(&format!("{body}\nplot(open)"));

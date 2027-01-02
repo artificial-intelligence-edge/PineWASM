@@ -205,8 +205,12 @@ fn read_spec_base<'a>(heap: &'a Heap, args: SpecArgs<'_>) -> Option<SpecBase<'a>
         return None;
     }
     let labels = args.labels.as_ref()?;
-    let distances = args.distances.as_ref()?;
-    let predictions = args.predictions.as_ref()?;
+    // Both output queues must be writable. Decline the optimized path
+    // before the scan can strip the access mode from a historical ID.
+    let (&Value::Ref(distances), &Value::Ref(predictions)) = (args.distances, args.predictions)
+    else {
+        return None;
+    };
     let d = spec_array(heap, distances, ElemType::Float)?;
     let p = spec_array(heap, predictions, ElemType::Float)?;
     if d.len() != p.len()
@@ -1728,6 +1732,19 @@ mod spec_read_tests {
             let guarded = with_guard_descriptors(guarded, count_descriptor, neighbors_descriptor);
             assert_matches_reference_guard(&heap, &guarded);
             assert!(Spec::read_guard(&heap, &guarded).is_none());
+        }
+    }
+
+    #[test]
+    fn scan_accepts_historical_inputs_but_requires_writable_outputs() {
+        let (heap, args, _) = valid_inputs();
+        for index in 5..=7 {
+            let mut raw = args.clone();
+            raw[index] = Value::HistoricalRef(raw[index].as_ref().unwrap());
+            let guarded = with_guard_descriptors(raw.clone(), Value::Int(-1), Value::Int(-1));
+            let labels_only = index == 5;
+            assert_eq!(Spec::read(&heap, &raw).is_some(), labels_only);
+            assert_eq!(Spec::read_guard(&heap, &guarded).is_some(), labels_only);
         }
     }
 
