@@ -30,6 +30,32 @@ impl OrderDirection {
     }
 }
 
+/// The chart type of the bars that a host supplies. It decides all seven
+/// `chart.is_*` values and does not convert any bar.
+///
+/// The serialized names are those of the `ticker.*()` functions, in lowercase:
+/// `standard`, `heikinashi`, `renko`, `kagi`, `linebreak` and `pointfigure`.
+/// `range` has no such function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartType {
+    /// Candles, bars, lines and every other chart type not listed below.
+    #[default]
+    Standard,
+    /// Heikin Ashi: `chart.is_heikinashi` is true.
+    HeikinAshi,
+    /// Renko: `chart.is_renko` is true.
+    Renko,
+    /// Kagi: `chart.is_kagi` is true.
+    Kagi,
+    /// Line break: `chart.is_linebreak` is true.
+    LineBreak,
+    /// Point and figure: `chart.is_pnf` is true.
+    PointFigure,
+    /// Range: `chart.is_range` is true.
+    Range,
+}
+
 /// The built-in market/context series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinSeries {

@@ -57,7 +57,7 @@ surface lives at its crate root and is grouped as follows:
 
 | Surface | Items |
 | --- | --- |
-| Compilation | `compile`, `compile_with_libraries`, `compile_with_libraries_profiled`, `CompileOptions`, `CompileResult`, `PhaseTimings`, `NowMs`, and compiler input-size constants |
+| Compilation | `compile`, `compile_with_libraries`, `compile_with_libraries_profiled`, `CompileOptions`, `ChartType`, `CompileResult`, `PhaseTimings`, `NowMs`, and compiler input-size constants |
 | Execution | `compile_and_run`, `compile_and_run_with_libraries`, `compile_and_run_with_libraries_profiled`, `run_program`, `run_program_profiled`, `RunResult`, and `IncrementalSession` |
 | Artifact and version identity | `Program`, `COMPILER_VERSION`, `VersionInfo`, `version_info`, and `rendering_contract` |
 | Builtin metadata | `builtin_catalog`: the builtin tables the compiler consults (registry signatures, TA engine signatures, collection call surfaces, drawing-call overloads, builtin series, namespaced constants, type casts, `footprint`/`volume_row` accessors, `strategy()` declaration parameters) as one JSON document, each table under its own key. Calls analyzed without a table (`request.footprint`, `library()`, `footprint.get_row_by_price`) are not listed. Its layout is versioned by `formatVersion` and is tooling metadata, not a stable host contract |
@@ -104,6 +104,7 @@ reexport ArrowStaticColors = pinewasm_hir::ArrowStaticColors
 reexport ArrowStaticRoleColor = pinewasm_hir::ArrowStaticRoleColor
 reexport BoundStyleScalar = pinewasm_hir::BoundStyleScalar
 reexport BuiltinSeries = pinewasm_hir::builtins::BuiltinSeries
+reexport ChartType = pinewasm_hir::builtins::ChartType
 reexport DEFAULT_MAX_COLLECTION_ELEMENTS = pinewasm_mir::heap::DEFAULT_MAX_COLLECTION_ELEMENTS
 reexport DEFAULT_MAX_INSTRUCTIONS_PER_BAR = pinewasm_vm::DEFAULT_MAX_INSTRUCTIONS_PER_BAR
 reexport DEFAULT_MAX_INSTRUCTIONS_PER_RUN = pinewasm_vm::DEFAULT_MAX_INSTRUCTIONS_PER_RUN
@@ -217,6 +218,7 @@ field BoundStyleScalar::expression
 field BoundStyleScalar::field
 field CompileOptions::chart_background
 field CompileOptions::chart_foreground
+field CompileOptions::chart_type
 field CompileOptions::disable_distance_scan_optimization
 field CompileOptions::emit_ast
 field CompileOptions::emit_csil
@@ -926,6 +928,13 @@ variant BuiltinSeries::Timenow
 variant BuiltinSeries::Volume
 variant BuiltinSeries::WeekOfYear
 variant BuiltinSeries::Year
+variant ChartType::HeikinAshi
+variant ChartType::Kagi
+variant ChartType::LineBreak
+variant ChartType::PointFigure
+variant ChartType::Range
+variant ChartType::Renko
+variant ChartType::Standard
 variant DisplayKind::Barcolor
 variant DisplayKind::Bgcolor
 variant DisplayKind::Hline

@@ -6,8 +6,8 @@
 
 use crate::inputs::input_kind_type;
 use pinewasm_hir::{
-    BuiltinSeries, CalendarField, CollectionFunc, InputKind, LogLevel, OrderKind, PureFunc,
-    Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
+    BuiltinSeries, CalendarField, ChartType, CollectionFunc, InputKind, LogLevel, OrderKind,
+    PureFunc, Qualifier, RequestFunc, TaFunc, TickerFunc, TradeAccessor, Type, ARRAY_FROM_MAX_ARGS,
     STRATEGY_DIRECTION_TYPE, STR_FORMAT_MAX_ARGS,
 };
 use std::collections::HashMap;
@@ -751,18 +751,20 @@ impl BuiltinFunction {
     }
 }
 
-// Chart-type context variables are stored as literals by the headless host,
-// but this catalog classifies them as Simple and permits their direct history. Keep
-// registration, qualification and history capability on this exact catalog;
-// neither the `chart.` prefix nor a non-Const qualifier grants that capability.
-const CHART_TYPE_PREDICATES: [(&str, bool); 7] = [
-    ("chart.is_standard", true),
-    ("chart.is_heikinashi", false),
-    ("chart.is_kagi", false),
-    ("chart.is_linebreak", false),
-    ("chart.is_pnf", false),
-    ("chart.is_range", false),
-    ("chart.is_renko", false),
+// The chart-type context variables, each with the one chart type for which it
+// is true. They all follow from one type, so they cannot contradict each other.
+// They are stored as literals, but this catalog classifies them as Simple and
+// permits their direct history. Keep registration, qualification and history
+// capability on this exact catalog; neither the `chart.` prefix nor a non-Const
+// qualifier grants that capability.
+const CHART_TYPE_PREDICATES: [(&str, ChartType); 7] = [
+    ("chart.is_standard", ChartType::Standard),
+    ("chart.is_heikinashi", ChartType::HeikinAshi),
+    ("chart.is_kagi", ChartType::Kagi),
+    ("chart.is_linebreak", ChartType::LineBreak),
+    ("chart.is_pnf", ChartType::PointFigure),
+    ("chart.is_range", ChartType::Range),
+    ("chart.is_renko", ChartType::Renko),
 ];
 
 /// A namespaced built-in constant (`math.pi`, `format.percent`, ...). Most
@@ -837,6 +839,16 @@ impl BuiltinRegistry {
             }
         }
         registry
+    }
+
+    /// Set all seven chart-type predicates from the chart type of the host's bars.
+    pub fn with_chart_type(mut self, chart_type: ChartType) -> Self {
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            if let Some(constant) = self.constants.get_mut(name) {
+                constant.bool_value = Some(true_for == chart_type);
+            }
+        }
+        self
     }
 
     /// Process-wide immutable standard registry.
@@ -1284,10 +1296,8 @@ impl BuiltinRegistry {
             bool_value: None,
         };
         // Bool-valued constants (`chart.is_*`). The chart type is a host
-        // property, not a script value; each `chart.is_*` is a
-        // `const bool`. This headless VM has one feed and no chart-type host
-        // input, so we model the default: a standard chart
-        // (`chart.is_standard == true`, every other predicate `false`).
+        // property, not a script value. The default is a standard chart; a
+        // host with other bars sets the type through `with_chart_type`.
         let bool_const = |name: &'static str, value: bool| BuiltinConstant {
             name,
             value: 0.0,
@@ -1367,13 +1377,10 @@ impl BuiltinRegistry {
             constants.insert(c.name, c);
         }
         // `chart.is_*` — Simple chart-type context predicates with history.
-        // The chart type is a host property; this headless VM models only the
-        // default of a standard chart, so `chart.is_standard` folds
-        // to `true` and every other predicate to `false`. A script referencing
-        // any of them compiles and evaluates the constant bool; branches that
-        // depend on a non-standard chart type are statically dead here.
-        for (name, value) in CHART_TYPE_PREDICATES {
-            let c = bool_const(name, value);
+        // On the default standard chart `chart.is_standard` folds to `true` and
+        // every other predicate to `false`.
+        for (name, true_for) in CHART_TYPE_PREDICATES {
+            let c = bool_const(name, true_for == ChartType::default());
             constants.insert(c.name, c);
         }
         for c in [

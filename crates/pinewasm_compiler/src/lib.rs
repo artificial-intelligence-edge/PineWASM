@@ -207,7 +207,7 @@ use pinewasm_csil::{
 };
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
-    BuiltinSeries, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
+    BuiltinSeries, ChartType, TaFormulaOp, TaInputBinding, TaInputFormula, TaInputTarget,
 };
 #[doc(inline)]
 pub use pinewasm_hir::{
@@ -248,6 +248,9 @@ pub struct CompileOptions {
     pub chart_background: Option<[u8; 3]>,
     /// Host chart foreground RGB; omitted uses the headless black default.
     pub chart_foreground: Option<[u8; 3]>,
+    /// Chart type of the bars the host supplies; omitted means a standard
+    /// chart. It sets all seven `chart.is_*` values and converts no bars.
+    pub chart_type: Option<ChartType>,
     /// Include a textual abstract-syntax-tree dump in [`CompileResult::ast_debug`].
     pub emit_ast: bool,
     /// Include a textual high-level-IR dump in [`CompileResult::hir_debug`].
@@ -277,6 +280,7 @@ impl CompileOptions {
         CompileOptions {
             chart_background: None,
             chart_foreground: None,
+            chart_type: None,
             emit_ast: true,
             emit_hir: true,
             emit_mir: true,
@@ -579,15 +583,18 @@ fn compile_stages(
         }
     };
 
-    let themed_registry =
-        (options.chart_background.is_some() || options.chart_foreground.is_some()).then(|| {
-            pinewasm_semantics::BuiltinRegistry::standard_ref()
-                .with_chart_colors(options.chart_background, options.chart_foreground)
-        });
+    let chart_registry = (options.chart_background.is_some()
+        || options.chart_foreground.is_some()
+        || options.chart_type.is_some())
+    .then(|| {
+        pinewasm_semantics::BuiltinRegistry::standard_ref()
+            .with_chart_colors(options.chart_background, options.chart_foreground)
+            .with_chart_type(options.chart_type.unwrap_or_default())
+    });
     // Resolve + typecheck (with the resolved libraries linked in).
     let analysis = pinewasm_semantics::analyze_with_libraries(
         &parsed.program,
-        themed_registry
+        chart_registry
             .as_ref()
             .unwrap_or_else(|| pinewasm_semantics::BuiltinRegistry::standard_ref()),
         libs,
