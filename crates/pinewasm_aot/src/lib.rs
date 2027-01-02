@@ -257,6 +257,11 @@ pub mod status {
 const CHANGING_REQUEST: &str =
     "request.security: its symbol or timeframe is read each time the call runs";
 
+/// Why no compiled module can hold a `CallTa` that sizes its window when it
+/// runs ([`pinewasm_hir::TaStateDecl::sizes_window_on_call`]).
+const WINDOW_SIZED_ON_CALL: &str =
+    "CallTa: its length sizes a window and is read when the call runs";
+
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
 /// Real sites index the module's site table, which never comes near them.
 /// Neither call reads or writes scratch cell 0, the per-bar budget cell.
@@ -781,6 +786,18 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             std::string::ToString::to_string,
         );
         return Err(AotError::InvalidProgram(first));
+    }
+    // A native string push is only a handle. It does not run the VM
+    // length check, so keep oversized literals in the interpreter. A
+    // dead branch must still be allowed to skip the offending push.
+    if program
+        .constants
+        .iter()
+        .any(|text| pinewasm_hir::exceeds_string_limit(text))
+    {
+        return Err(AotError::UnsupportedOpcode(
+            "string literal above the character limit requires interpreter".into(),
+        ));
     }
     if program
         .functions
@@ -2344,6 +2361,16 @@ fn check_held_text_inputs(
                 format!(
                     "held_text_inputs value for input {id} is {} bytes, over the {MAX_INPUT_ACTIVE_STRING_BYTES}-byte limit",
                     value.len()
+                ),
+            ));
+        }
+        // A script stops when it reads such an input, and the module would not.
+        if pinewasm_hir::exceeds_string_limit(value) {
+            return Err(refuse(
+                id,
+                format!(
+                    "held_text_inputs value for input {id} is over the {}-character limit of a string",
+                    pinewasm_hir::MAX_STRING_CHARS
                 ),
             ));
         }

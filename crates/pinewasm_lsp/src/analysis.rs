@@ -9,10 +9,10 @@ use pinewasm_semantics::{
     cast_result_type, BuiltinFunction, BuiltinFunctionKind, BuiltinRegistry, ParamTypeRule,
     TaParam, TaParamKind,
 };
-use pinewasm_span::{Diagnostic, Severity, SourceId, Span};
+use pinewasm_span::{codes, Diagnostic, Severity, SourceId, Span};
 use pinewasm_syntax::{self as ast, Item, Stmt, Token, TokenKind};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use crate::text::LineIndex;
@@ -202,7 +202,113 @@ pub struct DocumentAnalysis {
     once_keyword_starts: HashSet<u32>,
     symbols: Vec<LocalSymbol>,
     documentation: annotations::Documentation,
+    library_functions: HashMap<String, Vec<LibraryFunction>>,
     compile: CompileResult,
+}
+
+/// Add one error at each import line of the script that leads to a library with
+/// an error, so that a view of the script alone shows why it does not compile.
+/// The line is the script's own import of that library, else the import with the
+/// shortest chain to it. A line that already has an error gets no second one.
+fn mark_failed_imports(
+    source: &str,
+    libraries: &[LibrarySource],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let library_error = |diagnostic: &Diagnostic| {
+        let span = diagnostic.primary_span()?;
+        let index = (span.source.0 as usize).checked_sub(1)?;
+        (diagnostic.severity == Severity::Error).then_some((index, span))
+    };
+    if !diagnostics.iter().any(|d| library_error(d).is_some()) {
+        return;
+    }
+
+    let indexes: HashMap<&str, usize> = libraries
+        .iter()
+        .enumerate()
+        .map(|(index, library)| (library.import_path.as_str(), index))
+        .collect();
+    let imports = |program: &ast::Program| -> Vec<(usize, Span)> {
+        let declarations = program.items.iter().filter_map(|item| match item {
+            Item::Import(decl) => Some(decl),
+            _ => None,
+        });
+        declarations
+            .filter_map(|decl| {
+                let (publisher, library) = (&decl.publisher.name, &decl.library.name);
+                let path = format!("{publisher}/{library}/{}", decl.version);
+                Some((*indexes.get(path.as_str())?, decl.span))
+            })
+            .collect()
+    };
+    // For each library, the script's import line that leads to it, and whether
+    // that line names the library itself.
+    let mut lines: Vec<Option<(Span, bool)>> = vec![None; libraries.len()];
+    let mut queue = VecDeque::new();
+    for (index, span) in imports(&parse(source).program) {
+        if lines[index].is_none() {
+            lines[index] = Some((span, true));
+            queue.push_back((index, span));
+        }
+    }
+    while let Some((index, line)) = queue.pop_front() {
+        // The compiler does not follow the imports of these libraries either.
+        if libraries[index].source.len() > MAX_SOURCE_LEN {
+            continue;
+        }
+        let parsed = parse(&libraries[index].source);
+        if pinewasm_span::has_errors(&parsed.diagnostics) {
+            continue;
+        }
+        for (imported, _) in imports(&parsed.program) {
+            if lines[imported].is_none() {
+                lines[imported] = Some((line, false));
+                queue.push_back((imported, line));
+            }
+        }
+    }
+
+    let mut marked: HashSet<Span> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .filter_map(Diagnostic::primary_span)
+        .collect();
+    let mut added = Vec::new();
+    for diagnostic in diagnostics.iter() {
+        let Some((index, span)) = library_error(diagnostic) else {
+            continue;
+        };
+        let Some((line, direct)) = lines.get(index).copied().flatten() else {
+            continue;
+        };
+        if marked.insert(line) {
+            let (path, message) = (&libraries[index].import_path, &diagnostic.message);
+            let label = if direct {
+                "imported here"
+            } else {
+                "imported through this library"
+            };
+            // The notes stay with the library's own error: a suggested name in
+            // them would be offered as a replacement for the import statement.
+            added.push(
+                Diagnostic::error(
+                    codes::E0243,
+                    format!("error in library `{path}`: {message}"),
+                )
+                .with_label(line, label)
+                .with_label(span, message.clone()),
+            );
+        }
+    }
+    diagnostics.splice(0..0, added);
+}
+
+/// A function or method of an imported library.
+#[derive(Debug)]
+pub(crate) struct LibraryFunction {
+    pub(crate) import_path: String,
+    pub(crate) symbol: LocalSymbol,
 }
 
 impl DocumentAnalysis {
@@ -250,11 +356,13 @@ impl DocumentAnalysis {
             .iter()
             .map(|library| (library.import_path.clone(), library.source.clone()))
             .collect();
-        let compile =
+        let mut compile =
             compile_with_libraries(&source, &compiler_libraries, CompileOptions::default());
+        mark_failed_imports(&source, &libraries, &mut compile.diagnostics);
         Self {
             source,
             file_name,
+            library_functions: functions_in_place_of_built_ins(&symbols, &libraries),
             libraries,
             line_index,
             tokens,
@@ -539,12 +647,7 @@ impl DocumentAnalysis {
     /// as `time` in both value and function forms.
     pub fn language_item_at(&self, byte_offset: u32) -> Option<(&'static LanguageItem, Span)> {
         let (name, span) = self.dotted_name_at(byte_offset)?;
-        let called = self
-            .source
-            .get(span.end as usize..)?
-            .trim_start()
-            .starts_with('(');
-        let item = if called {
+        let item = if self.is_called(span) {
             // In `ln.get_y1()`, the receiver `ln` is a variable of the script.
             // Only the member is the builtin.
             let on_receiver = language_function(name).is_none()
@@ -558,6 +661,26 @@ impl DocumentAnalysis {
             language_item(name)
         }?;
         Some((item, span))
+    }
+
+    fn is_called(&self, name: Span) -> bool {
+        self.source
+            .get(name.end as usize..)
+            .is_some_and(|rest| rest.trim_start().starts_with('('))
+    }
+
+    /// The overloads that a call of the built-in `name` means in this script, where a
+    /// library is imported under the name of the built-in's namespace and exports the
+    /// function. Empty where the call means the built-in.
+    pub(crate) fn library_functions(&self, name: &str) -> &[LibraryFunction] {
+        self.library_functions.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// [`Self::library_functions`] for the call at a source position.
+    pub(crate) fn library_call_at(&self, byte_offset: u32) -> Option<(&[LibraryFunction], Span)> {
+        let (name, span) = self.dotted_name_at(byte_offset)?;
+        let functions = self.library_functions(name);
+        (!functions.is_empty() && self.is_called(span)).then_some((functions, span))
     }
 
     fn drawing_methods(&self, receiver: &str, start: u32) -> &'static [LanguageItem] {
@@ -1172,6 +1295,56 @@ pub fn symbols_from_source(source: &str) -> Vec<LocalSymbol> {
     collect_symbols(&parse(source).program).symbols
 }
 
+/// The exported functions and methods that calls use in place of a built-in, because
+/// their library is imported under the name of a built-in namespace, by dotted name.
+fn functions_in_place_of_built_ins(
+    symbols: &[LocalSymbol],
+    libraries: &[LibrarySource],
+) -> HashMap<String, Vec<LibraryFunction>> {
+    let mut functions: HashMap<String, Vec<LibraryFunction>> = HashMap::new();
+    let mut aliases = HashSet::new();
+    for module in symbols
+        .iter()
+        .filter(|symbol| symbol.kind == LocalSymbolKind::Module)
+    {
+        let prefix = format!("{}.", module.name);
+        if !language_items().iter().any(|item| item.name.starts_with(&prefix))
+            // The first import of an alias counts. Another one is an error.
+            || !aliases.insert(&module.name)
+        {
+            continue;
+        }
+        let Some(library) = module
+            .detail
+            .strip_prefix("import ")
+            .and_then(|path| libraries.iter().find(|library| library.import_path == path))
+        else {
+            continue;
+        };
+        for symbol in exported_functions(&library.source) {
+            let name = format!("{prefix}{}", symbol.name);
+            if language_function(&name).is_some() {
+                functions.entry(name).or_default().push(LibraryFunction {
+                    import_path: library.import_path.clone(),
+                    symbol,
+                });
+            }
+        }
+    }
+    functions
+}
+
+/// The exported functions and methods of a library, in source order.
+pub(crate) fn exported_functions(source: &str) -> impl Iterator<Item = LocalSymbol> {
+    symbols_from_source(source).into_iter().filter(|symbol| {
+        symbol.detail.starts_with("exported ")
+            && matches!(
+                symbol.kind,
+                LocalSymbolKind::Function | LocalSymbolKind::Method
+            )
+    })
+}
+
 /// Resolve only exported top-level library declarations by their source name.
 /// A parameter or local with the same name must never win merely because it
 /// appears earlier in the parsed symbol list.
@@ -1711,7 +1884,7 @@ mod tests {
         assert_eq!(length("ta.mom"), "series int (1..=100000)");
         assert_eq!(length("ta.ema"), "simple int (1..=100000)");
         assert_eq!(length("ta.wma"), "series int (1..=100000)");
-        assert_eq!(length("ta.rsi"), "input int (1..=100000)");
+        assert_eq!(length("ta.rsi"), "simple int (1..=100000)");
         assert_eq!(language_item("close").unwrap().detail, "series float");
         assert_eq!(
             language_item("time").unwrap().kind,
@@ -1893,5 +2066,258 @@ mod tests {
         assert!(inspection.mir.is_some());
         assert!(inspection.csil.as_deref().unwrap().contains("CSIL"));
         assert!(inspection.timings.is_some());
+    }
+
+    const IMPORTS_L: &str = "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n";
+
+    fn with_libraries(source: &str, libraries: &[(&str, &str)]) -> DocumentAnalysis {
+        let libraries = libraries
+            .iter()
+            .map(|(path, body)| LibrarySource {
+                import_path: path.to_string(),
+                source: format!("//@version=6\nlibrary(\"X\")\n{body}"),
+                file_name: None,
+            })
+            .collect();
+        DocumentAnalysis::new("main.pine", source, libraries)
+    }
+
+    /// The message and the marked text of each error in the script.
+    fn script_errors(analysis: &DocumentAnalysis) -> Vec<(&str, &str)> {
+        analysis
+            .diagnostics_for_source(SourceId::MAIN)
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| {
+                let text = diagnostic.primary_span().map_or("", |span| {
+                    &analysis.source()[span.start as usize..span.end as usize]
+                });
+                (diagnostic.message.as_str(), text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_error_in_a_library_marks_its_import_line() {
+        let analysis = with_libraries(IMPORTS_L, &[("me/L/1", "export g() => nosuch(1)\n")]);
+        let message = "unknown function `nosuch`";
+        // `nosuch` follows 13 + 13 bytes of header and `export g() => `.
+        let expected = Diagnostic::error(
+            codes::E0243,
+            "error in library `me/L/1`: unknown function `nosuch`",
+        )
+        .with_label(Span::new(SourceId::MAIN, 28, 46), "imported here")
+        .with_label(Span::new(SourceId(1), 40, 46), message);
+        assert_eq!(analysis.diagnostics()[0], expected);
+        assert_eq!(analysis.diagnostics().len(), 2);
+        assert_eq!(analysis.diagnostics()[1].message, message);
+        assert_eq!(
+            analysis.diagnostics()[1].primary_span(),
+            Some(Span::new(SourceId(1), 40, 46))
+        );
+        assert!(!analysis.success());
+    }
+
+    #[test]
+    fn an_error_behind_another_library_marks_the_line_that_leads_there() {
+        let uses_k = "import me/K/1 as k\nexport g() => k.kf()\n";
+        for (k, message) in [
+            (
+                None,
+                "error in library `me/L/1`: unresolved import `me/K/1`",
+            ),
+            (
+                Some("export kf() => nosuch(1)\n"),
+                "error in library `me/K/1`: unknown function `nosuch`",
+            ),
+            (
+                Some("export kf() =>\n    1 +\n"),
+                "error in library `me/L/1`: library `me/K/1` failed to parse",
+            ),
+        ] {
+            let mut libraries = vec![("me/L/1", uses_k)];
+            libraries.extend(k.map(|k| ("me/K/1", k)));
+            let analysis = with_libraries(IMPORTS_L, &libraries);
+            assert_eq!(script_errors(&analysis), [(message, "import me/L/1 as l")]);
+            let label = &analysis.diagnostics()[0].labels[0].message;
+            let direct = message.contains("library `me/L/1`:");
+            assert_eq!(label == "imported here", direct, "{label}");
+        }
+    }
+
+    #[test]
+    fn an_alias_used_twice_inside_a_library_marks_the_script_import() {
+        let twice = "import me/K/1 as k\nimport me/M/1 as k\nexport g() => k.f()\n";
+        let f = "export f() => 1\n";
+        let analysis = with_libraries(
+            IMPORTS_L,
+            &[("me/L/1", twice), ("me/K/1", f), ("me/M/1", f)],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: import alias `k` is already used",
+                "import me/L/1 as l"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_direct_import_of_a_library_is_marked_before_an_indirect_one() {
+        let script = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nimport me/L/1 as l\nplot(a.g() + l.g())\n";
+        let a = "import me/L/1 as l\nexport g() => l.g()\n";
+        let analysis = with_libraries(
+            script,
+            &[("me/A/1", a), ("me/L/1", "export g() => nosuch(1)\n")],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: unknown function `nosuch`",
+                "import me/L/1 as l"
+            )]
+        );
+
+        // The missing import itself names the first import that led to it.
+        let l = "import me/K/1 as k\nexport g() => k.kf()\n";
+        let analysis = with_libraries(script, &[("me/A/1", a), ("me/L/1", l)]);
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/L/1`: unresolved import `me/K/1`",
+                "import me/L/1 as l"
+            )]
+        );
+        let missing = &analysis.diagnostics()[1];
+        assert_eq!(missing.message, "unresolved import `me/K/1`");
+        assert_eq!(missing.labels[1].span, Span::new(SourceId::MAIN, 28, 46));
+        assert_eq!(&script[28..46], "import me/A/1 as a");
+    }
+
+    #[test]
+    fn every_import_line_with_a_failed_library_gets_one_error() {
+        let script = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nimport me/B/1 as b\nplot(a.g())\nplot(b.g())\n";
+        let both = |a, b| [(a, "import me/A/1 as a"), (b, "import me/B/1 as b")];
+        let analysis = with_libraries(
+            script,
+            &[
+                ("me/A/1", "export g() =>\n    x = first(1)\n    again(1)\n"),
+                ("me/B/1", "export g() => other(1)\n"),
+            ],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            both(
+                "error in library `me/A/1`: unknown function `first`",
+                "error in library `me/B/1`: unknown function `other`"
+            )
+        );
+
+        // The compiler does not follow the imports of a library that does not
+        // parse, so only B leads to C.
+        let analysis = with_libraries(
+            script,
+            &[
+                ("me/A/1", "import me/C/1 as c\nexport g() =>\n    1 +\n"),
+                ("me/B/1", "import me/C/1 as c\nexport g() => c.h(1)\n"),
+                ("me/C/1", "export h(a) => 1\n"),
+            ],
+        );
+        let errors = script_errors(&analysis);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].0.starts_with("error in library `me/C/1`: ")
+                && errors[0].1 == "import me/B/1 as b",
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors[1],
+            ("library `me/A/1` failed to parse", "import me/A/1 as a")
+        );
+
+        // One line that leads to two failed libraries has one error.
+        let analysis = with_libraries(
+            IMPORTS_L,
+            &[
+                (
+                    "me/L/1",
+                    "import me/C/1 as c\nimport me/D/1 as d\nexport g() =>\n    x = c.h()\n    d.h()\n",
+                ),
+                ("me/C/1", "export h() => first(1)\n"),
+                ("me/D/1", "export h() => other(1)\n"),
+            ],
+        );
+        assert_eq!(
+            script_errors(&analysis),
+            [(
+                "error in library `me/C/1`: unknown function `first`",
+                "import me/L/1 as l"
+            )]
+        );
+        assert!(analysis
+            .diagnostics()
+            .iter()
+            .any(|d| d.message == "unknown function `other`"));
+    }
+
+    #[test]
+    fn an_argument_of_the_script_is_not_reported_as_a_fault_of_the_library() {
+        let analysis = with_libraries(
+            &IMPORTS_L.replace("l.g()", "l.g(bar_index)"),
+            &[("me/L/1", "export g(int n) => ta.ema(close, n)\n")],
+        );
+        let errors = script_errors(&analysis);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(
+            errors[0],
+            (
+                "error in library `me/L/1`: invalid `ta.ema` argument `length`: must be a simple int, found series int",
+                "import me/L/1 as l"
+            )
+        );
+    }
+
+    #[test]
+    fn only_an_error_in_a_used_library_marks_an_import_line() {
+        let count = |script: &str, libraries: &[(&str, &str)]| {
+            let analysis = with_libraries(script, libraries);
+            let marks = analysis
+                .diagnostics()
+                .iter()
+                .filter(|d| d.message.starts_with("error in library"))
+                .count();
+            (marks, script_errors(&analysis).len())
+        };
+        let good = ("me/L/1", "export g() => 1\n");
+        assert_eq!(count(IMPORTS_L, &[good]), (0, 0));
+        // A library that nothing imports.
+        let unused = ("me/K/1", "export g() =>\n    1 +\n");
+        assert_eq!(count(IMPORTS_L, &[good, unused]), (0, 0));
+        // An error of the script, and imports that are missing or do not parse.
+        assert_eq!(
+            count(&IMPORTS_L.replace("l.g()", "nosuch(1)"), &[good]),
+            (0, 1)
+        );
+        assert_eq!(count(IMPORTS_L, &[]), (0, 2));
+        assert_eq!(count(IMPORTS_L, &[("me/L/1", unused.1)]), (0, 1));
+        // An object of the library is refused at the call in the script.
+        let object = "a = array.from(1)\nexport g() => a.size()\n";
+        assert_eq!(count(IMPORTS_L, &[("me/L/1", object)]), (0, 1));
+    }
+
+    #[test]
+    fn a_marked_import_line_comes_before_a_full_list_of_errors() {
+        let body = "export g() => 1\n".repeat(1002);
+        let analysis = with_libraries(IMPORTS_L, &[("me/L/1", &body)]);
+        let found = analysis.diagnostics();
+        assert_eq!(found.len(), 1002);
+        assert_eq!(
+            script_errors(&analysis)[0],
+            (
+                "error in library `me/L/1`: function `g` is already defined",
+                "import me/L/1 as l"
+            )
+        );
+        assert_eq!(found[0].code.as_deref(), Some("E0243"));
+        assert_eq!(found[1001].code.as_deref(), Some("E0002"));
     }
 }

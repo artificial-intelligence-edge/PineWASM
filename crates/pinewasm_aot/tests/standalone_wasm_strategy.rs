@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "e264fbf69d31e4369147873dd6aaf05f47af84bf5d6449453dacf0f3312bba98",
+        "ba43cc7e9066cfb1ae3a41d0a7b9a3a04220a92ee9da6043a804903eec0b636b",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "ee840fa386948210488691af5557e48403b47766e41efcbe81f6ec51d4073fc6",
+        "3fa07523345e8c26390c7d87540cb711b62d181a2da4c2cfe6f03acfaa2b346f",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "3df7449a3ca2a0f2e6d92942aaadd7f30f1e68805401b5554a48ceb3e7d64f9f",
+        "2f79027078efc1f6c22a9e46654840d4257ea6da546515abac91ed0d2df50103",
     ),
 ];
 
@@ -763,6 +763,90 @@ if c[1] != a
         let signals = posture_signals(&out, bars, bars.len());
         assert_eq!(posture_lane(&signals, bars), expected);
     }
+}
+
+/// Bar 2 opens at 105, above the best price of 102, and falls at once. Its
+/// open moves the trailing stop to 103, so the position closes on that bar. A
+/// stop still at 100 would leave it open.
+#[test]
+fn a_favorable_gap_moves_a_trailing_stop_in_a_standalone_module() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 102.0, 100.0, 102.0),
+        (105.0, 105.0, 102.5, 102.5),
+        (102.5, 102.5, 102.5, 102.5),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"L\", strategy.long)\n    \
+        strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=200)\nplot(close)\n";
+    let out = StandaloneWasm::new(&compile_strategy_sliced(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluates");
+    let signals = posture_signals(&out, &bars, bars.len());
+    assert_eq!(posture_lane(&signals, &bars), [0, 1, 0, 0]);
+    assert_eq!(
+        interpreter_posture(source, &market_data(&bars)),
+        [0, 1, 0, 0]
+    );
+}
+
+/// A request carries no lower bars, so a module fills on the default price path,
+/// as the interpreter does without them. The path of bar 1 reaches the limit
+/// before the stop.
+#[test]
+fn a_standalone_strategy_with_the_bar_magnifier_fills_on_the_default_path() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 110.0, 89.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let mut results = Vec::new();
+    for setting in ["true", "false"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", use_bar_magnifier = {setting})\nif bar_index == 0\n    \
+             strategy.entry(\"L\", strategy.long)\n    \
+             strategy.exit(\"X\", \"L\", limit=108, stop=92)\nplot(strategy.netprofit)\n"
+        );
+        let interpreted = run(
+            &compile_csil(&source),
+            &market_data(&bars),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            interpreted.plots[0].values,
+            [0.0, 8.0, 8.0].map(Value::Float)
+        );
+        let request = request(&bars, "\"include_results\":true,");
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate(&request)
+            .expect("evaluates");
+        let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+        assert_eq!(out["plots"][0], serde_json::json!([0.0, 8.0, 8.0]));
+        results.push(out);
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 /// A strategy's standalone artifact links the broker runtime, which carries
@@ -4893,6 +4977,42 @@ fn a_position_opened_and_stopped_inside_one_bar_is_a_closed_trade() {
     assert_eq!(num(strategy, "grossLoss"), -num(strategy, "netProfit"));
     assert_eq!(num(&strategy["position"], "size"), 0.0);
     assert_eq!(num(strategy, "openProfit"), 0.0);
+}
+
+#[test]
+fn an_entry_that_every_bar_cancels_and_places_again_fills() {
+    // Every flat bar moves the limit to two points under its close. Bars 1 to
+    // 3 do not reach it. Bar 4 falls to the limit of bar 3, 101, and the
+    // script closes the trade at the next open.
+    for cancel in ["strategy.cancel_all()", "strategy.cancel(\"L\")"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Moved limit\", initial_capital=10000)\n\
+             if strategy.position_size == 0\n    {cancel}\n    \
+             strategy.entry(\"L\", strategy.long, limit = close - 2.0)\n\
+             else\n    strategy.close_all()\nplot(close)\n"
+        );
+        let bars = [
+            bar(0, 100.0, 100.0, 100.0, 100.0),
+            bar(1, 100.0, 101.0, 99.0, 101.0),
+            bar(2, 101.0, 102.0, 100.0, 102.0),
+            bar(3, 102.0, 103.0, 101.0, 103.0),
+            bar(4, 103.0, 103.0, 100.5, 102.0),
+            bar(5, 104.0, 104.0, 104.0, 104.0),
+        ];
+        let document = assert_trade_results("moved limit", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{cancel}");
+        assert_eq!(
+            (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+            (4, 101.0),
+            "{cancel}"
+        );
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (5, 104.0),
+            "{cancel}"
+        );
+    }
 }
 
 #[test]

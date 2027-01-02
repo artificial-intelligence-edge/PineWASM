@@ -40,7 +40,7 @@ pub const E0102: &str = "E0102";
 // -- parser ------------------------------------------------------------------
 
 /// Parse error: unexpected token, malformed version directive,
-/// unknown escape, trailing tokens, over-deep nesting, out-of-range integer
+/// trailing tokens, over-deep nesting, out-of-range integer
 /// literal, bad assignment target, stray `:`/`?`, and similar.
 pub const E0110: &str = "E0110";
 
@@ -146,7 +146,8 @@ pub const E0236: &str = "E0236";
 /// User-defined type field/method resolution error.
 pub const E0237: &str = "E0237";
 /// Drawing-API error: unknown drawing member, unknown field,
-/// wrong-arity or wrong-receiver drawing call.
+/// wrong-arity or wrong-receiver drawing call. Constructors, `copy`, and some
+/// setters report a wrong argument count as `E0204` or `E0237`.
 pub const E0238: &str = "E0238";
 /// Enum error: duplicate enum/member, a built-in type or namespace name, or
 /// unknown member reference.
@@ -200,7 +201,7 @@ pub const E0251: &str = "E0251";
 /// This is a local temporal-fixedness limitation, not a claim that the script is invalid.
 pub const E0252: &str = "E0252";
 /// A script limit is exceeded: more than 64 plot counts,
-/// or more than 1,000 variables in one scope.
+/// or more than 1,200 variables in one scope.
 pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
 /// plot handle as a ternary operand.
@@ -242,3 +243,8 @@ pub const W0010: &str = "W0010";
 /// The `active` argument of an input reads a value that has no description
 /// for the host, so the input always stays enabled.
 pub const W0011: &str = "W0011";
+/// The compiler does not know the text of a constant title, so the output
+/// keeps the name it has without one.
+pub const W0015: &str = "W0015";
+/// The main source has no version line (treated as version 6).
+pub const W0013: &str = "W0013";

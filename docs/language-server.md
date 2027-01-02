@@ -75,7 +75,7 @@ launch one server process per root.
 
 | Capability | Behavior |
 | --- | --- |
-| Diagnostics | Parser, compiler, type/qualifier, and lint diagnostics; stable codes, severity, notes, labels, and raw structured data. A `//@version=5` document also reports the constructs the PineWASM v6 migration does not rewrite (source `pinewasm migrate`) |
+| Diagnostics | Parser, compiler, type/qualifier, and lint diagnostics; stable codes, severity, notes, labels, and raw structured data. An error in an imported library also marks the import line. A `//@version=5` document also reports the constructs the PineWASM v6 migration does not rewrite (source `pinewasm migrate`) |
 | Completion | Compiler-registry keywords, series, constants, functions, namespaces, scoped document symbols, enum/type members, and mapped library exports |
 | Hover | Compiler signatures/types plus local declaration metadata |
 | Signature help | Compiler-registry parameters, types, qualifiers, optional/default arguments, and local callables |
@@ -97,6 +97,13 @@ In hover and signature help, a method that the script declares for the same
 receiver type takes precedence over the builtin of that name.
 Use namespace calls for `footprint` and `volume_row` accessors. The browser
 language query exposes the same hover information.
+
+A library can be imported under the name of a built-in namespace, such as
+`import me/M/1 as math`. Completion, hover and signature help then show the
+library's exported function in place of the built-in function with that name.
+The browser language query exposes the same hover information. The outline does
+not read libraries, so it still lists a call such as `strategy.entry()` or
+`input.int()` under such an alias as an order or an input.
 
 Both editors show [Pine documentation annotations](https://www.tradingview.com/pine-script-docs/language/script-structure/#compiler-annotations)
 on hover. Put a comment block directly above its declaration. Use
@@ -185,6 +192,19 @@ Each notification replaces the whole client-supplied set. A supplied library
 replaces a cataloged one with the same import path, so the editor sees the same
 sources the client compiles. The same limits apply, and invalid entries are
 skipped with a stderr diagnostic.
+
+An error inside a library is located in that library. So that the script also shows
+why it does not compile, its import line gets one `E0243` error, such as
+``error in library `acme/Signals/6`: unknown function `nosuch` ``. It names the
+library and the first error in it. If the library has a file, the place of that
+error is related information. The library need not be at fault: the script may pass
+an argument that the library cannot use. The marked line is the script's own
+import of the library. If the script does not import it, the line is the import
+with the shortest chain to it, and the first of equal ones. A line that already
+has an error gets no second one. For a missing import inside a library, the
+marked line can differ from the script import that the `unresolved import` error
+names, because that error names the import that led there first. `pinewasm check`
+and the browser's language query add the same error.
 
 ## Pipeline introspection and profiling
 

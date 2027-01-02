@@ -231,7 +231,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::PlotF64 { .. } | I::RuntimeError => "1:Other[]",
         I::PlotStyledF64 { .. } => "2:Other[]",
         I::VisualColor { .. } | I::FillColor { .. } => "1:Other[]",
-        // A history offset truncates in the interpreter.
+        // A history offset rounds down in the interpreter.
         I::ReadBuiltinDynamic { .. } | I::ReadUserSlotDynamic { .. } => "1:Offset[]",
         I::IntNeg => "1:Arithmetic[]",
         I::IntToF64 => "1:Numeric[]",
