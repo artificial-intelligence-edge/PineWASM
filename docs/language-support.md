@@ -1995,7 +1995,15 @@ a `matrix<T>` field has no test, so no claim is made for it (see
   which is never `na`). A declared default is a literal (a sign before a
   number included), `na`, a built-in variable or constant, or an enum member;
   a function call or other expression, including a block-form `if`,
-  `switch` or loop, is `E0236`. `Name.copy(obj)`, or `obj.copy()`, is a
+  `switch` or loop, is `E0236`. The variables include `strategy.*` variables
+  such as `strategy.equity`, the lists of drawings such as `box.all`, and the
+  [`ta.*` variables](#variable-style-stateful-built-ins--taobv-tavwap-and-friends)
+  with `ta.tr`. `Name.new()` reads the variable when it runs. A `ta.*` default
+  is worked out once on every bar, ahead of the script, so it has the same value
+  in an `if` block, a loop or a function as outside, without a warning. A
+  `strategy.*` default needs a `strategy(...)` declaration (`E0241`). In a
+  library, only a `Name.new()` that uses such a default needs one, in the script
+  that imports the library. `Name.copy(obj)`, or `obj.copy()`, is a
   **shallow copy**: a NEW handle whose field values are copied from `obj`
   (independent of the original).
 - **Field access.** `obj.field` reads a field; `obj.field := value` writes one.
@@ -3002,7 +3010,8 @@ functions with **empty signatures**: they pop no operands (they read
 market data directly, like `ta.atr`) and are referenced as **bare names**
 — `plot(ta.obv)`, no parentheses. Each mention is its own call site with
 its own state (so the `W0004` conditional-execution warning applies as
-usual), history works through the same hidden-slot materialization as
+usual; a [field default](#user-defined-types) is worked out on every bar and
+does not warn), history works through the same hidden-slot materialization as
 compound expressions (`ta.obv[1]`), and passing arguments is `E0204`.
 Formulas:
 
