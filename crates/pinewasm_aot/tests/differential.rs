@@ -16481,6 +16481,70 @@ fn chart_strategies_leave_lower_bars_to_the_interpreter() {
     assert_eq!(error.message, expected.errors[0].message);
 }
 
+/// The native walk treats a missing open or close as the interpreter does:
+/// orders and a risk close wait for the first known price of a bar, and an
+/// exit of an entry that fills there sees the rest of the bar.
+#[test]
+fn a_chart_strategy_fills_at_the_first_known_price() {
+    let na = f64::NAN;
+    // The third bar has no open: its path is 8.5, 12, 9.
+    let bars = [
+        (10.0, 11.0, 9.5, 10.0),
+        (10.0, 11.0, 9.5, 10.0),
+        (na, 12.0, 8.5, 9.0),
+        (11.0, 12.0, 8.5, na),
+        (13.0, 14.0, 12.0, 13.0),
+    ];
+    let data = MarketData {
+        open: bars.iter().map(|bar| bar.0).collect(),
+        high: bars.iter().map(|bar| bar.1).collect(),
+        low: bars.iter().map(|bar| bar.2).collect(),
+        close: bars.iter().map(|bar| bar.3).collect(),
+        volume: vec![1.0; bars.len()],
+        time: (0..5)
+            .map(|day| 1_600_000_000_000 + day * 86_400_000)
+            .collect(),
+        timeframe: "D".to_string(),
+        ..MarketData::default()
+    };
+    let exit = "if bar_index == 1\n    strategy.entry(\"L\", strategy.long)\n    \
+                strategy.exit(\"X\", \"L\", limit = 10)\n";
+    let close = "if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
+                 if bar_index == 1\n    strategy.close(\"L\")\n";
+    let drawdown = format!("strategy.risk.max_drawdown(2, strategy.cash)\n{close}");
+    // The third day starts at 8.5 and falls from 12 to 9. The step from 10 on
+    // the day before to 8.5 is no loss of that day.
+    let intraday = "strategy.risk.max_intraday_loss(1.2, strategy.cash)\n\
+                    if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n";
+    let gap = close.replace("== 1", "== 3");
+    for (props, body, expected) in [
+        ("", intraday, (1, 10.0, 2, 9.0)),
+        ("", exit, (2, 8.5, 2, 10.0)),
+        ("", close, (1, 10.0, 2, 8.5)),
+        ("", drawdown.as_str(), (1, 10.0, 2, 8.5)),
+        ("", gap.as_str(), (1, 10.0, 4, 13.0)),
+        (
+            ", process_orders_on_close = true",
+            gap.as_str(),
+            (0, 10.0, 4, 13.0),
+        ),
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nstrategy(\"G\", initial_capital = 1000{props})\n{body}\
+             plot(strategy.equity)\nplot(strategy.position_size)\n"
+        ));
+        let outcome = strategy_run_matches(&program, &data, &RunOptions::default(), body);
+        let strategy = outcome.strategy.expect("strategy");
+        let trades: Vec<_> = strategy
+            .trades
+            .iter()
+            .map(|t| (t.entry_bar, t.entry_price, t.exit_bar, t.exit_price))
+            .collect();
+        assert_eq!(trades, [expected], "{props}: {body}");
+        assert!(strategy.equity.iter().all(|value| value.is_finite()));
+    }
+}
+
 /// A host checks the bars it was built for, not the whole feed: a bar its
 /// closing tick would not show as supplied refuses a run that executes it,
 /// and one past the host's bar count changes nothing.

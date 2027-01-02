@@ -159,9 +159,10 @@ impl BarMagnifier {
 }
 
 /// The path of a bar from its open to its close. It visits the extreme nearer
-/// the open first, and the high when both are equally near.
+/// the open first, and the high when both are equally near. Without an open,
+/// the low comes first.
 pub(crate) fn ohlc_path(open: f64, high: f64, low: f64, close: f64) -> [f64; 4] {
-    if (high - open).abs() <= (open - low).abs() {
+    if open.is_finite() && (high - open).abs() <= (open - low).abs() {
         [open, high, low, close]
     } else {
         [open, low, high, close]
@@ -171,8 +172,9 @@ pub(crate) fn ohlc_path(open: f64, high: f64, low: f64, close: f64) -> [f64; 4] 
 /// One price that the broker visits in a historical bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PathPoint {
-    /// Where the price came from. Equal to `price` at an open: nothing traded
-    /// between the price before it and this one.
+    /// Where the price came from: the last known price of the path. Equal to
+    /// `price` at an open: nothing traded between the price before it and this
+    /// one.
     pub(crate) previous: f64,
     pub(crate) price: f64,
     /// The bar's volume up to this price.
@@ -183,7 +185,7 @@ pub(crate) struct PathPoint {
 
 /// The prices that the broker visits in one historical bar, in order.
 pub(crate) enum Path {
-    /// The bar's own four prices.
+    /// The bar's own four prices. One that is not finite is missing.
     Chart {
         prices: [f64; 4],
         volume: f64,
@@ -221,8 +223,11 @@ impl Iterator for Path {
                 let index = *next;
                 let price = *prices.get(index)?;
                 *next += 1;
+                // Nothing trades at a missing price, so the move to this one
+                // starts from the known price before it.
+                let known = prices[..index].iter().rev().find(|price| price.is_finite());
                 Some(PathPoint {
-                    previous: prices[index.saturating_sub(1)],
+                    previous: known.copied().unwrap_or(price),
                     price,
                     volume: *volume * (index as f64 + 1.0) / 4.0,
                     first: index == 0,

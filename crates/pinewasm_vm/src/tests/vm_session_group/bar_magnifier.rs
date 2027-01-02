@@ -1186,3 +1186,38 @@ fn a_repeated_trailing_exit_follows_the_lower_bars() {
         }
     }
 }
+
+/// Lower bars do not have the prices of a chart bar that misses one. The broker
+/// then walks the known prices of the chart bar, as without the magnifier.
+#[test]
+fn a_bar_with_a_missing_price_is_not_magnified() {
+    let (open, high, low, close) = DIP_FIRST;
+    for missing in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (bar, profit) in [
+            // The entry fills at 89, already below the stop.
+            ((missing, high, low, close), 0.0),
+            ((open, missing, low, close), -8.0),
+            ((open, high, missing, close), 8.0),
+            ((open, high, low, missing), 8.0),
+            // The entry waits for the last day.
+            ((missing, missing, missing, missing), 0.0),
+        ] {
+            let data = magnified(bar, &DIP_FIRST_HOURS);
+            let on = outcome(&script(ON, &[LONG, BRACKET]), &data);
+            assert_eq!(counts(&on), (0, 2, 1), "{bar:?}");
+            assert_eq!(plot(&on, 0)[2], profit, "{bar:?}");
+            let off = outcome(&script("", &[LONG, BRACKET]), &data);
+            let (on, off) = (on.strategy.unwrap(), off.strategy.unwrap());
+            assert_eq!(on.trades, off.trades, "{bar:?}");
+            assert_eq!(on.equity, off.equity, "{bar:?}");
+        }
+        // An order that waited fills in a magnified bar along its lower bars.
+        let gap = (missing, missing, missing, missing);
+        let mut data = daily(&[FLAT, gap, DIP_FIRST]);
+        data.request_bars
+            .insert("60".into(), hours(2, &DIP_FIRST_HOURS));
+        let result = outcome(&script(ON, &[LONG, BRACKET]), &data);
+        assert_eq!(counts(&result), (1, 2, 0));
+        assert_eq!(plot(&result, 0), [0.0, 0.0, -8.0]);
+    }
+}

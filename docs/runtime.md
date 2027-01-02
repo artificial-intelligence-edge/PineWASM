@@ -2161,13 +2161,16 @@ calls lower to the `ORDER` opcode (see docs/ir.md). Ordering per bar `N`:
 
 1. **Fill phase 1** (before running `main` on bar `N`): orders placed on bar
    `N-1` are pending; they fill against bar `N`'s OHLC, or along its
-   lower bars with the [bar magnifier](#bar-magnifier). Skipped under
-   `process_orders_on_close`.
+   lower bars with the [bar magnifier](#bar-magnifier). Under
+   `process_orders_on_close` a market order has normally filled at the close of
+   bar `N-1`, so only orders that did not fill there remain. Without a price,
+   orders [wait](#bars-and-ticks-without-a-price).
 2. Run `main` on bar `N` (which may place new orders and cancel pending ones).
 3. **Fill phase 2** (`process_orders_on_close` only): the orders `main` just
    placed fill at bar `N`'s **close**.
 4. Record the bar's equity: `initial_capital + realized + open PnL` marked to
-   the close.
+   the close, or to the last known price if the close is
+   [missing](#bars-and-ticks-without-a-price).
 
 #### Fill-rule assumptions table
 
@@ -2178,13 +2181,13 @@ apply to each lower bar in turn. A market order that the closing calculation pla
 
 | Order type                        | Trigger                    | Fill price                                                                                                                               | Status                                                                                                                                 |
 | --------------------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Market                            | eligible bar               | bar `open` (or `close` under `process_orders_on_close`)                                                                                  | verified (`market_entry_fills_next_bar_open`)                                                                                          |
+| Market                            | first known price          | bar `open` (or `close` under `process_orders_on_close`)                                                                                  | verified (`market_entry_fills_next_bar_open`)                                                                                          |
 | Buy limit                         | `low <= limit`             | `min(open, limit)` — no wait if the open already satisfies it                                                                            | verified (`limit_fills_when_touched_and_not_when_untouched`)                                                                           |
 | Sell limit                        | `high >= limit`            | `max(open, limit)`                                                                                                                       | verified (mirror of the buy case)                                                                                                      |
 | Buy stop                          | `high >= stop`             | `max(open, stop)`                                                                                                                        | verified (`stop_fills_when_price_trades_through`)                                                                                      |
 | Sell stop                         | `low <= stop`              | `min(open, stop)`                                                                                                                        | verified (mirror)                                                                                                                      |
 | Exit bracket (both legs)          | either leg's price touched | the leg the assumed intrabar path reaches first                                                                                          | verified (`exit_bracket_profit_and_loss_legs`, `both_legs_touched_same_bar_uses_open_proximity_path`)                                  |
-| Both limit **and** stop, same bar | both touched               | intrabar path `open→high→low→close` when the open is nearer the high, else `open→low→high→close`; whichever level the path reaches first | **assumed** — the single-order tie ordering is a PineWASM design choice; pinned by `both_legs_touched_same_bar_uses_open_proximity_path` |
+| Both limit **and** stop, same bar | both touched               | intrabar path `open→high→low→close` when the open is nearer the high or equally near both, else `open→low→high→close`; whichever level the path reaches first | **assumed** — the single-order tie ordering is a PineWASM design choice; pinned by `both_legs_touched_same_bar_uses_open_proximity_path` |
 
 #### Order prices and the tick grid
 
@@ -2216,6 +2219,68 @@ reaches it, unless `backtest_fill_limits_assumption` asks for more ticks.
   between two ticks goes down for a long and up for a short. Float error does not
   move it to another tick (**verified**:
   `a_margin_liquidation_price_on_a_tick_stays_on_it`).
+
+#### Bars and ticks without a price
+
+A price is missing if it is `na` or not finite. The Pine manual says that a
+market order executes on the
+[next available tick](https://www.tradingview.com/pine-script-docs/concepts/strategies/#orders-and-trades).
+It does not describe a bar without prices. PineWASM reads a missing price as
+a tick that did not happen, so every rule here is **assumed**. The named tests
+are in
+[`missing_prices.rs`](../crates/pinewasm_vm/src/tests/vm_session_group/missing_prices.rs).
+
+- Orders of every kind stay in the book and fill at the next known price that
+  allows it. This includes `strategy.entry`, `strategy.order`, reversals,
+  `strategy.close` and `strategy.close_all`
+  (`a_waiting_entry_fills_at_the_next_price`,
+  `a_waiting_close_fills_at_the_next_price`,
+  `live_ticks_without_a_price_fill_nothing`). A waiting entry is an ordinary
+  pending order: it holds a pyramiding slot and can be cancelled. A repeated
+  `strategy.entry` with its `id` changes it or adds another order, by the
+  [same rule](#position-trades-equity-and-the-honored-params) as for a waiting
+  limit order (`a_waiting_order_can_be_cancelled_and_replaced`,
+  `a_repeated_entry_takes_a_free_pyramiding_slot`). An active trail keeps its
+  best price, also when the script repeats the exit on that bar
+  (`a_repeated_trailing_exit_waits_over_a_missing_price`).
+- With `process_orders_on_close` or `immediately = true`, an order that finds
+  no price waits in the same way (`a_close_pass_without_a_price_waits`). It then
+  fills at the next known price, which is normally the next bar's open and not
+  its close (`an_order_of_a_close_pass_waits_for_the_next_open`).
+- If only some prices of a bar are missing, the path visits the known ones. It
+  crosses the levels between two known prices (`the_path_crosses_a_missing_price`).
+  Without an open, the path is low, high, close. The low is then the first
+  tick of the bar, and an order that is reached there fills at the low
+  (`a_bar_without_an_open_starts_at_its_low`).
+- The [bar magnifier](#bar-magnifier) does not walk the lower bars of a chart
+  bar with a missing price, because their prices are not those of the chart bar.
+  Such a bar keeps the path above and counts in `barsNotMatching`
+  (`a_bar_with_a_missing_price_is_not_magnified`).
+- The open position keeps its value at the last known price, in
+  `strategy.equity`, `strategy.openprofit`, the equity and margin lanes and the
+  final results (`an_open_position_keeps_its_last_value`). If only the close is
+  missing, that price is the high or low that the path visits last. A trading
+  day that ends on such a bar is a winning or losing day by that price
+  (`a_bar_without_a_close_is_valued_at_its_last_known_price`,
+  `a_day_without_a_close_ends_at_its_last_known_price`).
+- For `strategy.risk.max_intraday_loss` and `strategy.risk.max_cons_loss_days`,
+  a trading day starts at its first known price. A move from the last price of
+  the day before is no loss of the new day
+  (`a_loss_rule_starts_a_day_at_its_first_known_price`,
+  `a_live_day_starts_at_its_first_known_tick`). A day without any price is
+  neither a winning nor a losing day, so it does not change the count of losing
+  days (`a_day_without_a_price_does_not_end_a_row_of_losing_days`).
+- A missing price makes no margin call. A liquidation that the last close
+  queued waits for the next price (`a_queued_margin_close_waits_for_a_price` in
+  `crates/pinewasm_broker/src/broker.rs`).
+- A `strategy.risk.*` rule that halts trading at a missing price cancels the
+  orders at once. Its closing order waits for the next price and fills there
+  before any other order (`a_risk_halt_closes_at_the_next_price`, and
+  `a_waiting_risk_close_fills_before_a_new_order` in the broker tests).
+- A `percent_of_equity` entry is sized at the last known price, or at its fill
+  if no price is known yet (`a_percent_entry_uses_the_last_known_price`).
+
+The script still runs on these bars and ticks as it does on any other.
 
 #### Position, trades, equity, and the honored params
 
@@ -2260,7 +2325,8 @@ reaches it, unless `backtest_fill_limits_assumption` asks for more ticks.
 - **`strategy.order` with an id in use.** If an unfilled `strategy.order` or
   `strategy.entry` order has the same id, the call replaces that order, on the
   same bar or a later one. The new call sets the whole order, such as its
-  direction, quantity and prices. Three stop orders with one id on three bars
+  direction, quantity and prices. Only an activated stop-limit order can stay
+  activated, as described below. Three stop orders with one id on three bars
   leave one order, with the values of the last call. If several unfilled
   entries share the id, the call replaces the latest one. Once the order has
   filled, the same id places a new order. A call with a quantity of zero or
@@ -2291,7 +2357,8 @@ reaches it, unless `backtest_fill_limits_assumption` asks for more ticks.
   attributed to each closing trade's `pnl` (**verified**:
   `commission_and_slippage_are_exact`).
 - **Equity** is sampled once per bar at the close (**verified**:
-  `equity_series_is_exact_over_a_feed`).
+  `equity_series_is_exact_over_a_feed`). A
+  [missing close](#bars-and-ticks-without-a-price) keeps the last known price.
 - `default_qty_type`/`default_qty_value` resolve an omitted `qty`
   (`fixed`/`cash`/`percent_of_equity`).
 
@@ -2321,11 +2388,11 @@ reaches it, unless `backtest_fill_limits_assumption` asks for more ticks.
   `a_repeated_stop_limit_order_stays_activated`,
   `a_changed_limit_must_reach_the_stop_again`,
   `a_changed_or_new_stop_limit_order_must_reach_its_stop`).
-- `strategy.order` with the id of a waiting order changes that order.
-  `strategy.entry` does the same while the open and waiting entries in its
-  direction have reached the pyramiding limit. Below the limit, a call in a
-  later calculation places another order with the same id, and the earlier
-  order keeps its own prices. With `pyramiding=2`, a script that repeats a
+- `strategy.entry` with the id of a waiting order changes that order, as
+  `strategy.order` does, while the open and waiting entries in its direction
+  have reached the pyramiding limit. Below the limit, a call in a later
+  calculation places another order with the same id, and the earlier order keeps
+  its own prices. With `pyramiding=2`, a script that repeats a
   stop-limit entry on every bar can therefore fill two entries (**verified**:
   `pyramiding_three_same_id_generations_coexist_and_cancel_removes_all`,
   `stop_limit_entries_below_the_pyramiding_limit_are_separate_orders`).
@@ -2431,11 +2498,12 @@ memo, including when a later read needs a longer series
 
 A market order placed on a historical tick normally fills at the next
 available tick. For example, an order placed at a bar's low fills at
-the close if that is the next price on the replay path. Resting stops
-and limits can still fill between the two prices. A market order created
-by recalculation at such a crossing can fill at the endpoint of that
-move. An opening gap starts at the new open. Immediate closes and
-close-tick processing keep their own fill rules.
+the close if that is the next price on the replay path. A
+[missing price](#bars-and-ticks-without-a-price) does not count as a
+tick. Resting stops and limits can still fill between the two prices. A
+market order created by recalculation at such a crossing can fill at the
+endpoint of that move. An opening gap starts at the new open. Immediate
+closes and close-tick processing keep their own fill rules.
 
 With `calc_on_every_history_tick`, a regular historical execution of
 `request.security` uses chart prices and volume through the current tick.

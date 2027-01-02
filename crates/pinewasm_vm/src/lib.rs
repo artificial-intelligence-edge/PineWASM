@@ -1630,15 +1630,19 @@ fn merge_order_fill_alerts(alerts: &mut Vec<AlertEvent>, broker: &mut Broker) {
 }
 
 /// The wire strategy section of a finished run: `broker`'s results marked
-/// at `final_close`. Shared by [`Vm::outcome`] and the AOT host's strategy
+/// at `final_close`, the close of the last bar that ran, or `None` if the run
+/// stopped in its first bar. Shared by [`Vm::outcome`] and the AOT host's strategy
 /// drain, so a native chart run reports exactly what the interpreter would.
 fn strategy_outcome(
     initial_capital: f64,
-    broker: Broker,
-    final_close: f64,
+    mut broker: Broker,
+    final_close: Option<f64>,
     bar_magnifier: Option<BarMagnifierReport>,
 ) -> StrategyOutcome {
-    let outcome = broker.into_outcome(final_close);
+    if final_close.is_none() {
+        broker.forget_price();
+    }
+    let outcome = broker.into_outcome(final_close.unwrap_or(f64::NAN));
     let metrics = outcome.metrics;
     StrategyOutcome {
         initial_capital,
@@ -7154,8 +7158,7 @@ impl Vm {
         let mut strategy = strategy_info.as_ref().map(|strategy| {
             let final_close = visible_bars
                 .checked_sub(1)
-                .and_then(|bar| self.data.close.get(bar).copied())
-                .unwrap_or(f64::NAN);
+                .and_then(|bar| self.data.close.get(bar).copied());
             strategy_outcome(
                 strategy.initial_capital,
                 broker.expect("strategy scripts construct a broker"),
@@ -19670,8 +19673,7 @@ impl Vm {
         }
         let final_close = bars_executed
             .checked_sub(1)
-            .and_then(|bar| self.data.close.get(bar).copied())
-            .unwrap_or(f64::NAN);
+            .and_then(|bar| self.data.close.get(bar).copied());
         let mut broker = self.broker.take()?;
         merge_order_fill_alerts(&mut self.alerts, &mut broker);
         Some(strategy_outcome(
