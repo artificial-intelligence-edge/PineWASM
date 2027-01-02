@@ -93,7 +93,7 @@ fn literal_offsets_reach_ten_thousand_bars_on_the_named_series_only() {
             format!("plot(time_close[{offset}])"),
             format!("plot((close * 2)[{offset}])"),
             format!("plot((+close)[{offset}])"),
-            format!("plot(close[0][{offset}])"),
+            format!("plot((close[0])[{offset}])"),
             format!("x = close\nplot(x[{offset}])"),
             format!("close = open\nplot(close[{offset}])"),
             format!("f(src) => src[{offset}]\nplot(f(close))"),

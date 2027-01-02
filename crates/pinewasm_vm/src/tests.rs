@@ -1189,7 +1189,7 @@ fn history_offsets_between_minus_one_and_zero_read_as_minus_one() {
         "-1",
         "-1.5",
     ] {
-        for target in ["bar_index", "close", "twice", "(close + 1)", "close[1]"] {
+        for target in ["bar_index", "close", "twice", "(close + 1)", "(close[1])"] {
             let plots = run_close(
                 &format!("//@version=6\nindicator(\"down\")\nf(float v) => v\nx = -0.5\noff = input.float(-0.001)\nn = input.int(1)\ntwice = close * 2\nplot({target}[{offset}])\n"),
                 &feed,
@@ -2515,14 +2515,14 @@ fn compound_history_is_na_on_bar_zero() {
 
 #[test]
 fn history_of_history_composes_like_a_deeper_offset() {
-    // close[1][2] behaves like close[3]: the hidden slot for close[1]
+    // (close[1])[2] behaves like close[3]: the hidden slot for close[1]
     // holds, at bar b, close[b-1]; reading it at offset 2 gives close[b-3].
     // close = [10, 20, 30, 40, 50]
     //   close[1]     = [na, 10, 20, 30, 40]  (stored per bar in %h0)
-    //   close[1][2]  = [na, na, na, 10, 20]
+    //   (close[1])[2]  = [na, na, na, 10, 20]
     //   close[3]     = [na, na, na, 10, 20]  (same values)
     let data = data_from_close(&[10.0, 20.0, 30.0, 40.0, 50.0]);
-    let program = compile("indicator(\"HH\")\nplot(close[1][2])\nplot(close[3])\n");
+    let program = compile("indicator(\"HH\")\nplot((close[1])[2])\nplot(close[3])\n");
     let outcome = run(&program, &data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
     let expected = vec![None, None, None, Some(10.0), Some(20.0)];

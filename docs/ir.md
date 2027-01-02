@@ -112,7 +112,7 @@ name resolution, type checking, and qualifier checking, and produces a
   or an unavailable dynamic offset evaluates to `na` rather than indexing
   memory.
   History on a **compound** series expression (`(close - open)[1]`,
-  `close[1][2]`) becomes
+  `(close[1])[2]`) becomes
   `HirExprKind::MaterializeHistory { slot, expr, offset }`: a hidden
   series slot — owned by a synthetic `Symbol` named `%h0`, `%h1`, ...
   (marked `synthetic`, never persistent, invisible to name lookup) — that

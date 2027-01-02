@@ -263,9 +263,9 @@ fn history_of_compound_expression_materializes_a_hidden_slot() {
 
 #[test]
 fn history_of_history_composes_through_a_hidden_slot() {
-    // `close[1][2]`: the inner read keeps the direct builtin-offset path;
+    // `(close[1])[2]`: the inner read keeps the direct builtin-offset path;
     // the outer history materializes it into a hidden slot.
-    let (dump, diagnostics) = check("indicator(\"X\")\nx = close[1][2]\nplot(x)\n");
+    let (dump, diagnostics) = check("indicator(\"X\")\nx = (close[1])[2]\nplot(x)\n");
     assert!(
         diagnostics.is_empty(),
         "unexpected diagnostics: {diagnostics:?}"

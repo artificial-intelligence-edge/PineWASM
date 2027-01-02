@@ -3596,7 +3596,7 @@ pub enum HirExprKind {
     /// `(expr)[n]` on a compound series expression: evaluate `expr`, store
     /// it into the hidden slot for the current bar, then read the slot at
     /// offset `n`. The slot belongs to a synthetic [`Symbol`] (`%h0`, ...)
-    /// allocated per syntactic site, so history composes: `close[1][2]`
+    /// allocated per syntactic site, so history composes: `(close[1])[2]`
     /// reads its hidden slot — which holds `close[1]` per bar — two bars
     /// back, giving `close[3]`. Identifier targets keep the direct
     /// [`HirExprKind::ReadBuiltin`]/[`HirExprKind::ReadVar`] offset path.

@@ -3266,6 +3266,9 @@ impl<'s> Parser<'s> {
 
     fn parse_postfix_chain(&mut self, outer_reach: u32) -> Option<Expr> {
         let mut expr = self.parse_primary()?;
+        // Keep parsing the chain so its normal depth guard and error recovery
+        // still apply. Report only the first repeated history operator.
+        let mut repeated_history = None;
         // Postfix chaining is a loop, not recursion, so it never grows the
         // parser stack — but each `[...]`, `(...)`, `.method(...)` and
         // `.field` wraps `expr` in another AST node, and a long chain like
@@ -3289,7 +3292,11 @@ impl<'s> Parser<'s> {
             }
             match self.peek_kind() {
                 TokenKind::LBracket => {
-                    self.bump();
+                    let open = self.bump();
+                    // A group, field or method produces a new target.
+                    if matches!(expr, Expr::History { .. }) && repeated_history.is_none() {
+                        repeated_history = Some(open.span);
+                    }
                     let offset = self.parse_expr()?;
                     // An offset that ends in a block with no `]` after it is
                     // reported at the offset, and the history ends there:
@@ -3383,6 +3390,12 @@ impl<'s> Parser<'s> {
                 self.report_too_deep();
                 return None;
             }
+        }
+        if let Some(span) = repeated_history {
+            self.error(
+                span,
+                "history operators cannot be chained directly. Group the first read, e.g. `(close[1])[2]`",
+            );
         }
         self.spine_end(outer_reach, height);
         Some(expr)
