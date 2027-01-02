@@ -17,7 +17,7 @@ use pinewasm_aot::{
     chart_runtime_linked, compile_chart_wasm_program, compile_program, header, status, AotError,
     AotModule,
 };
-use pinewasm_compiler::{compile, CompileOptions};
+use pinewasm_compiler::{compile, ChartType, CompileOptions};
 use pinewasm_csil::CsilProgram;
 use pinewasm_hir::InputValue;
 use pinewasm_mir::Value;
@@ -28,17 +28,28 @@ use std::path::{Path, PathBuf};
 #[path = "support/whole_lot.rs"]
 mod whole_lot;
 
-/// `chartCommand` operations (`runtime/src/chart.rs`, `mod command`).
-mod command {
-    pub const TAKE_ERROR: i32 = 0;
-    pub const ABI_MISMATCH: i32 = 1;
-    pub const DRAIN_LOGS: i32 = 2;
-    pub const DRAIN_ALERTS: i32 = 3;
-    pub const DRAIN_STRATEGY: i32 = 4;
-    pub const DRAIN_DRAWINGS: i32 = 5;
-    pub const DISPLAY_STYLES: i32 = 6;
-    pub const COLOR_SERIES: i32 = 7;
-    pub const INIT_ERROR: i32 = 9;
+#[path = "support/chart.rs"]
+mod chart;
+
+use chart::{command, request, u32_at, Chart, Loaded};
+
+#[allow(dead_code)]
+#[path = "support/large_strategy.rs"]
+mod large_strategy;
+
+#[test]
+fn order_workloads_match_the_interpreter_including_alerts_and_colors() {
+    use large_strategy::{portable_data, FIXED_COLOR, ORDERS, WEEKLY};
+
+    let data = portable_data(120);
+    for spec in [ORDERS, FIXED_COLOR, WEEKLY] {
+        let program = compile_csil(&spec.sample().source());
+        let module = compile_chart_wasm_program(&program).expect("linked chart");
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), spec.name);
+    }
 }
 
 fn compile_csil(source: &str) -> CsilProgram {
@@ -64,11 +75,6 @@ fn synthetic_data(n: usize) -> MarketData {
     data
 }
 
-fn u32_at(memory: &[u8], offset: u32) -> u32 {
-    let at = offset as usize;
-    u32::from_le_bytes(memory[at..at + 4].try_into().unwrap())
-}
-
 /// The names a module imports, read from its bytes.
 fn imports_of(wasm: &[u8]) -> Vec<String> {
     let mut imports = Vec::new();
@@ -83,231 +89,6 @@ fn imports_of(wasm: &[u8]) -> Vec<String> {
         }
     }
     imports
-}
-
-/// A linked chart module as the engine holds it once it has parsed it: what
-/// a host caches. An instance runs once, so a case that runs one module many
-/// times instantiates it from here each time.
-struct Loaded {
-    engine: wasmi::Engine,
-    parsed: wasmi::Module,
-}
-
-impl Loaded {
-    fn new(module: &AotModule) -> Loaded {
-        let engine = wasmi::Engine::default();
-        let parsed = wasmi::Module::new(&engine, &module.wasm[..]).expect("wasmi accepts it");
-        Loaded { engine, parsed }
-    }
-}
-
-/// A linked chart module, instantiated with nothing to import.
-struct Chart {
-    store: wasmi::Store<()>,
-    instance: wasmi::Instance,
-    memory: wasmi::Memory,
-}
-
-impl Chart {
-    fn new(module: &AotModule) -> Chart {
-        Chart::instantiate(&Loaded::new(module))
-    }
-
-    fn instantiate(loaded: &Loaded) -> Chart {
-        let (engine, parsed) = (&loaded.engine, &loaded.parsed);
-        let mut store = wasmi::Store::new(engine, ());
-        let instance = <wasmi::Linker<()>>::new(engine)
-            .instantiate_and_start(&mut store, parsed)
-            .expect("a linked chart module instantiates against an empty linker");
-        let memory = instance
-            .get_memory(&store, "memory")
-            .expect("memory export");
-        Chart {
-            store,
-            instance,
-            memory,
-        }
-    }
-
-    fn prepare(&mut self, bars: usize) -> i32 {
-        self.instance
-            .get_typed_func::<i32, i32>(&self.store, "prepare")
-            .expect("prepare export")
-            .call(&mut self.store, bars as i32)
-            .expect("prepare does not trap")
-    }
-
-    fn run(&mut self) -> i32 {
-        self.instance
-            .get_typed_func::<(), i32>(&self.store, "run")
-            .expect("run export")
-            .call(&mut self.store, ())
-            .expect("run does not trap")
-    }
-
-    fn alloc(&mut self, len: usize) -> u32 {
-        self.instance
-            .get_typed_func::<i32, i32>(&self.store, "chartAlloc")
-            .expect("chartAlloc export")
-            .call(&mut self.store, len as i32)
-            .expect("chartAlloc does not trap") as u32
-    }
-
-    /// `chartInit` with `request`; the module's reason when it declines.
-    fn init(&mut self, request: &Json) -> Result<(), String> {
-        let bytes = serde_json::to_vec(request).unwrap();
-        let at = self.alloc(bytes.len()) as usize;
-        assert_ne!(at, 0, "the request allocation succeeds");
-        self.memory.data_mut(&mut self.store)[at..at + bytes.len()].copy_from_slice(&bytes);
-        let status = self
-            .instance
-            .get_typed_func::<(i32, i32), i32>(&self.store, "chartInit")
-            .expect("chartInit export")
-            .call(&mut self.store, (at as i32, bytes.len() as i32))
-            .expect("chartInit does not trap");
-        if status == status::OK {
-            return Ok(());
-        }
-        assert_eq!(status, status::ABI_MISMATCH, "a declined request reroutes");
-        match self.command(command::INIT_ERROR, 0, 0, 0) {
-            Ok(Json::String(reason)) => Err(reason),
-            other => panic!("a declined chartInit leaves its reason, got {other:?}"),
-        }
-    }
-
-    /// The packed reply of `chartCommand`, before decoding.
-    fn command_raw(&mut self, op: i32, a: i32, b: i32, c: i32) -> u64 {
-        self.instance
-            .get_typed_func::<(i32, i32, i32, i32), i64>(&self.store, "chartCommand")
-            .expect("chartCommand export")
-            .call(&mut self.store, (op, a, b, c))
-            .expect("chartCommand does not trap") as u64
-    }
-
-    /// One `chartCommand`: its JSON reply, or the module's `chartError`.
-    fn command(&mut self, op: i32, a: i32, b: i32, c: i32) -> Result<Json, String> {
-        let packed = self.command_raw(op, a, b, c);
-        let (at, len) = ((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as usize);
-        let memory = self.memory.data(&self.store);
-        let reply: Json = serde_json::from_slice(&memory[at..at + len]).expect("a JSON reply");
-        match reply.get("chartError") {
-            Some(error) => Err(error.as_str().unwrap_or_default().to_string()),
-            None => Ok(reply),
-        }
-    }
-
-    fn memory(&self) -> &[u8] {
-        self.memory.data(&self.store)
-    }
-
-    /// Write what a loader writes between `prepare` and `chartInit`: the
-    /// builtin lanes, the numeric inputs and source lanes, and the budgets.
-    /// String and color input cells are the linked host's to write, so they
-    /// get a pattern no handle or color has.
-    fn load(
-        &mut self,
-        module: &AotModule,
-        program: &CsilProgram,
-        data: &MarketData,
-        options: &RunOptions,
-        bars: usize,
-    ) {
-        let memory = self.memory.data_mut(&mut self.store);
-        assert_eq!(u32_at(memory, header::OFF_MAGIC), header::MAGIC);
-        assert_eq!(u32_at(memory, header::OFF_ABI_VERSION), header::ABI_VERSION);
-        let builtin_base = u32_at(memory, header::OFF_BUILTIN_BASE) as usize;
-        let norm = |v: f64| if v.is_finite() { v } else { f64::NAN };
-        let lanes: [&[f64]; 5] = [&data.open, &data.high, &data.low, &data.close, &data.volume];
-        for (lane, values) in lanes.iter().enumerate() {
-            let base = builtin_base + lane * 8 * bars;
-            for (bar, value) in values.iter().take(bars).enumerate() {
-                memory[base + bar * 8..base + bar * 8 + 8]
-                    .copy_from_slice(&norm(*value).to_le_bytes());
-            }
-        }
-        let time_base = builtin_base + 5 * 8 * bars;
-        for bar in 0..bars {
-            let time = if data.time.is_empty() {
-                1_577_836_800_000i64 + (bar as i64) * 86_400_000
-            } else {
-                data.time[bar]
-            } as f64;
-            memory[time_base + bar * 8..time_base + bar * 8 + 8]
-                .copy_from_slice(&time.to_le_bytes());
-        }
-        for (index, decl) in program.inputs.iter().enumerate() {
-            let chosen = options
-                .inputs
-                .get(&decl.id)
-                .filter(|v| std::mem::discriminant(*v) == std::mem::discriminant(&decl.defval))
-                .unwrap_or(&decl.defval);
-            let cell = match chosen {
-                InputValue::Int(v) => v.to_le_bytes(),
-                InputValue::Float(v) => v.to_le_bytes(),
-                InputValue::Bool(b) => f64::from(u8::from(*b)).to_le_bytes(),
-                InputValue::Enum { index, .. } => i64::from(*index).to_le_bytes(),
-                _ => 0x5A5A_5A5A_5A5A_5A5Au64.to_le_bytes(),
-            };
-            let at = header::SIZE as usize + index * 8;
-            memory[at..at + 8].copy_from_slice(&cell);
-        }
-        for (lane, &input) in module.layout.source_inputs.iter().enumerate() {
-            let decl = program
-                .inputs
-                .iter()
-                .find(|decl| decl.id == input)
-                .expect("source input declaration");
-            let InputValue::Source(series) = &decl.defval else {
-                panic!("source input {input} has a non-source default");
-            };
-            let base = builtin_base + (6 + lane) * 8 * bars;
-            for bar in 0..bars {
-                let value = norm(source_sample(data, *series, bar));
-                memory[base + bar * 8..base + bar * 8 + 8].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-        let budget = header::OFF_BUDGET_PER_BAR as usize;
-        memory[budget..budget + 8].copy_from_slice(&options.max_instructions_per_bar.to_le_bytes());
-        let run_budget = u32_at(memory, header::OFF_SCRATCH_BASE) as usize
-            + header::SCRATCH_OFF_BUDGET_PER_RUN as usize;
-        memory[run_budget..run_budget + 8]
-            .copy_from_slice(&options.max_instructions_per_run.to_le_bytes());
-        let mintick = header::OFF_MINTICK as usize;
-        memory[mintick..mintick + 8].copy_from_slice(&data.mintick.to_le_bytes());
-        let elements = header::OFF_MAX_ELEMS as usize;
-        memory[elements..elements + 8]
-            .copy_from_slice(&(options.max_collection_elements as u64).to_le_bytes());
-        let objects = header::OFF_MAX_OBJS as usize;
-        memory[objects..objects + 8]
-            .copy_from_slice(&pinewasm_aot::heap_defaults::MAX_OBJECTS.to_le_bytes());
-    }
-}
-
-fn source_sample(data: &MarketData, series: pinewasm_hir::BuiltinSeries, bar: usize) -> f64 {
-    use pinewasm_hir::BuiltinSeries as B;
-    let (o, h, l, c) = (
-        data.open[bar],
-        data.high[bar],
-        data.low[bar],
-        data.close[bar],
-    );
-    match series {
-        B::Open => o,
-        B::High => h,
-        B::Low => l,
-        B::Close => c,
-        B::Volume => data.volume[bar],
-        B::Hl2 => h.midpoint(l),
-        B::Hlc3 => (h + l + c) / 3.0,
-        B::Ohlc4 => (o + h + l + c) / 4.0,
-        B::Hlcc4 => (h + l + c + c) / 4.0,
-        other => panic!("unsupported source input series {other:?}"),
-    }
-}
-
-/// The request a loader passes to `chartInit`.
-fn request(data: &MarketData, options: &RunOptions, bars: usize) -> Json {
-    serde_json::from_str(&pinewasm_vm::chart_request_json(data, options, bars)).unwrap()
 }
 
 /// Everything a linked chart module returned for one run.
@@ -364,21 +145,7 @@ fn run_loaded(
     );
     let err_bar = u32_at(memory, header::OFF_ERR_BAR);
     let err_pc = u32_at(memory, header::OFF_ERR_PC);
-    let plots_base = u32_at(memory, header::OFF_PLOTS_BASE) as usize;
-    let plots = (0..module.layout.plot_count as usize)
-        .map(|plot| {
-            let base = plots_base + plot * 8 * bars;
-            (0..bars)
-                .map(|bar| {
-                    f64::from_le_bytes(
-                        memory[base + bar * 8..base + bar * 8 + 8]
-                            .try_into()
-                            .unwrap(),
-                    )
-                })
-                .collect()
-        })
-        .collect();
+    let plots = chart.plot_lanes(module, bars);
     let visible = if status == status::OK {
         bars as u32
     } else {
@@ -664,6 +431,32 @@ fn assert_source_matches(source: &str, options: &RunOptions, bar_counts: &[usize
 }
 
 #[test]
+fn named_session_strings_match_the_interpreter() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Named session")
+plot(syminfo.session == session.regular ? 1 : 0)
+plot(syminfo.session == session.extended ? 1 : 0)
+plot(ticker.new("X", "Y", syminfo.session) == ticker.new("X", "Y", "us_regular") ? 1 : 0)
+plot(request.security("", "", syminfo.session == session.extended ? 1 : 0))
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for session in ["regular", "extended", "us_regular", ""] {
+        let mut data = synthetic_data(4);
+        session.clone_into(&mut data.syminfo.session);
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(
+            assert_agrees(&reference, &chart, session),
+            Agreement::Finished
+        );
+    }
+}
+
+#[test]
 fn calendar_offsets_in_linked_charts_match_the_interpreter() {
     const DAY: i64 = 86_400_000;
     const MINUTE: i64 = 60_000;
@@ -825,6 +618,54 @@ plot(n + m.size())
     );
 }
 
+#[test]
+fn typed_change_matches_in_linked_chart_and_requested_contexts() {
+    let source = r#"//@version=6
+indicator("Changes")
+n = input.int(1, minval=1, maxval=10)
+[d, changed] = request.security(syminfo.tickerid, "W", [ta.change(9007199254740992 + bar_index, n), ta.change(close > open, n)])
+plot(d)
+plot(changed ? 1 : 0)
+plot(ta.change(bar_index, n))
+plot(ta.change(close > open, n) ? 1 : 0)
+"#;
+    for n in [1, 3] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_source_matches(source, &options, &[1, 50]);
+    }
+}
+
+#[test]
+fn typed_change_with_a_changing_length_matches_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Changing typed lags")
+n = bar_index % 4 + 1
+int x = bar_index % 9 == 5 ? na : 9007199254740992 + bar_index
+[d, changed] = request.security(syminfo.tickerid, "W", [ta.change(9007199254740992 + bar_index, n), ta.change(close > open, n)])
+plot(d)
+plot(changed ? 1 : 0)
+plot(ta.change(x, n))
+plot(ta.change(bar_index / 2, n))
+plot(ta.change(close > open, n) ? 1 : 0)
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 50]);
+}
+
+#[test]
+fn color_fixnan_keeps_fractional_transparency_in_linked_chart_memory() {
+    let source = r#"//@version=6
+indicator("Color history")
+color c = bar_index % 4 == 2 ? color.rgb(18, 52, 86, 35.5) : na
+color saved = fixnan(c)
+plot(color.t(saved))
+plot(close, color=saved)
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 9]);
+}
+
 /// Requested expressions that run as programs of their own: the module asks its
 /// host for each, so both engines give the same values and spend the same.
 #[test]
@@ -837,6 +678,9 @@ fn request_programs_match_the_interpreter() {
         // The bar state and the calendar of a request, what a condition
         // changes, a guarded length and a constant.
         format!("{functions}var kept = array.from(1.0, 2.0, 3.0)\nstate() =>\n    var int history = 0\n    history += barstate.ishistory ? 1 : 0\n    history * 1000 + (barstate.isrealtime ? 100 : 0) + (barstate.islast ? 10 : 0) + (barstate.isnew ? 1 : 0)\nfloat size = na\nif kept.pop() > 0\n    kept.push(1)\n    size := request.security(syminfo.tickerid, \"W\", kept.size() + kept.sum())\nplot(size)\nplot(request.security(syminfo.tickerid, \"W\", state(), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", timenow - time(\"M\"), lookahead = barmerge.lookahead_on))\nplot(request.security(syminfo.tickerid, \"W\", n > 2 ? ta.sma(close, n * 2 - 1) : close))\nplot(request.security(syminfo.tickerid, \"W\", 7))\n"),
+        // Pivot levels, whose array counts toward the script's elements where no other
+        // instruction of the request makes one.
+        format!("{functions}var own = array.new_float(5, 1.0)\nown.set(0, close)\nlevels(kind, grows) =>\n    p = ta.pivot_point_levels(kind, bar_index % 3 == 0, grows)\n    [p.get(0), p.get(1), p.size()]\nplot(request.security(syminfo.tickerid, \"W\", ta.pivot_point_levels(\"DM\", timeframe.change(\"M\")).get(0)))\n[a, b, c] = request.security(syminfo.tickerid, \"W\", levels(\"Woodie\", false))\nplot(a)\nplot(b)\nplot(c)\n[d, e, h] = request.security(syminfo.tickerid, \"W\", levels(\"Traditional\", true), lookahead = barmerge.lookahead_on)\nplot(d)\nplot(e)\nplot(h)\nplot(request.security(syminfo.tickerid, \"W\", na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2) + own.sum())\n"),
     ];
     // Text tells a whole int from a float, so a possible fraction written as
     // text stays on the interpreter, like any other `int / int`.
@@ -894,6 +738,10 @@ fn request_program_failures_match_the_interpreter() {
             "9007199254740990 + bar_index",
             "cannot give an int of 2^53 or more",
         ),
+        (
+            "ta.pivot_point_levels(\"Woodie\", close > open, bar_index == 2).get(0)",
+            "bar 2: ta.pivot_point_levels cannot use developing=true with Woodie pivots",
+        ),
     ] {
         let program = compile_csil(&format!("//@version=6\nindicator(\"Failures\")\nfast = input.int(3)\nslow = input.int(5)\nplot(ta.sma(close, fast))\nplot(request.security(syminfo.tickerid, \"W\", {requested}))\n"));
         let module = compile_chart_wasm_program(&program).expect("compiles");
@@ -937,6 +785,18 @@ fn request_program_failures_match_the_interpreter() {
         stopped += usize::from(check(&shared, &linked, &options) != Agreement::Finished);
     }
     assert!((90..360).contains(&stopped), "{stopped}");
+    // So do the levels of a requested pivot, with no other array in the request.
+    let shared = compile_csil("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(80, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2))\nplot(own.sum())\n");
+    let linked = compile_chart_wasm_program(&shared).expect("compiles");
+    let mut agreed = Vec::new();
+    for limit in 60..300 {
+        let options = RunOptions {
+            max_collection_elements: limit,
+            ..RunOptions::default()
+        };
+        agreed.push(check(&shared, &linked, &options) == Agreement::Finished);
+    }
+    assert!(agreed.contains(&true) && agreed[..31].iter().all(|finished| !finished));
     // Once less is left of the run's budget than of the bar's, the module hands
     // the run back at its first host site, whether or not the interpreter
     // would finish (docs/aot.md §6). The request is that site.
@@ -1011,6 +871,8 @@ fn hosted_instructions_match_the_interpreter() {
         // Getters on an `na` id read `na` until the drawing exists, then its
         // fields, natively and in the interpreter alike.
         "var line l = na\nvar label lb = na\nvar box bx = na\nvar linefill lf = na\nif bar_index == 6\n    l := line.new(0, low, bar_index, high)\n    lb := label.new(bar_index, high, \"t\")\nplot(line.get_x1(l))\nplot(line.get_price(l, bar_index))\nplot(label.get_y(lb))\nplot(box.get_top(bx))\nplot(na(linefill.get_line1(lf)) ? 1 : 0)\nplot(line.get_y2(na))\n",
+        // `delete` on a bare `na` id does nothing.
+        "line.new(bar_index, low, bar_index + 1, high)\nline.delete(na)\nlabel.delete(na)\nbox.delete(na)\nlinefill.delete(na)\npolyline.delete(close > open ? na : na)\nplot(close)\n",
         "var table t = table.new(position.top_right, 2, 2)\nif barstate.islast\n    table.cell(t, 0, 0, \"close\")\n    table.cell(t, 1, 0, str.tostring(close))\nplot(close)\n",
         "if bar_index % 4 == 0\n    log.info(\"bar {0} close {1}\", bar_index, close)\nif bar_index % 9 == 0\n    log.warning(\"nine\")\nplot(close)\n",
         "if ta.crossover(close, ta.sma(close, 5))\n    alert(\"up \" + str.tostring(close), alert.freq_once_per_bar)\nalertcondition(close > open, \"Green\", \"green bar\")\nplot(close)\n",
@@ -1021,6 +883,69 @@ fn hosted_instructions_match_the_interpreter() {
     ] {
         let source = format!("//@version=6\nindicator(\"Hosted\", overlay=true)\n{body}");
         assert_source_matches(&source, &options, &[0, 1, 37]);
+    }
+}
+
+#[test]
+fn array_insertion_uses_the_full_index_in_the_linked_host() {
+    let options = RunOptions::default();
+    assert_source_matches(
+        "//@version=6\nindicator('Insert')\na = array.from(1, 2, 3)\na.insert(-(bar_index % 3) - 1, 7)\nplot(a.indexof(7))\n",
+        &options,
+        &[0, 1, 4],
+    );
+    // Each invalid index would name a valid element if truncated to 32 bits.
+    for index in ["4294967296", "4294967297", "-4294967297"] {
+        let source = format!(
+            "//@version=6\nindicator('Wide')\na = array.from(1, 2, 3)\narray.insert(a, bar_index == 0 ? -1 : {index}, 7)\nplot(a.size())\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("linked array operations");
+        let data = synthetic_data(3);
+        let reference = run(&program, &data, &options);
+        assert_eq!(reference.errors[0].bar_index, Some(1));
+        assert!(reference.errors[0].message.contains(index));
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_agrees(&reference, &chart, &source);
+    }
+}
+
+/// One linked module, run with several run seeds: the request brings the seed
+/// to the VM in the module. The literals are the first draws of each seed,
+/// calculated outside of the VM.
+#[test]
+fn a_linked_chart_draws_from_the_run_seed() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run seed\")\nplot(math.random())\nplot(math.random(0, 1, 7))\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    assert!(imports_of(&module.wasm).is_empty());
+    let data = synthetic_data(2);
+    for (random_seed, draws) in [
+        (None, [0.9843323055455528, 0.8873841623658728]),
+        (Some(-7), [0.4223342175278125, 0.4786370309856862]),
+        (Some(-7), [0.4223342175278125, 0.4786370309856862]),
+        (Some(i64::MIN), [0.2817192454992108, 0.7673286331466349]),
+        (
+            Some(9_007_199_254_740_993),
+            [0.02094845469691875, 0.7108737905568498],
+        ),
+    ] {
+        let options = RunOptions {
+            random_seed,
+            ..RunOptions::default()
+        };
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(
+            chart.plots,
+            [
+                draws.to_vec(),
+                vec![0.3898297483912715, 0.01678829452815611]
+            ],
+            "run seed {random_seed:?}"
+        );
+        let reference = run(&program, &data, &options);
+        assert_run_matches(&reference, &chart, 2, &format!("run seed {random_seed:?}"));
     }
 }
 
@@ -1240,18 +1165,23 @@ fn string_comparisons_are_native_and_match_the_interpreter() {
 mode = input.string(\"fast\", options=[\"fast\", \"slow\", \"off\"])\n\
 label_text = input.string(\"free text\")\n\
 built = str.tostring(bar_index % 3)\n\
-string missing = na\n\
+string missing = false ? \"\" : na\n\
 maybe = bar_index % 2 == 0 ? mode : missing\n\
 plot(mode == \"fast\" ? 1 : mode == \"slow\" ? 2 : 3)\n\
 plot(mode != \"off\" ? 1 : 0)\n\
 plot(built == \"1\" ? 1 : 0)\n\
 plot(built != \"2\" ? 1 : 0)\n\
+plot(na(string(built[1])) ? 1 : 0)\n\
+plot(string(mode) == \"fast\" ? 1 : 0)\n\
 plot(built + \"x\" == \"0x\" ? 1 : 0)\n\
 plot(label_text == \"free text\" ? 1 : 0)\n\
 plot(label_text == mode ? 1 : 0)\n\
 plot(maybe == \"fast\" ? 1 : 0)\n\
 plot(maybe != \"fast\" ? 1 : 0)\n\
 plot(missing == missing ? 1 : 0)\n\
+string empty = na\n\
+plot(empty == \"\" ? 1 : 0)\n\
+plot(empty == missing ? 1 : 0)\n\
 plot(str.upper(mode) == \"FAST\" ? 1 : 0)\n";
     let program = compile_csil(source);
     let module = compile_chart_wasm_program(&program).expect("compiles");
@@ -1866,6 +1796,24 @@ fn strategies_match_the_interpreter() {
     }
 }
 
+/// Built-in variables as field defaults, read by constructions in a branch and a loop.
+#[test]
+fn built_in_field_defaults_match_the_interpreter_in_linked_charts() {
+    let numbers = "float x = na\nif bar_index % 3 == 1\n    x := T.new().v\nplot(x)\nfloat total = 0\nfor i = 0 to 2\n    total += T.new().v\nplot(total)\n";
+    let boxes = "if bar_index % 3 == 1\n    box.new(bar_index, high, bar_index + 1, low)\nplot(T.new().v.size())\n";
+    let orders = format!("if bar_index == 2\n    strategy.entry(\"L\", strategy.long)\n{numbers}");
+    for (kind, default, constructions) in [
+        ("indicator", "float v = ta.obv", numbers),
+        ("indicator", "float v = ta.tr", numbers),
+        ("strategy", "float v = strategy.equity", orders.as_str()),
+        ("indicator", "array<box> v = box.all", boxes),
+    ] {
+        let source =
+            format!("//@version=6\n{kind}(\"Defaults\")\ntype T\n    {default}\n{constructions}");
+        assert_source_matches(&source, &RunOptions::default(), &[0, 1, 64]);
+    }
+}
+
 /// A close of a whole lot leaves nothing open in a linked chart module.
 #[test]
 fn whole_lots_close_like_the_interpreters() {
@@ -1903,6 +1851,37 @@ fn a_runtime_error_is_the_interpreters() {
             chart.plots[0][bar].to_bits(),
             expected.to_bits(),
             "bar {bar}"
+        );
+    }
+}
+
+/// A setter whose drawing or point is a bare `na`, or a constructor with such
+/// a point, stops both engines at the same instruction.
+#[test]
+fn a_bare_na_drawing_or_point_stops_like_the_interpreter() {
+    for call in [
+        "line.set_x1(na, 1)",
+        "box.set_lefttop(na, 1, 2.0)",
+        "table.cell(na, 0, 0, \"x\")",
+        "label.set_point(label.new(bar_index, close), na)",
+        "line.new(first_point=na, second_point=na)",
+        "label.new(point=na)",
+        "box.new(chart.point.now(1.0), na)",
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"Missing\")\nif bar_index == 5\n    {call}\nplot(close)\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let data = synthetic_data(12);
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        assert_eq!(reference.bars_executed, 5, "{call}");
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(
+            assert_agrees(&reference, &chart, call),
+            Agreement::Stopped,
+            "{call}"
         );
     }
 }
@@ -2178,7 +2157,7 @@ fn the_string_budget_stops_a_linked_module_where_it_stops_the_interpreter() {
         ),
         (
             "an alert condition whose message is na",
-            "//@version=6\nindicator(\"Na\")\nstring missing = na\nalertcondition(close > open, \"Up\", missing)\nplot(close)\n",
+            "//@version=6\nindicator(\"Na\")\nstring missing = false ? \"\" : na\nalertcondition(close > open, \"Up\", missing)\nplot(close)\n",
             12,
             &["PushStr", "AlertCondition"],
             false,
@@ -2681,6 +2660,108 @@ fn a_copy_of_a_missing_object_is_the_interpreters_to_report_under_any_budget() {
     );
 }
 
+/// A `ta.*` call reads a parameter that is calculated from an input, or that
+/// changes, in the module's own code. A second run with another selected value
+/// uses that one.
+#[test]
+fn runtime_ta_parameters_match_the_interpreter() {
+    let calls = [
+        ("[a, b, c] = ta.bb(close, 5, x / 2)", "a + b * 2 + c * 3"),
+        ("a = ta.bbw(close, 5, x / 2)", "a"),
+        ("[a, b, c] = ta.kc(close, 5, x / 2)", "a + b * 2 + c * 3"),
+        ("a = ta.kcw(close, 5, x / 2, false)", "a"),
+        ("[a, b] = ta.supertrend(x / 2, 4)", "a + b"),
+        (
+            "[a, b] = ta.supertrend(bar_index % 3 == 0 ? x : x / 3, 4)",
+            "a + b",
+        ),
+        ("a = ta.alma(close, 6, x / 4, x * 2)", "a"),
+        ("a = ta.sar(x / 100, x / 90, x / 10)", "a"),
+        (
+            "a = ta.percentile_linear_interpolation(close, 7, x * 20)",
+            "a",
+        ),
+        ("a = ta.percentile_nearest_rank(close, 7, x * 20)", "a"),
+        ("a = ta.linreg(close, 5, math.round(x))", "a"),
+    ];
+    for (call, value) in calls {
+        let source = format!(
+            "//@version=6\nindicator(\"P\")\nx = input.float(2.0)\n{call}\nplot({value})\n"
+        );
+        let program = compile_csil(&source);
+        assert_ne!(program.ta_states[0].runtime_params, 0, "{call}");
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{call}");
+        for selected in [None, Some(0.5), Some(3.25), Some(2.0)] {
+            let options = RunOptions {
+                inputs: selected
+                    .map(|value| (0, pinewasm_hir::InputValue::Float(value)))
+                    .into_iter()
+                    .collect(),
+                ..RunOptions::default()
+            };
+            for bars in [1, 3, 90] {
+                let data = synthetic_data(bars);
+                let reference = run(&program, &data, &options);
+                let chart = run_chart(&module, &program, &data, &options);
+                assert_eq!(
+                    assert_agrees(&reference, &chart, &source),
+                    Agreement::Finished,
+                    "{call} {selected:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A parameter out of range stops the interpreter at its call. The module
+/// hands that run back, and also one whose `ta.supertrend` factor is `na`,
+/// which the interpreter finishes.
+#[test]
+fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
+    let data = synthetic_data(40);
+    for (call, bad) in [
+        ("ta.alma(close, 6, 0.85, x - 1)", 1.0),
+        ("ta.sar(x - 1, 0.02, 0.2)", 0.5),
+        ("ta.percentile_nearest_rank(close, 7, x * 20)", 5.5),
+        ("ta.linreg(close, 5, math.round(x) - 2)", 1.0),
+    ] {
+        let source = format!(
+            "//@version=6\nindicator(\"P\")\nx = input.float(2.0)\nplot(bar_index < 20 ? close : {call})\n"
+        );
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        let options = RunOptions {
+            inputs: [(0, pinewasm_hir::InputValue::Float(bad))].into(),
+            ..RunOptions::default()
+        };
+        let reference = run(&program, &data, &options);
+        assert_eq!(
+            reference.errors[0].kind,
+            pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+            "{call}"
+        );
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(chart.status, status::ABI_MISMATCH, "{call}");
+        assert_eq!(
+            Some(chart.err_pc),
+            reference.errors[0].instruction_offset,
+            "{call}"
+        );
+        assert_eq!(
+            assert_agrees(&reference, &chart, &source),
+            Agreement::HandedBack
+        );
+    }
+    let source = "//@version=6\nindicator(\"P\")\n[a, b] = ta.supertrend(bar_index == 20 ? na : 1.5, 4)\nplot(a)\nplot(b)\n";
+    let program = compile_csil(source);
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let reference = run(&program, &data, &RunOptions::default());
+    assert!(reference.errors.is_empty(), "{:?}", reference.errors);
+    let chart = run_chart(&module, &program, &data, &RunOptions::default());
+    assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 20));
+}
+
 /// A history offset computed at run time that passes `max_bars_back` stops
 /// the run in the module's own code. The linked host builds the
 /// interpreter's error for it, which names the offset and the limit.
@@ -2743,6 +2824,62 @@ fn a_history_stop_is_the_interpreters() {
     }
 }
 
+/// The series that keep 10,000 bars answer up to there in the module's own
+/// code, and the others stop at 5,000, each with the interpreter's error.
+#[test]
+fn deep_history_limits_are_the_interpreters() {
+    let options = RunOptions::default();
+    let bars = 10_020;
+    let data = synthetic_data(bars);
+    let loaded_run = |source: &str| {
+        let program = compile_csil(source);
+        let module = compile_chart_wasm_program(&program).expect("compiles");
+        assert!(module.layout.host_sites.is_empty(), "{source}");
+        let reference = run(&program, &data, &options);
+        let chart = run_chart(&module, &program, &data, &options);
+        let agreement = assert_agrees(&reference, &chart, source);
+        // With fewer bars than the offset every read is `na`, in both.
+        let few = synthetic_data(64);
+        let short = run(&program, &few, &options);
+        assert_eq!(
+            assert_agrees(
+                &short,
+                &run_chart(&module, &program, &few, &options),
+                source
+            ),
+            if short.errors.is_empty() {
+                Agreement::Finished
+            } else {
+                Agreement::Stopped
+            }
+        );
+        (agreement, reference.errors)
+    };
+    let literals = [4_999, 5_000, 5_001, 9_999, 10_000]
+        .map(|offset| format!("plot(close[{offset}])\nplot(time[{offset}])\n"))
+        .concat();
+    let (agreement, _) = loaded_run(&format!("//@version=6\nindicator(\"Deep\")\n{literals}"));
+    assert_eq!(agreement, Agreement::Finished);
+
+    for offset in [4_999, 5_000, 5_001, 9_999, 10_000, 10_001] {
+        for (target, limit) in [("close", 10_000), ("volume", 5_000), ("doubled", 5_000)] {
+            let source = format!(
+                "//@version=6\nindicator(\"Deep\", max_bars_back=5000)\ndoubled = close * 2\nplot({target}[bar_index < 10005 ? 2 : {offset}])\n"
+            );
+            let (agreement, errors) = loaded_run(&source);
+            if offset > limit {
+                assert_eq!(agreement, Agreement::Stopped, "{source}");
+                assert_eq!(
+                    errors[0].message,
+                    format!("history offset {offset} exceeds the max_bars_back limit of {limit}")
+                );
+            } else {
+                assert_eq!(agreement, Agreement::Finished, "{source}");
+            }
+        }
+    }
+}
+
 /// A carried offset is a float, and the interpreter reads a float offset
 /// below 2^64 as that many bars. One of 2^63 or more does not fit the cell
 /// the module reads its offsets from. It is past every `max_bars_back`, so
@@ -2794,6 +2931,31 @@ fn a_carried_history_offset_the_cell_cannot_hold_is_handed_back() {
             "{near}"
         );
     }
+}
+
+/// An offset between -1 and 0 rounds down to -1 and reads `na`, as in the
+/// interpreter.
+#[test]
+fn a_carried_history_offset_rounds_down() {
+    let source = "//@version=6\nindicator(\"Down\")\ndoubled = close * 2\nback = (bar_index % 5 - 2) / 2\nplot(na(close[back]) ? 1 : 0)\nplot(doubled[back])\nplot(open[back])\nplot(high[back])\nplot(low[back])\nplot(time[back])\n";
+    let program = compile_csil(source);
+    assert!(
+        pinewasm_aot::analysis::analyze(&program).is_err(),
+        "carried"
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let data = synthetic_data(20);
+    let options = RunOptions::default();
+    let reference = run(&program, &data, &options);
+    let missing: Vec<_> = (0..20)
+        .map(|bar| Value::Float(if bar % 5 < 2 { 1.0 } else { 0.0 }))
+        .collect();
+    assert_eq!(reference.plots[0].values, missing);
+    let chart = run_chart(&module, &program, &data, &options);
+    assert_eq!(
+        assert_agrees(&reference, &chart, source),
+        Agreement::Finished
+    );
 }
 
 /// The largest string budget a linked module can be given is the largest
@@ -4342,7 +4504,7 @@ mod chart_context_history_regressions {
     #[test]
     fn standard_chart_dynamic_native_history_respects_input_lag_overrides() {
         // One compiled source, three input selections. The existing context
-        // remains standard; no chart-type override API is introduced here.
+        // remains standard; it uses the default compile options.
         let source = r#"//@version=6
 indicator("Chart context history safeguards")
 lag = input.int(1)
@@ -4370,6 +4532,94 @@ plot(chart.is_standard[lag] ? 1 : 0)
             );
         }
     }
+
+    #[test]
+    fn a_host_chart_type_reaches_the_native_module() {
+        // Six predicates carry a different digit, so the sum names every true
+        // value. History of offset 1 is false on the first bar.
+        let source = r#"//@version=6
+indicator("Host chart type")
+n = (chart.is_heikinashi[1] ? 1 : 0) + (chart.is_kagi[1] ? 10 : 0) + (chart.is_linebreak[1] ? 100 : 0)
+n += (chart.is_pnf[1] ? 1000 : 0) + (chart.is_range[1] ? 10000 : 0) + (chart.is_renko[1] ? 100000 : 0)
+plot(chart.is_standard[1] ? -1 : n)
+"#;
+        for (chart_type, value) in [
+            (ChartType::Standard, -1.0),
+            (ChartType::HeikinAshi, 1.0),
+            (ChartType::Kagi, 10.0),
+            (ChartType::LineBreak, 100.0),
+            (ChartType::PointFigure, 1_000.0),
+            (ChartType::Range, 10_000.0),
+            (ChartType::Renko, 100_000.0),
+        ] {
+            let options = CompileOptions {
+                chart_type: Some(chart_type),
+                ..CompileOptions::default()
+            };
+            let result = compile(source, options);
+            let program = result.program.expect("compile must produce a program");
+            let module = compile_chart_wasm_program(&program).expect("linked native module");
+            assert_eq!(
+                module.layout.execution_mode,
+                pinewasm_aot::ExecutionMode::Native
+            );
+            assert_finished(
+                &program,
+                &module,
+                &RunOptions::default(),
+                &[0.0, value, value, value],
+                &format!("{chart_type:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn drawing_id_equality_observes_deletion_and_eviction_in_linked_chart_memory() {
+    use pinewasm_csil::CsilInstr;
+    let source = r#"//@version=6
+indicator("Drawing IDs", max_labels_count=2)
+var l = label.new(0, 5., "a")
+var copy = l.copy()
+var held = array.from(l)
+var a = line.new(0, 1., 1, 2.)
+var b = a.copy()
+var line missing = na
+if bar_index == 2
+    line.delete(a)
+    label.new(2, 7., "replacement")
+plot(l == held.get(0) ? 1 : 0)
+plot(copy != l ? 1 : 0)
+plot(a == a[1] ? 1 : 0)
+plot(a != b ? 1 : 0)
+plot(missing != b or missing == missing ? 1 : 0)
+"#;
+    let module = assert_source_matches(source, &RunOptions::default(), &[1, 2, 3, 5]);
+    let program = compile_csil(source);
+    let mut hosted = module
+        .layout
+        .host_sites
+        .iter()
+        .filter(|site| site.args == [pinewasm_aot::cell_tag::REF; 2])
+        .map(|site| &program.main().code[site.pc as usize]);
+    assert!(hosted.clone().any(|i| matches!(i, CsilInstr::CmpEq)));
+    assert!(hosted.any(|i| matches!(i, CsilInstr::CmpNe)));
+}
+
+#[test]
+fn drawing_id_equality_keeps_the_container_native_and_the_drawing_hosted() {
+    let source = r#"//@version=6
+indicator("Hosted drawing")
+type Holder
+    label member
+var id = label.new(0, 1.)
+var held = Holder.new(id)
+if bar_index == 2
+    label.delete(id)
+plot(id == held.member ? 1 : 0)
+"#;
+    let module = assert_source_matches(source, &RunOptions::default(), &[1, 4]);
+    assert!(module.layout.native_heap);
 }
 
 #[test]
@@ -4421,4 +4671,201 @@ plot(label.get_y(byName.get("key")))
 plot(label.get_y(survivor))
 "#;
     assert_source_matches(source, &RunOptions::default(), &[1, 2, 5]);
+}
+
+#[test]
+fn array_substitutions_match_on_linked_charts_and_stop_at_the_same_limits() {
+    let source = r#"//@version=6
+indicator("Formatted arrays")
+a = array.from(bar_index, bar_index + 1)
+log.info("{0} {1}", a, array.from(true, false))
+log.warning("{0,number,000}", a)
+log.error("{0}", array.from("水", "x"))
+text = str.format("{0,number,#.00} {1}", array.from(open, close), a)
+log.info(text)
+plot(str.length(text))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[3, 10]);
+    use pinewasm_vm::RuntimeErrorKind::{InstructionLimitExceeded, StringLimitExceeded};
+    for (statement, kind) in [
+        (
+            r#"log.warning("{0}{0}", array.from(str.repeat("é", 20479)))"#,
+            StringLimitExceeded,
+        ),
+        (
+            r#"s = str.format("{0}{0}", array.from(str.repeat("é", 20479)))"#,
+            StringLimitExceeded,
+        ),
+        (
+            r##"log.error("{0,number," + str.repeat("#", 30000) + "}", array.new<int>(10000, 1))"##,
+            InstructionLimitExceeded,
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Arrays\")\nif bar_index == 1\n    {statement}\nplot(close)\n");
+        let program = compile_csil(&source);
+        let module = compile_chart_wasm_program(&program).expect("linked chart");
+        let data = synthetic_data(3);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        let error = expected.errors.first().expect("array formatting must stop");
+        assert_eq!(error.bar_index, Some(1));
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_eq!(error.kind, kind, "{statement}");
+        let agreement = assert_agrees(&expected, &chart, statement);
+        if kind == InstructionLimitExceeded {
+            // The linked host returns the instruction stop for the interpreter's
+            // reference run to place (VmHost::budget_stop_needs_interpreter).
+            assert_eq!(chart.status, status::ABI_MISMATCH);
+            assert_eq!(agreement, Agreement::HandedBack);
+        } else {
+            assert_eq!(agreement, Agreement::Stopped);
+        }
+    }
+}
+
+#[test]
+fn sparse_statistics_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse observations")
+x = bar_index % 13 < 7 ? na : close
+n = bar_index % 3 + 1
+plot(ta.wma(x, 3))
+plot(ta.wma(x, n))
+plot(ta.hma(x, 4))
+plot(ta.median(x, 2))
+plot(ta.mode(x, 3))
+plot(ta.range(x, 3))
+plot(ta.mfi(x, 3))
+plot(ta.rising(x, 2) ? 1 : 0)
+plot(ta.falling(x, 2) ? 1 : 0)
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 50]);
+}
+
+#[test]
+fn sparse_sums_and_bands_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse prices")
+n = input.int(2, minval=1, maxval=12)
+x = bar_index % 7 < 3 ? na : close
+[m, u, l] = ta.bb(x, n, 1.5)
+plot(math.sum(x, n))
+plot(m)
+plot(u)
+plot(l)
+plot(ta.bbw(x, n, 1.5))
+plot(ta.dev(x, n))
+"#;
+    for n in [1, 2, 9] {
+        let options = RunOptions {
+            inputs: std::collections::HashMap::from([(0, InputValue::Int(n))]),
+            ..RunOptions::default()
+        };
+        assert_source_matches(source, &options, &[1, 50]);
+    }
+}
+
+#[test]
+fn sparse_oscillators_match_in_linked_charts() {
+    let source = r#"//@version=6
+indicator("Sparse oscillators")
+x = bar_index % 13 < 7 ? na : close
+y = bar_index % 11 == 0 ? na : open
+plot(ta.cci(x, 3))
+plot(ta.cog(x, 3))
+plot(ta.correlation(x, y, 3))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 50]);
+}
+
+#[test]
+fn linked_message_fields_match_the_interpreter() {
+    let source = r#"//@version=6
+indicator("Substitutions")
+n = bar_index
+t = n * 86400000 - 1
+price = 1234.56789 + close
+text = str.format("{0} {1,number,000.00E0} {2,date,yyyy-MM-dd} {2,time,HH:mm:ss.SSSZ}", price, n, t)
+log.info(text)
+log.warning("{0,choice,0#start|1#one|1<{0} bars on {1,date,short}}", n, t)
+log.error("{0,number,¤0.00} {1,number,percent} {2,time,full}", price, 9007199254740991 + 2, t)
+plot(str.length(text))
+"#;
+    assert_source_matches(source, &RunOptions::default(), &[1, 5]);
+}
+
+#[test]
+fn numeric_timestamps_follow_the_linked_chart_and_request_timezone() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Exchange dates")
+plot(timestamp(2024, 1, 1))
+plot(timestamp(2024, 3, 10, 2, 30))
+plot(timestamp(2024, 11, 3, 1, 30))
+plot(timestamp(2024, 1, 1 + bar_index))
+plot(timestamp("UTC", 2024, 1, 1))
+plot(request.security("", "", timestamp(2024, 7, 1)))
+"#,
+    );
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for zone in ["America/New_York", "UTC+05:30", "UTC"] {
+        let mut data = synthetic_data(4);
+        zone.clone_into(&mut data.syminfo.timezone);
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, zone), Agreement::Finished);
+    }
+}
+
+#[test]
+fn runtime_timestamp_strings_match_linked_chart_wasm() {
+    let program = compile_csil(
+        r#"//@version=6
+indicator("Runtime dates")
+s = input.string("1 Jan 1970")
+plot(timestamp(bar_index < 2 ? "1970-01-02T00:00:00Z" : s))
+plot(timestamp("1970-01-0" + str.tostring(bar_index + 1)))
+"#,
+    );
+    assert!(pinewasm_aot::compile_standalone_program(&program).is_err());
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let data = synthetic_data(4);
+    for (text, outcome) in [
+        ("3 Nov 2024 01:30 America/New_York", Agreement::Finished),
+        ("Wed, 31 Dec 1969 23:59:59 +0000", Agreement::Finished),
+        ("2024-01-01T12:34:56-05:00", Agreement::Finished),
+        ("2023-02-29", Agreement::Stopped),
+    ] {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, InputValue::String(text.into()));
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, text), outcome);
+    }
+}
+
+#[test]
+fn tick_chart_predicates_match_the_interpreter() {
+    let program = compile_csil(concat!(
+        "//@version=6\nindicator(\"Tick metadata\")\n",
+        "plot(timeframe.isticks ? timeframe.multiplier : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\nplot(timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\nplot(time)\n",
+        "plot(timeframe.period == \"10T\" ? 1 : 0)\n",
+    ));
+    let module = compile_chart_wasm_program(&program).expect("linked chart compile");
+    let loaded = Loaded::new(&module);
+    let options = RunOptions::default();
+    for tf in [
+        "1T", "10T", "100T", "1000T", "T", " 10t ", "00T", "11T", "1D",
+    ] {
+        let mut data = synthetic_data(4);
+        data.timeframe = tf.into();
+        let reference = run(&program, &data, &options);
+        let chart = run_loaded(&loaded, &module, &program, &data, &options);
+        assert_eq!(assert_agrees(&reference, &chart, tf), Agreement::Finished);
+    }
 }

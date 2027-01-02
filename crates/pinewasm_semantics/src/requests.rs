@@ -66,7 +66,22 @@ fn divides(tree: &HtfExpr) -> bool {
         HtfExpr::Binary { op, lhs, rhs, .. } => *op == BinOp::Div || divides(lhs) || divides(rhs),
         HtfExpr::Neg(inner)
         | HtfExpr::History { source: inner, .. }
-        | HtfExpr::HistoryRealtime { source: inner, .. } => divides(inner),
+        | HtfExpr::HistoryRealtime { source: inner, .. }
+        | HtfExpr::Ta {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        }
+        | HtfExpr::TaInput {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        }
+        | HtfExpr::TaFormula {
+            func: TaFunc::Change,
+            source: inner,
+            ..
+        } => divides(inner),
         _ => false,
     }
 }
@@ -77,7 +92,7 @@ const INEXACT_INTS: f64 = (1_u64 << 53) as f64;
 /// The least and the greatest value that the tree of an int can have, besides `na`. `None`
 /// where it may not give the int that a chart has: it divides, or a part of it has a
 /// fraction or can be 2^53 or more in size. All ints of a tree are made of constants, because
-/// its prices and its `ta.*` functions give floats. A constant with a fraction is what a
+/// its prices and other `ta.*` functions give floats. A constant with a fraction is what a
 /// function that divides was worked out into.
 fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
     let of_ends = |ends: [f64; 4]| {
@@ -102,6 +117,26 @@ fn whole_range(tree: &HtfExpr) -> Option<(f64, f64)> {
             let one = whole_range(when_equal)?;
             let other = otherwise.as_deref().map_or(Some(one), whole_range)?;
             of_ends([one.0, one.1, other.0, other.1])
+        }
+        // Integer change is exact on the float tree only if both endpoints
+        // and every possible difference stay in the exact range.
+        HtfExpr::Ta {
+            func: TaFunc::Change,
+            source,
+            ..
+        }
+        | HtfExpr::TaInput {
+            func: TaFunc::Change,
+            source,
+            ..
+        }
+        | HtfExpr::TaFormula {
+            func: TaFunc::Change,
+            source,
+            ..
+        } => {
+            let (lo, hi) = whole_range(source)?;
+            (lo - hi, hi - lo)
         }
         HtfExpr::Binary { op, lhs, rhs, .. } => {
             let (lhs, rhs) = (whole_range(lhs)?, whole_range(rhs)?);
@@ -149,6 +184,8 @@ struct RequestCheckpoint {
     nesting_reported: bool,
     request_nodes: usize,
     request_limit_reported: bool,
+    /// Whether each active function call has reported its skipped history.
+    warned_history: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,30 +620,6 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Report a style or a display set where a request needs a string. Both are
-    /// constant text in the program, so their type is what tells them apart.
-    fn refuse_option_as_string(
-        &mut self,
-        callee: &str,
-        param: &str,
-        value: &HirExpr,
-        span: Span,
-    ) -> bool {
-        if !value.ty.is_output_option() {
-            return false;
-        }
-        self.error(
-            codes::E0205,
-            format!(
-                "`{callee}` argument `{param}` must be string, found {}",
-                value.ty.describe()
-            ),
-            span,
-            "expected string",
-        );
-        true
-    }
-
     /// An empty or chart-symbol string resolves to the chart's own feed
     /// (`syminfo.tickerid`). A constant empty symbol, written directly or
     /// through a const binding, is read as `syminfo.tickerid`, so every later
@@ -932,13 +945,7 @@ impl<'r> Analyzer<'r> {
         );
         let chart_alias = self.chart_symbol_for_empty(&symbol_hir);
         let fixed_symbol = chart_alias.as_ref().unwrap_or(&symbol_hir);
-        let mut ok = !symbol_hir.ty.is_error()
-            && !self.refuse_option_as_string(
-                "request.security",
-                "symbol",
-                &symbol_hir,
-                symbol_arg.span(),
-            );
+        let mut ok = !symbol_hir.ty.is_error();
         let mut external_symbol: Option<String> = None;
         let mut symbol_input = None;
         let mut evaluator = Evaluator::Chart;
@@ -1541,7 +1548,12 @@ impl<'r> Analyzer<'r> {
             if expr.ty == Type::Int
                 && matches!(
                     expr.kind,
-                    HirExprKind::ConstInt(_) | HirExprKind::Binary { .. }
+                    HirExprKind::ConstInt(_)
+                        | HirExprKind::Binary { .. }
+                        | HirExprKind::TaCall {
+                            func: TaFunc::Change,
+                            ..
+                        }
                 )
                 && !self.request_large_int.get()
                 && !divides(tree)
@@ -1595,6 +1607,7 @@ impl<'r> Analyzer<'r> {
             self.ta_states.push(TaStateDecl {
                 func: TaFunc::Ema,
                 params: vec![length],
+                runtime_params: 0,
             });
             id
         };
@@ -1758,6 +1771,9 @@ impl<'r> Analyzer<'r> {
             nesting_reported: self.nesting_reported,
             request_nodes: self.request_nodes,
             request_limit_reported: self.request_limit_reported,
+            warned_history: (self.function_scope_bases.iter())
+                .map(|frame| frame.warned_history)
+                .collect(),
         }
     }
 
@@ -1792,6 +1808,10 @@ impl<'r> Analyzer<'r> {
         self.nesting_reported = before.nesting_reported;
         self.request_nodes = before.request_nodes;
         self.request_limit_reported = before.request_limit_reported;
+        // A warning that is gone can be reported again.
+        for (frame, &warned) in (self.function_scope_bases.iter_mut()).zip(&before.warned_history) {
+            frame.warned_history = warned;
+        }
     }
 
     /// The value or values of a requested expression.
@@ -1808,6 +1828,11 @@ impl<'r> Analyzer<'r> {
         let conditional = self.conditional_stateful_context.take();
         let initializer = std::mem::take(&mut self.in_var_initializer);
         let loop_depth = std::mem::take(&mut self.loop_depth);
+        // The same holds for a condition around a call of the function that
+        // contains the request.
+        let guards: Vec<_> = (self.function_scope_bases.iter_mut())
+            .map(|frame| frame.history_guard.take())
+            .collect();
         let mut inner = expression_arg;
         while let ast::Expr::Group { inner: grouped, .. } = inner {
             inner = grouped;
@@ -1844,6 +1869,9 @@ impl<'r> Analyzer<'r> {
                 }
             }
         };
+        for (frame, guard) in self.function_scope_bases.iter_mut().zip(guards) {
+            frame.history_guard = guard;
+        }
         self.loop_depth = loop_depth;
         self.in_var_initializer = initializer;
         self.conditional_stateful_context = conditional;
@@ -2558,14 +2586,15 @@ impl<'r> Analyzer<'r> {
         // The length is the first parameter of the states here.
         let length_of = |state| pinewasm_hir::TaInputTarget::State { state, param: 0 };
         match &expr.kind {
-            // Slot-based ta.* (ta.sma/ta.change): the source lowers, the site
-            // takes its own secondary-context state slot.
+            // The compact evaluator subtracts numbers. Boolean transitions
+            // need typed requested bars. Integer differences also pass the
+            // exact-range check in lower_htf_expr.
             HirExprKind::TaCall {
                 func,
                 slot,
                 source,
                 length,
-            } if matches!(func, TaFunc::Sma | TaFunc::Change) => {
+            } if expr.ty != Type::Bool && matches!(func, TaFunc::Sma | TaFunc::Change) => {
                 let slot = slot.0;
                 let binding = self.ta_input_bindings.find(match func {
                     TaFunc::Sma => pinewasm_hir::TaInputTarget::Sma { slot },
@@ -2819,8 +2848,8 @@ impl<'r> Analyzer<'r> {
             let value = offset.evaluate(&|_| None)?;
             let offset = match value {
                 InputValue::Int(x) => u32::try_from(x).ok()?,
-                InputValue::Float(x) if x.trunc() >= 0.0 && x.trunc() <= f64::from(u32::MAX) => {
-                    x.trunc() as u32
+                InputValue::Float(x) if x.floor() >= 0.0 && x.floor() <= f64::from(u32::MAX) => {
+                    x.floor() as u32
                 }
                 _ => return None,
             };
@@ -2845,10 +2874,10 @@ impl<'r> Analyzer<'r> {
             HirExprKind::ConstInt(value) => u32::try_from(*value).ok(),
             HirExprKind::ConstFloat(value)
                 if value.is_finite()
-                    && value.trunc() >= 0.0
-                    && value.trunc() <= f64::from(u32::MAX) =>
+                    && value.floor() >= 0.0
+                    && value.floor() <= f64::from(u32::MAX) =>
             {
-                Some(value.trunc() as u32)
+                Some(value.floor() as u32)
             }
             HirExprKind::IntToFloat(inner) => Self::htf_constant_history_offset(inner),
             _ => None,
@@ -3136,10 +3165,7 @@ impl<'r> Analyzer<'r> {
             "timeframe",
             timeframe_arg.span(),
         );
-        let timeframe = match self
-            .known_request_text(&tf_hir)
-            .filter(|_| !tf_hir.ty.is_output_option())
-        {
+        let timeframe = match self.known_request_text(&tf_hir) {
             Some(tf) => tf,
             None => {
                 if !tf_hir.ty.is_error() && tf_hir.ty != Type::String {
@@ -3498,18 +3524,27 @@ impl<'r> Analyzer<'r> {
     /// Check known operands now. A host override, a series or a persistent
     /// value is checked when the call actually uses its string.
     pub(crate) fn check_const_timeframe(&mut self, name: &str, expr: &HirExpr) -> bool {
-        if expr.ty == Type::String
-            && expr.qualifier == Qualifier::Const
-            && !self.temporal_dependencies(expr)
-        {
-            if let Ok(ConstValue::String(text)) = self.fold_const(expr) {
-                if let Err(message) = pinewasm_hir::check_script_timeframe(text.as_str()) {
-                    self.e0219(name, "timeframe", message, expr.span);
-                    return false;
-                }
+        if let Some(text) = self.const_timeframe(expr) {
+            if let Err(message) = pinewasm_hir::check_script_timeframe(&text) {
+                self.e0219(name, "timeframe", message, expr.span);
+                return false;
             }
         }
         true
+    }
+
+    /// The text of a timeframe argument that is known when the script compiles.
+    pub(crate) fn const_timeframe(&self, expr: &HirExpr) -> Option<String> {
+        if expr.ty != Type::String
+            || expr.qualifier != Qualifier::Const
+            || self.temporal_dependencies(expr)
+        {
+            return None;
+        }
+        match self.fold_const(expr) {
+            Ok(ConstValue::String(text)) => Some(text.as_str().to_owned()),
+            _ => None,
+        }
     }
 
     pub(crate) fn analyze_time_string_arg(
@@ -3633,7 +3668,7 @@ impl<'r> Analyzer<'r> {
                     RequestParamKind::Numeric => Some(&Type::Float),
                 },
             );
-            if hir.ty.is_error() || self.refuse_option_as_string(&callee, param, &hir, arg.span()) {
+            if hir.ty.is_error() {
                 ok = false;
                 continue;
             }
