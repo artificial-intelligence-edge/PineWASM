@@ -146,7 +146,8 @@ pub const E0236: &str = "E0236";
 /// User-defined type field/method resolution error.
 pub const E0237: &str = "E0237";
 /// Drawing-API error: unknown drawing member, unknown field,
-/// wrong-arity or wrong-receiver drawing call.
+/// wrong-arity or wrong-receiver drawing call. Constructors, `copy`, and some
+/// setters report a wrong argument count as `E0204` or `E0237`.
 pub const E0238: &str = "E0238";
 /// Enum error: duplicate enum/member, a built-in type or namespace name, or
 /// unknown member reference.
@@ -200,7 +201,7 @@ pub const E0251: &str = "E0251";
 /// This is a local temporal-fixedness limitation, not a claim that the script is invalid.
 pub const E0252: &str = "E0252";
 /// A script limit is exceeded: more than 64 plot counts,
-/// or more than 1,000 variables in one scope.
+/// or more than 1,200 variables in one scope.
 pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
 /// plot handle as a ternary operand.

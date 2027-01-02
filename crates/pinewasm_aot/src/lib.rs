@@ -257,6 +257,11 @@ pub mod status {
 const CHANGING_REQUEST: &str =
     "request.security: its symbol or timeframe is read each time the call runs";
 
+/// Why no compiled module can hold a `CallTa` that sizes its window when it
+/// runs ([`pinewasm_hir::TaStateDecl::sizes_window_on_call`]).
+const WINDOW_SIZED_ON_CALL: &str =
+    "CallTa: its length sizes a window and is read when the call runs";
+
 /// Reserved `host.vm` site ids of a module's collection (docs/aot.md §13).
 /// Real sites index the module's site table, which never comes near them.
 /// Neither call reads or writes scratch cell 0, the per-bar budget cell.

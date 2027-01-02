@@ -1711,7 +1711,7 @@ mod tests {
         assert_eq!(length("ta.mom"), "series int (1..=100000)");
         assert_eq!(length("ta.ema"), "simple int (1..=100000)");
         assert_eq!(length("ta.wma"), "series int (1..=100000)");
-        assert_eq!(length("ta.rsi"), "input int (1..=100000)");
+        assert_eq!(length("ta.rsi"), "simple int (1..=100000)");
         assert_eq!(language_item("close").unwrap().detail, "series float");
         assert_eq!(
             language_item("time").unwrap().kind,
