@@ -46,14 +46,14 @@ const EMISSION_REFUSALS: &[(&str, &str, &str, &str)] = &[];
 /// compile accepts. A change here is a change in the corpus or in what is
 /// accepted, and is reviewed in the typed matrix grid and the census first.
 ///
-/// The matrix has 8,227 cells, of which the front end rejects 46. The
+/// The matrix has 8,227 cells, of which the front end rejects 26. The
 /// indicator count over the fixtures is three above the census's 33 because
 /// the census leaves `strategy()` sources out of its indicator column, and
 /// here every program is built both ways.
 const PINNED_COUNTS: &[(&str, &str, usize, usize)] = &[
     // (corpus, build, programs, accepted)
-    ("matrix", "strategy", 8221, 7909),
-    ("matrix", "indicator", 8221, 7909),
+    ("matrix", "strategy", 8201, 7889),
+    ("matrix", "indicator", 8201, 7889),
     ("fixtures", "strategy", 52, 12),
     ("fixtures", "indicator", 52, 36),
     ("fixtures", "strategy+slice", 52, 12),
@@ -470,7 +470,7 @@ const CONTROL: &str = r#"//@version=6
 indicator("eligibility control")
 var int n = 0
 n := 5
-plot(close, "Backtest Signal")
+plot(n > 0 ? close : 0, "Backtest Signal")
 "#;
 
 fn control() -> CsilProgram {

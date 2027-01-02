@@ -114,11 +114,12 @@ pub enum TokenKind {
     /// number literal does not claim the dot.
     Dot,
 
-    /// A `//@version=N` directive comment. The span covers the whole
+    /// A `//@version=N` directive comment, also in a spelling such as
+    /// `// @version = N`. The span covers the whole
     /// directive; the parser re-lexes the number from the source text.
     VersionDirective,
 
-    /// A `//@strategy_alert_message=...` compiler-annotation comment. The span
+    /// A `//@strategy_alert_message ...` compiler-annotation comment. The span
     /// covers the whole line; the parser reads the message text from the source.
     /// Stored as strategy metadata (like `//@version`); the rest-of-line is a
     /// free-form string, so it is not tokenized further.

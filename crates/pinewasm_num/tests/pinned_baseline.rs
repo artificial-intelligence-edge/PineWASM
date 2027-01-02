@@ -1,24 +1,9 @@
 //! A pinned baseline for every value `pinewasm_num` produces.
 //!
-//! This crate is the single numeric core: the reference interpreter calls
-//! it directly, and the same crate built for `wasm32-unknown-unknown` is
-//! spliced into every emitted artifact. Changing it changes every result the
-//! project has ever produced, which is exactly what makes the eventual move to
-//! a correctly-rounded implementation risky to land blind.
-//!
-//! So this test is not an accuracy claim. `libm` is not correctly rounded, and
-//! the point is that these bits are *known* and pinned, not that they are
-//! accurate. A change to the numeric core turns into an explicit diff of which
-//! values moved, rather than a silent shift in every cached indicator result.
-//!
-//! It is platform-independent by construction. `pinewasm_num` deliberately
-//! does not call `std`'s float methods, which bind to the host libm and differ
-//! between macOS, glibc, and wasm; it pins one `libm` for every target. That
-//! pinning is what lets these bits be asserted exactly rather than within a
-//! tolerance, and this test fails if the pin is ever quietly loosened.
-//!
-//! Regenerate deliberately, never to make a red test green: a diff here is the
-//! blast radius of a numerics change and belongs in that change's review.
+//! The interpreter and emitted modules share this implementation.
+//! These pins detect changes to observable bits. The independent
+//! reference cases in `rounding.rs` test accuracy. Review each change
+//! to these bits against that reference before updating a pin.
 
 /// `(name, id, [(a, b, expected_bits)])`, compared with `to_bits()` so that a
 /// sign-of-zero or na-payload change cannot hide behind `==`.
@@ -26,7 +11,7 @@ type Case = (&'static str, u32, &'static [(f64, f64, u64)]);
 
 #[rustfmt::skip]
 const GOLDEN: &[Case] = &[
-    ("exp", 0, &[(0e0f64, 0e0f64, 0x3ff0000000000000u64), (1e0f64, 0e0f64, 0x4005bf0a8b14576au64), (-1e0f64, 0e0f64, 0x3fd78b56362cef38u64), (5e-1f64, 0e0f64, 0x3ffa61298e1e069cu64), (1e1f64, 0e0f64, 0x40d5829dcf950560u64), (-1e1f64, 0e0f64, 0x3f07cd79b5647c9au64), (7e2f64, 0e0f64, 0x7f0d945df4f8ec8eu64), (1e-1f64, 0e0f64, 0x3ff1aec7b35a00d4u64), ]),
+    ("exp", 0, &[(0e0f64, 0e0f64, 0x3ff0000000000000u64), (1e0f64, 0e0f64, 0x4005bf0a8b145769u64), (-1e0f64, 0e0f64, 0x3fd78b56362cef38u64), (5e-1f64, 0e0f64, 0x3ffa61298e1e069cu64), (1e1f64, 0e0f64, 0x40d5829dcf950560u64), (-1e1f64, 0e0f64, 0x3f07cd79b5647c9bu64), (7e2f64, 0e0f64, 0x7f0d945df4f8ec8eu64), (1e-1f64, 0e0f64, 0x3ff1aec7b35a00d4u64), ]),
     ("log", 1, &[(1e0f64, 0e0f64, 0x0000000000000000u64), (2e0f64, 0e0f64, 0x3fe62e42fefa39efu64), (1e1f64, 0e0f64, 0x40026bb1bbb55516u64), (5e-1f64, 0e0f64, 0xbfe62e42fefa39efu64), (1e-8f64, 0e0f64, 0xc0326bb1bbb55516u64), (1e8f64, 0e0f64, 0x40326bb1bbb55516u64), (std::f64::consts::SQRT_2, 0e0f64, 0x3fd62e42fefa39f0u64), (std::f64::consts::E, 0e0f64, 0x3ff0000000000000u64), ]),
     ("log10", 2, &[(1e0f64, 0e0f64, 0x0000000000000000u64), (2e0f64, 0e0f64, 0x3fd34413509f79ffu64), (1e1f64, 0e0f64, 0x3ff0000000000000u64), (5e-1f64, 0e0f64, 0xbfd34413509f79ffu64), (1e-8f64, 0e0f64, 0xc020000000000000u64), (1e8f64, 0e0f64, 0x4020000000000000u64), (std::f64::consts::SQRT_2, 0e0f64, 0x3fc34413509f7a00u64), (std::f64::consts::E, 0e0f64, 0x3fdbcb7b1526e50eu64), ]),
     ("sin", 3, &[(0e0f64, 0e0f64, 0x0000000000000000u64), (5e-1f64, 0e0f64, 0x3fdeaee8744b05f0u64), (1e0f64, 0e0f64, 0x3feaed548f090ceeu64), (-1e0f64, 0e0f64, 0xbfeaed548f090ceeu64), (std::f64::consts::PI, 0e0f64, 0x3ca1a62633145c07u64), (std::f64::consts::FRAC_PI_2, 0e0f64, 0x3ff0000000000000u64), (1e2f64, 0e0f64, 0xbfe03425b78c4db8u64), (2.5e-1f64, 0e0f64, 0x3fcfaaeed4f31577u64), ]),

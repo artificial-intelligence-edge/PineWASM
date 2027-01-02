@@ -80,7 +80,8 @@ pub const SOURCES: &[Source] = &[
         "st.n",
     ),
     source("int.array", Ty::Int, "a = array.new_int(2, 8)", "array.get(a, 0)"),
-    source("int.function", Ty::Int, "f(int a) => a + 1", "f(7)"),
+    // This source also feeds the simple length of ta.ema.
+    source("int.function", Ty::Int, "f(simple int a) => a + 1", "f(7)"),
     source(
         "int.tuple",
         Ty::Int,
