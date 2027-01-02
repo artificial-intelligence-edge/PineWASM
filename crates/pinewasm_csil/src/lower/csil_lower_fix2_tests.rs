@@ -982,6 +982,16 @@ fn popping_instrs() -> Vec<(MirInstr, Vec<u32>)> {
             vec![11, 10],
         ),
         (
+            MirInstr::BuildFootprintRequest {
+                dst,
+                ticks_per_row: v(10),
+                va_percent: v(11),
+                imbalance_percent: v(12),
+                span,
+            },
+            vec![12, 11, 10],
+        ),
+        (
             MirInstr::CallPivotPointLevels {
                 dst,
                 args: vec![v(10), v(11)],
@@ -1229,7 +1239,7 @@ fn every_operand_pop_propagates_its_stack_mismatch() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 61);
+    assert_eq!(cases, 64);
 }
 
 /// With every operand present, each popping instruction lowers: the table's

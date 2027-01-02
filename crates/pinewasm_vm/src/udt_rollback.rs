@@ -59,14 +59,14 @@ impl Vm {
                 continue;
             };
             obj.visit_values(&mut |value| {
-                if let Value::Ref(child) = value {
-                    pending.push(*child);
+                if let Some(child) = value.as_ref() {
+                    pending.push(child);
                 }
             });
             for (_, value) in undo.initial.range((owner, 0)..=(owner, usize::MAX)) {
-                if let Value::Ref(child) = value {
-                    roots.push(*child);
-                    pending.push(*child);
+                if let Some(child) = value.as_ref() {
+                    roots.push(child);
+                    pending.push(child);
                 }
             }
         }
@@ -83,8 +83,7 @@ impl Vm {
             .any(|ty| !ty.varip_fields.is_empty());
         // Replaying an older artifact must retain the old transitive
         // rollback semantics, even for a varip slot reaching a user object.
-        let needs_undo =
-            self.program.header.runtime_abi_version == pinewasm_csil::VARIP_FIELDS_ABI_VERSION;
+        let needs_undo = pinewasm_csil::rolls_back_fields(&self.program);
         self.field_undo = needs_undo.then(|| FieldUndo {
             frontier: self.heap.arena_len(),
             initial: BTreeMap::new(),
@@ -113,8 +112,8 @@ impl Vm {
                 }
             }
             obj.visit_values(&mut |v| {
-                if let Value::Ref(child) = v {
-                    pending.push(*child);
+                if let Some(child) = v.as_ref() {
+                    pending.push(child);
                 }
             });
         }
@@ -145,10 +144,10 @@ impl Vm {
             // References into the bar-start heap denote the original object.
             // Restore their stable IDs without treating them as persistent
             // edges. An independently rooted alias still sees the same object.
-            if let (Some(original), Ok((restored, remap))) = (change.original_ref, &mut merged) {
+            if let (Some(original), Ok((restored, remap))) = (change.original, &mut merged) {
                 if let Some(&owner) = remap.get(&change.owner) {
                     if let Some(HeapObj::Object { fields, .. }) = restored.get_mut(owner) {
-                        fields[change.index] = Value::Ref(original);
+                        fields[change.index] = original;
                     }
                 }
             }
@@ -168,7 +167,8 @@ struct HiddenField {
     owner: HandleId,
     index: usize,
     current: Value,
-    original_ref: Option<HandleId>,
+    /// A reference into the bar-start heap, with its access mode.
+    original: Option<Value>,
 }
 
 /// Walk only retained objects. Cycles and aliases must project each field
@@ -190,8 +190,8 @@ fn project(
         }
         let Some(obj) = heap.get(owner) else { continue };
         let mut follow = |value: &Value| {
-            if let Value::Ref(child) = value {
-                pending.push(*child);
+            if let Some(child) = value.as_ref() {
+                pending.push(child);
             }
         };
         let ty = match obj {
@@ -211,9 +211,13 @@ fn project(
                     Some(HeapObj::Object { fields, .. }) => fields.get(index),
                     _ => undo.initial.get(&(owner, index)),
                 };
-                let (replacement, original_ref) = match original.unwrap_or(value) {
-                    Value::Ref(old) if old.index() < undo.frontier && base.get(*old).is_some() => {
-                        (Value::Na, Some(*old))
+                let (replacement, original) = match original.unwrap_or(value) {
+                    first
+                        if first.as_ref().is_some_and(|old| {
+                            old.index() < undo.frontier && base.get(old).is_some()
+                        }) =>
+                    {
+                        (Value::Na, Some(first.clone()))
                     }
                     _ if original.is_none() => {
                         follow(value);
@@ -225,7 +229,7 @@ fn project(
                     owner,
                     index,
                     current: std::mem::replace(value, replacement),
-                    original_ref,
+                    original,
                 });
             }
             follow(value);

@@ -205,6 +205,7 @@ fn realtime_varip_retains_selected_ticks_and_var_rolls_back() {
             volume: 1000.0,
             time: 1_700_000_060_000,
             trading_day: None,
+            time_now: None,
             is_bar_close: ordinal == 2,
         })
         .collect();

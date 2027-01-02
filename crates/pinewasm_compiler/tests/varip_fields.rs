@@ -41,6 +41,7 @@ fn trace_program(p: &CsilProgram, updates: &[(usize, bool)]) -> Vec<Vec<f64>> {
             volume: 1.0,
             time: 1000 + i64::try_from(bar_index).unwrap() * 60_000,
             trading_day: None,
+            time_now: None,
             is_bar_close,
         })
         .collect();
@@ -440,4 +441,50 @@ fn only_a_slot_that_can_hold_a_user_object_needs_the_field_rollback() {
     forged.series_slots[held].user_objects = true;
     forged.header.runtime_abi_version = VARIP_FIELDS_ABI_VERSION;
     assert!(validate(&forged).is_err());
+}
+
+/// A script can need the field rollback and another versioned feature. Its
+/// number is the higher one, and both features work.
+#[test]
+fn field_rollback_works_beside_a_ta_parameter_read_on_the_call() {
+    for (call, runtime) in [
+        ("ta.sma(close, 2)", false),
+        // The multiplier and the length are read when the call runs.
+        ("array.from(ta.bbw(close, 2, 1 + n * 0.5)).size()", true),
+        ("ta.stdev(close, 1 + n / 2)", true),
+    ] {
+        let p = program(&format!(
+            "type Counter
+    int bars = 0
+    varip int ticks = 0
+n = input.int(2)
+varip c = Counter.new()
+c.bars += 1
+c.ticks += 1
+plot(c.bars)
+plot(c.ticks)
+plot(nz({call}) * 0)"
+        ));
+        assert_eq!(
+            p.ta_states.iter().any(|decl| decl.runtime_params != 0),
+            runtime,
+            "{call}"
+        );
+        assert_eq!(p.header.runtime_abi_version, VARIP_FIELDS_ABI_VERSION);
+        validate(&p).unwrap();
+        assert_eq!(
+            trace_program(&p, THREE),
+            [[2.0, 2.0, 0.0], [2.0, 3.0, 0.0], [2.0, 4.0, 0.0]],
+            "{call}"
+        );
+        // The number of the other feature alone does not allow the fields.
+        for abi in [
+            pinewasm_csil::TA_RUNTIME_PARAMETER_ABI_VERSION,
+            pinewasm_csil::TA_RUNTIME_LENGTH_ABI_VERSION,
+        ] {
+            let mut forged = p.clone();
+            forged.header.runtime_abi_version = abi;
+            assert!(validate(&forged).is_err(), "{call} at {abi}");
+        }
+    }
 }

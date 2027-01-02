@@ -245,8 +245,8 @@ fn c2_unpaired_levels_are_untouched() {
 #[test]
 fn c3_only_the_missing_margin_is_added() {
     golden(
-        "//@version=5\nstrategy(\"C3 short only\", margin_short = 30)\n",
-        "//@version=6\nstrategy(\"C3 short only\", margin_short = 30, margin_long = 0)\n",
+        "//@version=5\nstrategy(\"C3 short only\", margin_short = 30)\nplot(close)\n",
+        "//@version=6\nstrategy(\"C3 short only\", margin_short = 30, margin_long = 0)\nplot(close)\n",
         Compile::Yes,
     );
 }
@@ -285,6 +285,85 @@ fn d1_numbers_used_as_conditions_in_functions_loops_and_switches() {
             "plot(f(1) + (g ? 1 : 0) + k + m)\n",
         ),
         Compile::Yes,
+    );
+}
+
+#[test]
+fn d1_methods_on_built_in_values() {
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"D1 lists\", overlay = true)\n",
+            "method twice(float x) => x * 2\n",
+            "if line.all.size()\n    line.all.first().delete()\n",
+            "plot(close.twice() and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"D1 lists\", overlay = true)\n",
+            "method twice(float x) => x * 2\n",
+            "if bool(line.all.size())\n    line.all.first().delete()\n",
+            "plot(bool(close.twice()) and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        Compile::Yes,
+    );
+}
+
+#[test]
+fn d1_methods_on_values_in_a_namespace_of_functions() {
+    // `syminfo.mintick` is a value, although `syminfo.` also holds functions.
+    // `strategy.closedtrades` is both: `profit` is one of its functions.
+    for (call, wrapped) in [
+        ("strategy.position_size.twice()", true),
+        ("strategy.opentrades.capital_held.twice()", true),
+        ("strategy.closedtrades.next()", true),
+        ("syminfo.mintick.twice()", true),
+        ("timeframe.multiplier.next()", true),
+        ("math.pi.twice()", true),
+        ("ta.obv.twice()", true),
+        ("syminfo.ticker.known()", false),
+        ("timeframe.isintraday.flip()", false),
+        ("strategy.closedtrades.profit(0)", true),
+    ] {
+        let script = |version: u8, condition: &str| {
+            format!(
+                "//@version={version}\nstrategy(\"D1 values\", overlay = true, margin_long = 100, margin_short = 100)\n\
+                 method twice(float x) => x * 2\nmethod next(int x) => x + 1\n\
+                 method known(string x) => x != \"\"\nmethod flip(bool x) => not x\n\
+                 plot({condition} ? 1 : 0)\n"
+            )
+        };
+        let expected = if wrapped {
+            format!("bool({call})")
+        } else {
+            call.to_owned()
+        };
+        golden(&script(5, call), &script(6, &expected), Compile::Yes);
+    }
+}
+
+#[test]
+fn d1_an_import_or_an_enum_with_the_name_of_the_namespace() {
+    // An import does not hide the list of drawings, but it hides `math.pi`.
+    // An enum hides the constants of the same namespace.
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"D1 names\", overlay = true)\n",
+            "import me/Lines/1 as line\nimport me/Numbers/1 as math\n",
+            "enum text\n    align_top\n",
+            "method count(float x) => 1\nmethod count(text x) => 1\n",
+            "if line.all.size()\n    line.all.clear()\n",
+            "plot(math.pi.count() ? 1 : 0)\n",
+            "plot(close > open and line.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"D1 names\", overlay = true)\n",
+            "import me/Lines/1 as line\nimport me/Numbers/1 as math\n",
+            "enum text\n    align_top\n",
+            "method count(float x) => 1\nmethod count(text x) => 1\n",
+            "if bool(line.all.size())\n    line.all.clear()\n",
+            "plot(math.pi.count() ? 1 : 0)\n",
+            "plot(close > open and line.all.size() > 1 ? 1 : 0)\n",
+        ),
+        Compile::No,
     );
 }
 
@@ -454,8 +533,8 @@ fn d4a_explicit_constants_are_untouched() {
 #[test]
 fn d4b_na_branch_in_a_function_ternary() {
     golden(
-        "//@version=5\nindicator(\"D4b nest\")\nf(bool dots) =>\n    dots ? plot.style_circles : na\nplot(close, style = f(input.bool(true)))\n",
-        "//@version=6\nindicator(\"D4b nest\")\nf(bool dots) =>\n    dots ? plot.style_circles : plot.style_line\nplot(close, style = f(input.bool(true)))\n",
+        "//@version=5\nindicator(\"D4b nest\")\nf(dots) =>\n    dots ? plot.style_circles : na\nplot(close, style = f(input.bool(true)))\n",
+        "//@version=6\nindicator(\"D4b nest\")\nf(dots) =>\n    dots ? plot.style_circles : plot.style_line\nplot(close, style = f(input.bool(true)))\n",
         Compile::Yes,
     );
 }
@@ -489,7 +568,7 @@ fn d4c_function_ending_in_a_statement_switch_or_if() {
         concat!(
             "//@version=5\nindicator(\"D4c tail\")\n",
             "st(x) =>\n    switch x\n        1 => hline.style_dashed\n        2 => hline.style_dotted\n",
-            "pl(bool c) =>\n    if c\n        plot.style_histogram\n",
+            "pl(c) =>\n    if c\n        plot.style_histogram\n",
             "g = input.int(1)\n",
             "hline(1, linestyle = st(g))\n",
             "plot(close, style = pl(input.bool(true)))\n",
@@ -497,7 +576,7 @@ fn d4c_function_ending_in_a_statement_switch_or_if() {
         concat!(
             "//@version=6\nindicator(\"D4c tail\")\n",
             "st(x) =>\n    switch x\n        1 => hline.style_dashed\n        2 => hline.style_dotted\n        => hline.style_solid\n",
-            "pl(bool c) =>\n    if c\n        plot.style_histogram\n    else\n        plot.style_line\n",
+            "pl(c) =>\n    if c\n        plot.style_histogram\n    else\n        plot.style_line\n",
             "g = input.int(1)\n",
             "hline(1, linestyle = st(g))\n",
             "plot(close, style = pl(input.bool(true)))\n",
@@ -508,7 +587,7 @@ fn d4c_function_ending_in_a_statement_switch_or_if() {
 
 #[test]
 fn d4c_statement_tail_findings_carry_their_class() {
-    let input = "//@version=5\nindicator(\"D4c classes\")\nst(x) =>\n    switch x\n        1 => hline.style_dashed\npl(bool c) =>\n    if c\n        plot.style_histogram\nhline(1, linestyle = st(input.int(1)))\nplot(close, style = pl(input.bool(true)))\n";
+    let input = "//@version=5\nindicator(\"D4c classes\")\nst(x) =>\n    switch x\n        1 => hline.style_dashed\npl(c) =>\n    if c\n        plot.style_histogram\nhline(1, linestyle = st(input.int(1)))\nplot(close, style = pl(input.bool(true)))\n";
     default_finding(
         input,
         "D4c",
@@ -703,6 +782,63 @@ fn e1_ternary_branch_inside_a_library_method() {
             "//@version=6\n// @description Swing helpers.\nlibrary(\"SwingHelpers\")\n",
             "export type Swing\n    float price\n",
             "export method holds(Swing self) =>\n    bool __v6_1 = if na(self)\n        false\n    else\n        __v6_2 = ta.cross(close, self.price)\n        close[1] >= self.price or __v6_2\n    __v6_1\n",
+        ),
+        Compile::Yes,
+    );
+}
+
+/// A library can take the place of `math.round`, and its function may have effects.
+#[test]
+fn e1_calls_through_an_alias_named_like_a_namespace() {
+    let script = |version: u32, import: &str, body: &str| {
+        format!("//@version={version}\nindicator(\"E1 alias\")\n{import}{body}plotshape(x)\n")
+    };
+    let import = "import me/M/1 as math\n";
+    golden(
+        &script(5, import, "x = close > open and math.round(close) > 5\n"),
+        &script(
+            6,
+            import,
+            "__v6_1 = math.round(close) > 5\nx = close > open and __v6_1\n",
+        ),
+        Compile::No,
+    );
+    golden(
+        &script(
+            5,
+            import,
+            "f() => math.round(close) > 5\nx = close > open and f()\n",
+        ),
+        &script(
+            6,
+            import,
+            "f() => math.round(close) > 5\n__v6_1 = f()\nx = close > open and __v6_1\n",
+        ),
+        Compile::No,
+    );
+    untouched(
+        &script(5, "", "x = close > open and math.round(close) > 5\n"),
+        "E1",
+    );
+}
+
+#[test]
+fn e1_methods_on_a_drawing_list() {
+    // `seen` counts its calls, so v6 must still call it on every bar. The
+    // built-in `size` has no state and stays inside the condition.
+    golden(
+        concat!(
+            "//@version=5\nindicator(\"E1 lists\", overlay = true)\n",
+            "method seen(array<label> self) =>\n    var n = 0\n    n := n + array.size(self)\n    n\n",
+            "plot(close > open and label.all.seen() > 1 ? 1 : 0)\n",
+            "plot(close > open and label.all.size() > 1 ? 1 : 0)\n",
+        ),
+        concat!(
+            "//@version=6\nindicator(\"E1 lists\", overlay = true)\n",
+            "method seen(array<label> self) =>\n    var n = 0\n    n := n + array.size(self)\n    n\n",
+            "__v6_1 = label.all.seen() > 1\n",
+            "plot(close > open and __v6_1 ? 1 : 0)\n",
+            "plot(close > open and label.all.size() > 1 ? 1 : 0)\n",
         ),
         Compile::Yes,
     );
@@ -1249,6 +1385,73 @@ fn review_findings_do_not_fire_on_safe_sites() {
             result.findings
         );
     }
+}
+
+// -- D-14 --------------------------------------------------------------------
+
+/// A library under the name of a namespace can replace its functions, and the
+/// migrator does not see which. The rewrites stay, and each one asks for a review.
+#[test]
+fn rewrites_of_calls_that_a_library_may_answer_need_review() {
+    let script = |head: &str, alias: &str, body: &str| {
+        format!("//@version=5\n{head}\nimport me/M/1 as {alias}\n{body}\n")
+    };
+    let strategy = "strategy(\"t\", margin_long = 0, margin_short = 0)";
+    for (head, alias, body, callee) in [
+        (
+            strategy,
+            "strategy",
+            "strategy.entry(\"a\", 1.0, when = close > open)",
+            "strategy.entry",
+        ),
+        ("indicator(\"t\")", "label", "label.new(1, 2)", "label.new"),
+        (
+            "indicator(\"t\")",
+            "math",
+            "plot(math.max(5, 2) / 2)",
+            "math.max",
+        ),
+    ] {
+        default_finding(
+            &script(head, alias, body),
+            "D-14",
+            callee,
+            RuleClass::Diagnostic,
+            Severity::Warning,
+        );
+        // Under another alias nothing changes, and no review is needed.
+        let other = script(head, "m", &body.replace(&format!("{alias}."), "m."));
+        untouched_text(&other);
+    }
+}
+
+#[test]
+fn calls_that_no_rewrite_touches_need_no_library_review() {
+    let source = "//@version=5\nindicator(\"t\")\nimport me/M/1 as ta\nimport me/N/1 as math\nx = ta.sma(close, 2)\ny = close > open and ta.rsi(close, 14) > 50\nplot(math.max(5, 2) + x)\nplotshape(y)\n";
+    let result = migrate(source, &MigrationOptions::default());
+    assert!(result.output.contains("__v6_1 = ta.rsi(close, 14) > 50"));
+    assert!(
+        result.findings.iter().all(|f| f.rule != "D-14"),
+        "{:?}",
+        result.findings
+    );
+    // A constructor with type arguments is always the built-in.
+    untouched_text("//@version=5\nindicator(\"t\")\nimport me/M/1 as array\ny = close > open and array.new<float>(2).size() > 1\nplotshape(y)\n");
+    // The same rewrite of the built-in, without an import.
+    let plain = "//@version=5\nindicator(\"t\")\nplot(math.max(5, 2) / 2)\n";
+    let result = migrate(plain, &MigrationOptions::default());
+    assert!(result.output.contains("int(math.max(5, 2) / 2)"));
+    assert!(!result.needs_review(), "{:?}", result.findings);
+}
+
+/// The only change is the version directive.
+fn untouched_text(input: &str) {
+    let result = migrate(input, &MigrationOptions::default());
+    assert_eq!(
+        result.output,
+        input.replacen("//@version=5", "//@version=6", 1)
+    );
+    assert!(!result.needs_review(), "{:?}", result.findings);
 }
 
 /// The coverage table in docs/migration.md names tests that exist, and
