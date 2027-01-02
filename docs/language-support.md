@@ -4049,7 +4049,7 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.reverse(id)` | void | Reverse the element order across both axes. |
 | `matrix.transpose(id)` | `matrix<T>` | New transposed matrix. |
 | `matrix.reshape(id, rows, columns)` | void | In-place reshape (same element count). |
-| `matrix.submatrix(id, [from_row], [to_row], [from_column], [to_column])` | `matrix<T>` | Copy a rectangular region. Omitted starts default to zero and exclusive ends to the current dimensions after evaluating explicit arguments. |
+| `matrix.submatrix(id, [from_row], [to_row], [from_column], [to_column])` | `matrix<T>` | Copy a rectangular region. Omitted starts default to zero and exclusive ends to the current dimensions after evaluating explicit arguments. Each start must be strictly less than its end, so an empty matrix has no submatrix, even with every bound omitted. |
 | `matrix.concat(id1, id2)` | `matrix<T>` | Append `id2`'s rows to `id1` (same column count); returns `id1`. |
 | `matrix.sum(id, matrix\|scalar)` / `matrix.diff(id, matrix\|scalar)` | `matrix<float>` | Elementwise (shape-checked) or scalar-broadcast add/subtract. |
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
