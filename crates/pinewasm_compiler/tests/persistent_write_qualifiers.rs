@@ -832,6 +832,7 @@ plot(flag ? 1 : 0)
 indicator("Local qualifier safeguard")
 var bool flag = true
 unused(bool flag) =>
+    flag = not flag
     flag := not flag
     flag
 plot(close, force_overlay=flag)

@@ -19,7 +19,7 @@ use crate::{
     AlertEvent, AotVmState, Drawings, LogEntry, MarketData, RunOptions, RuntimeError,
     StrategyOutcome,
 };
-use pinewasm_csil::CsilProgram;
+use pinewasm_csil::{CsilInstr, CsilProgram};
 use pinewasm_hir::PureFunc;
 use pinewasm_mir::{HandleId, Value};
 use std::sync::Arc;
@@ -644,12 +644,25 @@ impl VmHost {
         self.core.state.take_alerts()
     }
 
+    /// The interpreter's message when it rejects this run's market data
+    /// ([`MarketData::validate`]), or `None` for data it accepts. The run
+    /// must then use the interpreter, for an indicator as for a strategy.
+    /// The module's first host call returns `ABI_MISMATCH` with this message
+    /// and [`VmHost::drain_strategy`] refuses with it, but a module that
+    /// makes no host call reads its lanes unchecked, so the loader should
+    /// check this before the run.
+    pub fn data_refusal(&self) -> Option<&str> {
+        self.core.state.data_refusal()
+    }
+
     /// Why this run's `strategy()` must rerun on the interpreter
     /// (a declaration setting, or a bar among the host's `bars` that the
     /// native bar loop cannot follow), or `None` when it can run natively.
     /// A strategy module's first host call returns `ABI_MISMATCH` with this
     /// reason, and [`VmHost::drain_strategy`] refuses, so the loader may
-    /// check it first and skip the run.
+    /// check it first and skip the run. Market data the interpreter rejects
+    /// are a reason here too, but both calls then give the message of
+    /// [`VmHost::data_refusal`] instead of this one.
     pub fn strategy_refusal(&self) -> Option<&'static str> {
         self.core.state.strategy_refusal(self.core.bars)
     }
@@ -662,13 +675,17 @@ impl VmHost {
     /// stream, so drain this before [`VmHost::drain_alerts`]. `Ok(None)` for
     /// an indicator, an already-drained run, or a run that stopped before its
     /// first bar ([`pre_bar_status`]), which the interpreter reports with no
-    /// strategy results; `Err` with the [`VmHost::strategy_refusal`] reason
-    /// when the run must use the interpreter.
+    /// strategy results; `Err` with the [`VmHost::data_refusal`] or
+    /// [`VmHost::strategy_refusal`] reason when the run must use the
+    /// interpreter.
     pub fn drain_strategy(
         &mut self,
         status: i32,
         bars_executed: u32,
     ) -> Result<Option<StrategyOutcome>, String> {
+        if let Some(why) = self.data_refusal() {
+            return Err(why.to_string());
+        }
         if let Some(why) = self.strategy_refusal() {
             return Err(why.to_string());
         }
@@ -710,6 +727,11 @@ impl VmHost {
             gc_site::COLLECT => return self.gc_collect(bar, cells, false),
             gc_site::COLLECT_IF_DUE => return self.gc_collect(bar, cells, true),
             _ => {}
+        }
+        // Data the interpreter rejects reroutes the run before any effect.
+        if let Some(why) = self.core.state.data_refusal() {
+            self.core.mismatch = Some(why.to_string());
+            return vm_status::ABI_MISMATCH;
         }
         // A strategy module's broker follows the module's bars; one this run
         // cannot follow, or a call for a bar the broker has already closed,
@@ -902,12 +924,19 @@ impl VmHost {
                 vm_status::ABI_MISMATCH
             }
             native_status::HISTORY_LIMIT => {
-                // The module stops only on an offset past the limit.
-                let limit = u64::from(self.core.program.metadata.max_bars_back);
+                // The module stops only on an offset past the limit of the
+                // series that the instruction reads.
+                let max_bars_back = self.core.program.metadata.max_bars_back;
+                let limit = match self.core.program.main().code.get(pc as usize) {
+                    Some(CsilInstr::ReadBuiltinDynamic { source }) => {
+                        source.history_limit(max_bars_back)
+                    }
+                    _ => max_bars_back,
+                };
                 let offset = cells
                     .get(1)
                     .and_then(|&cell| u64::try_from(cell).ok())
-                    .filter(|&offset| offset > limit);
+                    .filter(|&offset| offset > u64::from(limit));
                 let Some(offset) = offset else {
                     self.core.mismatch =
                         Some("a history stop without an offset past max_bars_back".to_string());
@@ -922,7 +951,7 @@ impl VmHost {
                         self.core.bars,
                         bar as usize,
                     )
-                    .dynamic_history_too_deep(offset, pc as usize);
+                    .dynamic_history_too_deep(offset, limit, pc as usize);
                 self.core.error = Some(error);
                 vm_status::HOST_ERROR
             }
@@ -2579,6 +2608,58 @@ mod tests {
         let mut host = host_with(options);
         assert_eq!(host.input_cell(string_input), Ok(Some(slow)));
         assert_eq!(host.core.strings.len() as i64, pool, "no new entry");
+    }
+
+    /// A linked host draws from the run seed on every call, and a reset starts
+    /// the stream again with the same seed. The literals are draws 0 to 2 of
+    /// the seed, calculated outside of the VM.
+    #[test]
+    fn a_linked_host_keeps_the_run_seed_over_a_reset() {
+        let source = "//@version=6\nindicator(\"t\")\nplot(math.random())\n";
+        let (program, data) = differential_host(source);
+        let pc = program
+            .main()
+            .code
+            .iter()
+            .position(|instr| matches!(instr, CsilInstr::CallPure { .. }))
+            .unwrap();
+        let site = SiteSpec {
+            pc: pc as u32,
+            args: vec![tag::F64; 2],
+            ret: Some(tag::F64),
+        };
+        for (random_seed, draws) in [
+            (
+                Some(-7),
+                [0.4223342175278125, 0.4786370309856862, 0.9070014883393078],
+            ),
+            (
+                None,
+                [0.9843323055455528, 0.8873841623658728, 0.1529925589376323],
+            ),
+        ] {
+            let options = RunOptions {
+                random_seed,
+                ..RunOptions::default()
+            };
+            let mut host = VmHost::new(
+                program.clone(),
+                data.clone(),
+                options,
+                3,
+                vec![site.clone()],
+            )
+            .linked();
+            for _ in 0..2 {
+                for (bar, draw) in draws.into_iter().enumerate() {
+                    let one = 1.0_f64.to_bits() as i64;
+                    let mut cells = [1_000_000, 0, one];
+                    assert_eq!(host.vm_call(0, bar as u32, &mut cells), 0, "{cells:?}");
+                    assert_eq!(f64::from_bits(cells[1] as u64), draw, "bar {bar}");
+                }
+                host.reset();
+            }
+        }
     }
 
     /// Differential test of `vm_call`: `vm_call` (through `vm_call_protocol`

@@ -221,7 +221,7 @@ fn source_emitted_dynamic_history_matches_offset_outcomes() {
     assert_eq!(outcome.plots[0].values, vec![Value::Na; 5]);
 
     // A statically typed int offset can carry a fractional value; history
-    // offsets truncate it toward zero.
+    // offsets round it down.
     let mut fractional = program.clone();
     fractional.functions[0].budget_reference = None;
     fractional.functions[0].code[input_read] = CsilInstr::PushF64(pinewasm_csil::F64Bits::new(1.5));
@@ -238,4 +238,11 @@ fn source_emitted_dynamic_history_matches_offset_outcomes() {
             Value::Float(41.0)
         ]
     );
+
+    // -0.5 is -1, a bar that does not exist.
+    fractional.functions[0].code[input_read] =
+        CsilInstr::PushF64(pinewasm_csil::F64Bits::new(-0.5));
+    let outcome = pinewasm_vm::run(&fractional, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.plots[0].values, vec![Value::Na; 5]);
 }

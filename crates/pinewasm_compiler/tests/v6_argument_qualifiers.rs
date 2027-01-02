@@ -361,7 +361,7 @@ fn the_series_flags_of_other_requests_stay_accepted() {
 /// passed, so the check follows each call.
 #[test]
 fn the_checks_follow_values_through_functions_and_libraries() {
-    let send = "send(string freq) =>\n    alert(\"m\", freq)\n    0\n";
+    let send = "send(freq) =>\n    alert(\"m\", freq)\n    0\n";
     assert_accepted(&format!("{send}x = send(alert.freq_all)"));
     assert_accepted(&format!("{send}x = send(input.string(\"alert.freq_all\"))"));
     assert_refused(
@@ -382,20 +382,14 @@ fn the_checks_follow_values_through_functions_and_libraries() {
         "series",
     );
 
-    let library = "//@version=6\nlibrary(\"L\")\nexport send(string freq) =>\n    alert(\"m\", freq)\n    0\n";
-    let alone = compile(library, CompileOptions::default());
-    assert!(alone.success, "{:?}", alone.diagnostics);
-    for (freq, accepted) in [
-        ("alert.freq_all", true),
-        ("input.string(\"alert.freq_all\")", true),
-        ("str.tostring(close)", false),
-    ] {
-        let source = format!(
-            "//@version=6\nindicator(\"I\")\nimport user/L/1 as lib\nx = lib.send({freq})\nplot(close)\n"
-        );
+    // An exported parameter has a type and is `simple` or `series`, so it can
+    // never be the frequency. A constant in the library can.
+    for (freq, accepted) in [("freq", false), ("alert.freq_all", true)] {
+        let library = format!("//@version=6\nlibrary(\"L\")\nexport send(string freq) =>\n    alert(freq, {freq})\n    0\n");
+        let source = "//@version=6\nindicator(\"I\")\nimport user/L/1 as lib\nx = lib.send(alert.freq_all)\nplot(close)\n";
         let result = compile_with_libraries(
-            &source,
-            &[("user/L/1".to_string(), library.to_string())],
+            source,
+            &[("user/L/1".to_string(), library)],
             CompileOptions::default(),
         );
         assert_eq!(result.success, accepted, "{freq}: {:?}", result.diagnostics);
@@ -408,7 +402,7 @@ fn the_checks_follow_values_through_functions_and_libraries() {
 /// condition around that block does not decide which value the variable has.
 #[test]
 fn a_local_variable_does_not_take_the_condition_around_its_block() {
-    let pick = "pick(string s) =>\n    r = alert.freq_all\n    if s == \"Bar\"\n        r := alert.freq_once_per_bar\n    r\n";
+    let pick = "pick(s) =>\n    r = alert.freq_all\n    if s == \"Bar\"\n        r := alert.freq_once_per_bar\n    r\n";
     for body in [
         &format!("{pick}if close > 1\n    alert(\"m\", pick(input.string(\"Bar\")))"),
         &format!("{pick}if close > 1\n    alert(\"m\", pick(\"Bar\"))"),
@@ -537,4 +531,26 @@ fn a_value_that_changes_later_in_the_loop_is_refused() {
     // A loop that changes something else, and a copy from before the loop.
     assert_accepted("f = input.string(\"alert.freq_all\")\nn = 0\nfor i = 0 to 1\n    alert(\"m\", f)\n    n += 1");
     assert_accepted("f = alert.freq_all\ng = f\nfor i = 0 to 1\n    alert(\"m\", g)\n    f := alert.freq_once_per_bar");
+}
+
+/// A parameter with a type and no qualifier is `series` or `simple`, as in a
+/// plot title.
+#[test]
+fn a_typed_parameter_supplies_no_const_or_input_argument() {
+    for (ty, argument, body) in [
+        ("string", ("alertcondition", "title", "const"), "alertcondition(true, pass(\"a\"), \"b\")"),
+        ("string", ("alertcondition", "message", "const"), "alertcondition(true, \"a\", pass(\"b\"))"),
+        ("string", ("alert", "freq", "input"), "alert(\"a\", pass(alert.freq_all))"),
+        (
+            "bool",
+            ("request.security", "ignore_invalid_symbol", "input"),
+            "x = request.security(syminfo.tickerid, \"1D\", close, ignore_invalid_symbol = pass(true))",
+        ),
+    ] {
+        let (call, name, allowed) = argument;
+        let typed = format!("pass({ty} v) => v\n{body}");
+        assert_refused(&typed, call, name, allowed, "series");
+        assert_accepted(&typed.replace(&format!("{ty} v"), &format!("const {ty} v")));
+        assert_accepted(&typed.replace(&format!("{ty} v"), "v"));
+    }
 }

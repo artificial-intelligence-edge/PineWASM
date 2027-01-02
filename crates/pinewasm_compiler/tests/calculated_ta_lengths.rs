@@ -325,7 +325,7 @@ fn request_atr_follows_a_direct_input() {
 }
 
 #[test]
-fn request_atr_of_a_negated_input_keeps_the_default_and_warns() {
+fn request_atr_of_a_negated_input_follows_the_input() {
     let source = "//@version=6\nindicator(\"negated\")\nn = input.int(-14)\nplot(request.security(syminfo.tickerid, \"1D\", ta.atr(-n)))\n";
     let literal = |length: i64| {
         format!(
@@ -334,21 +334,16 @@ fn request_atr_of_a_negated_input_keeps_the_default_and_warns() {
     };
     let result = compiled(source);
     assert!(result.success, "{:?}", result.diagnostics);
-    assert_eq!(codes(&result), vec!["W0010"]);
-    let warning = &result.diagnostics[0];
-    assert!(
-        warning
-            .labels
-            .iter()
-            .all(|label| !label.message.contains("another symbol")),
-        "{warning:?}"
-    );
+    assert!(codes(&result).is_empty());
     let program = result.program.as_ref().unwrap();
     assert!(program.ta_input_formulas.is_empty());
     assert!(inline_formulas(program).is_empty());
-    let default = plots(&run(&literal(14), &[]));
-    assert_eq!(plots(&run(source, &[])), default);
-    assert_eq!(plots(&run(source, &[(0, -20)])), default);
+    for (selected, length) in [(&[][..], 14), (&[(0, -20)][..], 20)] {
+        assert_eq!(
+            plots(&run(source, selected)),
+            plots(&run(&literal(length), &[]))
+        );
+    }
 }
 
 fn compiled(source: &str) -> pinewasm_compiler::CompileResult {
@@ -1111,11 +1106,12 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
 }
 
 #[test]
-fn a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
+fn a_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
     for func in ["wma", "ema", "hma", "rma"] {
+        let qualifier = if func == "wma" { "series" } else { "simple" };
         let source = format!(
             "//@version=6\nindicator('Guarded length')\nn = input.int(0)\n\
-             f(series int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
+             f({qualifier} int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
         );
         let reference = plots(&run(
             &script("", &format!("plot(close)\nplot(ta.{func}(close, 3))")),
@@ -1237,18 +1233,16 @@ fn a_wrapped_extremum_exceeding_the_formula_budget_still_follows_its_input() {
     }
 }
 
-/// Lengths that no formula can express keep their existing route: a run-time
-/// length where the function has one, in a request as well. Where it has none, a
-/// calculation that folds at compile time keeps the value the input defaults
-/// give (`W0010`), and any other form is an error.
+/// The call reads a length that no formula can express when it runs, in a
+/// request as well.
 #[test]
-fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
-    for (length, rsi_codes) in [
-        ("n / 2", ["W0010"]),
-        ("int(n / 2)", ["W0010"]),
-        ("n > 5 ? n : 5", ["E0219"]),
-    ] {
-        let source = script("", &format!("plot(ta.sma(close, {length}))"));
+fn calculated_lengths_that_no_formula_can_express_are_read_by_the_call() {
+    let lengths = ["n / 2", "int(n / 2)", "n > 5 ? n : 5"];
+    for (function, length) in ["ta.sma", "ta.rsi"]
+        .into_iter()
+        .flat_map(|function| lengths.map(|length| (function, length)))
+    {
+        let source = script("", &format!("plot({function}(close, {length}))"));
         let result = compiled(&source);
         assert!(result.success, "{length}: {:?}", result.diagnostics);
         assert!(codes(&result).is_empty(), "{length}");
@@ -1256,14 +1250,9 @@ fn calculated_lengths_that_do_not_fold_keep_their_existing_route() {
             result.program.unwrap().ta_input_formulas.is_empty(),
             "{length}"
         );
-        let rsi = compiled(&script("", &format!("plot(ta.rsi(close, {length}))")));
-        assert_eq!(codes(&rsi), rsi_codes, "{length}");
-        if let Some(program) = rsi.program {
-            assert!(program.ta_input_formulas.is_empty(), "{length}");
-        }
         // A request of the chart's own timeframe reads the chart's bars.
         let both = format!(
-            "plot(request.security(syminfo.tickerid, timeframe.period, ta.sma(close, {length})))\nplot(ta.sma(close, {length}))"
+            "plot(request.security(syminfo.tickerid, timeframe.period, {function}(close, {length})))\nplot({function}(close, {length}))"
         );
         let result = run(&script("", &both), &[(0, 9)]);
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
@@ -1387,10 +1376,10 @@ fn a_guarded_default_out_of_range_fails_only_its_own_run() {
     }
 }
 
-/// A request has no run-time window. A guarded length there is always fixed:
-/// it follows the input through its formula, or keeps the default and warns.
+/// A guarded length in a request follows the input through its formula. One
+/// without a formula runs in a program, which follows it too.
 #[test]
-fn a_guarded_length_in_a_request_is_always_fixed() {
+fn a_guarded_length_in_a_request_follows_the_input() {
     for call in [
         "ta.sma(close, LEN)",
         "ta.wma(close, LEN)",
@@ -1405,13 +1394,13 @@ fn a_guarded_length_in_a_request_is_always_fixed() {
             );
             script("", &format!("plot({request})"))
         };
-        for (length, warned, at_20) in [
-            ("nz(n)", 0, 20),
-            ("math.max(nz(n, 0), 2)", 0, 20),
-            ("nz(n + 1)", 1, 11),
+        for (length, at_20) in [
+            ("nz(n)", 20),
+            ("math.max(nz(n, 0), 2)", 20),
+            ("nz(n + 1)", 21),
         ] {
             let result = run(&source(length), &[(0, 20)]);
-            assert_eq!(warnings(&result, "W0010"), warned, "{call} {length}");
+            assert_eq!(warnings(&result, "W0010"), 0, "{call} {length}");
             assert_eq!(
                 plots(&result),
                 plots(&run(&source(&at_20.to_string()), &[])),
@@ -1626,8 +1615,7 @@ fn a_skipped_call_whose_length_can_divide_by_zero_still_runs() {
     }
 }
 
-/// Extrema retain present observations across skipped calls in either form.
-/// Other statistics still read chart slots at run time. A repeated `while`
+/// Windows retain present observations across skipped calls. A repeated `while`
 /// check can replace the current observation in a run-time window.
 #[test]
 fn guarded_windows_preserve_their_history_rules() {
@@ -1663,7 +1651,7 @@ fn guarded_windows_preserve_their_history_rules() {
             source("math.max(n, 2)")
         );
         let fixed = plots(&run(&source("10"), &[]));
-        if matches!(function, "highest" | "lowest") && !place.contains("while") {
+        if !place.contains("while") {
             assert_eq!(plots(&guarded), fixed, "{function}: {place}");
             let selected = run(&source("math.max(n, 2)"), &[(0, 20)]);
             assert_eq!(plots(&selected), plots(&run(&source("20"), &[])));
@@ -1678,9 +1666,8 @@ fn guarded_windows_preserve_their_history_rules() {
     }
 }
 
-/// The run-time window of these functions skips the `na` cells in it, and
-/// their fixed one gives `na`. A guarded length keeps the run-time one, so it
-/// keeps its values, and still follows the input.
+/// A guarded length follows its input. It must agree with a literal and
+/// a bar-varying length even when the window reaches past a gap.
 #[test]
 fn a_guarded_statistic_keeps_its_values_over_gaps() {
     for function in ["median", "mode", "range"] {
@@ -1711,10 +1698,10 @@ fn a_guarded_statistic_keeps_its_values_over_gaps() {
                 );
             }
         }
-        assert_ne!(
+        assert_eq!(
             plots(&run(&source("math.max(n, 2)"), &[])),
             plots(&run(&source("10"), &[])),
-            "{function}: the two forms differ over gaps"
+            "{function}: both forms count present values"
         );
     }
 }
@@ -2058,9 +2045,8 @@ fn a_guarded_length_in_a_for_end_bound_still_compiles() {
     }
 }
 
-/// Where no formula can follow the input, a function with a run-time route
-/// reads the length on each bar and still follows it. One without such a
-/// route keeps the default and warns.
+/// Where no formula can follow the input, the call reads the length when it
+/// runs and still follows it.
 #[test]
 fn a_folded_length_without_a_formula_follows_on_the_run_time_route() {
     for call in [
@@ -2070,6 +2056,7 @@ fn a_folded_length_without_a_formula_follows_on_the_run_time_route() {
         "ta.vwma(close, LEN)",
         "ta.median(close, LEN)",
         "ta.ema(close, LEN)",
+        "ta.rsi(close, LEN)",
     ] {
         for (prelude, length) in [("", "nz(n + 1)"), ("m = nz(n + 1)\n", "m")] {
             let source = script(prelude, &format!("plot({})", call.replace("LEN", length)));
@@ -2097,48 +2084,42 @@ fn a_folded_length_without_a_formula_follows_on_the_run_time_route() {
         plots(&result),
         plots(&run(&script("", "plot(ta.sma(close, 20))"), &[]))
     );
-
-    let fixed = run(&script("", "plot(ta.rsi(close, nz(n + 1)))"), &[(0, 20)]);
-    assert_eq!(warnings(&fixed, "W0010"), 1, "{:?}", fixed.diagnostics);
-    assert_eq!(
-        plots(&fixed),
-        plots(&run(&script("", "plot(ta.rsi(close, 11))"), &[]))
-    );
 }
 
 #[test]
-fn a_calculated_length_without_a_formula_keeps_the_default_and_warns() {
+fn a_calculated_length_without_a_formula_follows_in_sma_and_change() {
     // More operations than a formula may hold.
     let long = format!("n{}", " + 1".repeat(17));
     // A constant a JSON number cannot carry exactly.
     let wide = "n + 9007199254740992 - 9007199254740991";
-    for (length, default) in [(long.as_str(), 27), (wide, 11)] {
-        let source = script("", &format!("plot(ta.sma(close, {length}))"));
-        let result = run(&source, &[(0, 20)]);
-        assert_eq!(
-            warnings(&result, "W0010"),
-            1,
-            "{length}: {:?}",
-            result.diagnostics
-        );
-        assert!(program(&source).ta_input_formulas.is_empty(), "{length}");
-        assert_eq!(
-            plots(&result),
-            plots(&run(
-                &script("", &format!("plot(ta.sma(close, {default}))")),
-                &[]
-            )),
-            "{length}"
-        );
+    for (length, selected) in [(long.as_str(), 37), (wide, 21)] {
+        for function in ["ta.sma", "ta.change"] {
+            let source = script("", &format!("plot({function}(close, {length}))"));
+            let result = run(&source, &[(0, 20)]);
+            assert_eq!(
+                warnings(&result, "W0010"),
+                0,
+                "{function} {length}: {:?}",
+                result.diagnostics
+            );
+            assert!(program(&source).ta_input_formulas.is_empty(), "{length}");
+            assert_eq!(
+                plots(&result),
+                plots(&run(
+                    &script("", &format!("plot({function}(close, {selected}))")),
+                    &[]
+                )),
+                "{function} {length}"
+            );
+        }
     }
 }
 
 #[test]
 fn a_calculated_length_whose_default_overflows_is_not_folded() {
     let length = "n * 4611686018427387904";
-    let rsi = compiled(&script("", &format!("plot(ta.rsi(close, {length}))")));
-    assert_eq!(codes(&rsi), vec!["E0219"]);
     for expression in [
+        format!("ta.rsi(close, {length})"),
         format!("ta.sma(close, {length})"),
         format!("request.security(syminfo.tickerid, \"1D\", ta.sma(close, {length}))"),
     ] {
@@ -2372,33 +2353,28 @@ fn a_formula_at_the_defaults_equals_the_compile_time_fold() {
     assert!(checked >= 30, "{checked} grid points");
 }
 
-/// A `series int` helper parameter is not run-constant, so a calculated
-/// argument there keeps the length its defaults give, reports `W0010`, and
-/// adds no binding or formula row.
+/// A calculated argument of a `series int` helper parameter adds no binding or
+/// formula row. The call reads the length when it runs.
 #[test]
-fn a_series_helper_parameter_keeps_the_default_and_warns() {
-    for (call, default) in [
-        ("ta.sma(close, len)", 11),
-        ("ta.rsi(close, len)", 11),
-        ("ta.ema(close, math.max(len, 2))", 11),
+fn a_series_helper_parameter_has_no_formula() {
+    for (call, version) in [
+        ("ta.change(close, len)", 0),
+        ("ta.sma(close, len)", 0),
+        ("ta.cci(close, len)", 9),
+        ("ta.cci(close, math.max(len, 2))", 9),
     ] {
         let source = script(&format!("f(series int len) => {call}\n"), "plot(f(n + 1))");
         let program = program(&source);
-        assert_eq!(abi(&program), 0, "{call}");
+        assert_eq!(abi(&program), version, "{call}");
         assert!(program.ta_input_formulas.is_empty(), "{call}");
         assert!(program.ta_input_bindings.is_empty(), "{call}");
-        let literal = plots(&run(
-            &script(
-                "",
-                &format!("plot({})", call.replace("len", &default.to_string())),
-            ),
-            &[],
-        ));
-        for selected in [&[][..], &[(0, 20)][..]] {
+        for (selected, length) in [(&[][..], 11), (&[(0, 20)][..], 21)] {
+            let literal = call.replace("len", &length.to_string());
+            let literal = plots(&run(&script("", &format!("plot({literal})")), &[]));
             let result = run(&source, selected);
             assert_eq!(
                 warnings(&result, "W0010"),
-                1,
+                0,
                 "{call}: {:?}",
                 result.diagnostics
             );
