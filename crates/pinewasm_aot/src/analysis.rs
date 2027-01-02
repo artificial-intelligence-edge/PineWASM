@@ -38,9 +38,8 @@ pub enum VTy {
     /// (concat, equality, `str.*`) execute on the host, which owns the table.
     Str,
     /// VM heap handle in i32 (`-1` = na): collections, UDT objects, drawings,
-    /// footprints. The heap stays host-side (docs/aot.md §5); native
-    /// code moves handles, and `CmpEq` on refs is identity — exactly the
-    /// interpreter's `HandleId` equality.
+    /// footprints. Equality compares handles by identity. For registered
+    /// drawings the host also checks that both handles are still live.
     Ref,
 }
 
@@ -532,6 +531,11 @@ fn can_produce_valid_i64_min_from_slices(
         | CsilInstr::IntNeg
         | CsilInstr::IntDiv
         | CsilInstr::IntRem => false,
+        // The cell it reads was stored by a producer this gate also checks.
+        CsilInstr::WindowStatisticDynamic {
+            func: pinewasm_ta::TaFunc::ValueWhenInt,
+            ..
+        } => false,
         CsilInstr::CallPure {
             func: PureFunc::MathRound,
             argc: 1,
@@ -1965,7 +1969,8 @@ fn analyze_mode(
 /// or `Mixed` (top — a native handle merged with anything else, or an
 /// untrackable producer; unsafe on either side of the native-heap gate).
 /// `Map(key, value)` is a `map<K, V>` handle whose key lane and value type
-/// come from its `map.new` type tags.
+/// come from its `map.new` type tags. `Footprint` is an `Opaque` handle whose
+/// level fields are known to hold rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Elem {
     Unset,
@@ -1983,6 +1988,9 @@ enum Elem {
     /// results and to the map's own element operands and results.
     Map(VTy, MapValue),
     Opaque,
+    /// What `BUILD_FOOTPRINT_ROWS` and `BUILD_FOOTPRINT_REQUEST` push: a host
+    /// object, never native.
+    Footprint,
     Mixed,
 }
 
@@ -2013,7 +2021,8 @@ impl Elem {
             (Elem::Obj(a), Elem::Obj(b)) if a == b => Elem::Obj(a),
             (Elem::ObjectArray(a), Elem::ObjectArray(b)) if a == b => Elem::ObjectArray(a),
             (Elem::Map(ka, va), Elem::Map(kb, vb)) if ka == kb && va == vb => Elem::Map(ka, va),
-            (Elem::Opaque, Elem::Opaque) => Elem::Opaque,
+            (Elem::Footprint, Elem::Footprint) => Elem::Footprint,
+            (Elem::Opaque | Elem::Footprint, Elem::Opaque | Elem::Footprint) => Elem::Opaque,
             _ => Elem::Mixed,
         }
     }
@@ -2142,6 +2151,17 @@ fn constructor_elem(func: pinewasm_csil::CollectionFunc) -> Elem {
         F::ArrayNewString | F::StrSplit => Elem::Known(VTy::Str),
         F::ArrayNewColor => Elem::Known(VTy::Color),
         F::ArrayNewObject => Elem::Known(VTy::Ref),
+        F::ArrayFromTyped(storage) => {
+            use pinewasm_hir::ArrayFromType as A;
+            match storage {
+                A::Float => Elem::Known(VTy::F64),
+                A::Int => Elem::Known(VTy::I64),
+                A::Bool => Elem::Known(VTy::Bool3),
+                A::Color => Elem::Known(VTy::Color),
+                A::String => Elem::Known(VTy::Str),
+                A::Object(id) => Elem::ObjectArray(id),
+            }
+        }
         _ => Elem::Mixed,
     }
 }
@@ -2307,6 +2327,7 @@ pub(crate) fn native_coll_op(
     default_tail: bool,
 ) -> Option<NativeCollOp> {
     use pinewasm_csil::CollectionFunc as F;
+    use pinewasm_hir::ArrayFromType as A;
     // One flat match (no `CollectionFunc` equality) keeps this Aeneas-extractable.
     Some(match (func, argc) {
         (F::ArrayMin, 2) if default_tail => NativeCollOp::Min,
@@ -2314,7 +2335,9 @@ pub(crate) fn native_coll_op(
         (F::ArrayNewFloat | F::ArrayNewInt | F::ArrayNewBool | F::ArrayNewColor, 2) => {
             NativeCollOp::NewArray
         }
-        (F::ArrayFrom, n) if n >= 1 => NativeCollOp::FromArgs,
+        (F::ArrayFrom | F::ArrayFromTyped(A::Int | A::Float | A::Bool | A::Color), n) if n >= 1 => {
+            NativeCollOp::FromArgs
+        }
         (F::ArrayPush, 2) => NativeCollOp::Push,
         (F::ArrayGet, 2) => NativeCollOp::Get,
         (F::ArraySet, 3) => NativeCollOp::Set,
@@ -2547,7 +2570,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                     site_obj.insert(pc, tid);
                                 }
                                 // Registered drawing handles are host objects.
-                                Elem::Opaque => {
+                                Elem::Opaque | Elem::Footprint => {
                                     if value.maybe_native() {
                                         *native_into_host = true;
                                     }
@@ -2591,6 +2614,12 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                                 }
                                 // Registered drawing handles are host objects.
                                 Elem::Opaque => {}
+                                // `na()` alone does not say that a level is a row.
+                                Elem::Footprint => {
+                                    if footprint_level(*field_idx) {
+                                        ref_getfields.insert(pc);
+                                    }
+                                }
                                 _ => {
                                     *flow_ok = violate(
                                         violations,
@@ -2778,6 +2807,7 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         };
                         stack.push(result);
                     }
+                    CsilInstr::BuildFootprintRows { .. } => stack.push(Elem::Footprint),
                     // The registration site pins the constructed object's
                     // type as host-backing: the drawing registry, GC, and
                     // serializers read it on the interpreter heap. The
@@ -2813,10 +2843,11 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                         };
                         // Residual host sites (and every other non-heap
                         // opcode) must never consume a possible native-heap
-                        // handle. Dead pops and ref identity are native and
-                        // handle-safe.
-                        let handle_safe =
-                            matches!(other, CsilInstr::Pop | CsilInstr::CmpEq | CsilInstr::CmpNe);
+                        // handle. Reference comparisons can reach the host
+                        // when drawings require a liveness check.
+                        let handle_safe = matches!(other, CsilInstr::Pop)
+                            || (host_types.is_empty()
+                                && matches!(other, CsilInstr::CmpEq | CsilInstr::CmpNe));
                         // Popped top first: the `i`th pop is operand
                         // `pops - 1 - i`, counted from the deepest.
                         for i in 0..pops {
@@ -2837,7 +2868,10 @@ impl fixpoint::FixpointRound for ElemRound<'_> {
                             // Non-heap opcodes never produce native handles
                             // (host refs — drawings, footprints — are opaque
                             // to the native heap).
-                            stack.push(Elem::Opaque);
+                            stack.push(match other {
+                                CsilInstr::BuildFootprintRequest => Elem::Footprint,
+                                _ => Elem::Opaque,
+                            });
                         }
                     }
                 }
@@ -3147,8 +3181,10 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
                 None => HostedAlloc::Unbounded,
             }
         }
-        CsilInstr::CallPivotPointLevels { .. }
+        CsilInstr::BuildFootprintRequest
+        | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadDynamicSecurity { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. } => HostedAlloc::Unbounded,
@@ -3158,7 +3194,9 @@ pub(crate) fn hosted_alloc(program: &CsilProgram, instr: &CsilInstr) -> HostedAl
             let allocates = |instr: &CsilInstr| {
                 matches!(
                     instr,
+                    // The levels of a pivot are a new array as well.
                     CsilInstr::CallCollection { .. }
+                        | CsilInstr::CallPivotPointLevels { .. }
                         | CsilInstr::NewObject { .. }
                         | CsilInstr::CopyObject { .. }
                 )
@@ -3633,6 +3671,11 @@ fn plan_native_heap(
                         if tys.is_empty() || tys.windows(2).any(|w| w[0] != w[1]) {
                             return None;
                         }
+                        if matches!(func, pinewasm_csil::CollectionFunc::ArrayFromTyped(_))
+                            && constructor_elem(*func) != Elem::Known(tys[0])
+                        {
+                            return None;
+                        }
                         tys[0]
                     }
                     // Lane-independent receivers over `array.from` results:
@@ -3873,7 +3916,7 @@ fn gc_cell(elem: Elem, host_types: &BTreeSet<u32>) -> GcCell {
         Elem::Known(lane) if native_lane(lane) => GcCell::Ref(GcRef::Array),
         Elem::AnyLane => GcCell::Ref(GcRef::Array),
         Elem::Obj(tid) if !host_types.contains(&tid) => GcCell::Ref(GcRef::Object(tid)),
-        Elem::Opaque => GcCell::Ref(GcRef::Hosted),
+        Elem::Opaque | Elem::Footprint => GcCell::Ref(GcRef::Hosted),
         Elem::Known(_) | Elem::Obj(_) | Elem::ObjectArray(_) | Elem::Map(..) | Elem::Mixed => {
             GcCell::Untraceable
         }
@@ -3902,10 +3945,18 @@ pub(crate) fn slot_gc_depths(program: &CsilProgram) -> Vec<(u32, bool)> {
                 CsilInstr::ReadUserSlot { slot, offset } => (*slot, *offset),
                 CsilInstr::ReadUserSlotDynamic { slot } => (*slot, program.metadata.max_bars_back),
                 CsilInstr::WindowMean { slot, length } => (*slot, length.saturating_sub(1)),
-                // A run-time WMA, pivot or extremum reads its own ring
+                CsilInstr::WindowStatisticDynamic { slot, func }
+                    if pinewasm_csil::reads_bar_history(*func) =>
+                {
+                    (*slot, pinewasm_csil::MAX_WINDOW_LENGTH)
+                }
+                // WMA, momentum, ROC, pivots and extrema read their own rings
                 // and only the current cell of its slot.
                 CsilInstr::WindowStatisticDynamic {
-                    func: pinewasm_hir::TaFunc::Wma,
+                    func:
+                        pinewasm_hir::TaFunc::Wma
+                        | pinewasm_hir::TaFunc::Mom
+                        | pinewasm_hir::TaFunc::Roc,
                     ..
                 }
                 | CsilInstr::WindowExtremumDynamic { .. }
@@ -5034,7 +5085,11 @@ impl<'p> TypeInference<'p> {
             I::WindowMeanDynamic { slot }
             | I::WindowStatisticDynamic {
                 slot,
-                func: pinewasm_hir::TaFunc::Wma,
+                func:
+                    pinewasm_hir::TaFunc::Wma
+                    | pinewasm_hir::TaFunc::Mom
+                    | pinewasm_hir::TaFunc::Roc
+                    | pinewasm_hir::TaFunc::Change,
             } => {
                 let fresh = self.consult(*slot);
                 if self.slot_pin[*slot as usize].is_none()
@@ -5044,7 +5099,7 @@ impl<'p> TypeInference<'p> {
                 }
                 if self.slot_pin[*slot as usize] != Some(VTy::F64) {
                     return Err(AotError::TypeConflict(format!(
-                        "run-time window average over non-f64 slot {slot}"
+                        "run-time window over non-f64 slot {slot}"
                     )));
                 }
                 if matches!(instr, I::WindowMeanDynamic { .. }) {
@@ -5055,13 +5110,43 @@ impl<'p> TypeInference<'p> {
                     };
                     ops.push(ty);
                 } else {
-                    // `ta.wma` takes an int. A fractional int never reaches
+                    // WMA and lags take an int. A fractional int never reaches
                     // the length (`fraction::reads_whole_part`).
                     demand_pop!(VTy::I64);
                     ops.push(VTy::I64);
                 }
                 results.push(VTy::F64);
                 stack.push(Cell::Ty(VTy::F64));
+            }
+            // The slot's cell a run-time number of bars back, in the slot's
+            // own lane.
+            I::WindowStatisticDynamic {
+                slot,
+                func:
+                    func @ (pinewasm_hir::TaFunc::ValueWhen
+                    | pinewasm_hir::TaFunc::ValueWhenInt
+                    | pinewasm_hir::TaFunc::ValueWhenBool),
+            } => {
+                let ty = match func {
+                    pinewasm_hir::TaFunc::ValueWhenInt => VTy::I64,
+                    pinewasm_hir::TaFunc::ValueWhenBool => VTy::Bool3,
+                    _ => VTy::F64,
+                };
+                let fresh = self.consult(*slot);
+                if self.slot_pin[*slot as usize].is_none()
+                    && self.pin_fresh_slot(*slot, ty, fresh)?
+                {
+                    return Ok(None);
+                }
+                if self.slot_pin[*slot as usize] != Some(ty) {
+                    return Err(AotError::TypeConflict(format!(
+                        "a past {ty:?} cell read from slot {slot} of another type"
+                    )));
+                }
+                demand_pop!(VTy::I64);
+                ops.push(VTy::I64);
+                results.push(ty);
+                stack.push(Cell::Ty(ty));
             }
             I::WindowExtremumDynamic { slot, .. } => {
                 let fresh = self.consult(*slot);
@@ -5112,6 +5197,17 @@ impl<'p> TypeInference<'p> {
                     .ta_states
                     .get(*state as usize)
                     .ok_or_else(|| AotError::InvalidProgram(format!("ta state {state}")))?;
+                // The linked runtime allocates every window before the run.
+                if decl.sizes_window_on_call() {
+                    return Err(AotError::UnsupportedOpcode(
+                        crate::WINDOW_SIZED_ON_CALL.into(),
+                    ));
+                }
+                // The parameters read on each call lie on top.
+                let parameters = decl.runtime_params.count_ones();
+                for _ in 0..parameters {
+                    demand_pop!(VTy::F64);
+                }
                 // Operands per the engine table, last on top.
                 let operands = decl.func.engine_operands();
                 for req in operands.iter().rev() {
@@ -5130,6 +5226,9 @@ impl<'p> TypeInference<'p> {
                         pinewasm_hir::TaOperand::Bool => VTy::Bool3,
                         pinewasm_hir::TaOperand::Color => VTy::Color,
                     });
+                }
+                for _ in 0..parameters {
+                    ops.push(VTy::F64);
                 }
                 let result_ty = match decl.func.engine_result() {
                     pinewasm_hir::TaResult::Float => VTy::F64,
@@ -5436,14 +5535,12 @@ impl<'p> TypeInference<'p> {
                 }
                 // Handle equality is NOT string equality (two table entries
                 // can hold the same text) — string comparison executes on the
-                // host, which owns the content. Ref equality IS identity
-                // (`HandleId` PartialEq), so it stays native, and so does
-                // string equality beside a host that gives equal strings one
-                // handle. Two color-table handles can name equal colors
-                // (a transparency of `0.0` and of `-0.0`), so the host
-                // compares those.
+                // host, unless the host gives equal strings one handle.
+                // Two color-table handles can name equal colors. Drawing
+                // equality also needs the host's live list, just like na(id).
                 if (l == VTy::Str && !self.canonical_strings)
                     || (self.host_colors && l == VTy::Color)
+                    || (l == VTy::Ref && !self.elem_facts.host_types.is_empty())
                 {
                     self.host_site[pc] = true;
                 }
@@ -5652,14 +5749,35 @@ impl<'p> TypeInference<'p> {
                 // default. `operand_reqs` is top-of-stack first, matching
                 // the pop order.
                 let reqs = func.operand_reqs(*argc);
-                let elem = self.elem_facts.site_elem.get(&pc).copied();
+                // A search over objects compares `val` with a field, so `val`
+                // has the field's type and not the element type.
+                let searches_field = *argc == 3
+                    && matches!(
+                        func,
+                        pinewasm_csil::CollectionFunc::ArrayBinarySearch
+                            | pinewasm_csil::CollectionFunc::ArrayBinarySearchLeftmost
+                            | pinewasm_csil::CollectionFunc::ArrayBinarySearchRightmost
+                    );
+                let elem = self
+                    .elem_facts
+                    .site_elem
+                    .get(&pc)
+                    .copied()
+                    .filter(|_| !searches_field);
                 // A proven map's element operands: `put` takes (key, value),
                 // top value first; `get`/`contains`/`remove` take the key.
+                // A typed `array.from` names the lane of all its operands.
                 // The host coerces a typed operand exactly as the
                 // interpreter does, so only an untyped producer is pinned,
                 // to the declared lane instead of the f64 default.
                 let map = self.elem_facts.site_map.get(&pc).copied();
-                let map_operand = |i: usize| {
+                let declared_lane = |i: usize| {
+                    if matches!(func, pinewasm_csil::CollectionFunc::ArrayFromTyped(_)) {
+                        return match constructor_elem(*func) {
+                            Elem::Known(lane) => Some(lane),
+                            _ => Some(VTy::Ref),
+                        };
+                    }
                     let (key, value) = map?;
                     match (func, i) {
                         (pinewasm_csil::CollectionFunc::MapPut, 0) => Some(value),
@@ -5685,8 +5803,8 @@ impl<'p> TypeInference<'p> {
                     // instead of the f64 default, which no handle fits.
                     let want_ref =
                         matches!(reqs.get(i), Some(pinewasm_hir::CollectionAbstract::Ref));
-                    let map_lane = if want_elem { map_operand(i) } else { None };
-                    let ty = match (want_elem, elem, map_lane) {
+                    let declared = if want_elem { declared_lane(i) } else { None };
+                    let ty = match (want_elem, elem, declared) {
                         (_, _, Some(lane)) => match self.demand_untyped(cell, lane)? {
                             Some(t) => t,
                             None => return Ok(None),
@@ -5901,7 +6019,7 @@ impl<'p> TypeInference<'p> {
                 ops.push(VTy::Str);
             }
             // The host restores the tree's result type after merging the
-            // requested bars. A gap needs the missing Bool3 cell as well.
+            // requested bars. A gap is false.
             I::ReadSecurityExpr { expr, .. } if expr.result_is_bool() => {
                 self.host_site[pc] = true;
                 self.push_result(Some(VTy::Bool3), pc, stack, &mut results);
@@ -5936,9 +6054,18 @@ impl<'p> TypeInference<'p> {
                 self.push_result(Some(VTy::I64), pc, stack, &mut results);
             }
             I::BuildFootprint { .. }
+            | I::BuildFootprintRows { .. }
             | I::ReadSecurityLowerTf { .. }
             | I::ReadPivotLevels { .. } => {
                 self.host_site[pc] = true;
+                self.push_result(Some(VTy::Ref), pc, stack, &mut results);
+            }
+            I::BuildFootprintRequest => {
+                self.host_site[pc] = true;
+                demand_pop!(VTy::F64); // imbalance_percent
+                demand_pop!(VTy::F64); // va_percent
+                demand_pop!(VTy::I64); // ticks_per_row
+                ops.extend([VTy::I64, VTy::F64, VTy::F64]);
                 self.push_result(Some(VTy::Ref), pc, stack, &mut results);
             }
             I::CallPivotPointLevels { .. } => {
@@ -6525,6 +6652,15 @@ pub fn host_builtin_vty(source: BuiltinSeries) -> Option<VTy> {
     })
 }
 
+/// Whether a footprint field is one of the levels, which hold a row of a
+/// footprint that `BUILD_FOOTPRINT_ROWS` or `BUILD_FOOTPRINT_REQUEST` built.
+fn footprint_level(field_idx: u32) -> bool {
+    use pinewasm_hir::footprint::{FpFieldTy, FOOTPRINT_FIELDS};
+    FOOTPRINT_FIELDS
+        .iter()
+        .any(|field| field.slot == field_idx && field.ty == FpFieldTy::Row)
+}
+
 /// The cell type of a built-in object's field whose stored value is never a
 /// float, from the type's fixed schema (`chart.point`, the drawing kinds).
 /// Left to its consumers, such a field read by a host operand that states no
@@ -6800,6 +6936,10 @@ fn polyline_snapshot_allocation_is_not_a_fixed_field_charge() {
 fn a_request_program_with_collections_keeps_the_heap_on_the_host() {
     for (requested, alloc) in [
         ("array.from(close, open).max()", HostedAlloc::Unbounded),
+        (
+            "na(ta.pivot_point_levels(\"DM\", close > open)) ? 1 : 2",
+            HostedAlloc::Unbounded,
+        ),
         ("math.max(close, open)", HostedAlloc::None),
     ] {
         let source = format!("//@version=6\nindicator(\"Shared\")\nvar own = array.new_float(5, 1.0)\nown.set(0, close)\nplot(request.security(syminfo.tickerid, \"W\", {requested}) + own.sum())\n");

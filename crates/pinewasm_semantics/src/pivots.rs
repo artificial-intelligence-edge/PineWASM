@@ -164,9 +164,9 @@ impl Analyzer<'_> {
             };
             self.resolve_int_argument(func_name, name, arg, Some(hir), min..=max, true, mode)
         } else {
-            IntArgument::Runtime(hir)
+            IntArgument::Runtime(hir, None)
         };
-        if !matches!(folded, IntArgument::Runtime(_)) {
+        if !matches!(folded, IntArgument::Runtime(..)) {
             self.folded_widths.push(FoldedWidth {
                 site,
                 hir: width.clone(),
@@ -174,7 +174,9 @@ impl Analyzer<'_> {
         }
         let (fixed, newer) = match folded {
             IntArgument::Fixed(value, input) => (Some((value, input)), newer),
-            IntArgument::Runtime(_) => (None, Some("is read each time that it runs")),
+            IntArgument::Runtime(..) | IntArgument::OnCall(..) => {
+                (None, Some("is read each time that it runs"))
+            }
             // The value is reported as no legal width. A `:=` may still change
             // it, and then the second analysis reports nothing. So the call
             // goes on here as it does there, with a width read at run time.
@@ -224,7 +226,11 @@ impl Analyzer<'_> {
                 }
                 params.push(value);
             }
-            self.ta_states.push(TaStateDecl { func: ta, params });
+            self.ta_states.push(TaStateDecl {
+                func: ta,
+                params,
+                runtime_params: 0,
+            });
             HirExprKind::CallTaState {
                 func: ta,
                 state,

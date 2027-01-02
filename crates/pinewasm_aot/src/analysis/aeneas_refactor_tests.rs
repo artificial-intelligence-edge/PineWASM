@@ -1,8 +1,9 @@
 //! Invariant tests for the aot-analysis tables: `NativeCollOp::linear_cost`
 //! parity, the `Elem` semilattice laws, and `pure_plan` arity behavior.
 
+use super::native_coll_shape_tests::all_collection_funcs;
 use super::{native_coll_op, pure_plan, Elem, MapValue, VTy};
-use pinewasm_hir::{CollectionFunc, PureFunc};
+use pinewasm_hir::PureFunc;
 
 /// Every unit variant name (as a JSON string) of `pub enum <name>` in `pinewasm_hir`'s builtins
 /// source; callers decode them through serde so a renamed or added variant
@@ -23,13 +24,6 @@ fn variant_names(name: &str) -> Vec<String> {
         .collect();
     assert!(out.len() > 20, "{name}: parsed only {} variants", out.len());
     out
-}
-
-fn all_collection_funcs() -> Vec<CollectionFunc> {
-    variant_names("CollectionFunc")
-        .iter()
-        .map(|v| serde_json::from_str(v).expect("variant decodes"))
-        .collect()
 }
 
 fn all_pure_funcs() -> Vec<PureFunc> {
