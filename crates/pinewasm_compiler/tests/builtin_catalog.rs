@@ -402,7 +402,12 @@ fn ta_length_rows_report_the_run_time_routes() {
     }
     let stdev = &entry(&catalog, "functions", "ta.stdev")["tables"]["taEngine"];
     assert_eq!(stdev[2]["name"], "biased");
-    assert_eq!(stdev[2]["maxQualifier"], "const");
+    assert_eq!(stdev[2]["maxQualifier"], "series");
+    let channel = &entry(&catalog, "functions", "ta.kc")["tables"]["taEngine"];
+    assert_eq!(channel[3]["name"], "useTrueRange");
+    assert_eq!(channel[3]["maxQualifier"], "simple");
+    let change = &entry(&catalog, "functions", "timeframe.change")["tables"]["taEngine"];
+    assert_eq!(change[0]["required"], false);
 }
 
 #[test]

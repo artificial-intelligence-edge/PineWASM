@@ -2199,6 +2199,15 @@ impl<'r> Analyzer<'r> {
         (value, hir.ty, hir.qualifier)
     }
 
+    /// Whether `expr` is one constant text, also through a variable that is
+    /// declared `simple` or `series`.
+    pub(crate) fn is_const_text(&self, expr: &HirExpr) -> bool {
+        expr.ty == Type::String
+            && (expr.qualifier == Qualifier::Const
+                || matches!(expr.kind, HirExprKind::ReadVar { symbol, offset: 0 }
+                    if self.widened_const_texts.contains(&symbol)))
+    }
+
     /// Remember the compile-time value of `value` for later reads of
     /// `symbol`, or that only a long constant string keeps it from having one.
     pub(crate) fn keep_const_input_value(&mut self, symbol: SymbolId, value: &HirExpr) {

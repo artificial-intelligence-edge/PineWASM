@@ -463,13 +463,13 @@ fn an_illegal_value_stops_the_run_where_the_call_runs() {
         ),
         (
             "a = ta.linreg(close, 5, {})",
-            "-1",
-            "ta.linreg offset must be between 0 and 100000, found -1",
+            "-100001",
+            "ta.linreg offset must be between -100000 and 100000, found -100001",
         ),
         (
             "a = ta.linreg(close, 5, {})",
             "int(na)",
-            "ta.linreg offset must be between 0 and 100000, found na",
+            "ta.linreg offset must be between -100000 and 100000, found na",
         ),
     ];
     for (call, value, message) in cases {

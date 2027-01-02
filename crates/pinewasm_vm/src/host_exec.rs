@@ -133,6 +133,29 @@ fn table_position(heap: &Heap, handle: HandleId) -> Option<&str> {
     }
 }
 
+/// Set in the token of a deleted table. Lifetime identities count up from 1,
+/// so no run reaches it.
+const DELETED_TABLE: u64 = 1 << 63;
+
+/// The [`Value::DisplacedTable`] token of a deleted table of this size. The
+/// size is limited to 31 bits for the columns and 32 bits for the rows.
+pub(crate) fn deleted_table_token((columns, rows): (i64, i64)) -> std::num::NonZeroU64 {
+    let columns = columns.clamp(0, i64::from(i32::MAX)) as u64;
+    let rows = rows.clamp(0, i64::from(u32::MAX)) as u64;
+    std::num::NonZeroU64::new(DELETED_TABLE | columns << 32 | rows)
+        .expect("the mark of a deleted table is not zero")
+}
+
+/// The columns and rows of a deleted table. `None` for the token of a replaced
+/// table, which is its identity.
+pub(crate) fn deleted_table_size(token: std::num::NonZeroU64) -> Option<(i64, i64)> {
+    let token = token.get();
+    (token & DELETED_TABLE != 0).then_some((
+        ((token & !DELETED_TABLE) >> 32) as i64,
+        i64::from(token as u32),
+    ))
+}
+
 impl Vm {
     /// Execute the single (non-control-flow) instruction at `pc` as the AOT
     /// host: operands are already on `self.stack`, results are left there.
@@ -843,12 +866,10 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<(), RuntimeError> {
         let src = self.pop(pc)?;
-        if self.drawing_retired(&src) {
-            return Err(self.fail(
-                RuntimeErrorKind::NaFieldAccess,
-                "cannot copy a deleted or evicted drawing".into(),
-                pc,
-            ));
+        // A copy of an `na` drawing is `na`. A deleted or evicted drawing keeps
+        // its fields while a variable holds it, so it is copied like a live one.
+        if src.is_na() && self.is_registered_drawing_type(type_id) {
+            return self.push(Value::Na, pc);
         }
         let h = self.object_handle(&src, pc)?;
         let field_count = match self.heap.get(h) {
@@ -892,6 +913,15 @@ impl Vm {
             pc,
         )?;
         self.push(Value::Ref(handle), pc)
+    }
+
+    /// Whether objects of this type are drawings. A `chart.point` is none.
+    fn is_registered_drawing_type(&self, type_id: u32) -> bool {
+        self.program
+            .object_types
+            .get(type_id as usize)
+            .and_then(|ty| DrawKind::from_tag(&ty.name))
+            .is_some_and(DrawKind::is_registered)
     }
 
     #[inline]
@@ -1050,6 +1080,10 @@ impl Vm {
         // order are preserved. Neither stale deletion nor color mutation can
         // restore the replaced fill to the live registry.
         let obj = self.pop(pc)?;
+        // A copy of an `na` drawing. A constructor never gives `na`.
+        if obj.is_na() {
+            return self.push(Value::Na, pc);
+        }
         let h = self.object_handle(&obj, pc)?;
         // Check a constructor before it can evict an older drawing from the
         // registry. A copy keeps coordinates that were checked when they were
@@ -1240,8 +1274,10 @@ impl Vm {
         Ok(())
     }
 
-    /// Deleting a table makes every variable and collection that refers to it
-    /// become `na`. Same-position replacement retains a runtime displacement marker.
+    /// Deleting or replacing a table makes `na(id)` true for every variable and
+    /// collection that refers to it. Each alias becomes a
+    /// [`Value::DisplacedTable`] marker: it keeps the identity of a replaced
+    /// table and the size of a deleted one.
     /// Rewrite direct VM stores, then the reachable heap graph, so
     /// `na()` and later table methods observe the same value. The roots are
     /// captured before the direct stores change, preserving paths through
@@ -1256,12 +1292,12 @@ impl Vm {
         deleted_cells: usize,
         displaced: bool,
     ) -> Result<(), RuntimeError> {
-        let unavailable = if displaced {
+        let token = if displaced {
             match self.heap.get(table) {
                 Some(HeapObj::Object {
                     table_identity: Some(identity),
                     ..
-                }) => Value::DisplacedTable(*identity),
+                }) => *identity,
                 _ => {
                     return Err(self.fail(
                         RuntimeErrorKind::InvalidProgram,
@@ -1271,8 +1307,9 @@ impl Vm {
                 }
             }
         } else {
-            Value::Na
+            deleted_table_token(self.table_size(table).unwrap_or_default())
         };
+        let unavailable = Value::DisplacedTable(token);
         // Charge both direct passes (root discovery and rewrite), plus the
         // cost of dropping table cells, before reading any slot value or
         // planning over the reachable heap. This keeps a low-budget delete
@@ -1402,14 +1439,24 @@ impl Vm {
         for value in &mut self.call_args {
             replace(value);
         }
-        if displaced {
-            let Value::DisplacedTable(identity) = unavailable else {
-                unreachable!("displacement has an identity-bearing unavailable value")
-            };
-            self.heap
-                .apply_refs_to_displaced_table(table, &plan, identity);
-        } else {
-            self.heap.apply_refs_to_na(table, &plan);
+        self.heap.apply_refs_to_displaced_table(table, &plan, token);
+        Ok(())
+    }
+
+    /// The coordinate check of `table.cell` and `table.clear` on a table that
+    /// is gone. A deleted table still has its size. Nothing is known of the
+    /// size of a replaced table or of an `na` one.
+    fn check_retired_cell(
+        &self,
+        table: &Value,
+        column: &Value,
+        row: &Value,
+        pc: usize,
+    ) -> Result<(), RuntimeError> {
+        if let Value::DisplacedTable(token) = table {
+            if let Some(size) = deleted_table_size(*token) {
+                self.cell_coord(size, column, row, pc)?;
+            }
         }
         Ok(())
     }
@@ -1432,12 +1479,14 @@ impl Vm {
         let row = self.pop(pc)?;
         let column = self.pop(pc)?;
         let obj = self.pop(pc)?;
-        // Full table.cell lowers all attributes, including omitted defaults.
-        // A call on a deleted table completes without writing; a call on a
-        // never-assigned table errors. The early return below applies only
-        // when all attributes are set.
-        if matches!(obj, Value::DisplacedTable(_)) && attrs == CellAttr::all() {
-            return Ok(());
+        // `table.cell` lowers every attribute and `table.cell_set_*` one. Only
+        // `table.cell` needs a table that was assigned, and checks a deleted one.
+        match (&obj, attrs == CellAttr::all()) {
+            (Value::DisplacedTable(_), true) => {
+                return self.check_retired_cell(&obj, &column, &row, pc);
+            }
+            (Value::Na | Value::DisplacedTable(_), false) => return Ok(()),
+            _ => {}
         }
         let h = self.object_handle(&obj, pc)?;
         let (col, r) = self.table_cell_coord(h, &column, &row, pc)?;
@@ -1466,6 +1515,10 @@ impl Vm {
         let start_row = self.pop(pc)?;
         let start_col = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        if obj.is_na() {
+            self.check_retired_cell(&obj, &start_col, &start_row, pc)?;
+            return self.check_retired_cell(&obj, &end_col, &end_row, pc);
+        }
         let h = self.object_handle(&obj, pc)?;
         let (sc, sr) = self.table_cell_coord(h, &start_col, &start_row, pc)?;
         let (ec, er) = self.table_cell_coord(h, &end_col, &end_row, pc)?;
@@ -1505,6 +1558,9 @@ impl Vm {
         let start_row = self.pop(pc)?;
         let start_col = self.pop(pc)?;
         let obj = self.pop(pc)?;
+        if obj.is_na() {
+            return Ok(());
+        }
         let h = self.object_handle(&obj, pc)?;
         let (sc, sr) = self.table_cell_coord(h, &start_col, &start_row, pc)?;
         let (ec, er) = self.table_cell_coord(h, &end_col, &end_row, pc)?;

@@ -212,6 +212,10 @@ clocks, requested bars or a nonempty `requestFeeds` requires rebuilding a comple
 snapshot. Bars for the bar magnifier do not. See [runtime publication clocks](runtime.md) for validation
 and fallback behavior.
 
+For a futures symbol, `syminfo.cftc_code` can hold the code of the Commodity Futures
+Trading Commission, such as `"002602"`. Scripts read it to find the commitment of
+traders data of the symbol. Without it `syminfo.cftc_code` is `na`.
+
 To distinguish regular and extended trading hours, also supply
 `syminfo.regular_session_hours`. For example, on a chart with
 `session_hours` set to `0400-2000:23456`, set `regular_session_hours` to
@@ -953,7 +957,8 @@ timeframe and the market data's `syminfo.timezone` and
 bars on a fixed offset or on one of the exchange time zones it carries. An
 executed site stops with an `Indicator failure` message on any other timezone,
 an unsettled session (such as an overnight one, since a request has no
-`tradingDay`), a bar outside a day session, and intraday buckets across
+`tradingDay`; for the variable `ta.vwap` see
+[the VWAP variable](language-support.md#the-vwap-variable)), a bar outside a day session, and intraday buckets across
 a clock change; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
 A module with a request also lists `request_timeframes`, the smallest

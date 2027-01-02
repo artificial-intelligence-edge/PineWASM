@@ -1376,7 +1376,7 @@ impl<'r> Analyzer<'r> {
 
         // size argument (int, default 0).
         let size_expr = if let Some(arg) = args.first() {
-            let hir = self.analyze_expr(&arg.value);
+            let hir = self.analyze_expr_expecting(&arg.value, Some(&Type::Int));
             if !hir.ty.is_error() && hir.ty != Type::Int {
                 self.error(
                     codes::E0234,
@@ -1572,7 +1572,7 @@ impl<'r> Analyzer<'r> {
 
         // size argument (int, default 0).
         let size_expr = if let Some(arg) = args.first() {
-            let hir = self.analyze_expr(&arg.value);
+            let hir = self.analyze_expr_expecting(&arg.value, Some(&Type::Int));
             if !hir.ty.is_error() && hir.ty != Type::Int {
                 self.error(
                     codes::E0234,
@@ -2566,7 +2566,10 @@ impl<'r> Analyzer<'r> {
         param: &str,
         arg: &ast::CallArg,
     ) -> Option<HirExpr> {
-        let hir = self.analyze_expr(&arg.value);
+        // The parameter gives a bare `na` its type. A sort order is an
+        // `order.*` constant, which has no missing value.
+        let expected = (param != "order").then_some(&Type::Int);
+        let hir = self.analyze_expr_expecting(&arg.value, expected);
         if hir.ty.is_error() {
             return None;
         }

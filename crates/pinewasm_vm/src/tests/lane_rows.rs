@@ -244,7 +244,8 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
         Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
         Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
-        Some(PureFunc::TimestampString) => PureFunc::StructuredTicker(TickerFunc::New),
+        Some(PureFunc::TimestampString) => PureFunc::TimestampSeriesString,
+        Some(PureFunc::TimestampSeriesString) => PureFunc::StructuredTicker(TickerFunc::New),
         Some(PureFunc::StructuredTicker(_)) => PureFunc::TickerPrefix,
         Some(PureFunc::TickerPrefix) => PureFunc::TickerSymbol,
         Some(PureFunc::TickerSymbol) => return None,
@@ -455,7 +456,9 @@ fn witnesses(func: PureFunc, argc: u8) -> Vec<Vec<Value>> {
             Value::Int(30),
             Value::Int(0),
         ]],
-        (PureFunc::TimestampString, 1) => vec![vec![text("1970-01-01")]],
+        (PureFunc::TimestampString | PureFunc::TimestampSeriesString, 1) => {
+            vec![vec![text("1970-01-01")]]
+        }
         (PureFunc::TimestampTz, 7) => vec![vec![
             text("UTC"),
             Value::Int(2024),
@@ -476,7 +479,7 @@ fn every_pure_row_holds_in_the_vm() {
     let mut rng = Rng(0x1A9E5);
     let funcs = pure_funcs();
     // Four float-returning color accessors supplement the rows listed above.
-    assert_eq!(funcs.len(), 78 - 5 + 7 + 9 + 9 + 18 + 18);
+    assert_eq!(funcs.len(), 79 - 5 + 7 + 9 + 9 + 18 + 18);
     // Function -> the cell kinds it returned.
     let mut seen: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut calls = 0u64;
@@ -573,6 +576,7 @@ fn full_feed() -> crate::MarketData {
     let s = &mut data.syminfo;
     s.expiration_date = Some(1_800_000_000_000);
     s.current_contract = "CME_MINI:ESZ2026".to_string();
+    s.cftc_code = "13874A".to_string();
     s.employees = Some(1200);
     s.shareholders = Some(34);
     s.shares_outstanding_float = Some(1.5e9);

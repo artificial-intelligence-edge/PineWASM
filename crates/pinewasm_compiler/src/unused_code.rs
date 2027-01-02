@@ -597,6 +597,7 @@ fn is_whole(expr: &HirExpr, reads: &mut dyn FnMut(u32)) -> bool {
                 | PureFunc::TimestampTz
                 | PureFunc::TimestampExchange
                 | PureFunc::TimestampString
+                | PureFunc::TimestampSeriesString
                 | PureFunc::WeekOfYear
                 | PureFunc::Calendar(_) => true,
                 PureFunc::MathFloor | PureFunc::MathCeil | PureFunc::MathRound => args.len() == 1,

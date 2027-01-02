@@ -427,6 +427,10 @@ pub enum BuiltinSeries {
     /// continuous futures symbol currently follows, `simple string`; `na`
     /// when the host supplies none.
     SyminfoCurrentContract,
+    /// `syminfo.cftc_code` — the code of the Commodity Futures Trading
+    /// Commission for the symbol, `simple string`; `na` when the host supplies
+    /// none. The Pine reference does not list this variable.
+    SyminfoCftcCode,
 }
 
 impl BuiltinSeries {
@@ -536,6 +540,7 @@ impl BuiltinSeries {
             BuiltinSeries::SyminfoMainTickerid => "syminfo.main_tickerid",
             BuiltinSeries::SyminfoIsin => "syminfo.isin",
             BuiltinSeries::SyminfoCurrentContract => "syminfo.current_contract",
+            BuiltinSeries::SyminfoCftcCode => "syminfo.cftc_code",
             BuiltinSeries::SyminfoMintick => "syminfo.mintick",
             BuiltinSeries::SyminfoMinmove => "syminfo.minmove",
             BuiltinSeries::SyminfoPricescale => "syminfo.pricescale",
@@ -759,6 +764,7 @@ impl BuiltinSeries {
                 | BuiltinSeries::SyminfoMainTickerid
                 | BuiltinSeries::SyminfoIsin
                 | BuiltinSeries::SyminfoCurrentContract
+                | BuiltinSeries::SyminfoCftcCode
         )
     }
 
@@ -783,6 +789,7 @@ impl BuiltinSeries {
                 | BuiltinSeries::SyminfoMainTickerid
                 | BuiltinSeries::SyminfoIsin
                 | BuiltinSeries::SyminfoCurrentContract
+                | BuiltinSeries::SyminfoCftcCode
                 | BuiltinSeries::SyminfoExpirationDate
                 | BuiltinSeries::SyminfoMinmove
                 | BuiltinSeries::SyminfoPricescale
@@ -969,7 +976,7 @@ impl BuiltinSeries {
 
     /// Complete built-in-series registry in the compiler-defined iteration
     /// order.
-    pub const ALL: [BuiltinSeries; 135] = [
+    pub const ALL: [BuiltinSeries; 136] = [
         BuiltinSeries::Open,
         BuiltinSeries::High,
         BuiltinSeries::Low,
@@ -1105,6 +1112,7 @@ impl BuiltinSeries {
         BuiltinSeries::EarningsFutureTime,
         BuiltinSeries::SyminfoIsin,
         BuiltinSeries::SyminfoCurrentContract,
+        BuiltinSeries::SyminfoCftcCode,
     ];
 }
 
@@ -1134,8 +1142,8 @@ pub struct TaStateDecl {
     #[serde(with = "ta_params_serde")]
     pub params: Vec<i64>,
     /// The parameters that the call reads each time it runs, one bit each
-    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats, in
-    /// parameter order, above the operands of the function. The entry in
+    /// (bit `i` is `params[i]`). `CALL_TA` pops their values as floats (1 or 0
+    /// for a flag), in parameter order, above the operands of the function. The entry in
     /// `params` is then only a legal placeholder. Zero when every parameter
     /// is fixed for the run. For one that sizes the state, see
     /// [`Self::sizes_window_on_call`].
@@ -1179,6 +1187,10 @@ impl TaStateDecl {
             (TaFunc::PercentileLinearInterpolation | TaFunc::PercentileNearestRank, 1) => {
                 "percentage"
             }
+            (TaFunc::Stdev | TaFunc::Variance, 1) => "biased",
+            (TaFunc::Kc | TaFunc::Kcw, 2) => "useTrueRange",
+            (TaFunc::Alma, 3) => "floor",
+            (TaFunc::Tr, 0) => "handle_na",
             (func, 0) if matches!(func.engine_param_rule(0), Some(TaParamRule::Length { .. })) => {
                 "length"
             }
@@ -1745,8 +1757,12 @@ pub enum PureFunc {
     /// fields. Appended so older readers reject this tag instead of silently
     /// treating the wall-clock time as UTC.
     TimestampExchange,
-    /// Parse one date string on the executing bar.
+    /// Parse constant text that only the run computes. Text that is not a date
+    /// stops the run.
     TimestampString,
+    /// Parse text that can change during the run. Text that is not a date gives
+    /// `na`.
+    TimestampSeriesString,
     /// Compose a ticker ID while retaining its base and modifiers.
     StructuredTicker(TickerFunc),
     /// Exchange of a plain or constructed ticker ID.
@@ -1973,7 +1989,8 @@ impl PureFunc {
             PureFunc::Timestamp
             | PureFunc::TimestampExchange
             | PureFunc::TimestampTz
-            | PureFunc::TimestampString => "timestamp",
+            | PureFunc::TimestampString
+            | PureFunc::TimestampSeriesString => "timestamp",
             PureFunc::CastInt => "int",
             PureFunc::CastFloat => "float",
             PureFunc::CastBool => "bool",
@@ -2074,7 +2091,7 @@ impl PureFunc {
             // bars_back=0, and timeframe_bars_back=0 after the required
             // timeframe string.
             PureFunc::TimeOpen | PureFunc::TimeClose => (5, 5),
-            PureFunc::TimestampString => (1, 1),
+            PureFunc::TimestampString | PureFunc::TimestampSeriesString => (1, 1),
             // Numeric timestamp calls supply six fields after clock defaults
             // are filled in. The explicit timezone adds one leading string.
             PureFunc::Timestamp | PureFunc::TimestampExchange => (6, 6),
@@ -3718,7 +3735,7 @@ mod ta_formula_tests {
             let cells = |decl: &TaStateDecl| {
                 pinewasm_ta::cells_for(&pinewasm_ta::Decl::new(func, &decl.params).unwrap())
             };
-            for (row, rule) in rules.iter().enumerate() {
+            for row in 0..rules.len() {
                 let decl = with(row, 2);
                 let named = decl.runtime_param_name(row as u32).is_some();
                 let timeframe = func == TaFunc::TimeframeChange;
@@ -3732,17 +3749,17 @@ mod ta_formula_tests {
                         "inc",
                         "max",
                         "percentage",
+                        "biased",
+                        "useTrueRange",
+                        "floor",
+                        "handle_na",
                     ]
                     .contains(&name)
                 });
                 if named {
                     assert_eq!(decl.reads_length_on_call(), length, "{func:?} {row}");
                 }
-                assert_eq!(
-                    named,
-                    *rule != TaParamRule::Bool01 && !pivot && !timeframe,
-                    "{func:?} {row}"
-                );
+                assert_eq!(named, !pivot && !timeframe, "{func:?} {row}");
                 if pivot {
                     continue;
                 }

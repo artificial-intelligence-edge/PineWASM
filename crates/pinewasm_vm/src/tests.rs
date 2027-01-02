@@ -6081,17 +6081,17 @@ fn ta_vwap_variable_skips_a_bar_with_a_missing_price() {
     assert_eq!(plots[0], [Some(10.0), None, Some(11.0)]);
 }
 
-/// Each mention keeps its own state, which advances only when the mention runs.
-/// Its first run starts a segment, also in the middle of a day.
+/// The average holds every bar of the day, also those on which the mention does
+/// not run.
 #[test]
-fn ta_vwap_variable_in_skipped_code_averages_the_bars_it_runs_on() {
+fn ta_vwap_variable_in_skipped_code_averages_every_bar_of_the_day() {
     let prices = [
         10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
     ];
     let data = vwap_feed(6, &prices, &[1.0; 12]);
     let mut expected = [None; 12];
-    expected[2] = Some(12.0);
-    expected[5] = Some(21.0);
+    expected[2] = Some(11.0);
+    expected[5] = Some(20.5);
     expected[8] = Some(30.0);
     expected[11] = Some(31.5);
     for body in [
@@ -6150,6 +6150,51 @@ fn ta_vwap_variable_restarts_on_a_live_bar_that_opens_a_day() {
         floats(&outcome.plots[1].values),
         [None, None, Some(40.0), Some(55.0)]
     );
+}
+
+/// A tick that does not read a variable still counts, and a tick is taken back
+/// before the next one of its bar.
+#[test]
+fn ta_variables_in_skipped_code_follow_every_live_tick() {
+    let read = |name: &str| {
+        compile(&format!(
+            "indicator(\"L\")\nfloat x = na\nif close > 12\n    x := {name}\nplot(x)\n"
+        ))
+    };
+    let live = |bar_index: usize, price: f64, is_bar_close: bool| Tick {
+        time: 1_704_067_200_000 + (22 + bar_index as i64) * 3_600_000,
+        volume: 1.0,
+        ..tick(bar_index, price, is_bar_close)
+    };
+    let prices = [10.0, 12.0];
+    let mut data = ohlcv(&prices, &prices, &prices, &prices, &[4.0, 6.0]);
+    data.timeframe = "60".into();
+    data.time = vec![
+        1_704_067_200_000 + 22 * 3_600_000,
+        1_704_067_200_000 + 23 * 3_600_000,
+    ];
+    // The live bars are the first ones of a day. They close at 13, 12 and 15.
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: vec![
+                live(2, 11.0, false),
+                live(2, 13.0, true),
+                live(3, 14.0, false),
+                live(3, 12.0, true),
+                live(4, 15.0, true),
+            ],
+        }),
+        ..RunOptions::default()
+    };
+    for (name, expected) in [
+        // 6, then 6 + 1, 7 - 1 and 6 + 1.
+        ("ta.obv", [None, None, Some(7.0), None, Some(7.0)]),
+        ("ta.vwap", [None, None, Some(13.0), None, Some(40.0 / 3.0)]),
+    ] {
+        let outcome = run(&read(name), &data, &options);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values), expected, "{name}");
+    }
 }
 
 /// The day of `ta.vwap` is the trading day. Where it is not settled the run
@@ -8929,6 +8974,92 @@ fn a_plain_message_field_shows_zero_without_a_sign() {
             "0 0 0 [0, 0.5]"
         ]
     );
+}
+
+/// A number pattern keeps the sign of a negative zero, so each of these
+/// values must be zero without one: without a position, with an open trade at
+/// its entry price, and after trades that close where they opened.
+#[test]
+fn strategy_values_of_zero_have_no_minus_sign() {
+    const GETTERS: [&str; 24] = [
+        "strategy.position_size",
+        "strategy.openprofit",
+        "strategy.openprofit_percent",
+        "strategy.netprofit",
+        "strategy.netprofit_percent",
+        "strategy.grossprofit",
+        "strategy.grossloss",
+        "strategy.avg_trade",
+        "strategy.avg_trade_percent",
+        "strategy.max_runup",
+        "strategy.max_drawdown",
+        "strategy.max_drawdown_percent",
+        "strategy.opentrades.profit(0)",
+        "strategy.opentrades.profit_percent(0)",
+        "strategy.opentrades.commission(0)",
+        "strategy.opentrades.max_runup(0)",
+        "strategy.opentrades.max_drawdown(0)",
+        "strategy.opentrades.max_drawdown_percent(0)",
+        "strategy.closedtrades.profit(0)",
+        "strategy.closedtrades.profit_percent(0)",
+        "strategy.closedtrades.commission(0)",
+        "strategy.closedtrades.max_runup(0)",
+        "strategy.closedtrades.max_drawdown(0)",
+        "strategy.closedtrades.max_drawdown_percent(0)",
+    ];
+    let fields: String = GETTERS
+        .iter()
+        .map(|getter| {
+            format!(
+                "text += str.tostring({getter}, \"#.00\") + \
+                 str.format(\" {{0,number,#.##}},\", {getter})\n"
+            )
+        })
+        .collect();
+    for (side, properties) in [
+        ("long", ""),
+        ("short", ""),
+        ("short", ", commission_value=-0.0"),
+    ] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", initial_capital=1000{properties})\n\
+             if bar_index == 1\n    strategy.entry(\"E\", strategy.{side})\n\
+             if bar_index == 3\n    strategy.close(\"E\")\n\
+             string text = \"\"\n{fields}log.info(text)\n\
+             plot(strategy.position_size)\n"
+        );
+        let result = run_strategy_full(&source, &[(10.0, 10.0, 10.0, 10.0); 6]);
+        assert_eq!(result.logs.len(), 6);
+        for log in &result.logs {
+            let (size, values) = log.message.split_once(',').expect("values");
+            let held = &result.plots[0].values[log.bar as usize];
+            // Only the size of an open short position is negative.
+            let negative = side == "short" && *held != Value::Float(0.0);
+            assert_eq!(size.contains('-'), negative, "{side}{properties}: {size}");
+            assert!(!values.contains('-'), "{side}{properties}: {values}");
+        }
+        let strategy = result.strategy.as_ref().expect("strategy");
+        assert_eq!(strategy.trades.len(), 1);
+        let wire = serde_json::to_string(strategy).expect("serializes");
+        assert!(!wire.contains(":-0"), "{side}{properties}: {wire}");
+    }
+}
+
+/// With half of its value as margin, a long position that took the whole
+/// account is covered down to a price of zero:
+/// `(10 / 1 - 10) / (0.5 - 1)` is a negative zero.
+#[test]
+fn a_margin_call_price_of_zero_has_no_minus_sign() {
+    let result = run_strategy_full(
+        "//@version=6\nstrategy(\"S\", initial_capital=10, margin_long=50)\n\
+         if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
+         plot(strategy.margin_liquidation_price)\n",
+        &[(10.0, 10.0, 10.0, 10.0); 2],
+    );
+    let Value::Float(price) = result.plots[0].values[1] else {
+        panic!("{:?}", result.plots[0].values);
+    };
+    assert_eq!(price.to_bits(), 0.0_f64.to_bits());
 }
 
 #[test]
@@ -18091,8 +18222,7 @@ fn line_get_price_on_na_receiver_is_na() {
 #[test]
 fn drawing_getter_on_na_receiver_is_na() {
     // A getter on an `na` drawing id returns na. It used to raise
-    // NaFieldAccess (see `tests/drawing_na_getters.rs`). Setters on an `na`
-    // id keep the structured error.
+    // NaFieldAccess (see `tests/drawing_na_getters.rs`).
     let src = "indicator(\"D\")\n\
                type Holder\n    line ln = na\n\
                h = Holder.new()\n\
@@ -18444,23 +18574,17 @@ fn repeated_table_delete_does_not_leak_the_operand_stack() {
 }
 
 #[test]
-fn table_setter_on_na_receiver_is_runtime_error_not_panic() {
-    // A table setter on an `na` receiver raises a structured runtime error
-    // (NaFieldAccess), never a Rust panic.
+fn table_setter_on_na_receiver_does_nothing() {
+    // A table setter on an `na` receiver used to raise NaFieldAccess.
     let src = "indicator(\"D\")\n\
                type Holder\n    table t = na\n\
                h = Holder.new()\n\
                table.set_frame_width(h.t, 3)\n\
                plot(close)\n";
     let outcome = run_outcome(src, &[1.0], &RunOptions::default());
-    assert!(
-        outcome
-            .errors
-            .iter()
-            .any(|e| e.kind == RuntimeErrorKind::NaFieldAccess),
-        "expected na-field-access error, got {:?}",
-        outcome.errors
-    );
+    assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), [Some(1.0)]);
+    assert!(outcome.drawings.tables.is_empty());
 }
 
 #[test]
@@ -19099,7 +19223,7 @@ fn realtime_table_replacement_alias_journal_memory_refusal_is_atomic() {
 }
 
 #[test]
-fn table_cell_after_delete_matches_na_receiver_for_direct_and_array_aliases() {
+fn table_cell_after_delete_does_nothing_for_direct_and_array_aliases() {
     let explicit_na = run_outcome(
         "indicator(\"Deleted table cell\")\ntable t = na\ntable.cell(t, 0, 0, \"x\")\nplot(close)\n",
         &[1.0],
@@ -19114,11 +19238,8 @@ fn table_cell_after_delete_matches_na_receiver_for_direct_and_array_aliases() {
     ];
     for src in deleted_sources {
         let outcome = run_outcome(src, &[1.0], &RunOptions::default());
-        assert_eq!(outcome.errors.len(), 1, "source: {src}");
-        assert_eq!(
-            outcome.errors[0].kind, explicit_na.errors[0].kind,
-            "source: {src}"
-        );
+        assert!(outcome.errors.is_empty(), "{:?}: {src}", outcome.errors);
+        assert_eq!(floats(&outcome.plots[0].values), [Some(1.0)]);
         assert!(outcome.drawings.tables.is_empty(), "source: {src}");
     }
 }
@@ -32374,16 +32495,24 @@ plot(array.size(label.all))
 }
 
 #[test]
-fn retired_drawing_cannot_be_copied_after_eviction() {
+fn a_copy_of_an_evicted_drawing_is_live() {
     let source = r#"//@version=6
 indicator("Evicted copy", max_labels_count=1)
 l = label.new(0, 5.0, "old")
 label.new(0, 6.0, "new")
-label.copy(l)
+c = label.copy(l)
+plot(na(c) ? 1 : 0)
+plot(na(l) ? 1 : 0)
 "#;
     let result = run_outcome(source, &[1.], &RunOptions::default());
-    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
-    assert_eq!(result.errors[0].kind, RuntimeErrorKind::NaFieldAccess);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(floats(&result.plots[0].values), [Some(0.)]);
+    assert_eq!(floats(&result.plots[1].values), [Some(1.)]);
+    assert_eq!(result.drawings.labels.len(), 1);
+    assert_eq!(
+        result.drawings.labels[0].fields.get("y"),
+        Some(&Value::Float(5.0))
+    );
 }
 
 #[test]

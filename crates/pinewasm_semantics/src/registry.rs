@@ -56,20 +56,21 @@ pub enum TaParamKind {
     /// A number within `0 ..= 100` inclusive (the `ta.percentile_*`
     /// percentage), baked or read as [`TaParamKind::ConstFloat`] is.
     ConstPercent,
-    /// A const `true`/`false` literal, baked as 1/0; optional when `default`
-    /// is set.
+    /// A bool; optional when `default` is set. A constant is baked as 1/0;
+    /// every other value up to the parameter's [`TaParam::max_qualifier`] is
+    /// read on each call.
     ConstBool { default: Option<bool> },
     /// A `timeframe` string (`timeframe.change`). Its only user is lowered
     /// onto `time(timeframe)` before any param is baked, so it accepts a
     /// `series string`; see its declared [`TaParam::max_qualifier`].
-    /// Optional when `default` is set.
-    ConstTimeframe { default: Option<i64> },
+    /// Optional: without it, the call uses the chart's timeframe.
+    ConstTimeframe,
 }
 
 impl TaParamKind {
     /// The strongest qualifier this kind takes unless its parameter says
-    /// otherwise: runtime operands take `series`, a number takes `simple`, and
-    /// a bool must be a `true`/`false` literal.
+    /// otherwise: runtime operands take `series`, and a number or bool takes
+    /// `simple`.
     pub const fn baked_max_qualifier(self) -> Qualifier {
         match self {
             TaParamKind::Source | TaParamKind::SourceDefaulted(_) | TaParamKind::Condition => {
@@ -77,8 +78,9 @@ impl TaParamKind {
             }
             TaParamKind::ConstInt { .. }
             | TaParamKind::ConstFloat { .. }
-            | TaParamKind::ConstPercent => Qualifier::Simple,
-            TaParamKind::ConstBool { .. } | TaParamKind::ConstTimeframe { .. } => Qualifier::Const,
+            | TaParamKind::ConstPercent
+            | TaParamKind::ConstBool { .. } => Qualifier::Simple,
+            TaParamKind::ConstTimeframe => Qualifier::Const,
         }
     }
 }
@@ -118,9 +120,8 @@ impl TaParam {
         match self.kind {
             TaParamKind::ConstInt { default, .. } => default.is_none(),
             TaParamKind::ConstBool { default } => default.is_none(),
-            TaParamKind::ConstTimeframe { default } => default.is_none(),
             TaParamKind::ConstFloat { optional, .. } => !optional,
-            TaParamKind::SourceDefaulted(_) => false,
+            TaParamKind::SourceDefaulted(_) | TaParamKind::ConstTimeframe => false,
             _ => true,
         }
     }
@@ -2372,7 +2373,8 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         TaParamKind::ConstBool {
             default: Some(true),
         },
-    );
+    )
+    .accepting(Qualifier::Series);
     let percentage = TaParam::new("percentage", TaParamKind::ConstPercent);
     let pos_float = |name: &'static str| {
         TaParam::new(
@@ -2584,7 +2586,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
                 TaParam::new(
                     "offset",
                     TaParamKind::ConstInt {
-                        min: 0,
+                        min: -100_000,
                         max: 100_000,
                         default: None,
                     },
@@ -2619,8 +2621,9 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
         ta_engine_function("ta.mfi", TaFunc::Mfi, vec![src("series"), length()]),
         ta_engine_function("ta.wpr", TaFunc::Wpr, vec![length()]),
         // Variable-style builtins: empty signatures. They read market data
-        // directly, are referenced as bare names (`ta.obv`), and keep
-        // per-site state like every other engine function.
+        // directly and are referenced as bare names (`ta.obv`). A mention that
+        // can miss bars reads a value that is worked out ahead of the script
+        // (`analyze_bar_variable`).
         ta_engine_function("ta.obv", TaFunc::Obv, vec![]),
         ta_engine_function("ta.accdist", TaFunc::AccDist, vec![]),
         ta_engine_function("ta.nvi", TaFunc::Nvi, vec![]),
@@ -2701,8 +2704,7 @@ fn ta_engine_functions() -> Vec<BuiltinFunction> {
             "timeframe.change",
             TaFunc::TimeframeChange,
             vec![
-                TaParam::new("timeframe", TaParamKind::ConstTimeframe { default: None })
-                    .accepting(Qualifier::Series),
+                TaParam::new("timeframe", TaParamKind::ConstTimeframe).accepting(Qualifier::Series)
             ],
         ),
         // Tuple-returning engine functions (`[a, b, c] = f(...)`). Each pushes

@@ -257,6 +257,7 @@ fn analyze_into(
     }
     let clean = !analyzer.diagnostics.errors_since(before_analysis);
     let request_programs = analyzer.take_request_programs(&mut body, clean);
+    analyzer.drop_unread_bar_variables(&mut body);
     // A script with an error may hold a request that was rejected after its
     // expression lowered, so only a clean analysis says what its requests keep.
     if !analyzer.diagnostics.errors_since(before_analysis) {
@@ -484,6 +485,10 @@ struct Analyzer<'r> {
     /// arguments must be able to see through aliases without weakening the
     /// qualifier requirement to input/simple/series.
     const_input_values: HashMap<SymbolId, ConstValue>,
+    /// Variables and parameters that hold one constant text although they are
+    /// declared `simple` or `series`. A date in them follows the rules for
+    /// constant dates.
+    widened_const_texts: HashSet<SymbolId>,
     /// A user function result can be const but cannot supply an input default.
     /// Count resolved calls and reads of their aliases during analysis, before
     /// inlining and short-circuit lowering erase them. Each initializer and
@@ -563,9 +568,9 @@ struct Analyzer<'r> {
     /// The requested expressions that an analysis found to need a program. A library's own
     /// code is analyzed again with each expression that is the first to use the library.
     program_sites: HashSet<Site>,
-    /// The variables that the code of a library's own variables declares, for each library
-    /// that is used, and the variables that hold field defaults. That code runs ahead of
-    /// the script ([`Self::is_library_variable`]).
+    /// The variables that code ahead of the script declares: that of a library's own
+    /// variables, of field defaults, and of a `ta.*` variable
+    /// ([`Self::is_library_variable`]).
     library_variables: Vec<std::ops::Range<u32>>,
     /// What the statements being analyzed change ahead of the expression being
     /// analyzed ([`Self::note_changes`]).
@@ -793,6 +798,10 @@ struct Analyzer<'r> {
     /// controls, while source-closed controls and sole fallbacks remain
     /// unconditional. Inlined helpers inherit the caller's request context.
     request_branch_depth: u32,
+    /// How many of the conditions around the code being analyzed change during the run
+    /// although their qualifier says that they do not. They read a `var` of a function
+    /// or a library ahead of the `:=` that changes it.
+    changing_controls: u32,
     /// Enclosing if/switch conditions, distinct from series-only warning depth.
     /// Input/simple control still excludes const for writes to outer variables.
     assignment_controls: Vec<Qualifier>,
@@ -929,6 +938,19 @@ struct Analyzer<'r> {
     /// not analyzed yet, and a library does not know which script uses it, so each
     /// construction checks the declaration ([`Self::analyze_object_new`]).
     strategy_field_defaults: bool,
+    /// The `ta.*` variables that are calculated ahead of the script, in the order of
+    /// their first mention that needs it ([`Self::analyze_bar_variable`]).
+    bar_variables: Vec<BarVariable>,
+}
+
+/// A built-in `ta.*` variable, such as `ta.obv`, that the script reads in code which
+/// does not run exactly once on every bar.
+struct BarVariable {
+    ta: TaFunc,
+    /// The hidden variable that holds its value.
+    symbol: SymbolId,
+    /// What calculates it. The last one assigns `symbol`.
+    statements: Vec<HirStmt>,
 }
 
 /// Why a function's own history stores can miss bars at its call site.
@@ -1346,8 +1368,13 @@ const OBJECT_FIELD_HISTORY_MESSAGE: &str = "an object field has no history of it
 const OBJECT_FIELD_HISTORY_LABEL: &str = "assign it to a variable and use the variable here";
 
 /// The maximum value a `indicator(max_*_count=)` drawing-count cap may take
-/// (the per-kind ceiling). A request outside `1..=500` is `E0219`.
+/// (the per-kind ceiling). A greater count is held here with `W0019`, and a
+/// negative one is `E0219`.
 const DRAWING_COUNT_LIMIT: i64 = 500;
+
+/// The largest `max_polylines_count`. A greater count is held here with `W0019`,
+/// and one below 1 is `E0219`.
+const POLYLINE_COUNT_LIMIT: i64 = 100;
 
 /// What a call written as a statement returned, where the branches of a helper
 /// are compared.
@@ -1653,6 +1680,7 @@ impl<'r> Analyzer<'r> {
             input_color_property_transparencies: HashMap::new(),
             const_input_property_transparencies: HashMap::new(),
             const_input_values: HashMap::new(),
+            widened_const_texts: HashSet::new(),
             user_function_values: 0,
             consts_from_user_functions: HashSet::new(),
             long_const_strings: HashSet::new(),
@@ -1738,6 +1766,7 @@ impl<'r> Analyzer<'r> {
             else_if_link: false,
             branch_depth: 0,
             request_branch_depth: 0,
+            changing_controls: 0,
             assignment_controls: Vec::new(),
             assignment_declaration_depths: HashMap::new(),
             persistent_write_plan: persistent_writes::Summary::default(),
@@ -1770,6 +1799,7 @@ impl<'r> Analyzer<'r> {
             lib_globals: HashMap::new(),
             lib_global_stmts: Vec::new(),
             strategy_field_defaults: false,
+            bar_variables: Vec::new(),
         }
     }
 
@@ -2012,6 +2042,16 @@ impl<'r> Analyzer<'r> {
     fn unresolved_request_control(&self, condition: &HirExpr) -> bool {
         condition.qualifier != Qualifier::Const
             && !self.source_closed_active_expr_is_proven(condition)
+    }
+
+    /// Count `condition` in `changing_controls` if it belongs there. Returns the count
+    /// from before, which the caller puts back behind the code that it controls.
+    fn enter_changing_control(&mut self, condition: &HirExpr) -> u32 {
+        let changes =
+            condition.qualifier != Qualifier::Series && self.temporal_dependencies(condition);
+        let around = self.changing_controls;
+        self.changing_controls += u32::from(changes);
+        around
     }
 
     fn analyze_expr_in_conditional_context(
@@ -2368,13 +2408,62 @@ impl<'r> Analyzer<'r> {
         self.check_uncalled_functions(program);
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
-        // the main body or in another library — reads it.
-        if !self.lib_global_stmts.is_empty() {
-            let mut prefixed = std::mem::take(&mut self.lib_global_stmts);
+        // the main body or in another library — reads it. A library's globals can
+        // read the `ta.*` variables, so these come first.
+        let variables = self.bar_variables.iter_mut();
+        let mut prefixed: Vec<_> = variables
+            .flat_map(|variable| std::mem::take(&mut variable.statements))
+            .collect();
+        prefixed.append(&mut self.lib_global_stmts);
+        if !prefixed.is_empty() {
             prefixed.append(&mut body);
             body = prefixed;
         }
         body
+    }
+
+    /// Remove the `ta.*` variables ahead of the script that the chart does not read.
+    /// Only requested expressions read those, and each has its own calculation.
+    fn drop_unread_bar_variables(&self, body: &mut Vec<HirStmt>) {
+        fn forget_read(statements: &[HirStmt], unread: &mut HashSet<SymbolId>) {
+            for statement in statements {
+                request_program::own_expressions(statement, &mut |value| {
+                    temporal_fixedness::visit_expr(value, &mut |expr| {
+                        if let HirExprKind::ReadVar { symbol, .. }
+                        | HirExprKind::ReadVarDynamic { symbol, .. } = &expr.kind
+                        {
+                            unread.remove(symbol);
+                        }
+                    });
+                });
+                for block in request_program::blocks(statement) {
+                    forget_read(block, unread);
+                }
+            }
+        }
+        if self.bar_variables.is_empty() {
+            return;
+        }
+        let mut unread = self
+            .bar_variables
+            .iter()
+            .map(|known| known.symbol)
+            .collect();
+        forget_read(body, &mut unread);
+        let mut start = 0;
+        for variable in &self.bar_variables {
+            let assigns = |statement: &HirStmt| matches!(statement, HirStmt::Assign { symbol, .. } if *symbol == variable.symbol);
+            let Some(last) = body[start..].iter().position(assigns) else {
+                debug_assert!(false, "a `ta.*` variable is assigned ahead of the script");
+                return;
+            };
+            let end = start + last + 1;
+            if unread.contains(&variable.symbol) {
+                body.drain(start..end);
+            } else {
+                start = end;
+            }
+        }
     }
 
     /// Whether `program` draws an output whose static colors are worked out from

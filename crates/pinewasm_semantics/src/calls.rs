@@ -1227,16 +1227,41 @@ impl<'r> Analyzer<'r> {
         self.persistent_write_plan.include(scan);
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
+        let (stmts, scope) = self.ahead_of_script(|this| {
+            this.lib_ctx.push(LibFrame { unit });
+            let mut stmts = Vec::new();
+            for stmt in &globals {
+                this.analyze_stmt_into(stmt, &mut stmts);
+            }
+            this.note_library_flow(&stmts);
+            this.lib_ctx.pop();
+            stmts
+        });
+        // The library's global init statements run at the very top of the main
+        // body (before the main script's own statements), so their slots are
+        // initialized before any call site reads them.
+        self.lib_global_stmts.extend(stmts);
+        self.lib_globals.insert(unit, scope.clone());
+        scope
+    }
+
+    /// Analyze code that runs on every bar ahead of the script, whatever code is the
+    /// first to need it. It sees no variable of the script. Returns what `analyze`
+    /// returns, and the variables in its scope.
+    pub(crate) fn ahead_of_script<R>(
+        &mut self,
+        analyze: impl FnOnce(&mut Self) -> R,
+    ) -> (R, HashMap<String, SymbolId>) {
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
-        // These statements belong to the library's top level, even when first
-        // requested by a helper. The caller's function boundary belongs to the
-        // saved scope stack, not to this independent namespace initialization.
+        // These statements belong to the top level, even when first requested by a
+        // helper. The caller's function boundary belongs to the saved scope stack.
         let saved_function_scope_bases = std::mem::take(&mut self.function_scope_bases);
-        // Library globals are emitted before all caller statements. Analyze
-        // them in their own unconditional context, then restore the caller's
-        // scheduling and assignment context before expanding the actual body.
+        // They are emitted before all caller statements. Analyze them in their own
+        // unconditional context, then restore the caller's scheduling and assignment
+        // context.
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let saved_request_branch_depth = std::mem::replace(&mut self.request_branch_depth, 0);
+        let saved_changing_controls = std::mem::replace(&mut self.changing_controls, 0);
         let saved_conditional_stateful_context = self.conditional_stateful_context.take();
         let saved_ternary_branch_depth = std::mem::replace(&mut self.ternary_branch_depth, 0);
         let saved_conditional_operand_depth =
@@ -1246,7 +1271,7 @@ impl<'r> Analyzer<'r> {
         let saved_loops_around = std::mem::take(&mut self.loops_around);
         let saved_stateful_constructs = self.stateful_constructs;
         // They are the chart's own code, also where a requested expression or the end of a
-        // loop is the first to use the library. They run before what the script changes.
+        // loop is the first to need them. They run before what the script changes.
         let saved_inside_request = std::mem::replace(&mut self.inside_request, false);
         let saved_in_request_expression = std::mem::replace(&mut self.in_request_expression, false);
         let saved_earlier_changes = std::mem::take(&mut self.earlier_changes);
@@ -1254,19 +1279,14 @@ impl<'r> Analyzer<'r> {
         let saved_assignment_controls = std::mem::take(&mut self.assignment_controls);
         let saved_in_var_initializer = std::mem::replace(&mut self.in_var_initializer, false);
         let saved_defer_tuple_na = std::mem::replace(&mut self.defer_tuple_na, false);
-        self.lib_ctx.push(LibFrame { unit });
-        let mut stmts = Vec::new();
-        for stmt in &globals {
-            self.analyze_stmt_into(stmt, &mut stmts);
-        }
-        self.note_library_flow(&stmts);
-        self.lib_ctx.pop();
+        let result = analyze(self);
         let scope = std::mem::replace(&mut self.scopes, saved_scopes)
             .pop()
             .unwrap_or_default();
         self.function_scope_bases = saved_function_scope_bases;
         self.branch_depth = saved_branch_depth;
         self.request_branch_depth = saved_request_branch_depth;
+        self.changing_controls = saved_changing_controls;
         self.conditional_stateful_context = saved_conditional_stateful_context;
         self.ternary_branch_depth = saved_ternary_branch_depth;
         self.conditional_operand_depth = saved_conditional_operand_depth;
@@ -1283,12 +1303,7 @@ impl<'r> Analyzer<'r> {
         self.assignment_controls = saved_assignment_controls;
         self.in_var_initializer = saved_in_var_initializer;
         self.defer_tuple_na = saved_defer_tuple_na;
-        // The library's global init statements run at the very top of the main
-        // body (before the main script's own statements), so their slots are
-        // initialized before any call site reads them.
-        self.lib_global_stmts.extend(stmts);
-        self.lib_globals.insert(unit, scope.clone());
-        scope
+        (result, scope)
     }
 
     /// Inline-expand a user-defined function call at this call site
@@ -1514,20 +1529,6 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// A bare `na` or a ternary with two `na` arms needs the selected
-    /// parameter's type. Staging it as an untyped assignment loses that
-    /// context. A single missing arm instead takes its sibling's type, so
-    /// the argument can still distinguish overloads.
-    fn method_arg_needs_context(expr: &ast::Expr) -> bool {
-        match Self::ungroup_expr(expr) {
-            ast::Expr::Na { .. } => true,
-            ast::Expr::Ternary { then_e, else_e, .. } => {
-                Self::na_literal_span(then_e).is_some() && Self::na_literal_span(else_e).is_some()
-            }
-            _ => false,
-        }
-    }
-
     /// Resolve an unknown argument once into a typed hidden variable.
     /// Delay its setup until the winning binder reads the variable. This
     /// keeps an earlier inline read ahead of a later call, and lets named
@@ -1539,9 +1540,11 @@ impl<'r> Analyzer<'r> {
         let mark = self.diagnostics.mark();
         let mut ok = true;
         for arg in args {
-            if self.inferred_arg_type(&arg.value).is_some()
-                || Self::method_arg_needs_context(&arg.value)
-            {
+            // A bare `na` or a ternary with only `na` arms needs the selected
+            // parameter's type. Staging it as an untyped assignment loses that
+            // context. A single missing arm instead takes its sibling's type, so
+            // the argument can still distinguish overloads.
+            if self.inferred_arg_type(&arg.value).is_some() || Self::is_only_na(&arg.value) {
                 continue;
             }
             let span = arg.value.span();
@@ -2634,6 +2637,7 @@ impl<'r> Analyzer<'r> {
             // strengthens the argument's qualifier. Host-valued literals are
             // not source-closed even when their binding has no input leaves.
             let source_closed_active_origin = self.source_closed_active_expr_is_proven(&value);
+            let const_text = self.is_const_text(&value);
             // Keep the caller's direct integer input even when a series
             // parameter strengthens its qualifier. This also covers an
             // inline input.int(...) with no caller-side name.
@@ -2763,6 +2767,9 @@ impl<'r> Analyzer<'r> {
             let persistent_argument = matches!(&value.kind, HirExprKind::ReadVar { symbol, .. }
                 if self.symbols[symbol.0 as usize].persistent);
             if !persistent_argument {
+                if const_text && value.qualifier != Qualifier::Const {
+                    self.widened_const_texts.insert(temp_id);
+                }
                 if self.const_accessor_expr_is_stable(&value) {
                     self.const_accessor_stable_symbols.insert(temp_id);
                 }
@@ -2885,7 +2892,10 @@ impl<'r> Analyzer<'r> {
             ))
         } else {
             self.allow_tuple_expr = true;
-            self.analyze_value_block(&def.body, def.span, None)
+            // Nothing reads the result of a call written as a statement, so a
+            // bare `na` that no other branch gives a type may have any type.
+            let unread = discard_result.then_some(&Type::Float);
+            self.analyze_value_block(&def.body, def.span, unread)
         };
         if imported {
             self.check_exported_globals(def, body_names, span);
@@ -4188,20 +4198,17 @@ impl<'r> Analyzer<'r> {
                     && Self::literal_date_choices(&first)
                 {
                     let mut choice = first;
-                    if Self::fold_timestamp_choices(&mut choice).is_none() {
-                        self.error(
-                            codes::E0204,
-                            "invalid calendar date in timestamp choice",
-                            values[0].span(),
-                            "use valid date literals",
-                        );
-                        return self.error_expr(span);
-                    }
+                    Self::fold_timestamp_choices(&mut choice);
                     choice.qualifier = Qualifier::Series;
                     choice.span = span;
                     return choice;
                 }
-                return Self::runtime_date_string(first, Qualifier::Series, span);
+                let func = if self.is_const_text(&first) {
+                    PureFunc::TimestampString
+                } else {
+                    PureFunc::TimestampSeriesString
+                };
+                return Self::runtime_date_string(func, first, Qualifier::Series, span);
             }
             let Some(InputValue::String(text)) = self.const_input_value_from_hir(&first) else {
                 if self.report_long_const_string(&first, values[0].span()) {
@@ -4211,7 +4218,12 @@ impl<'r> Analyzer<'r> {
                 // a call that the compiler does not fold or a missing string.
                 // The result keeps the qualifier, like other pure calls. A
                 // place that needs the value itself still refuses it.
-                return Self::runtime_date_string(first, Qualifier::Const, span);
+                return Self::runtime_date_string(
+                    PureFunc::TimestampString,
+                    first,
+                    Qualifier::Const,
+                    span,
+                );
             };
             self.defer_temporal_fixedness_at(&first, "timestamp", "dateString", values[0].span());
             return match pinewasm_tz::parse_date_string(&text) {
@@ -4226,7 +4238,7 @@ impl<'r> Analyzer<'r> {
                         codes::E0204,
                         "`timestamp` date string is not a recognized calendar date",
                         values[0].span(),
-                        "use a date such as \"1 Jan 2025 00:00 UTC\"",
+                        Self::DATE_STRING_FORMS,
                     );
                     self.error_expr(span)
                 }
@@ -4330,11 +4342,20 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// One valid date for each family of accepted date strings.
+    const DATE_STRING_FORMS: &'static str = "use a date such as \"2025-01-31\", \
+         \"2025-01-31 09:30 +0000\" or \"31 Jan 2025 09:30 UTC\"";
+
     /// Parse the text on the executing bar.
-    fn runtime_date_string(text: HirExpr, qualifier: Qualifier, span: Span) -> HirExpr {
+    fn runtime_date_string(
+        func: PureFunc,
+        text: HirExpr,
+        qualifier: Qualifier,
+        span: Span,
+    ) -> HirExpr {
         HirExpr {
             kind: HirExprKind::CallPure {
-                func: PureFunc::TimestampString,
+                func,
                 args: vec![text],
             },
             ty: Type::Int,
@@ -4344,10 +4365,13 @@ impl<'r> Analyzer<'r> {
     }
 
     // Check the entire tree before mutating it. A mixed literal and input
-    // selection must still supply the runtime parser with a string.
+    // selection must still supply the runtime parser with a string, and so
+    // must a text that stops the run.
     fn literal_date_choices(choice: &HirExpr) -> bool {
         match &choice.kind {
-            HirExprKind::ConstString(_) => true,
+            HirExprKind::ConstString(text) => {
+                pinewasm_tz::parse_series_date_string(text.as_str()).is_ok()
+            }
             HirExprKind::Ternary { then_e, else_e, .. } => {
                 Self::literal_date_choices(then_e) && Self::literal_date_choices(else_e)
             }
@@ -4357,19 +4381,21 @@ impl<'r> Analyzer<'r> {
 
     /// Keep each selector and its evaluation order. Only literal leaves
     /// can be replaced without changing when effects or errors occur.
-    fn fold_timestamp_choices(choice: &mut HirExpr) -> Option<()> {
+    fn fold_timestamp_choices(choice: &mut HirExpr) {
         match &mut choice.kind {
             HirExprKind::ConstString(text) => {
-                choice.kind = HirExprKind::ConstInt(pinewasm_tz::parse_date_string(text.as_str())?);
+                choice.kind = match pinewasm_tz::parse_series_date_string(text.as_str()) {
+                    Ok(Some(time)) => HirExprKind::ConstInt(time),
+                    _ => HirExprKind::ConstNa,
+                };
             }
             HirExprKind::Ternary { then_e, else_e, .. } => {
-                Self::fold_timestamp_choices(then_e)?;
-                Self::fold_timestamp_choices(else_e)?;
+                Self::fold_timestamp_choices(then_e);
+                Self::fold_timestamp_choices(else_e);
             }
-            _ => return None,
+            _ => {}
         }
         choice.ty = Type::Int;
-        Some(())
     }
 }
 

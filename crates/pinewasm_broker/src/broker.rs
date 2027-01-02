@@ -224,6 +224,14 @@ fn positive_count(value: f64) -> Option<u32> {
     }
 }
 
+/// `value`, but a zero never has a minus sign. In Rust the sum of an empty
+/// list is `-0.0`, and so is no price change times a short quantity. A script
+/// or a host would print either one as a loss or a short position of zero.
+/// Every other value keeps its bits.
+fn unsigned_zero(value: f64) -> f64 {
+    value + 0.0
+}
+
 /// Floor a positive quantity to the symbol's tradable increment. Advancing the
 /// quotient by one representable value prevents decimal boundaries such as
 /// `0.3 / 0.1` from becoming `2.9999999999999996` and losing one contract step.
@@ -974,7 +982,8 @@ impl Broker {
             default_qty_type: info.default_qty_type().to_string(),
             default_qty_value: info.default_qty_value(),
             commission_type: info.commission_type().to_string(),
-            commission_value: info.commission_value(),
+            // A script can declare `commission_value = -0.0`.
+            commission_value: unsigned_zero(info.commission_value()),
             slippage_ticks: info.slippage() as f64,
             mintick,
             // `MarketData::validate` rejects non-finite/nonpositive symbol
@@ -1084,7 +1093,7 @@ impl Broker {
     }
 
     /// The three-way direction of the open position. `f64::signum` returns
-    /// -1.0 for negative zero, but a flat position has no direction.
+    /// 1.0 or -1.0 for a zero, but a flat position has no direction.
     fn position_sign(&self) -> f64 {
         Self::position_sign_for(self.position_size())
     }
@@ -1737,15 +1746,14 @@ impl Broker {
 
     /// Add the step counts of filled lots or reservations. Rounding just
     /// the final sum can lose a whole step when many small lots follow a
-    /// large one. Beyond the recoverable range keep the original sum.
+    /// large one. Beyond the recoverable range keep the original sum. An
+    /// empty list gives a zero without a minus sign.
     fn sum_quantities(&self, quantities: impl Iterator<Item = f64>) -> f64 {
         if self.mincontract == 1.0 {
-            return quantities.sum();
+            return unsigned_zero(quantities.sum());
         }
-        // Match f64::sum for an empty position, including its sign bit on
-        // the results wire, just as for whole contracts above.
-        let mut steps = -0.0;
-        let mut total = -0.0;
+        let mut steps = 0.0;
+        let mut total = 0.0;
         for qty in quantities {
             steps += libm::rint(qty / self.mincontract);
             total += qty;
@@ -1860,8 +1868,10 @@ impl Broker {
     }
 
     fn lot_profit_at(lot: &Lot, price: f64, pointvalue: f64, currency_rate: f64) -> f64 {
-        Self::lot_price_move_at(lot, price, pointvalue, currency_rate)
-            - lot.entry_commission_per_unit * lot.qty.abs()
+        unsigned_zero(
+            Self::lot_price_move_at(lot, price, pointvalue, currency_rate)
+                - lot.entry_commission_per_unit * lot.qty.abs(),
+        )
     }
 
     fn lot_price_move_at(lot: &Lot, price: f64, pointvalue: f64, currency_rate: f64) -> f64 {
@@ -1884,15 +1894,14 @@ impl Broker {
         } else {
             (low, high)
         };
+        // `f64::max` of two zeros may return either one.
         if favorable.is_finite() {
-            lot.max_runup = lot
-                .max_runup
-                .max(Self::lot_price_move_at(lot, favorable, pointvalue, currency_rate).max(0.0));
+            let runup = Self::lot_price_move_at(lot, favorable, pointvalue, currency_rate);
+            lot.max_runup = unsigned_zero(lot.max_runup.max(runup.max(0.0)));
         }
         if adverse.is_finite() {
-            lot.max_drawdown = lot
-                .max_drawdown
-                .max((-Self::lot_price_move_at(lot, adverse, pointvalue, currency_rate)).max(0.0));
+            let drawdown = -Self::lot_price_move_at(lot, adverse, pointvalue, currency_rate);
+            lot.max_drawdown = unsigned_zero(lot.max_drawdown.max(drawdown.max(0.0)));
         }
     }
 
@@ -3804,7 +3813,7 @@ impl Broker {
                 // commission. Adding the full `pnl` to `realized` keeps
                 // `realized == net_profit` (the sum of closed-trade pnl).
                 let entry_commission = entry_comm_per_unit * closed;
-                let pnl = gross - exit_commission - entry_commission;
+                let pnl = unsigned_zero(gross - exit_commission - entry_commission);
                 self.realized += pnl;
                 self.record_closed_trade(StrategyTrade {
                     index: None,
@@ -3906,7 +3915,7 @@ impl Broker {
                 qty: open_qty * sign,
                 initial_qty: open_qty,
                 entry_commission_per_unit: commission / open_qty,
-                current_profit: -commission,
+                current_profit: unsigned_zero(-commission),
                 max_runup: 0.0,
                 // Price-only excursions remain zero at entry for script-visible accessors.
                 // Account/report projection charges the paid fee separately.
@@ -4169,13 +4178,15 @@ impl Broker {
         if !price.is_finite() {
             return 0.0;
         }
-        self.lots
-            .iter()
-            .map(|l| {
-                (price - l.entry_price) * l.qty * self.pointvalue * self.current_currency_rate
-                    - l.entry_commission_per_unit * l.qty.abs()
-            })
-            .sum()
+        unsigned_zero(
+            self.lots
+                .iter()
+                .map(|l| {
+                    (price - l.entry_price) * l.qty * self.pointvalue * self.current_currency_rate
+                        - l.entry_commission_per_unit * l.qty.abs()
+                })
+                .sum(),
+        )
     }
 
     fn open_trades_capital_held(&self) -> f64 {
@@ -4342,6 +4353,8 @@ impl Broker {
         if !raw.is_finite() || raw < 0.0 || !self.mintick.is_finite() || self.mintick <= 0.0 {
             return f64::NAN;
         }
+        // A zero divided by the negative divisor of a long position is `-0.0`.
+        let raw = unsigned_zero(raw);
         if direction > 0.0 {
             libm::floor(raw / self.mintick) * self.mintick
         } else {
@@ -4509,11 +4522,7 @@ impl Broker {
         // is the remaining lots' gross mark-to-market gain. The internal
         // metrics core keeps closed-trade P&L, so transfer the outstanding
         // fees between these two read surfaces without changing equity.
-        let entry_fees: f64 = self
-            .lots
-            .iter()
-            .map(|lot| lot.entry_commission_per_unit * lot.qty.abs())
-            .sum();
+        let entry_fees = self.open_entry_commission();
         // Take the running totals from `metrics`, like the final summary. Its
         // net/gross figures count the trades closed so far. Its drawdown and
         // run-up also count the open trades at each bar's prices.
@@ -4895,10 +4904,12 @@ impl Broker {
     }
 
     fn open_entry_commission(&self) -> f64 {
-        self.lots
-            .iter()
-            .map(|lot| lot.entry_commission_per_unit * lot.qty.abs())
-            .sum()
+        unsigned_zero(
+            self.lots
+                .iter()
+                .map(|lot| lot.entry_commission_per_unit * lot.qty.abs())
+                .sum(),
+        )
     }
 
     fn record_report_open_lot(
@@ -7586,19 +7597,112 @@ mod tests {
     }
 
     #[test]
-    fn flat_position_sign_is_zero_for_negative_zero_and_nonzero_signs_are_preserved() {
+    fn a_flat_position_has_no_minus_sign_and_no_direction() {
         let broker = Broker::new(&config(), 1.0);
-        let flat = broker.position_size();
-        assert_eq!(flat, 0.0);
-        assert!(flat.is_sign_negative());
+        assert_eq!(broker.position_size().to_bits(), 0.0_f64.to_bits());
         let fractional = Broker::new_with_symbol(&config(), 1.0, 1.0, 0.001, "USD");
-        assert_eq!(fractional.position_size().to_bits(), flat.to_bits());
-        assert_eq!(flat.signum(), -1.0);
+        assert_eq!(fractional.position_size().to_bits(), 0.0_f64.to_bits());
         assert_eq!(broker.position_sign(), 0.0);
         assert_eq!(Broker::position_sign_for(0.0_f64), 0.0);
         assert_eq!(Broker::position_sign_for(-0.0_f64), 0.0);
         assert_eq!(Broker::position_sign_for(1.25), 1.0);
         assert_eq!(Broker::position_sign_for(-1.25), -1.0);
+    }
+
+    /// Every zero in the printed broker, its outcome and its ledger view is
+    /// plain: the values of a strategy that never traded, and of one whose
+    /// trades open and close at one price.
+    #[test]
+    fn values_without_a_profit_or_a_position_are_plain_zero() {
+        let assert_plain = |broker: &Broker, context: &str| {
+            let trades: Vec<_> = (0..broker.lots.len())
+                .map(|index| broker.trade_view(index, true))
+                .chain((0..broker.trades.len()).map(|index| broker.trade_view(index, false)))
+                .map(|trade| trade.expect("in range"))
+                .map(|trade| {
+                    [
+                        trade.size,
+                        trade.profit,
+                        trade.commission,
+                        trade.max_runup,
+                        trade.max_drawdown,
+                    ]
+                })
+                .collect();
+            let outcome = broker.clone().into_outcome(10.0);
+            let ledger = broker.trade_ledger(10.0).expect("finite");
+            let texts = [
+                broker_state(broker),
+                alloc::format!("{trades:?}"),
+                alloc::format!(
+                    "{:?}",
+                    [
+                        ledger.net_profit,
+                        ledger.gross_loss,
+                        ledger.open_profit,
+                        ledger.open_entry_commission,
+                        ledger.commission_paid,
+                        ledger.position.size,
+                    ]
+                ),
+                alloc::format!("{:?}", broker.retained_objectives()),
+                alloc::format!("{:?} {:?}", outcome.metrics, outcome.trades),
+                alloc::format!("{:?} {:?}", outcome.position, outcome.report_aggregates),
+                alloc::format!("{:?}", outcome.open_entry_commission),
+            ];
+            for text in texts {
+                assert_eq!(without_zero_signs(&text), text, "{context}");
+            }
+        };
+        for (sign, step, commission_value, margin) in [
+            (1.0, 1.0, 0.0, 100.0),
+            (-1.0, 1.0, 0.0, 100.0),
+            (-1.0, 0.001, 0.0, 100.0),
+            // A minus zero that a script declares is zero commission.
+            (-1.0, 1.0, -0.0, 100.0),
+            // With half the value as margin the whole account covers the
+            // position down to a price of zero.
+            (1.0, 1.0, 0.0, 50.0),
+        ] {
+            let context = alloc::format!("{sign} {step} {commission_value:?} {margin}");
+            let cfg = BrokerConfig {
+                initial_capital: 20.0,
+                pyramiding: 2,
+                process_orders_on_close: true,
+                commission_type: "cash_per_order".into(),
+                commission_value,
+                margin_long: margin,
+                margin_short: margin,
+                ..config()
+            };
+            let flat_bar = (10.0, 10.0, 10.0, 10.0);
+            let mut broker = Broker::new_with_symbol(&cfg, 0.01, 1.0, step, "USD");
+            script_bar(&mut broker, 0, flat_bar, |_| {});
+            broker.capture_script_snapshot(0);
+            assert_plain(&broker, &context);
+            for bar in 1..3 {
+                script_bar(&mut broker, bar, flat_bar, |b| {
+                    b.place_entry(
+                        "E".into(),
+                        sign,
+                        Some(1.0),
+                        None,
+                        None,
+                        OrderMetadata::default(),
+                    );
+                });
+                assert_plain(&broker, &context);
+                broker.record_snapshot(bar, 10.0, 10.0, 10.0, 10.0);
+                assert_plain(&broker, &context);
+            }
+            assert_eq!(broker.position_size(), 2.0 * sign, "{context}");
+            script_bar(&mut broker, 3, flat_bar, |b| {
+                b.place_close(None, None, None, OrderMetadata::default(), None);
+            });
+            broker.capture_script_snapshot(3);
+            assert_eq!(broker.trades.len(), 2, "{context}");
+            assert_plain(&broker, &context);
+        }
     }
 
     #[test]

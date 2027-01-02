@@ -28,13 +28,14 @@ pub enum Value {
     /// Unavailable/undefined, Pine's `na`.
     #[default]
     Na,
-    /// An unavailable table alias after same-position table replacement.
-    /// Ordinary observations are `na`; the runtime retains the reason so
-    /// `table.cell` can distinguish displacement from an unassigned table.
-    /// The run-local lifetime identity survives retirement and rollback,
-    /// without retaining a heap reference. Decoding never synthesizes it.
+    /// An alias of a table that another table replaced or that `table.delete`
+    /// removed. Ordinary observations are `na`; the runtime retains the reason
+    /// so the functions that address table cells can distinguish it from an
+    /// unassigned table. The token survives rollback, without retaining a heap
+    /// reference. Decoding never synthesizes it.
     DisplacedTable(
-        /// Opaque identity of the original table lifetime, not a heap index.
+        /// Opaque runtime token, not a heap index: the identity of the original
+        /// table lifetime after a replacement, the table's size after a delete.
         NonZeroU64,
     ),
     /// Boolean scalar.

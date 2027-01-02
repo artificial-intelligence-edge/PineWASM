@@ -285,8 +285,12 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   owns one entry of `ta_state: Vec<TaState>`, allocated from the program's
   `ta_states` declaration table at run start (state ids are assigned by
   the compiler in syntactic order; the validator guarantees each id is
-  used by at most one `CALL_TA` site). Unlike the slot-based pair above,
-  no hidden series slot is involved: the VM keeps **ring buffers** for
+  used by at most one `CALL_TA` site). A mention of a variable such as
+  `ta.obv` that can miss bars, or repeat within one, is not a site. All such
+  mentions read one hidden series slot. One site ahead of the script's own
+  code stores the variable in that slot on every bar.
+  Unlike in the slot-based pair above,
+  the state itself is in no hidden series slot: the VM keeps **ring buffers** for
   window functions (generally rescanned on every advance rather than kept as
   running aggregates, so float cancellation error never accumulates;
   metered as the window length — see the limits table) and **scalar
@@ -510,6 +514,8 @@ Realtime append requires rebuilding the complete snapshot. — **verified**:
   `root`, `prefix`, `volumetype`, `main_tickerid` (each default `""`), and
   `session` (default `"regular"`); and numerics `minmove` (default `1`),
   `pricescale` (default `100`), `pointvalue`/`mincontract` (default `1.0`).
+  The strings `current_contract` and `cftc_code` are empty by default, which
+  their accessors read as `na`.
   `mintick` lives on `MarketData`
   itself (it predates this struct). Each backs the same-named `syminfo.*`
   accessor as a per-run constant. The fundamentals / recommendations / target
@@ -646,8 +652,9 @@ the bucket start is settled for each case, `time(timeframe)`,
 only where the session leaves no doubt. The same rules apply to
 `ta.vwap(source)` and `ta.vwap(source, stdev_mult=...)` through their
 implicit `timeframe.change("1D")` anchor, and to the variable `ta.vwap`, which
-starts again each day. Where the day is not settled, a script that uses one of
-these stops with a message that names `time("1D")`. A standalone module that needs
+starts again each day. The variable needs the day on every bar, also where the
+script reads it only on [some bars](language-support.md#the-vwap-variable). Where the
+day is not settled, a script that uses one of these stops with a message that names `time("1D")`. A standalone module that needs
 the day advertises `timeframe`, `timezone` and `session_hours` in its
 required fields. A user-supplied anchor can use its own reset rule.
 
@@ -941,8 +948,8 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   days; zero and negative lengths give `"1S"` and `na` gives `"0D"` (**verified**
   by `from_seconds_rounds_up_to_a_chart_timeframe`).
   `timeframe.change(tf)` returns `false` the first time a call site executes.
-  The daily start of the variable `ta.vwap` follows the same buckets, but its
-  first run counts as a start.
+  The daily start of the variable `ta.vwap` follows the same buckets, but the
+  first bar counts as a start.
   The compiler records whether the call has run and the opening time
   returned by `time(tf)`. On later calls a different opening time marks a
   new bucket. Each call site has its own history, even if a condition
@@ -987,22 +994,49 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   explicit zone with constant fields can be folded for an input default.
 - **`timestamp(dateString)`** parses constant text at compile time, so it
   can supply the default for `input.time`. Constant text that the compiler
-  does not fold, such as a `str.replace` result, is parsed during the run and
-  gives a `const int` that an input default cannot use. For other strings the
-  result is a `series int`. Parsing uses UTC for a missing zone and midnight
+  does not fold is parsed during the run and gives a `const int` that an input
+  default cannot use. For other strings the result is a `series int`, and the
+  text follows other rules (see below). Parsing uses UTC for a missing zone and midnight
   for a missing clock. Neither default depends on the chart, unlike the
   numeric form above.
-  Accepted forms include `2024-01-01`, `2024-01-01 09:30`,
-  `2024-01-01T09:30:00Z`, `2024-01-01T09:30+05:30`,
+  Accepted constant forms include `2024-01-01`, `2024-01-01 09:30`,
+  `2024-01-01T09:30:00Z`, `2024-01-01 09:30 +0530`, `2024-01`,
   `1 Jan 2024 09:30 America/New_York` and `Mon, 1 Jan 2024 09:30 +0000`.
+  In the ISO 8601 form, `T` or one space separates the date and the clock.
+  The seconds are optional. The zone is `Z`, `+05:30`, `+0530` or `+05`, directly
+  after the clock or after one space. `UTC`, `GMT` and offsets such as `GMT+3`
+  need the space. Months and days can have one digit, as in `2024-1-1`, and so
+  can an hour after a space, as in `2024-01-01 9:30`. Other clock fields and the
+  hours of a plain offset have two. `2024-01` is the first day of that month. It
+  needs two digits for the month and takes no clock.
   The weekday form needs a clock and a numeric offset without a colon, and the
   name must match the local calendar date.
-  A two-digit year is read literally, so `1 Jan 24` is in the year 24.
+  After a month name, a year from 0 to 49 means 2000 to 2049 and one from 50 to
+  99 means 1950 to 1999, so `1 Jan 24` and `1 Jan 0024` are in 2024. Every other
+  year up to 275760 is read as it is written. The other forms need four digits,
+  so the year 24 is `0024-01-01`. A sign is refused.
   Fractional seconds are not supported.
   Invalid calendar dates in text known to the compiler produce `E0204`. A
   missing string gives `na`. A string declared as `string s = na` is empty
-  text, which is not a date. An unrecognized runtime date or zone stops
-  execution with `Unsupported` at the call site.
+  text, which is not a date.
+
+  Text that is not one constant, such as an input, a choice between two
+  literals or a field of an object, follows its own rules. A variable or
+  parameter that holds one constant text follows the rules for constants, also
+  where it is declared `simple` or `series`.
+  - A year is read as it is written, with an optional sign: `1 Jan 24` and
+    `24-01-01` are in the year 24.
+  - An ISO date needs `T` before its clock, as in `2024-01-01T09:30`. The month,
+    the day, the minutes and the seconds can be left out, and a fraction of a
+    second can follow the seconds. Months, days and clock fields have one or two
+    digits. `Z`, `+05:30`, `+0530` or `+05` can follow the clock directly.
+  - A date with a month name has single spaces: `1 Jan 2024`, `1 January 2024` or
+    `Jan 1 2024`, then an optional clock such as `09:30`, then an optional `Z`,
+    `+0530` or offset such as `GMT+3`. Names such as `America/New_York` and
+    weekdays are not read.
+  - Text that is not a date in these forms gives `na`, and the run goes on. So
+    `2024-01-01 09:30` from an input is `na`. Only an offset from UTC or GMT
+    that does not exist, such as `GMT+19`, stops the run with `Unsupported`.
 - **`ticker.*`** — a constructed ID carries a symbol and its modifiers.
   `ticker.new` creates one. `ticker.modify` changes only supplied options.
   `ticker.inherit` applies the first symbol's explicit modifiers to the second
@@ -1023,6 +1057,11 @@ except the `session.is*` flags, which follow the trading day and its sessions.
   reads the optional `SymInfo::expiration_date` — `na` by default for a
   non-expiring symbol. — **verified**:
   `syminfo_expiration_date_default_na_and_host_supplied`.
+  `syminfo.cftc_code` (`simple string`) is the code of the Commodity Futures Trading
+  Commission for a futures symbol, such as `"002602"`, or `na` when the host supplies
+  none. The Pine reference does not list this variable, but published scripts read
+  it, also [for another symbol](#the-cftc-code-of-a-symbol). — **verified**:
+  `cftc_code_is_the_hosts_code_or_na`.
 - **`syminfo.*` fundamentals** are company fundamental / analyst
   data the headless VM reads from optional `SymInfo` fields — **`na` by default**
   (there is no live fundamentals feed), host value when supplied. Names are listed in the
@@ -1323,6 +1362,9 @@ does not match either one. The
 pins this distinction, with additional checks for aliases, maps,
 matrices, object fields and copies. Scalar comparisons still observe the
 displaced value as `na`, and its wire representation remains `null`.
+An alias of a deleted table keeps only the number of its columns and rows, which
+`table.cell` and `table.clear` check. It has no identity, so a collection search
+never finds it.
 
 The identity is assigned to the owning table object, preserved by in-process
 heap cloning, and copied into a retired value without retaining a heap root.
@@ -1643,13 +1685,23 @@ Indicators re-execute when the host supplies realtime updates
 (`varip_counts_ticks_var_counts_bars` covers the VM tick path).
 The four **drawing count caps** are _honored_:
 `max_lines_count`/`max_labels_count`/
-`max_boxes_count` (const int `0..=500`; `0` keeps no drawing of that kind) and
-`max_polylines_count` (const int `1..=100`), with `E0219` outside the range,
+`max_boxes_count` (const int, up to 500; `0` keeps no drawing of that kind) and
+`max_polylines_count` (const int, up to 100). A negative value, and zero for
+polylines, is `E0219`. They
 thread HIR → MIR → CSIL (`ProgramMetadata.drawing_caps`) to the VM's
 `DrawingRegistry`, where each **overrides** the default oldest-first live-object
 GC cap (default ~50) for its kind. `linefill` has no count parameter and keeps
 the default. **Verified**: `indicator_max_lines_count_overrides_the_gc_cap`
 (`max_lines_count=100` + 120 lines keeps the newest 100).
+A count above the limit is held at the limit, with warning `W0019`, here and in
+`strategy(...)`: `max_boxes_count = 1000` keeps the newest 500 boxes
+(`a_drawing_count_above_its_limit_is_held_there_with_a_warning`). *Assumed*: the
+Pine reference gives the limits and does not say what a greater number does.
+
+Published scripts also pass `linktoseries`, a bool that the Pine reference does not
+list. `indicator(...)` and `strategy(...)` accept it by name as a const bool and
+ignore it, with warning `W0019`
+(`linktoseries_has_no_effect_and_gives_a_warning`).
 
 ### Table cells
 
@@ -1659,8 +1711,12 @@ the live registry and heap on realtime rollback). The grid is **sparse** — onl
 cells written by `table.cell(...)` / `table.cell_set_<attr>(...)` /
 `table.merge_cells(...)` exist — and bounded by the table's declared
 `columns × rows` (validated at `table.new`); a `(column, row)` outside those
-bounds is a structured `CollectionIndexOutOfBounds` runtime error, and an `na`
-table receiver is a `NaFieldAccess` error — never a panic. Each cell holds the
+bounds is a structured `CollectionIndexOutOfBounds` runtime error — never a
+panic. `table.cell` on a table variable that was never assigned is a
+`NaFieldAccess` error; the other cell functions do nothing there. On a deleted
+table all of them do nothing, but `table.cell` and `table.clear` still check
+their coordinates against its size. On a table that a later table at the same
+position replaced, they do nothing with any coordinates. Each cell holds the
 optional attributes `text`/`width`/`height`/`text_color`/`text_halign`/
 `text_valign`/`text_size`/`bgcolor`/`tooltip`/`text_font_family`/
 `text_formatting` plus a `merged` flag; `table.clear(start_column, start_row,
@@ -1735,8 +1791,11 @@ the drawing is still live. Deleting it or exceeding the drawing limit makes
 all aliases report missing, including earlier values held in history, arrays,
 matrices, maps or object fields. Getters return `na`, and setters and repeated
 deletes have no effect. Rolling back a live tick restores the live list, so
-the previous id works again if that tick alone removed it. Copying a deleted or
-evicted drawing raises a runtime error.
+the previous id works again if that tick alone removed it. A deleted or evicted
+drawing keeps its fields while a variable holds it, so its copy is a new live
+drawing with the same fields. A copy of an id that was never assigned is `na`
+and creates nothing. See "Drawings that are `na`" in
+[`language-support.md`](language-support.md).
 
 For two `line` IDs or two `label` IDs, `==` and `!=` compare identity.
 An alias names the same drawing. A copy has its own ID even if all its
@@ -2297,7 +2356,10 @@ of the bar (after the prior bar's fills), so history
 (`strategy.position_size[1]`) reads the prior bar's snapshot. Counts and
 `closedtrades.first_index` push **int**, numeric account/position metrics push
 **float**, and `position_entry_name` pushes **string**. Empty or inapplicable
-numeric/string metrics surface as `na`. The getters are compile-gated to
+numeric/string metrics surface as `na`. A position size, profit, percentage,
+commission or excursion of zero never has a minus sign, here, in the
+`strategy` section and in the per-trade accessors (**verified**:
+`strategy_values_of_zero_have_no_minus_sign`). The getters are compile-gated to
 `strategy()` scripts (`E0241`). The strategy getter surface is covered by
 `complete_strategy_surface_compiles_to_validated_csil`; the established
 position/PnL getters are also value-asserted by
@@ -3107,6 +3169,36 @@ selector.
 - **`lookahead_on` repaints**; it is deterministic here but
   still leaks the forming bucket's close backward.
 
+### The CFTC code of a symbol
+
+`request.security(symbol, "", syminfo.cftc_code)` is the one request with a text
+result. Scripts use it to look up the code of a futures symbol. The host supplies
+the code of the chart's symbol only, so the request gives that code when `symbol` is
+the chart's own, and `na` for every other symbol
+(`a_request_reads_the_cftc_code_of_the_charts_symbol_alone`).
+
+- The symbol is the chart's own when it is `""`, or exactly `syminfo.tickerid`,
+  `syminfo.ticker` or `syminfo.prefix + ":" + syminfo.ticker`. A name that the script
+  writes out counts as well. It can be another symbol on each call
+  (`the_symbol_of_a_cftc_code_request_can_change_in_the_run`).
+- A symbol that is `na` for the whole run is the chart's own, as for a price. One that
+  is read on each call and is `na` there, such as `names[1]` on the first bar, gives `na`.
+  A price stops the run at that point
+  (`a_symbol_without_a_value_gives_no_cftc_code`).
+- In a loop the request always reads the present symbol, also where the loop changes it
+  below the call. A price with a fixed symbol [keeps the one from before the
+  loop](#requests-in-loops)
+  (`a_loop_can_change_the_symbol_of_a_cftc_code_request`).
+- The expression must be exactly `syminfo.cftc_code`, outside of a tuple, and the
+  timeframe the chart's own: `""` or `timeframe.period`, which no loop around the call
+  changes. Anything else is `E0244`
+  (`a_cftc_code_request_keeps_the_other_rules_of_requests`).
+- The end of a `for` does not hold it (`E0244`), as [any other newer
+  request](#requests-in-loops). Work it out ahead of the loop
+  (`the_end_of_a_for_holds_no_cftc_code_request`).
+- It can stand in the expression of another request for the chart's own symbol, where it
+  gives the same code (`a_request_can_hold_a_cftc_code_request`).
+
 ### Counting distinct requests
 
 The [documented request limit](https://www.tradingview.com/pine-script-docs/writing/limitations/#request-calls)
@@ -3581,6 +3673,11 @@ values that the same code plots on a chart of that timeframe
   `the_blocks_around_the_call_run_without_their_conditions`,
   `what_a_condition_around_the_call_changes_counts_in_every_spelling`,
   `operands_of_a_requested_expression_run_left_to_right`).
+- **The `ta.*` variables.** `ta.obv`, `ta.vwap` and the other variables have their
+  value on each requested bar, one step for each of them, also in code that does not
+  run on every requested bar. The chart calculates only those that it reads itself
+  (`a_requested_expression_reads_the_value_of_the_requested_bar`,
+  `crates/pinewasm_compiler/tests/bar_variables.rs`).
 - **Changes that the program cannot run.** An expression is refused (`E0244`)
   when it depends on a collection or an object that the call's own statement
   changes to the left of the call, as in `a.pop() + request.security(...)` with
@@ -3801,7 +3898,8 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`,
+  `for`, a `varip` variable, an object with a `varip` field, another request (except one of
+  [`syminfo.cftc_code`](#the-cftc-code-of-a-symbol)), a drawing, `log.*`,
   `alert`, `math.random`, `strategy.*`, a value that the host supplies for the chart's
   bars alone (`bid`, `ask`, `dividends.future_*`, `earnings.future_*`,
   `chart.*_visible_bar_time`), or a result of another type.
@@ -3952,7 +4050,7 @@ for i = 1 to 3
 - **The end of a `for`.** It holds only requests that published versions accept there: those
   of a float or a bool that the [tree](#compound-sub-expressions) holds. Any other request is
   refused (`E0244`), written in the end or in a function that the end calls: one that runs as
-  a program, one of an int, one that stands in a second loop and holds a stateful
+  a program, one of an int, one of `syminfo.cftc_code`, one that stands in a second loop and holds a stateful
   call, such as a `ta.*` call or the history of a calculation
   (`the_end_of_a_for_holds_no_newer_request`), and one of a price with `gaps` or `lookahead`
   whose symbol the run works out. So is one with [a symbol or a timeframe that
@@ -3984,7 +4082,8 @@ for i = 1 to 3
 - **The timeframe and the symbol of a fixed request.** In the body of a loop
   and in the end of a `for`, one that
   the loop changes below the call has its value from before the loop on every pass, whatever
-  the expression is (`older_requests_keep_the_values_from_before_the_loop`). [Some that only
+  the expression is (`older_requests_keep_the_values_from_before_the_loop`). Only a request of
+  [`syminfo.cftc_code`](#the-cftc-code-of-a-symbol) reads the present symbol. [Some that only
   the run knows](#symbols-and-timeframes-that-are-worked-out-in-the-run) are refused instead
   (`E0242`), and so is each in the condition of a `while`.
 
@@ -4465,8 +4564,8 @@ from the optional host table — allocating a `volume_row` heap object per host
 row, the `rows` array, then the `footprint` object — and pushes its handle. Each
 `footprint.*`/`volume_row.*` accessor is a plain field read (`GET_FIELD`) over
 that object, so an **`na` receiver is a structured `NaFieldAccess` runtime
-error** (never a panic), like the drawing object setters. Drawing getters
-differ: on an `na` drawing id they return `na`.
+error** (never a panic). Drawing objects differ: on an `na` drawing id, getters
+return `na` and setters do nothing.
 `footprint.get_row_by_price(fp, price)` (the `FOOTPRINT_ROW_BY_PRICE` opcode)
 scans the footprint's rows and returns the first `volume_row` whose
 `[down_price, up_price]` range contains `price`, or `na`.

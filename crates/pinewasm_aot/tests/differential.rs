@@ -5054,6 +5054,88 @@ fn runtime_windows_only_reject_invalid_lengths_when_the_call_executes() {
     }
 }
 
+/// Medians, modes and pivots run in the interpreter that the module imports,
+/// so a missing length or width gives the same values there.
+#[test]
+fn hosted_windows_without_a_length_match_the_vm() {
+    let data = synthetic_data(70);
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(bar_index % 3, n)",
+        "ta.pivothigh(n, n)",
+        "ta.pivotlow(close, 1, n)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Hosted')\n\
+             int n = bar_index < 3 or bar_index % 7 == 5 ? na : bar_index % 4 + 1\nplot({call})\n"
+        ));
+        let artifact = compile_program_to_wasm(&program).expect("a module");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::InterpreterHosted
+        );
+        let expected = run(&program, &data, &RunOptions::default());
+        let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        assert!(
+            plot_floats(&expected, 0).iter().flatten().count() > 5,
+            "{call}"
+        );
+        assert_eq!(actual.plots, expected.plots, "{call}");
+    }
+}
+
+/// Every other window stops on the first bar without a length, in the module's
+/// own code and in the interpreter that a `ta.range` imports.
+#[test]
+fn runtime_windows_stop_on_the_first_bar_without_a_length() {
+    let data = synthetic_data(12);
+    let options = RunOptions::default();
+    for call in [
+        "ta.sma(close, n)",
+        "ta.wma(close, n)",
+        "ta.vwma(close, n)",
+        "ta.highest(close, n)",
+        "ta.lowest(close, n)",
+        "ta.highest(n)",
+        "ta.lowest(n)",
+        "ta.range(close, n)",
+        "ta.change(close, n)",
+        "ta.change(bar_index, n)",
+        "(ta.change(bar_index % 3 == 0, n) ? 1 : 0)",
+        "ta.mom(close, n)",
+        "ta.roc(close, n)",
+    ] {
+        // The second length is a float in the module: it can keep a fraction.
+        for length in ["2", "(bar_index % 7 + 3) / 2"] {
+            let context = format!("{call}: {length}");
+            let program = compile_csil(&format!(
+                "//@version=6\nindicator('Missing length')\n\
+                 int n = bar_index == 6 or bar_index == 9 ? na : {length}\nplot({call})\n"
+            ));
+            let expected = run(&program, &data, &options);
+            let error = &expected.errors[0];
+            assert_eq!(
+                error.kind,
+                pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                "{context}"
+            );
+            assert_eq!(error.bar_index, Some(6), "{context}");
+            if call.starts_with("ta.range") {
+                let artifact = compile_program_to_wasm(&program).expect("a module");
+                let actual = execute_hosted_wrapper(&artifact, &program, &data, &options);
+                assert_eq!(actual.errors, expected.errors, "{context}");
+                continue;
+            }
+            let aot = compile_program(&program).expect("native chart lowering");
+            let actual = run_aot(&aot, &program, &data, &options);
+            assert_eq!(actual.status, status::ABI_MISMATCH, "{context}");
+            assert_eq!(Some(actual.err_bar), error.bar_index, "{context}");
+            assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
+        }
+    }
+}
+
 /// `calls` call sites of a run-time average, summed into one plot.
 fn many_runtime_windows(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
     let mut source = String::from(
@@ -6291,6 +6373,23 @@ fn max_bars_back_calls_in_functions_match_interpreter() {
     let run = run_aot(&aot, &program, &synthetic_data(700), &RunOptions::default());
     assert_eq!(run.status, status::HISTORY_LIMIT);
     assert_eq!(run.err_bar, 650);
+}
+
+#[test]
+fn flags_and_negative_offsets_match_the_interpreter() {
+    let source = "indicator(\"P\")\nb = input.bool(false)\nn = input.int(-2)\n\
+        plot(ta.stdev(close, 5, close > open))\nplot(ta.variance(close, 5, b))\n\
+        plot(ta.variance(close, 1, close > open))\nplot(ta.kcw(close, 5, 1.5, b))\n\
+        [m, u, l] = ta.kc(close, 5, n * 0.5, b)\nplot(u)\nplot(l)\n\
+        plot(ta.alma(close, 6, 0.55, 2, b))\nplot(ta.tr(not b))\nplot(ta.tr(b))\n\
+        plot(ta.linreg(close, 5, -3))\nplot(ta.linreg(close, 5, n))\n\
+        plot(ta.linreg(close, 5, n - 1))\nplot(ta.linreg(close, 5, math.round(n * 1.5)))\n";
+    let program = compile_csil(source);
+    let native = compile_program(&program).expect("lowers natively");
+    assert!(!native.layout.imports_vm);
+    for bars in [1, 6, 120] {
+        differential(source, &synthetic_data(bars));
+    }
 }
 
 // ---- fallback classification -------------------------------------------------
@@ -9920,6 +10019,72 @@ fn strategy_feed() -> MarketData {
     data
 }
 
+/// The broker inside a compiled module reports a plain zero where the
+/// interpreter does: flat, in a short trade at its entry price, and after
+/// that trade closed there.
+#[test]
+fn a_compiled_strategy_reads_zeros_without_a_minus_sign() {
+    const GETTERS: [&str; 7] = [
+        "strategy.position_size",
+        "strategy.openprofit",
+        "strategy.openprofit_percent",
+        "strategy.opentrades.profit(0)",
+        "strategy.opentrades.max_drawdown(0)",
+        "strategy.closedtrades.profit(0)",
+        "strategy.closedtrades.profit_percent(0)",
+    ];
+    let mut source = String::from(
+        "//@version=6\nstrategy(\"Zero\", initial_capital=1000)\n\
+         if bar_index == 1\n    strategy.entry(\"S\", strategy.short)\n\
+         if bar_index == 3\n    strategy.close(\"S\")\n",
+    );
+    for getter in GETTERS {
+        source.push_str(&format!("plot({getter})\n"));
+    }
+    let mut data = window(&strategy_feed(), 6);
+    for lane in [
+        &mut data.open,
+        &mut data.high,
+        &mut data.low,
+        &mut data.close,
+    ] {
+        lane.fill(10.0);
+    }
+    let program = compile_csil(&source);
+    let outcome = run(&program, &data, &RunOptions::default());
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Strategy,
+        },
+    )
+    .expect("the strategy compiles natively");
+    let mut host = StandaloneWasmHost::new(&wasm);
+    host.evaluate(&standalone_wasm_wire(&data, None))
+        .expect("the module runs");
+    for (plot, getter) in GETTERS.iter().enumerate() {
+        let compiled = host.plot_lane(plot);
+        assert_eq!(compiled.len(), 6, "{getter}");
+        let mut zeros = 0;
+        for (bar, (compiled, interpreted)) in
+            compiled.iter().zip(&outcome.plots[plot].values).enumerate()
+        {
+            match interpreted {
+                Value::Float(value) => {
+                    assert_eq!(compiled.to_bits(), value.to_bits(), "{getter} at bar {bar}");
+                    if *value == 0.0 {
+                        assert!(value.is_sign_positive(), "{getter} at bar {bar}");
+                        zeros += 1;
+                    }
+                }
+                _ => assert!(compiled.is_nan(), "{getter} at bar {bar}"),
+            }
+        }
+        assert!(zeros > 0, "{getter} is zero on some bar");
+    }
+}
+
 #[test]
 fn strategy_fraction_truncates_the_evaluated_window() {
     // Under `fraction`, the evaluated window is max(1, floor(n × fraction))
@@ -11464,6 +11629,35 @@ fn isin_host_string_matches_compiled_wasm() {
         assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
         assert!(actual.mismatch.is_none(), "{:?}", actual.mismatch);
         assert_eq!(actual.vm_logs[0].message, isin);
+    }
+}
+
+#[test]
+fn cftc_code_matches_compiled_wasm() {
+    let program = compile_csil(
+        "indicator(\"CFTC\")\ns = syminfo.cftc_code\n\
+         own = request.security(bar_index == 1 ? \"CBOT:ZW1!\" : \"CBOT:ZC1!\", \"\", syminfo.cftc_code)\n\
+         log.info(na(s) ? \"none\" : s)\nlog.info(na(own) ? \"none\" : own)\nplot(na(own) ? 1 : 0)\n\
+         symbol = syminfo.tickerid\nint passes = 0\nfor i = 0 to 1\n    \
+         passes := passes * 10 + (na(request.security(symbol, \"\", syminfo.cftc_code)) ? 1 : 2)\n    \
+         symbol := \"CBOT:ZW1!\"\nplot(passes)\n",
+    );
+    let artifact = compile_program_to_wasm(&program).expect("the code compiles");
+    for (code, messages) in [
+        ("", ["none", "none", "none", "none"]),
+        ("002602", ["002602", "002602", "002602", "none"]),
+    ] {
+        let mut data = synthetic_data(2);
+        data.syminfo.prefix = "CBOT".to_string();
+        data.syminfo.ticker = "ZC1!".to_string();
+        data.syminfo.cftc_code = code.to_string();
+        let actual = run_aot(&artifact, &program, &data, &RunOptions::default());
+        assert_eq!(actual.status, status::OK, "{:?}", actual.host_error);
+        assert!(actual.mismatch.is_none(), "{:?}", actual.mismatch);
+        let logged: Vec<_> = (actual.vm_logs.iter())
+            .map(|log| log.message.as_str())
+            .collect();
+        assert_eq!(logged, messages);
     }
 }
 
@@ -17422,6 +17616,113 @@ fn ta_vwap_variable_restarts_each_day_in_vm_and_wasm() {
     }
 }
 
+/// The `ta.*` variables have the value of the bar in code that skips bars and in
+/// loops, in the interpreter and in every kind of module.
+#[test]
+fn ta_variables_in_skipped_code_keep_their_values_in_vm_and_wasm() {
+    let mut data = hourly_timeframe_feed();
+    for bar in 0..data.bars() {
+        data.close[bar] += (bar * 7 % 5) as f64 * 0.125;
+        data.volume[bar] = 1000.0 + (bar * 11 % 7) as f64 * 100.0;
+    }
+    let names = [
+        "obv", "pvt", "accdist", "nvi", "pvi", "wad", "vwap", "tr", "wvad", "iii",
+    ];
+    let forms =
+        "plot(X)\nplot(bar_index % 3 == 2 ? X : na)\nplot(bar_index % 3 == 2 ? X[1] : na)\n\
+                 plot(bar_index % 3 == 2 and X > 1 ? 1 : 0)\n";
+    let sum = "f_X() =>\n    float s = 0\n    for i = 0 to 1\n        s += nz(ta.X[i])\n    s\nplot(f_X())\n";
+    let body: String = names
+        .iter()
+        .map(|name| forms.replace('X', &format!("ta.{name}")) + &sum.replace('X', name))
+        .collect();
+    let trades = "if close > open and close > ta.vwap\n    strategy.entry(\"L\", strategy.long)\n\
+                  if close < open and close < ta.vwap\n    strategy.close(\"L\")\n";
+    for (source, module_type) in [
+        (
+            format!("//@version=6\nindicator(\"V\")\n{body}"),
+            StandaloneWasmModuleType::Indicator,
+        ),
+        (
+            format!("//@version=6\nstrategy(\"V\")\n{body}{trades}"),
+            StandaloneWasmModuleType::Strategy,
+        ),
+    ] {
+        let program = compile_csil(&source);
+        let out = differential_program(&program, &data, "the ta variables in skipped code");
+        let number = |value: &Value| match value {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            _ => f64::NAN,
+        };
+        for (name, plots) in names.iter().zip(out.plots.chunks(5)) {
+            let lane =
+                |slot: usize| -> Vec<f64> { plots[slot].values.iter().map(number).collect() };
+            let value = lane(0);
+            let before = |bar: usize| if bar == 0 { f64::NAN } else { value[bar - 1] };
+            let some = |value: f64| if value.is_nan() { 0.0 } else { value };
+            for bar in 0..data.bars() {
+                let runs = bar % 3 == 2;
+                let only = |value: f64| if runs { value } else { f64::NAN };
+                for (slot, expected) in [
+                    (1, only(value[bar])),
+                    (2, only(before(bar))),
+                    (3, f64::from(u8::from(runs && value[bar] > 1.0))),
+                    (4, 0.0 + some(value[bar]) + some(before(bar))),
+                ] {
+                    let found = lane(slot)[bar];
+                    assert!(
+                        found == expected || (found.is_nan() && expected.is_nan()),
+                        "ta.{name}, plot {slot}, bar {bar}: {found}, not {expected}"
+                    );
+                }
+            }
+        }
+        let wasm = compile_standalone_wasm_program(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type,
+            },
+        )
+        .expect("the ta variables can run standalone");
+        let mut host = StandaloneWasmHost::new(&wasm);
+        let clock = "\"timeframe\":\"60\",\"timezone\":\"UTC\",\"session_hours\":\"\",\"bars\":";
+        host.evaluate(&standalone_wasm_wire(&data, None).replace("\"bars\":", clock))
+            .expect("the module runs");
+        for (slot, plot) in out.plots.iter().enumerate() {
+            for (found, expected) in host.plot_lane(slot).iter().zip(&plot.values) {
+                let expected = number(expected);
+                assert!(
+                    *found == expected || (found.is_nan() && expected.is_nan()),
+                    "plot {slot}: {found}, not {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// A request calculates the variable on the requested bars in native and linked code too.
+#[test]
+fn ta_variables_in_skipped_requested_code_match_in_vm_and_wasm() {
+    let data = hourly_timeframe_feed();
+    for name in ["obv", "nvi", "vwap"] {
+        let read = |value: &str| {
+            format!(
+                "request.security(syminfo.tickerid, \"240\", bar_index % 2 == 1 ? {value} : na)"
+            )
+        };
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator(\"R\")\nz = ta.{name}\nplot({})\nplot({})\n",
+            read(&format!("ta.{name}")),
+            read("z"),
+        ));
+        let out = differential_program(&program, &data, "a requested ta variable");
+        assert_eq!(out.plots[0].values, out.plots[1].values, "ta.{name}");
+        assert!(out.plots[0].values.iter().any(|value| *value != Value::Na));
+    }
+}
+
 /// A program compiled when the variable `ta.vwap` was a running sum keeps it.
 #[test]
 fn an_earlier_ta_vwap_variable_keeps_its_running_sum_in_vm_and_wasm() {
@@ -17897,7 +18198,8 @@ fn call_checked_lengths_stop_at_the_same_call_as_the_interpreter() {
         "x := ta.rsi(close, LEN)",
         "x := ta.wma(close, LEN)",
         "x := ta.vwma(close, LEN)",
-        "x := ta.linreg(close, 10, LEN)",
+        // The offset is legal from -100,000.
+        "x := ta.linreg(close, 10, LEN - 100000)",
         "x := ta.sma(close, LEN)",
         "x := ta.change(close, LEN)",
         "[di, dm, adx] = ta.dmi(4, LEN)\n    x := adx",
@@ -18544,5 +18846,19 @@ fn hosted_drawing_index_errors_match_the_interpreter() {
         assert_eq!(reference.errors[0].bar_index, Some(2));
         assert_eq!(actual.err_bar, 2, "{op}");
         assert_eq!(actual.host_error.as_ref(), reference.errors.first(), "{op}");
+    }
+}
+
+#[test]
+fn a_bare_na_without_another_type_gives_equal_native_values() {
+    for (name, body) in [
+        ("discarded", "var int n = 0\nna\nif close > open\n    n += 1\nelse\n    na\nfor i = 0 to 2\n    na\nplot(n)"),
+        ("discarded_call", "var n = array.new<int>(1, 0)\nf() =>\n    if close > open\n        n.set(0, n.get(0) + 1)\n        na\nf()\nplot(n.get(0))"),
+        ("discarded_nested", "var n = array.new<int>(1, 0)\nf() =>\n    if close > open\n        if bar_index > 1\n            n.set(0, n.get(0) + 1)\n            na\n    else if close < open\n        na\n    else\n        \"s\"\nf()\nplot(n.get(0))"),
+        ("array_size", "var a = array.new<float>(na, 3)\na.push(close)\nplot(a.sum())\nplot(a.size())"),
+        ("array_index", "a = array.from(close, open)\na.set(na, 1)\nplot(a.get(na))\nplot(a.sum())"),
+        ("marker", "plotshape(na)\nplotchar(na, \"x\", \"\", location.top)\nplot(close)"),
+    ] {
+        differential_with(&format!("//@version=6\nindicator(\"Bare na\")\n{body}\n"), &synthetic_data(6), name);
     }
 }

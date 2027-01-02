@@ -382,6 +382,17 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Whether `expr` is an `na` literal, or a ternary whose arms are all `na`.
+    pub(crate) fn is_only_na(expr: &ast::Expr) -> bool {
+        match Self::ungroup_expr(expr) {
+            ast::Expr::Na { .. } => true,
+            ast::Expr::Ternary { then_e, else_e, .. } => {
+                Self::is_only_na(then_e) && Self::is_only_na(else_e)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn analyze_ident(&mut self, ident: &ast::Ident, offset: u32) -> HirExpr {
         // The selected signature's binder determines when this argument
         // runs, including named arguments supplied out of parameter order.
@@ -608,42 +619,8 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
             if let Some(ta) = func.variable_ta() {
-                // Bare `ta.tr` means `ta.tr(false)`. Bare `ta.vwap` is
-                // the VWAP of `hlc3` since the start of the day. The other
-                // variable forms have no operands.
-                let call = if ta == TaFunc::Vwap {
-                    self.build_bare_vwap_call(func, ident.span)
-                } else {
-                    let bare_args = if ta == TaFunc::Tr {
-                        vec![ast::CallArg {
-                            name: None,
-                            value: ast::Expr::Bool {
-                                value: false,
-                                span: ident.span,
-                            },
-                            span: ident.span,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    let func = func.clone();
-                    self.analyze_ta_engine_call(&func, ta, &bare_args, ident.span)
-                };
-                if offset == 0 || call.ty.is_error() {
-                    return call;
-                }
-                let ty = call.ty.clone();
-                let slot = self.allocate_synthetic_slot(ty.clone(), ident.span);
-                return HirExpr {
-                    kind: HirExprKind::MaterializeHistory {
-                        slot,
-                        expr: Box::new(call),
-                        offset,
-                    },
-                    ty,
-                    qualifier: Qualifier::Series,
-                    span: ident.span,
-                };
+                let func = func.clone();
+                return self.analyze_bar_variable(&func, ta, offset, ident.span);
             }
             self.error(
                 codes::E0216,
@@ -1346,6 +1323,7 @@ impl<'r> Analyzer<'r> {
                     && self.unresolved_request_control(&first),
             );
             self.request_branch_depth += request_control;
+            let outer = self.enter_changing_control(&first);
             let saved = std::mem::take(&mut self.pending_stmts);
             let before_rhs = self.user_function_values;
             let rhs_hir = self.analyze_expr_in_conditional_context(
@@ -1355,6 +1333,7 @@ impl<'r> Analyzer<'r> {
                 series_lhs,
             );
             rhs_lazy_stmts = std::mem::replace(&mut self.pending_stmts, saved);
+            self.changing_controls = outer;
             self.request_branch_depth -= request_control;
             self.drop_skipped_default_origin(op, &first, before_rhs);
             rhs_hir
@@ -1722,15 +1701,15 @@ impl<'r> Analyzer<'r> {
         // An `na` literal branch adopts the other branch's type, mirroring
         // the binary-operand rule, so a lone `na` arm is analyzed second; two
         // `na` branches fall back to the outer expectation (E0220 on each side
-        // when there is none).
+        // when there is none). A nested ternary of `na` arms counts as `na`.
         //
         // A nested ternary recurses through this function once per level, so
         // it holds only the condition and the two arms, in one pair of arm
         // slots for every case:
         // everything after them is in `finish_ternary`, whose frame is gone
         // before the next level.
-        let then_na = Self::na_literal_span(then_e).is_some();
-        let else_na = Self::na_literal_span(else_e).is_some();
+        let then_na = Self::is_only_na(then_e);
+        let else_na = Self::is_only_na(else_e);
         let else_first = then_na && !else_na;
         let (first_e, second_e) = if else_first {
             (else_e, then_e)
@@ -1739,6 +1718,7 @@ impl<'r> Analyzer<'r> {
         };
         let outer = if then_na && else_na { expected } else { None };
         let before_first = self.user_function_values;
+        let around = self.enter_changing_control(&cond_hir);
         let first = self.analyze_ternary_arm(first_e, outer, series_condition);
         let second_expected = if then_na != else_na {
             Some(&first.0.ty)
@@ -1747,6 +1727,7 @@ impl<'r> Analyzer<'r> {
         };
         let before_second = self.user_function_values;
         let second = self.analyze_ternary_arm(second_e, second_expected, series_condition);
+        self.changing_controls = around;
         self.keep_selected_default_origin(&cond_hir, else_first, before_first, before_second);
         self.finish_ternary(cond, cond_hir, first, second, else_first, span)
     }
@@ -2180,6 +2161,26 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// True when a branch can only give `na`: [`Self::value_block_is_na`] for a
+    /// tail that may also be a ternary, `if` or `switch` with such branches.
+    fn value_block_is_only_na(stmts: &[ast::Stmt]) -> bool {
+        match stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => Self::is_only_na(expr),
+            Some(ast::Stmt::If(nested)) => {
+                Self::value_block_is_only_na(&nested.then_branch)
+                    && nested
+                        .else_branch
+                        .as_ref()
+                        .is_none_or(|stmts| Self::value_block_is_only_na(stmts))
+            }
+            Some(ast::Stmt::Switch(nested)) => nested
+                .arms
+                .iter()
+                .all(|arm| Self::value_block_is_only_na(&arm.body)),
+            _ => false,
+        }
+    }
+
     /// `if cond ... else ...` used as a value. Desugars to a hidden
     /// non-persistent result slot: each branch stores its (type-unified)
     /// value into the slot, and the expression reads the slot at offset 0.
@@ -2213,6 +2214,8 @@ impl<'r> Analyzer<'r> {
         let span = if_expr.span;
         let control_qualifier = cond_hir.qualifier;
         let request_control = self.unresolved_request_control(&cond_hir);
+        // An error below leaves the count as it is: the script is refused.
+        let around = self.enter_changing_control(&cond_hir);
         if !cond_hir.ty.is_error() && cond_hir.ty != Type::Bool {
             self.error(
                 codes::E0208,
@@ -2232,7 +2235,7 @@ impl<'r> Analyzer<'r> {
         let else_na = if_expr
             .else_branch
             .as_ref()
-            .is_none_or(|b| Self::value_block_is_na(b));
+            .is_none_or(|b| Self::value_block_is_only_na(b));
 
         let then_span = if_expr.cond.span().to(span);
         let (then_block, mut then_val) = match (then_na, else_na) {
@@ -2240,10 +2243,12 @@ impl<'r> Analyzer<'r> {
             // type as the then-branch expectation.
             (true, false) => {
                 let else_stmts = if_expr.else_branch.as_ref().expect("else present");
+                // Only an `na` in there that no branch gives a type takes the
+                // outer one.
                 let (else_block, else_val) = match self.analyze_branch_value_block(
                     else_stmts,
                     span,
-                    None,
+                    expected,
                     control_qualifier,
                     request_control,
                 ) {
@@ -2261,6 +2266,7 @@ impl<'r> Analyzer<'r> {
                     Some(pair) => pair,
                     None => return self.error_expr(span),
                 };
+                self.changing_controls = around;
                 return self.finish_if_expr(
                     cond_hir,
                     then_block,
@@ -2334,6 +2340,20 @@ impl<'r> Analyzer<'r> {
                 (Vec::new(), Some(default))
             }
         };
+        self.changing_controls = around;
+        // A nested `if`, `switch` or ternary of `na` branches took the outer type.
+        // Where that does not fit the other branch, take its type instead, as an
+        // `na` literal does.
+        if let Some(other) = &else_val {
+            if !then_na
+                && Self::value_block_is_only_na(&if_expr.then_branch)
+                && !then_val.ty.is_error()
+                && !matches!(other.kind, HirExprKind::Tuple { .. })
+                && Self::unify_two_types(&then_val.ty, &other.ty).is_none()
+            {
+                then_val = self.analyze_na_literal(then_val.span, Some(&other.ty));
+            }
+        }
         self.finish_if_expr(cond_hir, then_block, then_val, else_block, else_val, span)
     }
 
@@ -2464,6 +2484,8 @@ impl<'r> Analyzer<'r> {
             block: Vec<HirStmt>,
             value: HirExpr,
             is_na: bool,
+            /// A nested `if`, `switch` or ternary of `na` branches.
+            nested_na: bool,
         }
         let mut arms: Vec<ArmData> = Vec::new();
         let mut seen_default = false;
@@ -2474,6 +2496,7 @@ impl<'r> Analyzer<'r> {
             subject_slot.as_ref().map(|(_, _, qualifier)| *qualifier),
         );
         let mut request_control = false;
+        let around = self.changing_controls;
         let mut links = 0;
         self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
@@ -2508,13 +2531,15 @@ impl<'r> Analyzer<'r> {
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 self.parameter_control(condition);
                 request_control |= self.unresolved_request_control(condition);
+                self.enter_changing_control(condition);
             }
             let is_na = Self::value_block_is_na(&arm.body);
             // An `na`-literal arm's value is discarded (a `ConstNa` of the
             // unified type is materialized later); analyze it with a dummy
             // float expectation only to suppress a premature `E0220`, and to
-            // run the arm's leading statements.
-            let expect = if is_na { Some(&Type::Float) } else { None };
+            // run the arm's leading statements. In another arm, only an `na`
+            // that no branch gives a type takes the outer one.
+            let expect = if is_na { Some(&Type::Float) } else { expected };
             let Some((block, value)) = self.analyze_branch_value_block(
                 &arm.body,
                 arm.span,
@@ -2532,10 +2557,12 @@ impl<'r> Analyzer<'r> {
                 block,
                 value,
                 is_na,
+                nested_na: !is_na && Self::value_block_is_only_na(&arm.body),
             });
         }
         self.end_parameter_control();
         self.leave_nesting(links);
+        self.changing_controls = around;
         if !ok {
             return self.error_expr(span);
         }
@@ -2594,7 +2621,7 @@ impl<'r> Analyzer<'r> {
         // expectation as a fallback for the all-`na` / unmatched-`na` case).
         let mut unified: Option<Type> = None;
         for arm in &arms {
-            if arm.is_na || arm.value.ty.is_error() {
+            if arm.is_na || arm.nested_na || arm.value.ty.is_error() {
                 continue;
             }
             unified = Some(match unified {
@@ -2616,6 +2643,19 @@ impl<'r> Analyzer<'r> {
                     }
                 },
             });
+        }
+        // An arm of nested `na` branches took the outer type. It counts as a
+        // literal `na` where that does not fit the other arms.
+        for arm in arms.iter_mut().filter(|arm| arm.nested_na) {
+            let ty = &arm.value.ty;
+            match &unified {
+                _ if ty.is_error() => {}
+                None => unified = Some(ty.clone()),
+                Some(other) => match Self::unify_two_types(other, ty) {
+                    Some(both) => unified = Some(both),
+                    None => arm.is_na = true,
+                },
+            }
         }
         let result_ty = match unified.or_else(|| expected.filter(|t| !t.is_error()).cloned()) {
             Some(t) => t,
@@ -3521,11 +3561,18 @@ impl<'r> Analyzer<'r> {
                 // as the literal compound path, so the same branch
                 // guard applies.
                 self.note_stateful("history of an expression", span);
-                self.warn_if_not_executed_every_bar(
-                    "history of an expression",
-                    "the hidden series backing this history",
-                    span,
-                );
+                // A name that stands for a call is a variable such as `ta.obv`,
+                // in code that runs on every bar. A `var` initializer needs the
+                // value of its one bar only, as in `analyze_bar_variable`.
+                let bar_variable =
+                    direct_identifier && matches!(base.kind, HirExprKind::CallTaState { .. });
+                if !bar_variable {
+                    self.warn_if_not_executed_every_bar(
+                        "history of an expression",
+                        "the hidden series backing this history",
+                        span,
+                    );
+                }
                 self.note_history_offset(constant, offset.span());
                 let slot = self.allocate_synthetic_slot(ty.clone(), span);
                 HirExprKind::MaterializeHistoryDynamic {

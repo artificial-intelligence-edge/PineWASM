@@ -265,3 +265,7 @@ pub const W0017: &str = "W0017";
 /// The compiler does not know the value of a constant bool setting of
 /// `indicator` or `library`, so the setting keeps its default.
 pub const W0018: &str = "W0018";
+/// An argument of `indicator()` or `strategy()` does not apply as written: a
+/// drawing count above its limit is held at the limit, and `linktoseries` has
+/// no effect.
+pub const W0019: &str = "W0019";

@@ -393,6 +393,7 @@ fn the_request_properties_are_the_ones_fixed_for_the_run() {
             "syminfo.main_tickerid",
             "syminfo.isin",
             "syminfo.current_contract",
+            "syminfo.cftc_code",
         ]
     );
     assert_eq!(

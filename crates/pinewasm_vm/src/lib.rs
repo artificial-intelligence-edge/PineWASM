@@ -789,6 +789,10 @@ pub struct SymInfo {
     /// currently follows; empty when unavailable, which reads as `na`.
     #[serde(default)]
     pub current_contract: String,
+    /// `syminfo.cftc_code` — the code of the Commodity Futures Trading
+    /// Commission for the symbol; empty when unavailable, which reads as `na`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cftc_code: String,
     // ---- the numeric `syminfo.*` surface. `mintick` lives on
     // `MarketData` (it predates this struct); these are the rest. ----
     /// `syminfo.minmove` — the minimum-move numerator (default 1).
@@ -922,6 +926,7 @@ impl Default for SymInfo {
             main_tickerid: String::new(),
             isin: String::new(),
             current_contract: String::new(),
+            cftc_code: String::new(),
             minmove: default_minmove(),
             pricescale: default_pricescale(),
             pointvalue: default_pointvalue(),
@@ -945,6 +950,15 @@ impl Default for SymInfo {
             target_price_low: None,
             target_price_median: None,
         }
+    }
+}
+
+/// A host string of `SymInfo` that reads as `na` when it is empty.
+fn text_or_na(text: &str) -> Value {
+    if text.is_empty() {
+        Value::Na
+    } else {
+        Value::String(text.to_owned())
     }
 }
 
@@ -5728,12 +5742,13 @@ fn sort_key_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
 
 /// Collection search preserves reference identity independently of scalar
 /// missingness: two displaced aliases can name the same table lifetime.
-/// Retired identities remain distinct from literal `na`. The existing missing-
+/// Retired identities remain distinct from literal `na`. A deleted table has
+/// no identity left and equals nothing, like `na`. The existing missing-
 /// value fallback is unchanged; scalar comparisons still normalize displaced
 /// aliases to `na` before applying their comparison policy.
 fn values_equal(a: &Value, b: &Value) -> bool {
     if let (Value::DisplacedTable(a), Value::DisplacedTable(b)) = (a, b) {
-        return a == b;
+        return a == b && host_exec::deleted_table_size(*a).is_none();
     }
     if a.is_na() || b.is_na() {
         return false;
@@ -8099,13 +8114,9 @@ impl Vm {
             BuiltinSeries::SyminfoVolumetype => Value::String(self.data.syminfo.volumetype.clone()),
             BuiltinSeries::SyminfoIsin => Value::String(self.data.syminfo.isin.clone()),
             BuiltinSeries::SyminfoCurrentContract => {
-                let contract = &self.data.syminfo.current_contract;
-                if contract.is_empty() {
-                    Value::Na
-                } else {
-                    Value::String(contract.clone())
-                }
+                text_or_na(&self.data.syminfo.current_contract)
             }
+            BuiltinSeries::SyminfoCftcCode => text_or_na(&self.data.syminfo.cftc_code),
             BuiltinSeries::SyminfoMainTickerid => {
                 Value::String(self.data.syminfo.main_tickerid.clone())
             }
@@ -10678,26 +10689,36 @@ impl Vm {
         row: &Value,
         pc: usize,
     ) -> Result<(i64, i64), RuntimeError> {
-        let (columns, rows) = match self.heap.get(h) {
-            Some(HeapObj::Object { fields, .. }) => {
-                let cols = match fields.get(1) {
-                    Some(Value::Int(n)) => *n,
-                    _ => 0,
-                };
-                let rows = match fields.get(2) {
-                    Some(Value::Int(n)) => *n,
-                    _ => 0,
-                };
-                (cols, rows)
-            }
-            _ => {
-                return Err(self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "table cell receiver is not a table object".into(),
-                    pc,
-                ))
-            }
+        let Some(size) = self.table_size(h) else {
+            return Err(self.fail(
+                RuntimeErrorKind::InvalidProgram,
+                "table cell receiver is not a table object".into(),
+                pc,
+            ));
         };
+        self.cell_coord(size, column, row, pc)
+    }
+
+    /// The declared `columns` and `rows` of the table `h`.
+    fn table_size(&self, h: HandleId) -> Option<(i64, i64)> {
+        let Some(HeapObj::Object { fields, .. }) = self.heap.get(h) else {
+            return None;
+        };
+        let size = |field: usize| match fields.get(field) {
+            Some(Value::Int(n)) => *n,
+            _ => 0,
+        };
+        Some((size(1), size(2)))
+    }
+
+    /// [`Self::table_cell_coord`] for a table of `columns` and `rows`.
+    fn cell_coord(
+        &self,
+        (columns, rows): (i64, i64),
+        column: &Value,
+        row: &Value,
+        pc: usize,
+    ) -> Result<(i64, i64), RuntimeError> {
         let col = match column {
             Value::Int(n) => *n,
             _ => {
@@ -14161,16 +14182,18 @@ impl Vm {
         name: &str,
         pc: usize,
     ) -> Result<pinewasm_tz::TimeZone<'static>, RuntimeError> {
-        resolve_timezone(name).ok_or_else(|| {
-            self.fail(
-                RuntimeErrorKind::Unsupported,
-                format!(
-                    "timezone `{name}` is not a timezone PineWASM knows: give an IANA name such as `America/New_York` (IANA release {}) or a fixed offset such as `UTC-5`",
-                    pinewasm_tz::TZDATA_VERSION
-                ),
-                pc,
-            )
-        })
+        resolve_timezone(name).ok_or_else(|| self.unknown_zone(name, pc))
+    }
+
+    fn unknown_zone(&self, name: &str, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::Unsupported,
+            format!(
+                "timezone `{name}` is not a timezone PineWASM knows: give an IANA name such as `America/New_York` (IANA release {}) or a fixed offset such as `UTC-5`",
+                pinewasm_tz::TZDATA_VERSION
+            ),
+            pc,
+        )
     }
 
     /// Interpret calendar fields as wall time. Keep the same checked range
@@ -15072,12 +15095,24 @@ impl Vm {
                     Value::Int(pinewasm_tz::parse_date_string(text).ok_or_else(|| {
                         self.fail(
                             RuntimeErrorKind::Unsupported,
-                            "timestamp date string is not a recognized calendar date or timezone"
+                            "timestamp date string is not a recognized calendar date or timezone; \
+                             use a date such as \"2025-01-31\", \"2025-01-31 09:30 +0000\" or \
+                             \"31 Jan 2025 09:30 UTC\""
                                 .into(),
                             pc,
                         )
                     })?)
                 }
+                _ => Value::Na,
+            },
+            PureFunc::TimestampSeriesString => match &args[0] {
+                Value::String(text) => match pinewasm_tz::parse_series_date_string(text) {
+                    Ok(Some(time)) => Value::Int(time),
+                    Ok(None) => Value::Na,
+                    Err(pinewasm_tz::InvalidOffset(zone)) => {
+                        return Err(self.unknown_zone(zone, pc));
+                    }
+                },
                 _ => Value::Na,
             },
             // timestamp(year, month, day, hour, minute, second): six ints (UTC
@@ -16830,6 +16865,15 @@ impl Vm {
                     Value::Int(value) if (1..=i64::from(MAX_WINDOW_LENGTH)).contains(&value) => {
                         value as usize
                     }
+                    // A window of no values records the source and gives `na`.
+                    Value::Na
+                        if matches!(
+                            func,
+                            TaFunc::Median | TaFunc::MedianInt | TaFunc::Mode | TaFunc::ModeInt
+                        ) =>
+                    {
+                        0
+                    }
                     _ => {
                         return Err(self.fail(
                             RuntimeErrorKind::InvalidTaLength,
@@ -16869,6 +16913,8 @@ impl Vm {
                         {
                             value as u32
                         }
+                        // A missing width asks for no bars.
+                        Value::Na => 0,
                         Value::Int(value) => {
                             return Err(self.fail(
                                 RuntimeErrorKind::InvalidTaLength,
