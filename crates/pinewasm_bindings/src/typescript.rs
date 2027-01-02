@@ -534,7 +534,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number; readonly varipFields: number };
 }
 
 export type DisplayKind =

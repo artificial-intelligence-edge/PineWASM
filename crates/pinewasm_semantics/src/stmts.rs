@@ -1447,6 +1447,7 @@ impl<'r> Analyzer<'r> {
             }
 
             let mut fields: Vec<FieldInfo> = Vec::new();
+            let mut varip_fields = Vec::new();
             let mut seen: HashMap<&str, Span> = HashMap::new();
             for field in &decl.fields {
                 if let Some(first) = seen.get(field.name.name.as_str()) {
@@ -1478,6 +1479,7 @@ impl<'r> Analyzer<'r> {
                     .default
                     .as_ref()
                     .and_then(|expr| self.analyze_field_default(expr, &field_ty, field.name.span));
+                varip_fields.push(field.varip);
                 fields.push(FieldInfo {
                     name: field.name.name.clone(),
                     ty: field_ty,
@@ -1487,13 +1489,36 @@ impl<'r> Analyzer<'r> {
             }
 
             let type_id = self.object_types.len() as u32;
+            let field_count = fields.len() as u32;
+            self.types.insert(
+                type_name.clone(),
+                TypeInfo::new(type_id, fields, decl.name.span),
+            );
+            // Resolve self-referential collections before checking their fields.
+            for (i, &persistent) in varip_fields.iter().enumerate() {
+                if !persistent {
+                    continue;
+                }
+                let field = &self.types[&type_name].fields[i];
+                if let Some(kind) = self.varip_drawing(&field.ty) {
+                    self.error(
+                        codes::E0226,
+                        format!("a `varip` field cannot store `{}` IDs", kind.type_name()),
+                        field.span,
+                        "omit `varip` from this field",
+                    );
+                }
+            }
             self.object_types.push(ObjectTypeDecl {
-                name: type_name.clone(),
-                field_count: fields.len() as u32,
+                name: type_name,
+                field_count,
                 field_lanes: Vec::new(),
+                varip_fields: if varip_fields.contains(&true) {
+                    varip_fields
+                } else {
+                    Vec::new()
+                },
             });
-            self.types
-                .insert(type_name, TypeInfo::new(type_id, fields, decl.name.span));
         }
     }
 
@@ -1966,6 +1991,40 @@ impl<'r> Analyzer<'r> {
             else_branch: Vec::new(),
             span,
         });
+    }
+
+    /// A `varip` variable can hold a UDT reference, but a `varip`
+    /// collection must also satisfy the restriction through its elements'
+    /// fields. Follow resolved names (including imports) and visit recursive
+    /// UDTs once. A chart point carries only coordinate data.
+    fn varip_drawing(&self, declared: &Type) -> Option<DrawKind> {
+        let collection = declared.is_collection();
+        if !collection && !matches!(declared, Type::Object(_)) {
+            return None;
+        }
+        let mut pending = vec![declared];
+        let mut visited = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                // Map keys were checked as scalars or enum members.
+                Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => pending.push(item),
+                Type::Object(name) => {
+                    if let Some(&kind) =
+                        DrawKind::all().iter().find(|kind| kind.type_name() == name)
+                    {
+                        if kind != DrawKind::Point {
+                            return Some(kind);
+                        }
+                    } else if collection && visited.insert(name) {
+                        if let Some(info) = self.types.get(name) {
+                            pending.extend(info.fields.iter().rev().map(|field| &field.ty));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Declare the variable of an analyzed `analyze_assign` initializer.

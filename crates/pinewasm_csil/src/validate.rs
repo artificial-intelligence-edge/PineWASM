@@ -4025,7 +4025,9 @@ fn validate_ta_input_formulas(
         .ta_states
         .iter()
         .any(pinewasm_hir::TaStateDecl::reads_length_on_call);
-    let required = if identifiers {
+    let required = if crate::rolls_back_fields(program) {
+        Some(crate::VARIP_FIELDS_ABI_VERSION)
+    } else if identifiers {
         Some(crate::DYNAMIC_REQUEST_ABI_VERSION)
     } else if runtime_lengths {
         Some(crate::TA_RUNTIME_LENGTH_ABI_VERSION)
@@ -4374,6 +4376,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
             crate::TA_RUNTIME_LENGTH_ABI_VERSION,
             crate::DYNAMIC_REQUEST_ABI_VERSION,
+            crate::VARIP_FIELDS_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {
@@ -4449,6 +4452,9 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
     }
 }
 fn validate_ta_input_bindings(program: &CsilProgram, errors: &mut Vec<ValidationError>) {
+    if let Err(detail) = crate::validate_varip_fields(program) {
+        errors.push(ValidationError::Header(detail.into()));
+    }
     let context = BindingContext::new(program);
     binding_state::run(&context, errors);
     validate_ta_input_formulas(program, &context.formulas, errors);

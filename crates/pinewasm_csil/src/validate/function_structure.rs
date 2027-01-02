@@ -344,6 +344,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_REQUEST_ABI_VERSION
+                && program.header.runtime_abi_version != crate::VARIP_FIELDS_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
@@ -1190,6 +1191,7 @@ mod tests {
             name: "sample".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         p
@@ -1551,6 +1553,7 @@ mod tests {
             name: "T".into(),
             field_count: 2,
             field_lanes: Vec::new(),
+            varip_fields: Vec::new(),
         }];
         assert_eq!(
             messages(

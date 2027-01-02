@@ -435,6 +435,10 @@ fn a_refusal_names_what_the_expression_uses() {
             "the `varip` variable `n`",
         ),
         (
+            "type T\n    float v\n    varip int n = 0\nf() =>\n    var t = T.new()\n    t.n += 1\n    t.n\nplot(R(f()))",
+            "an object with the `varip` field `n`",
+        ),
+        (
             "f() =>\n    if close > open\n        log.info(\"up\")\n    close\nplot(R(f()))",
             "`log.info`",
         ),

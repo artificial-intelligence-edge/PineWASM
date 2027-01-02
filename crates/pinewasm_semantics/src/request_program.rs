@@ -798,6 +798,7 @@ impl Analyzer<'_> {
                     if found.is_none() {
                         let time = (asked == Asked::LowerTf).then(|| bar_time(expr));
                         let uses = time.flatten().or_else(|| expression_effect(expr));
+                        let uses = uses.or_else(|| self.varip_field(expr));
                         found = uses.map(|uses| Refusal::new(uses, expr.span));
                     }
                 });
@@ -809,6 +810,20 @@ impl Analyzer<'_> {
             pending.extend(second.iter().rev().chain(first.iter().rev()));
         }
         Ok(())
+    }
+}
+
+impl Analyzer<'_> {
+    /// The first `varip` field of an object that `expr` makes. It would keep what the
+    /// ticks of a bar did, like a `varip` variable.
+    fn varip_field(&self, expr: &HirExpr) -> Option<String> {
+        let HirExprKind::NewObject { type_id, .. } = &expr.kind else {
+            return None;
+        };
+        let declared = self.object_types.get(*type_id as usize)?;
+        let field = declared.varip_fields.iter().position(|varip| *varip)?;
+        let field = self.types.get(&declared.name)?.fields.get(field)?;
+        Some(format!("an object with the `varip` field `{}`", field.name))
     }
 }
 

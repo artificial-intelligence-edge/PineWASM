@@ -3906,6 +3906,7 @@ fn standalone_wasm_float_negation_group_preserves_every_finite_exponent_class() 
         name: "sample".to_string(),
         persistent: false,
         varip: false,
+        user_objects: false,
         lane: None,
     });
     let main = &mut program.functions[0];

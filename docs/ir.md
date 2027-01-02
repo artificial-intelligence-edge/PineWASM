@@ -432,7 +432,7 @@ Every `CsilProgram` begins with a `CsilHeader`:
 | `magic`                       | `"CSIL"` | identifies a CSIL program                           |
 | `csil_version` (`il_version`) | `2`      | bytecode format version                             |
 | `language_version`            | `6`      | source-language semantics implemented (the implemented subset of the Pine v6 language) |
-| `runtime_abi_version`         | `0` to `8` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, and [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
+| `runtime_abi_version`         | `0` to `9`, `13` | VM ↔ CSIL contract. TA input bindings require `1`, indexed distance scans `2`, TA input formulas `3`, call-time TA length validation `4`, request programs `5`, [worked-out symbols and extended timeframe expressions](#symbols-and-timeframes-that-are-worked-out-in-the-run) `6`, [per-execution price requests](#per-execution-price-requests) `7`, [TA parameters read on each call](#ta-parameters-read-on-each-call) `8`, [TA lengths read on each call](#ta-parameters-read-on-each-call) `9`, and [per-field rollback](#user-defined-field-persistence) `13`. Each value includes everything the lower ones allow, and a program declares the lowest value it needs. |
 
 The stable CSIL v2 JSON representation keeps the `il_version` key so existing
 serialized programs remain readable. Rust APIs and PineWASM-facing terminology
@@ -1196,7 +1196,8 @@ needs no newer ABI.
 
 A program with a call that reads a length, or the `occurrence` of `ta.valuewhen`,
 requires runtime ABI 9 (`TaStateDecl::reads_length_on_call`). One whose calls read
-only other parameters requires ABI 8. The validator rejects either number on a
+only other parameters requires ABI 8. Both can be higher when another part of
+the program needs it. The validator rejects either number on a
 program that does not need it. A reader that knows only ABI 8 takes no lengths
 there, so it reports the first kind as too new. The versions are exposed as
 `renderingContract().programRuntimeAbi.taRuntimeLengths` and
@@ -1223,6 +1224,23 @@ also rejects ABI 7 without this instruction. The version is exposed as
 `renderingContract().programRuntimeAbi.dynamicSecurity`. The native AOT,
 linked chart and standalone WebAssembly compilers reject this opcode. Use
 the interpreter, including `runProgram` in the browser.
+
+#### User-defined field persistence
+
+`ObjectTypeDecl.varip_fields` is absent on ordinary declarations. A nonempty
+mask has one boolean per declared field in order, with at least one true
+entry. It is valid only on a user-defined type. `SlotDef.user_objects` is
+true, and otherwise absent, on a `varip` slot whose declared type can hold a
+user-defined object, directly or as the element of an array, a matrix or a
+map. A program needs runtime ABI 13 when it has a mask or such a slot, and the
+validator rejects ABI 13 without one.
+An ordinary `varip` counter, collection or chart point does not need it, also
+where the script uses user-defined types elsewhere. The validator refuses any
+other combination, and a marked slot that is not `varip` or that has no
+user-defined type to hold. Older programs have neither field and keep their
+transitive rollback behavior. The rendering contract publishes
+`programRuntimeAbi.varipFields`. Native and WebAssembly AOT reject such
+a program, whatever its ABI, until their rollback implementations support it.
 
 #### Scalar request interfaces
 

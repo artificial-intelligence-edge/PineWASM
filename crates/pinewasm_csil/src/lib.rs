@@ -119,6 +119,9 @@ pub const REQUEST_SELECTOR_ABI_VERSION: u32 = 6;
 
 /// Per-bar price selectors need two operands and a per-call-site context cache.
 pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
+/// Per-field rollback for user-defined objects. It includes everything the
+/// lower ones allow.
+pub const VARIP_FIELDS_ABI_VERSION: u32 = 13;
 
 /// A TA call that reads a numeric parameter each time it runs
 /// ([`TaStateDecl::runtime_params`]) requires this ABI. It includes everything
@@ -509,6 +512,55 @@ pub struct CsilProgram {
     pub functions: Vec<CsilFunction>,
     /// Script declaration and runtime sizing metadata.
     pub metadata: ProgramMetadata,
+}
+
+/// Whether the rollback of `program` follows the fields of user-defined
+/// objects: a field is marked, or a `varip` slot can hold such an object.
+pub fn rolls_back_fields(program: &CsilProgram) -> bool {
+    program.series_slots.iter().any(|slot| slot.user_objects)
+        || program
+            .object_types
+            .iter()
+            .any(|ty| !ty.varip_fields.is_empty())
+}
+
+/// Validate the persistence masks and the marked slots before considering them
+/// as rollback roots.
+/// The VM also applies this check when a host borrows a program directly.
+pub fn validate_varip_fields(program: &CsilProgram) -> Result<(), &'static str> {
+    let has_user_type = program
+        .object_types
+        .iter()
+        .any(ObjectTypeDecl::is_user_defined);
+    if program
+        .series_slots
+        .iter()
+        .any(|slot| slot.user_objects && !(slot.varip && has_user_type))
+    {
+        return Err("invalid user object slot");
+    }
+    for ty in &program.object_types {
+        if ty.varip_fields.is_empty() {
+            continue;
+        }
+        if !ty.is_user_defined()
+            || usize::try_from(ty.field_count) != Ok(ty.varip_fields.len())
+            || !ty.varip_fields.contains(&true)
+        {
+            return Err("invalid varip field mask");
+        }
+    }
+    let abi = program.header.runtime_abi_version;
+    // Another feature can need a higher ABI, which includes this one.
+    let agrees = if rolls_back_fields(program) {
+        abi >= VARIP_FIELDS_ABI_VERSION
+    } else {
+        abi != VARIP_FIELDS_ABI_VERSION
+    };
+    if !agrees {
+        return Err("varip fields and runtime ABI do not agree");
+    }
+    Ok(())
 }
 
 impl CsilProgram {

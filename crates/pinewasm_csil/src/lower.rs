@@ -933,10 +933,10 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 10 for a scalar
-/// request whose identifiers are read per execution, 9 for a TA length read
-/// when the call runs, 8 for another TA parameter read on each call, 7 for
-/// per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 13 for per-field
+/// rollback, 10 for a scalar request whose identifiers are read per
+/// execution, 9 for a TA length read when the call runs, 8 for another TA
+/// parameter read on each call, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -944,6 +944,9 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
+    if crate::rolls_back_fields(program) {
+        return crate::VARIP_FIELDS_ABI_VERSION;
+    }
     let code = || {
         program
             .functions
@@ -2777,6 +2780,7 @@ mod dead_constant_tests {
             name: "unused".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         elide_dead_constant_stores(&mut code, &mut spans, &slots);
@@ -2799,6 +2803,7 @@ mod dead_constant_tests {
             name: "unused".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         elide_dead_constant_stores(&mut code, &mut spans, &slots);
@@ -2815,6 +2820,7 @@ mod coalescing_tests {
             name: "value".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }
     }
@@ -3179,6 +3185,7 @@ mod alias_tests {
                 name: format!("v{i}"),
                 persistent: false,
                 varip: false,
+                user_objects: false,
                 lane: None,
             })
             .collect();
@@ -3350,6 +3357,7 @@ mod pair_erasure_tests {
                 name: format!("s{index}"),
                 persistent,
                 varip,
+                user_objects: false,
                 lane: None,
             })
             .collect()
@@ -4612,6 +4620,7 @@ mod stackify_tests {
             name: "stackifier-test".to_string(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         });
         mir.blocks = blocks;

@@ -810,6 +810,11 @@ fn preflight_shared(program: &CsilProgram) -> Result<(), AotError> {
             "string literal above the character limit requires interpreter".into(),
         ));
     }
+    if pinewasm_csil::rolls_back_fields(program) {
+        return Err(AotError::UnsupportedOpcode(
+            "per-field rollback requires interpreter".into(),
+        ));
+    }
     // Until the host contract includes feed discovery, these reads need
     // the interpreter, including on paths dead to a signal slice.
     for instr in program.functions.iter().flat_map(|f| &f.code) {

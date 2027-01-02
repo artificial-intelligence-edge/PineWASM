@@ -1332,8 +1332,47 @@ it is structural data, not a resumable identity-preserving VM snapshot.
 
 **Realtime rollback.** The realtime segment (see below) snapshots mutable
 per-bar state before each re-executed tick. The VM clones the bar-start heap.
-On rollback it preserves the transitive object graph reachable from all
-`varip` reference-valued slot cells, overlays mutations to preexisting objects
+The roots include `varip` references and bar-start objects with marked
+fields reachable through ordinary variables. Before tracing these roots,
+the interpreter restores ordinary user-defined fields to their bar-start
+values. A reference restored this way retains its identity. Its target's
+mutations survive only when an independent persistent edge reaches it.
+For an object created during the open bar, the first write records the
+field's construction value. A newly allocated collection without committed
+contents remains reachable through that baseline. A kept request program
+that frees its garbage between two ticks treats the marked owners of the bar's
+start and these construction values as reachable. Built-in objects,
+collections and older programs, which mark no field and no slot, keep their
+transitive behavior. An ordinary field of an object made on the open bar returns to
+the collection that it was constructed with, and that collection keeps what
+the earlier ticks put in it. The first-write log and traversal scratch space share the
+snapshot's exclusion from `max_vm_bytes_per_run`.
+
+So an object made on the open bar has no bar-start values to return to. On
+each later tick of the bar, its ordinary fields have the values it was
+constructed with, not the values that the script assigned afterwards:
+
+```pine
+type Level
+    float price
+    float seen
+    varip float touched
+
+varip Level last = na
+if barstate.isnew
+    last := Level.new(close, 0)
+    last.seen := 1
+    last.touched := 1
+```
+
+On the bar's first tick `last.seen` and `last.touched` are both 1. On its second
+tick `last.price` is still the close of the first tick, `last.seen` is 0 again
+and `last.touched` is 1. To keep a value, pass it to the constructor, as
+`price` does, or mark the field `varip`. The values that the fields have when
+the bar closes are the bar-start values of the next one
+([`an_object_made_on_the_open_bar_returns_to_its_construction_values`](../crates/pinewasm_compiler/tests/varip_fields.rs)).
+
+On rollback the VM preserves the resulting graph, overlays mutations to preexisting objects
 at their stable handles, and packs reachable post-snapshot objects into a dense
 suffix while rewriting their nested references. Other non-`varip` heap
 mutations are rolled back, and unreachable tick-local allocations are dropped.
@@ -1351,7 +1390,7 @@ type checker rejects them with `E0234` (tracked in the coverage matrix).
 **User-defined-type objects** are the fourth `HeapObj` shape,
 `Object { type_id, fields, table_identity }`, and are **reference values on the same heap** — so
 they inherit every property above for free. A `type Name` declaration records one
-`ObjectTypeDecl { name, field_count }` in the program's `object_types` table;
+`ObjectTypeDecl { name, field_count, field_lanes, varip_fields }` in the program's `object_types` table;
 `Name.new(...)` allocates a fresh `Object` whose `fields` vector holds the field
 values in declaration (slot) order and pushes a `Value::Ref`. Because objects are
 handles: assignment copies the handle (two variables alias one object — a
@@ -2587,8 +2626,8 @@ bar-close values.
 current-bar cell of every **non-`varip`** user slot, the per-slot `written`
 flags, every plot/color current-bar cell, every TA engine state, the bar-start
 collection heap, live drawing registry, alert-dedup set, and the `math.random`
-draw counter. Rollback restores these while retaining the heap graph named by
-`varip` cells. An update to an open bar also keeps the alerts that have fired
+draw counter. Rollback restores these while retaining the graph selected by
+`varip` slots and marked user-defined fields. An update to an open bar also keeps the alerts that have fired
 and the alert-dedup set; only a re-run of a committed bar restores them. When
 the script calculates again on the closing tick, the close-only alerts of the
 calculation before it are removed (**Fired alerts**, below). The start a re-run restores is the same snapshot, kept after
@@ -3699,7 +3738,7 @@ values that the same code plots on a chart of that timeframe
   to a collection, an object or a drawing of the script, a change that the program
   cannot run, confirmation flags, projected closing times, trading days or session flags,
   something that [a loop around the call](#requests-in-loops) changes, the end of a
-  `for`, a `varip` variable, another request, a drawing, `log.*`,
+  `for`, a `varip` variable, an object with a `varip` field, another request, a drawing, `log.*`,
   `alert`, `math.random`, `strategy.*`, a value that the host supplies for the chart's
   bars alone (`bid`, `ask`, `dividends.future_*`, `earnings.future_*`,
   `chart.*_visible_bar_time`), or a result of another type.

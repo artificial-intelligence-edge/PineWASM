@@ -162,6 +162,16 @@ pub enum Type {
 }
 
 impl Type {
+    /// Whether a value of this type can be, or can lead to, a user-defined
+    /// object. The fields of a built-in object never hold one.
+    pub fn holds_user_object(&self) -> bool {
+        match self {
+            Type::Object(name) => is_user_object(name),
+            Type::Array(item) | Type::Matrix(item) | Type::Map(_, item) => item.holds_user_object(),
+            _ => false,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Type::Bool => "bool".into(),
@@ -4213,7 +4223,7 @@ impl IntrabarFeed {
 /// The runtime layout of one user-defined type: its name (for
 /// diagnostics/dumps) and its field count in declaration order. Field values
 /// are stored positionally on the heap; scalar type checking is done statically
-/// by the checker, so the runtime only needs the arity.
+/// by the checker, so rollback needs only the arity and persistence flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectTypeDecl {
     pub name: String,
@@ -4228,6 +4238,23 @@ pub struct ObjectTypeDecl {
     /// has established it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_lanes: Vec<Option<Lane>>,
+    /// Empty for ordinary fields. Otherwise one bit per field in declaration
+    /// order, with at least one `varip` field. Only user types can opt in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub varip_fields: Vec<bool>,
+}
+
+impl ObjectTypeDecl {
+    /// Built-in objects keep their own rollback rules.
+    pub fn is_user_defined(&self) -> bool {
+        is_user_object(&self.name)
+    }
+}
+
+/// Whether the object type `name` is not one of the built-in ones.
+fn is_user_object(name: &str) -> bool {
+    !DrawKind::all().iter().any(|kind| kind.type_name() == name)
+        && !matches!(name, footprint::FOOTPRINT_TYPE | footprint::VOLUME_ROW_TYPE)
 }
 
 impl ObjectTypeDecl {
