@@ -1980,6 +1980,21 @@ fn chart_point_named_arguments_match_hosted_wasm_values_and_drawings() {
     differential_with(source, &synthetic_data(4), "chart.point named args");
 }
 
+#[test]
+fn computed_first_points_match_hosted_wasm_values_and_drawings() {
+    let source = "//@version=6\nindicator(\"Computed points\", overlay=true)\n\
+                  f(q) => q\n\
+                  method up(chart.point q, float d) => chart.point.new(q.time, q.index, q.price + d)\n\
+                  p = chart.point.now(close)\n\
+                  plot(label.new(p.copy(), \"x\").get_y())\n\
+                  plot(line.new(f(p), p).get_y1())\n\
+                  plot(box.new(p.up(2), p).get_top())\n\
+                  int x = na\n\
+                  if bar_index > 0\n    x := label.new(p[1], \"x\").get_x()\n\
+                  plot(x)\n";
+    differential_with(source, &synthetic_data(4), "computed first points");
+}
+
 /// A Pine expression of the parameter's type for the drawing evaluation-order
 /// check below. Style tokens come from the member's own namespace.
 fn drawing_order_check_value(callee: &str, name: &str, ty: &pinewasm_hir::Type) -> String {
