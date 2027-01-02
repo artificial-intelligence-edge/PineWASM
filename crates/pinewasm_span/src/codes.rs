@@ -40,7 +40,7 @@ pub const E0102: &str = "E0102";
 // -- parser ------------------------------------------------------------------
 
 /// Parse error: unexpected token, malformed version directive,
-/// unknown escape, trailing tokens, over-deep nesting, out-of-range integer
+/// trailing tokens, over-deep nesting, out-of-range integer
 /// literal, bad assignment target, stray `:`/`?`, and similar.
 pub const E0110: &str = "E0110";
 
@@ -53,7 +53,7 @@ pub const E0202: &str = "E0202";
 /// Called a name that is a value, not a function.
 pub const E0203: &str = "E0203";
 /// Wrong argument count (also: missing `indicator` title, extra arguments,
-/// `timeframe_gaps` without `timeframe`).
+/// `timeframe_gaps` without `timeframe`, or `timeframe` with drawings or `alert()`).
 pub const E0204: &str = "E0204";
 /// Argument type mismatch (also: non-string `indicator` title, and a
 /// user-function parameter default that is not of the declared type).
@@ -71,8 +71,8 @@ pub const E0208: &str = "E0208";
 pub const E0209: &str = "E0209";
 /// History offset is not an `int`.
 pub const E0210: &str = "E0210";
-/// Duplicate declaration in the same scope, or shadowing a built-in variable
-/// the script also uses.
+/// Duplicate declaration in one scope, shadowing a built-in variable the
+/// script also uses, or obscuring a namespace with a UDT variable.
 pub const E0211: &str = "E0211";
 /// Void misuse: assigning a void value, or an effect call inside an
 /// expression.
@@ -130,15 +130,14 @@ pub const E0230: &str = "E0230";
 pub const E0231: &str = "E0231";
 /// Reserved for deferred `request.*` argument errors. Never emitted.
 pub const E0232: &str = "E0232";
-/// History offset exceeds the effective `max_bars_back` ceiling.
+/// A literal history offset exceeds the most history its series can keep.
 pub const E0233: &str = "E0233";
 /// Collection type-argument / element-type error: element type
 /// mismatch, un-inferable `array.from`, cross-type `concat`/`put_all`,
 /// unknown generic element type, nested collections.
 pub const E0234: &str = "E0234";
-/// Collection method-call error: receiver is not an
-/// array/map/matrix, or named arguments on a positional-only collection
-/// function.
+/// Collection receiver or argument form error, including a write through
+/// a known previous-bar collection ID.
 pub const E0235: &str = "E0235";
 /// User-defined type declaration error (including a field default that is
 /// not a literal, built-in variable or constant, or enum member).
@@ -172,8 +171,10 @@ pub const E0244: &str = "E0244";
 /// wrong arity, wrong receiver object type, or named arguments after the
 /// leading string of the host form of `request.footprint`.
 pub const E0245: &str = "E0245";
-/// `request.*` order-flow interface restriction (`request.footprint`): a
-/// symbol other than `syminfo.tickerid` (the chart's own feed).
+/// Restriction of a `request.*` function that only reads host data for the chart's
+/// own feed. `request.footprint`: a symbol other than `syminfo.tickerid`.
+/// `request.security_lower_tf`: another symbol, a timeframe that is not fixed, or an
+/// expression that cannot run on the lower-timeframe bars.
 pub const E0246: &str = "E0246";
 /// `ta.pivot_point_levels` pivot-system argument error: not a constant
 /// string literal, or not a supported system name.
@@ -204,7 +205,7 @@ pub const E0252: &str = "E0252";
 /// or more than 1,200 variables in one scope.
 pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
-/// plot handle as a ternary operand.
+/// `plot()` or `hline()` call in a branch of a ternary or an operand of `and` or `or`.
 pub const E0254: &str = "E0254";
 
 // -- internal ------------------------------------------------------------------
@@ -243,5 +244,18 @@ pub const W0010: &str = "W0010";
 /// The `active` argument of an input reads a value that has no description
 /// for the host, so the input always stays enabled.
 pub const W0011: &str = "W0011";
+/// `request.security_lower_tf` puts an int that can hold a fraction (an uneven
+/// `int / int`) into an int array, which keeps its whole part.
+pub const W0012: &str = "W0012";
 /// The main source has no version line (treated as version 6).
 pub const W0013: &str = "W0013";
+/// A call to the retired Quandl feed fails unless invalid symbols are ignored.
+pub const W0014: &str = "W0014";
+/// The compiler does not know the text of a constant title, so the output
+/// keeps the name it has without one.
+pub const W0015: &str = "W0015";
+/// A loop changes what the fixed symbol or timeframe of a request in it comes
+/// from, after the request. Every pass requests the value from before the loop.
+pub const W0016: &str = "W0016";
+/// A statement gives the result of a `request.*` call to nothing. The call still runs.
+pub const W0017: &str = "W0017";

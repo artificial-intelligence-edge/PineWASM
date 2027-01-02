@@ -204,7 +204,8 @@ pub fn builtin_catalog() -> serde_json::Value {
 }
 
 use pinewasm_csil::{
-    dump_csil, lower_mir, lower_mir_validated, validate, validate_lowered, ValidationError,
+    dump_csil, fraction::fractional_outputs, lower_mir, lower_mir_validated, validate,
+    validate_lowered, CsilInstr, ValidationError,
 };
 #[doc(inline)]
 pub use pinewasm_hir::builtins::{
@@ -232,14 +233,14 @@ pub use pinewasm_span::{Diagnostic, Label, Severity, SourceId, Span};
 pub use pinewasm_vm::{
     AlertEvent, BarMagnifierReport, DrawingObject, Drawings, ExternalSourceLane, FillSeries,
     HostFootprint, HostVolumeRow, LogEntry, MarketData, PlotColorSeries, PlotSeries,
-    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedFeed, RunOptions,
-    RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo, TableCellDto,
-    Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
+    PlotTickSample, PolyPointDto, RealtimeSim, RequestTimeframeBars, RequestedData, RequestedFeed,
+    RunOptions, RuntimeError, RuntimeErrorKind, StrategyOutcome, StrategyRunOverrides, SymInfo,
+    TableCellDto, Tick, UpcomingEvents, VisualSeries, VmProfile, DEFAULT_MAX_INSTRUCTIONS_PER_BAR,
     DEFAULT_MAX_INSTRUCTIONS_PER_RUN, DEFAULT_MAX_STACK_DEPTH, DEFAULT_MAX_STRING_BYTES_PER_RUN,
     DEFAULT_MAX_VM_BYTES_PER_RUN, MAX_INCREMENTAL_BARS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Which intermediate representations to render as debug text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,15 +581,26 @@ fn compile_stages(
     // Resolve each `import` against the provided source map (no network) into a
     // flat library arena, compiling each library as an INDEPENDENT unit in its
     // own namespace (private + exported functions with bodies, top-level
-    // globals, and its own resolved imports). Resolution diagnostics (a bad
-    // import path, a library source that fails to parse) surface here; an
-    // *unresolved* import (alias absent from the arena) is reported by the
-    // analyzer as `E0243`.
+    // globals, and its own resolved imports). Resolution diagnostics (a library
+    // source that fails to parse, an unresolved import inside a library) surface
+    // here; an unresolved import of the main script alone (alias absent from the
+    // arena) is reported by the analyzer as `E0243`.
     let resolved = resolve_imports(&parsed.program, libraries);
     sw.timings.libraries_ms = sw.lap();
     let libs = match resolved {
-        Ok(libs) => libs,
+        Ok((libs, warnings)) => {
+            result.diagnostics.extend(warnings);
+            libs
+        }
         Err(diagnostics) => {
+            // The analyzer, which checks the script's own version, does not run.
+            // An old script often imports an old library, and both need migration.
+            result
+                .diagnostics
+                .extend(pinewasm_semantics::check_version_directive(
+                    &parsed.program,
+                    None,
+                ));
             result.diagnostics.extend(diagnostics);
             return result;
         }
@@ -687,6 +699,7 @@ fn compile_stages(
         return result;
     }
     sw.timings.validate_ms = sw.lap();
+    result.diagnostics.extend(dropped_fractions(&program));
 
     if options.emit_csil {
         result.csil_text = Some(dump_csil(&program));
@@ -695,6 +708,38 @@ fn compile_stages(
     result.program = Some(program);
     result.success = true;
     result
+}
+
+/// A warning for each int of a `request.security_lower_tf` expression that can hold a
+/// fraction. Its array keeps the whole part, where a plot of it shows the fraction.
+fn dropped_fractions(program: &Program) -> Vec<Diagnostic> {
+    // A function has one program for each call of it, and they share their places.
+    let mut reported = HashSet::new();
+    let mut warnings = Vec::new();
+    for request in &program.request_programs {
+        if request.intrabars.is_none() {
+            continue;
+        }
+        let fractional = fractional_outputs(request);
+        let function = request.program.main();
+        for (instr, &span) in function.code.iter().zip(&function.source_map) {
+            let CsilInstr::PlotF64 { plot_slot } = instr else {
+                continue;
+            };
+            let dropped = fractional.get(*plot_slot as usize) == Some(&true);
+            if dropped && reported.insert(span) {
+                warnings.push(
+                    Diagnostic::warning(
+                        codes::W0012,
+                        "`request.security_lower_tf` returns an int array here, which drops the fraction of an uneven `int / int`",
+                    )
+                    .with_label(span, "this int can have a fraction")
+                    .with_note("request `float(x)` to keep the fraction, or `int(x)` if you want the whole part"),
+                );
+            }
+        }
+    }
+    warnings
 }
 
 /// Reject oversized library tables before building lookup maps or parsing a
@@ -769,10 +814,16 @@ fn internal_error(message: String) -> Diagnostic {
 /// names against the library, never the importer. Libraries resolve
 /// transitively (a library may itself `import` another), deduplicated by path so
 /// the arena holds each library once; an import **cycle** terminates (the
-/// in-progress path is reused rather than re-parsed). An import whose path is
-/// **not** in the map produces no arena entry — the analyzer reports the missing
-/// alias as `E0243`. A library whose source fails to parse, or is oversized, is
-/// a hard error returned in `Err`.
+/// in-progress path is reused rather than re-parsed). An import of the main
+/// script whose path is **not** in the map produces no arena entry — the
+/// analyzer reports the missing alias as `E0243`. The same import inside a
+/// library is an `E0243` returned in `Err`, whether or not anything uses it: a
+/// built-in with the same name must not take its place. So is an alias that a
+/// library uses for two imports, and a library that one source imports twice. A
+/// library whose source fails to parse, is oversized or declares a version below
+/// 6 is also a hard error returned in `Err`. `Err` then holds the main script's
+/// own unresolved imports as well, because the analyzer does not run. The
+/// warnings about the libraries come with the arena, or with the errors.
 ///
 /// Each library is parsed under a **distinct** [`SourceId`] derived from its
 /// position in the `libraries` slice — `libraries[i]` is source id `i + 1`
@@ -780,16 +831,17 @@ fn internal_error(message: String) -> Diagnostic {
 /// diagnostics therefore carry the library's own source id and byte offsets,
 /// so a host can map an editor marker back to the right library buffer (see
 /// docs/browser.md); they are never clamped onto the main source. A duplicate
-/// import **path** in `libraries` is rejected up front (`E0243`) rather than
-/// silently last-wins.
+/// import **path** in `libraries` is rejected up front (`E0243`), before any
+/// import is read, rather than silently last-wins.
 ///
 /// No network access: an import path absent from `libraries` is simply
 /// unresolved.
 fn resolve_imports(
     program: &pinewasm_syntax::Program,
     libraries: &[(String, String)],
-) -> Result<ImportedLibraries, Vec<Diagnostic>> {
+) -> Result<(ImportedLibraries, Vec<Diagnostic>), Vec<Diagnostic>> {
     let mut errors = Diagnostics::new();
+    let start = errors.mark();
 
     // Build the path → source map and the path → source-id map together,
     // rejecting a duplicate import path in the `libraries` slice (E0243) rather
@@ -823,6 +875,7 @@ fn resolve_imports(
 
     let main_aliases = resolve_import_items(
         &program.items,
+        None,
         &map,
         &src_ids,
         &mut arena,
@@ -830,22 +883,44 @@ fn resolve_imports(
         &mut errors,
     );
 
-    if errors.is_empty() {
-        Ok(ImportedLibraries {
-            units: arena,
-            main_aliases,
-        })
-    } else {
-        Err(errors.finish())
+    if errors.errors_since(start) {
+        let mut seen = std::collections::HashSet::new();
+        for item in &program.items {
+            // A repeated alias is a different error, as in the analyzer.
+            if let pinewasm_syntax::Item::Import(decl) = item {
+                if seen.insert(decl.alias.name.as_str())
+                    && !map.contains_key(import_path(decl).as_str())
+                {
+                    errors.push(pinewasm_semantics::unresolved_import(decl));
+                }
+            }
+        }
+        return Err(errors.finish());
     }
+    let libraries = ImportedLibraries {
+        units: arena,
+        main_aliases,
+    };
+    Ok((libraries, errors.finish()))
+}
+
+/// The key of an `import` in the provided source map.
+fn import_path(decl: &pinewasm_syntax::ImportDecl) -> String {
+    format!(
+        "{}/{}/{}",
+        decl.publisher.name, decl.library.name, decl.version
+    )
 }
 
 /// Resolve the `import` items of one script (the main script or a library) into
 /// an alias → arena-index map, appending any newly-resolved library units to
 /// `arena`. Shared by the main script and every library so imports resolve
-/// transitively; `by_path` deduplicates and breaks cycles.
+/// transitively; `by_path` deduplicates and breaks cycles. `script_import` is
+/// the main script's import that led to this library, or `None` for the main
+/// script itself.
 fn resolve_import_items(
     items: &[pinewasm_syntax::Item],
+    script_import: Option<pinewasm_span::Span>,
     map: &HashMap<&str, &str>,
     src_ids: &HashMap<&str, SourceId>,
     arena: &mut Vec<LibUnit>,
@@ -854,18 +929,49 @@ fn resolve_import_items(
 ) -> HashMap<String, usize> {
     use pinewasm_syntax::Item;
     let mut aliases: HashMap<String, usize> = HashMap::new();
+    let mut first_uses: HashMap<&str, pinewasm_span::Span> = HashMap::new();
+    // One arena index per exact publisher/name/version. Only repeated
+    // imports in the same source conflict. A dependency may be shared by
+    // several importers, each with its own alias.
+    let mut first_imports: HashMap<usize, pinewasm_span::Span> = HashMap::new();
 
     for item in items {
         let Item::Import(decl) = item else {
             continue;
         };
-        let path = format!(
-            "{}/{}/{}",
-            decl.publisher.name, decl.library.name, decl.version
-        );
+        let path = import_path(decl);
+        // The same version again is one error, whatever its alias.
+        let first = by_path.get(&path).and_then(|idx| first_imports.get(idx));
+        if let Some(&first) = first {
+            errors.push(
+                Diagnostic::error(
+                    codes::E0243,
+                    format!("library `{path}` is already imported"),
+                )
+                .with_label(decl.span, "this version is imported again here")
+                .with_label(first, "first imported here")
+                .with_note("use the first import's namespace for all references to this version"),
+            );
+            continue;
+        }
+        // Only the first import with an alias binds it, also when its library is
+        // missing. The main script's errors are left to the analyzer.
+        let first_use = first_uses.get(decl.alias.name.as_str()).copied();
+        if let Some(first) = first_use {
+            if script_import.is_some() {
+                errors.push(pinewasm_semantics::repeated_import_alias(decl, first));
+            }
+        } else {
+            first_uses.insert(&decl.alias.name, decl.span);
+        }
         let Some(&lib_source) = map.get(path.as_str()) else {
-            // Not in the map: the importer's alias is reported unresolved
-            // (`E0243`) by the analyzer; nothing to resolve here.
+            // A repeated alias already has its error.
+            if let (None, Some(script_import)) = (first_use, script_import) {
+                errors.push(
+                    pinewasm_semantics::unresolved_import(decl)
+                        .with_label(script_import, "reached through this import"),
+                );
+            }
             continue;
         };
         // Every library in `map` has a reserved source id; default to MAIN only
@@ -875,14 +981,22 @@ fn resolve_import_items(
             .copied()
             .unwrap_or(SourceId::MAIN);
         match resolve_library(
-            &path, lib_source, source_id, decl.span, map, src_ids, arena, by_path, errors,
+            &path,
+            lib_source,
+            source_id,
+            decl.span,
+            script_import.unwrap_or(decl.span),
+            map,
+            src_ids,
+            arena,
+            by_path,
+            errors,
         ) {
-            Some(idx) => {
-                // Duplicate alias among these imports: the analyzer reports it
-                // (`E0243`); keep the first binding so resolution is stable.
-                aliases.entry(decl.alias.name.clone()).or_insert(idx);
+            Some(idx) if first_use.is_none() => {
+                first_imports.insert(idx, decl.span);
+                aliases.insert(decl.alias.name.clone(), idx);
             }
-            None => continue,
+            _ => continue,
         }
     }
     aliases
@@ -894,12 +1008,15 @@ fn resolve_import_items(
 /// is oversized (a hard error pushed to `errors`). Cycle-safe: the arena slot is
 /// reserved and cached *before* the library's own imports are resolved, so a
 /// re-entrant request for a library already in progress returns its index.
+/// `import_span` is the statement that names the library; `script_import` is the
+/// main script's import that led there.
 #[allow(clippy::too_many_arguments)]
 fn resolve_library(
     path: &str,
     lib_source: &str,
     source_id: SourceId,
     import_span: pinewasm_span::Span,
+    script_import: pinewasm_span::Span,
     map: &HashMap<&str, &str>,
     src_ids: &HashMap<&str, SourceId>,
     arena: &mut Vec<LibUnit>,
@@ -933,8 +1050,8 @@ fn resolve_library(
     if has_errors(&parsed.diagnostics) {
         // The library's diagnostics already carry the library's source id and
         // offsets, so surface them verbatim (a host renders them on that
-        // buffer). Also emit a summary anchored at the import site so a host
-        // that only inspects the main buffer still sees *something* went wrong.
+        // buffer). Also emit a summary anchored at the import statement, which
+        // is in another library when the import is indirect.
         errors.push(
             Diagnostic::error(codes::E0243, format!("library `{path}` failed to parse"))
                 .with_label(import_span, "imported here")
@@ -948,6 +1065,33 @@ fn resolve_library(
         return None;
     }
 
+    // Only warnings are left, which are about a repeated version directive. Lines
+    // in another spelling can be comments about the release of the library.
+    if parsed.program.version.as_ref().is_some_and(|v| v.exact) {
+        errors.extend(parsed.diagnostics);
+    }
+    if let Some(diagnostic) =
+        pinewasm_semantics::check_version_directive(&parsed.program, Some(path))
+    {
+        if diagnostic.is_error() {
+            // As for a parse failure, a host that shows only the importing
+            // buffer needs an error there too.
+            errors.push(
+                Diagnostic::error(
+                    codes::E0243,
+                    format!("library `{path}` is written for a version below 6"),
+                )
+                .with_label(import_span, "imported here")
+                .with_note("migrate the library source to version 6 before importing it"),
+            );
+        }
+        errors.push(diagnostic);
+    }
+
+    let (declaration, diagnostics) =
+        pinewasm_semantics::analyze_library_declaration(&parsed.program);
+    errors.extend(diagnostics);
+
     // Reserve the arena slot and cache it before resolving this library's own
     // imports, so an import cycle (A imports B imports A) terminates.
     let idx = arena.len();
@@ -955,7 +1099,7 @@ fn resolve_library(
     by_path.insert(path.to_string(), idx);
 
     let mut functions: HashMap<String, Vec<pinewasm_syntax::FuncDef>> = HashMap::new();
-    let mut exported = std::collections::HashSet::new();
+    let mut exported = HashSet::new();
     let mut methods: Vec<pinewasm_syntax::FuncDef> = Vec::new();
     let mut globals: Vec<pinewasm_syntax::Stmt> = Vec::new();
     let mut types = Vec::new();
@@ -996,7 +1140,12 @@ fn resolve_library(
             }
             // Methods link too: the library's own bodies call them, and an
             // importer calls the exported ones on its values.
-            Item::FuncDef(def) => methods.push(def.clone()),
+            Item::FuncDef(def) => {
+                if def.exported {
+                    exported.insert(def.name.name.clone());
+                }
+                methods.push(def.clone());
+            }
             // A library's top-level statements are its module-level globals,
             // shared across call sites when analyzed.
             Item::Stmt(stmt) => globals.push(stmt.clone()),
@@ -1008,21 +1157,22 @@ fn resolve_library(
 
     // Resolve this library's own imports (transitive), mapping each alias to an
     // arena index.
-    let imports = resolve_import_items(&parsed.program.items, map, src_ids, arena, by_path, errors);
-    let aliases = parsed.program.items.iter().filter_map(|item| match item {
-        Item::Import(import) => Some(&import.alias.name),
-        _ => None,
-    });
-    let unresolved_imports = aliases
-        .filter(|alias| !imports.contains_key(*alias))
-        .cloned()
-        .collect();
+    let imports = resolve_import_items(
+        &parsed.program.items,
+        Some(script_import),
+        map,
+        src_ids,
+        arena,
+        by_path,
+        errors,
+    );
 
     let bodies: Vec<&pinewasm_syntax::FuncDef> =
         functions.values().flatten().chain(&methods).collect();
     let globals = prune_library_globals(&bodies, globals);
 
     arena[idx] = LibUnit {
+        declaration,
         functions,
         exported,
         methods,
@@ -1030,7 +1180,6 @@ fn resolve_library(
         enums,
         globals,
         imports,
-        unresolved_imports,
     };
     Some(idx)
 }
@@ -1044,7 +1193,6 @@ fn prune_library_globals(
     globals: Vec<pinewasm_syntax::Stmt>,
 ) -> Vec<pinewasm_syntax::Stmt> {
     use pinewasm_syntax::NameUse;
-    use std::collections::HashMap;
 
     // Index each declaration and writer once. A long chain of initializers
     // should not require a full rescan of the library for every link.
@@ -1118,6 +1266,9 @@ pub struct RunResult {
     /// Dynamic price feeds, in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
+    /// Host series that other requests named in the run, in historical first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_data: Vec<RequestedData>,
     /// Ordered compile-stage diagnostics, including warnings on success.
     /// Direct [`run_program`] calls leave this empty.
     pub diagnostics: Vec<Diagnostic>,
@@ -1249,6 +1400,7 @@ pub fn compile_and_run_with_libraries_profiled(
         return RunResult {
             diagnostics: compiled.diagnostics.clone(),
             requested_feeds: Vec::new(),
+            requested_data: Vec::new(),
             runtime_errors: Vec::new(),
             plots: Vec::new(),
             visuals: Vec::new(),
@@ -1271,6 +1423,7 @@ pub fn compile_and_run_with_libraries_profiled(
     RunResult {
         diagnostics: compiled.diagnostics.clone(),
         requested_feeds: outcome.requested_feeds,
+        requested_data: outcome.requested_data,
         runtime_errors: outcome.errors,
         plots: outcome.plots,
         visuals: outcome.visuals,
@@ -1336,6 +1489,7 @@ pub fn run_program_profiled(
 ) -> RunResult {
     let empty = |runtime_errors| RunResult {
         requested_feeds: Vec::new(),
+        requested_data: Vec::new(),
         diagnostics: Vec::new(),
         runtime_errors,
         plots: Vec::new(),
@@ -1551,6 +1705,7 @@ fn run_result_from_outcome(outcome: pinewasm_vm::RunOutcome, run_ms: Option<f64>
     RunResult {
         diagnostics: Vec::new(),
         requested_feeds: outcome.requested_feeds,
+        requested_data: outcome.requested_data,
         runtime_errors: outcome.errors,
         plots: outcome.plots,
         visuals: outcome.visuals,

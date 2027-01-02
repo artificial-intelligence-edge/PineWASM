@@ -633,6 +633,31 @@ impl BuiltinSeries {
         )
     }
 
+    /// Whether this series depends on when its bar opens or closes, or on the time
+    /// at which it runs. A host supplies no such time for the bars of
+    /// `request.security_lower_tf`.
+    pub fn needs_bar_time(self) -> bool {
+        self.needs_bar_end()
+            || self.marks_session_bar()
+            || matches!(
+                self,
+                BuiltinSeries::Time
+                    | BuiltinSeries::Timenow
+                    | BuiltinSeries::LastBarTime
+                    | BuiltinSeries::DayOfWeek
+                    | BuiltinSeries::DayOfMonth
+                    | BuiltinSeries::Month
+                    | BuiltinSeries::Year
+                    | BuiltinSeries::Hour
+                    | BuiltinSeries::Minute
+                    | BuiltinSeries::Second
+                    | BuiltinSeries::WeekOfYear
+                    | BuiltinSeries::SessionIsmarket
+                    | BuiltinSeries::SessionIspremarket
+                    | BuiltinSeries::SessionIspostmarket
+            )
+    }
+
     /// Whether this is a `strategy.*` broker-state getter. These are the
     /// only series that require a `strategy()` declaration (E0241) and that read
     /// from the broker's per-bar snapshot rather than the market data.
@@ -935,18 +960,15 @@ impl BuiltinSeries {
         )
     }
 
-    /// The deepest offset computed at run time that may read this series in a
-    /// program whose history ceiling is `max_bars_back`.
+    /// The deepest offset that may read this series.
     ///
-    /// A script cannot declare more than
-    /// [`MAX_BARS_BACK_LIMIT`](crate::MAX_BARS_BACK_LIMIT), so a ceiling at
-    /// that limit asks for all the history there is. The series with a longer
-    /// history then answer up to their own limit.
-    pub fn history_limit(self, max_bars_back: u32) -> u32 {
-        if self.has_extended_history() && max_bars_back >= crate::MAX_BARS_BACK_LIMIT {
-            max_bars_back.max(crate::EXTENDED_BARS_BACK_LIMIT)
+    /// The bars of a run hold every value of a built-in series, so no history
+    /// buffer bounds the read, and a script does not have to declare one.
+    pub fn history_limit(self) -> u32 {
+        if self.has_extended_history() {
+            crate::EXTENDED_BARS_BACK_LIMIT
         } else {
-            max_bars_back
+            crate::MAX_BARS_BACK_LIMIT
         }
     }
 
@@ -1095,7 +1117,7 @@ impl BuiltinSeries {
 /// [`pinewasm_ta`] — the crate that also owns the engine executing
 /// them, so the front end, the CSIL validator, the reference interpreter,
 /// and the copy compiled into every artifact all key off one definition.
-pub use pinewasm_ta::{TaFunc, TaOperand, TaParamRule, TaResult};
+pub use pinewasm_ta::{FeedLane, TaFunc, TaOperand, TaParamRule, TaResult};
 
 /// One engine-backed stateful call site: the function tag plus its
 /// compile-time const parameters (window lengths, `ta.alma`'s offset/sigma
@@ -1510,7 +1532,7 @@ pub enum PureFunc {
     Nz,
     /// `math.abs(x)` — int → int (checked; `abs(i64::MIN)` is na), float → float.
     MathAbs,
-    /// `math.sign(x)` — -1/0/1 preserving the numeric type.
+    /// `math.sign(x)` — -1.0, 0.0 or 1.0. New calls widen integer arguments.
     MathSign,
     MathSqrt,
     MathPow,
@@ -1712,13 +1734,9 @@ pub enum PureFunc {
     /// `year`/`month`/... *variables* are separate `BuiltinSeries`.
     Calendar(CalendarField),
 
-    // ---- ticker.* interface functions ------------------------------------
-    // Each returns a **deterministic canonical ticker-id string** built from
-    // its arguments (a canonical form; real symbology resolution is a host
-    // concern). All arguments are `simple`/const strings
-    // or numbers; na propagates to na.
-    /// A `ticker.*` interface function. The [`TickerFunc`] payload names which
-    /// one, so the whole family shares a single `PureFunc` variant.
+    // Retain the three original discriminants for previously compiled
+    // programs that use colon-delimited ticker strings.
+    /// Earlier spelling of a ticker constructor in cached programs.
     Ticker(TickerFunc),
     /// `syminfo.prefix(symbol)`: the exchange prefix of a ticker id (the part
     /// before the first `:`), or `na` when the id carries none. The bare
@@ -1734,9 +1752,15 @@ pub enum PureFunc {
     TimestampExchange,
     /// Parse one date string on the executing bar.
     TimestampString,
+    /// Compose a ticker ID while retaining its base and modifiers.
+    StructuredTicker(TickerFunc),
+    /// Exchange of a plain or constructed ticker ID.
+    TickerPrefix,
+    /// Instrument name of a plain or constructed ticker ID.
+    TickerSymbol,
 }
 
-/// Which `ticker.*` interface function a [`PureFunc::Ticker`] is. Each folds
+/// Which constructor a [`PureFunc::StructuredTicker`] executes. Each folds
 /// its arguments into a deterministic canonical ticker-id string; the exact
 /// argument surface per function is enforced by the registry signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1961,9 +1985,9 @@ impl PureFunc {
             PureFunc::CastColor => "color",
             PureFunc::WeekOfYear => "weekofyear",
             PureFunc::Calendar(f) => f.name(),
-            PureFunc::Ticker(f) => f.name(),
-            PureFunc::SyminfoPrefix => "syminfo.prefix",
-            PureFunc::SyminfoTicker => "syminfo.ticker",
+            PureFunc::Ticker(f) | PureFunc::StructuredTicker(f) => f.name(),
+            PureFunc::SyminfoPrefix | PureFunc::TickerPrefix => "syminfo.prefix",
+            PureFunc::SyminfoTicker | PureFunc::TickerSymbol => "syminfo.ticker",
         }
     }
 
@@ -2006,7 +2030,7 @@ impl PureFunc {
             | PureFunc::StrTrim
             // The `syminfo.*` ticker-id splitters take one id string.
             | PureFunc::SyminfoPrefix
-            | PureFunc::SyminfoTicker => (1, 1),
+            | PureFunc::SyminfoTicker | PureFunc::TickerPrefix | PureFunc::TickerSymbol => (1, 1),
             // tostring: (value) or (value, format).
             PureFunc::StrTostring => (1, 2),
             // substring: (source, begin) or (source, begin, end).
@@ -2072,10 +2096,10 @@ impl PureFunc {
             // Same shape as weekofyear: the timezone default is applied by the
             // VM (not materialized), so the CSIL form is 1 or 2 arguments.
             PureFunc::Calendar(_) => (1, 2),
-            // ticker.* interface functions. Optional trailing arguments are
-            // NOT materialized (the VM stringifies whatever it is given), so
-            // the CSIL argc range mirrors the surface signature min..=max.
-            PureFunc::Ticker(f) => match f {
+            // An omitted ticker.standard symbol materializes as a read of
+            // syminfo.tickerid. Cached colon-delimited calls accepted zero.
+            PureFunc::StructuredTicker(TickerFunc::Standard) => (1, 1),
+            PureFunc::Ticker(f) | PureFunc::StructuredTicker(f) => match f {
                 TickerFunc::Heikinashi => (1, 1),
                 TickerFunc::Standard => (0, 1),
                 TickerFunc::Linebreak | TickerFunc::Inherit => (2, 2),
@@ -2086,6 +2110,12 @@ impl PureFunc {
                 TickerFunc::Pointfigure => (5, 5),
             },
         }
+    }
+
+    /// Whether this function works from the opening time of the bar that calls it,
+    /// like [`BuiltinSeries::needs_bar_time`].
+    pub fn needs_bar_time(self) -> bool {
+        matches!(self, PureFunc::TimeOpen | PureFunc::TimeClose)
     }
 
     /// Whether this pure builtin reads broker state and so requires a
@@ -2236,6 +2266,22 @@ pub enum ArrayFromType {
     String,
     Color,
     Object(u32),
+}
+
+/// Numeric reductions with an integer result. The distinct instruction
+/// preserves a cached program's original floating result on the same heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IntAggregate {
+    ArrayMode,
+    ArrayPercentileNearestRank,
+    MatrixMin,
+    MatrixMax,
+    MatrixMode,
+    ArrayRange,
+    MatrixTrace,
+    ArrayMin,
+    ArrayMax,
+    ArraySum,
 }
 
 /// A reference-typed collection builtin (`array.*`, `map.*`, `matrix.*`). Dispatched through
@@ -2586,9 +2632,50 @@ pub enum CollectionFunc {
     /// Carry the inferred type independently of the values. A tag in
     /// the operation leaves all 255 argument slots available for elements.
     ArrayFromTyped(ArrayFromType),
+    /// An integer reduction chosen by the declared element type.
+    IntAggregate(IntAggregate),
+    /// Absolute values of an integer array, as a new integer array that
+    /// keeps missing cells.
+    ArrayAbsInt,
 }
 
 impl CollectionFunc {
+    /// Whether the first operand is a collection modified by this call.
+    pub fn writes_receiver(self) -> bool {
+        use CollectionFunc as F;
+        matches!(
+            self,
+            F::ArrayPush
+                | F::ArrayPop
+                | F::ArraySet
+                | F::ArrayClear
+                | F::ArrayShift
+                | F::ArrayUnshift
+                | F::ArrayInsert
+                | F::ArrayRemove
+                | F::ArrayReverse
+                | F::ArrayConcat
+                | F::ArrayFill
+                | F::ArraySort
+                | F::MapPut
+                | F::MapRemove
+                | F::MapClear
+                | F::MapPutAll
+                | F::MatrixSet
+                | F::MatrixFill
+                | F::MatrixAddRow
+                | F::MatrixAddCol
+                | F::MatrixRemoveRow
+                | F::MatrixRemoveCol
+                | F::MatrixSwapRows
+                | F::MatrixSwapColumns
+                | F::MatrixReverse
+                | F::MatrixReshape
+                | F::MatrixConcat
+                | F::MatrixSort
+        )
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             CollectionFunc::InternalDistanceScanEligible => "internal.distance_scan_eligible",
@@ -2622,27 +2709,40 @@ impl CollectionFunc {
             CollectionFunc::ArrayCopy => "array.copy",
             CollectionFunc::ArrayFill => "array.fill",
             CollectionFunc::ArrayJoin => "array.join",
-            CollectionFunc::ArraySum => "array.sum",
+            CollectionFunc::ArraySum | CollectionFunc::IntAggregate(IntAggregate::ArraySum) => {
+                "array.sum"
+            }
             CollectionFunc::ArrayAvg => "array.avg",
-            CollectionFunc::ArrayMin => "array.min",
-            CollectionFunc::ArrayMax => "array.max",
+            CollectionFunc::ArrayMin | CollectionFunc::IntAggregate(IntAggregate::ArrayMin) => {
+                "array.min"
+            }
+            CollectionFunc::ArrayMax | CollectionFunc::IntAggregate(IntAggregate::ArrayMax) => {
+                "array.max"
+            }
             CollectionFunc::ArrayMedian => "array.median",
-            CollectionFunc::ArrayRange => "array.range",
-            CollectionFunc::ArrayMode => "array.mode",
+            CollectionFunc::ArrayRange | CollectionFunc::IntAggregate(IntAggregate::ArrayRange) => {
+                "array.range"
+            }
+            CollectionFunc::ArrayMode | CollectionFunc::IntAggregate(IntAggregate::ArrayMode) => {
+                "array.mode"
+            }
             CollectionFunc::ArrayVariance => "array.variance",
             CollectionFunc::ArrayStdev => "array.stdev",
             CollectionFunc::ArrayCovariance => "array.covariance",
             CollectionFunc::ArrayEvery => "array.every",
             CollectionFunc::ArraySome => "array.some",
             CollectionFunc::ArrayPercentRank => "array.percentrank",
-            CollectionFunc::ArrayPercentileNearestRank => "array.percentile_nearest_rank",
+            CollectionFunc::ArrayPercentileNearestRank
+            | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileNearestRank) => {
+                "array.percentile_nearest_rank"
+            }
             CollectionFunc::ArrayPercentileLinearInterpolation => {
                 "array.percentile_linear_interpolation"
             }
             CollectionFunc::ArrayBinarySearch => "array.binary_search",
             CollectionFunc::ArrayBinarySearchLeftmost => "array.binary_search_leftmost",
             CollectionFunc::ArrayBinarySearchRightmost => "array.binary_search_rightmost",
-            CollectionFunc::ArrayAbs => "array.abs",
+            CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt => "array.abs",
             CollectionFunc::ArrayStandardize => "array.standardize",
             CollectionFunc::ArraySort => "array.sort",
             CollectionFunc::ArraySortIndices => "array.sort_indices",
@@ -2683,14 +2783,21 @@ impl CollectionFunc {
             | CollectionFunc::MatrixMultVectorFloat => "matrix.mult",
             CollectionFunc::MatrixDet => "matrix.det",
             CollectionFunc::MatrixInv => "matrix.inv",
-            CollectionFunc::MatrixTrace => "matrix.trace",
+            CollectionFunc::MatrixTrace
+            | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace) => "matrix.trace",
             CollectionFunc::MatrixPow => "matrix.pow",
             CollectionFunc::MatrixKron => "matrix.kron",
             CollectionFunc::MatrixAvg => "matrix.avg",
-            CollectionFunc::MatrixMin => "matrix.min",
-            CollectionFunc::MatrixMax => "matrix.max",
+            CollectionFunc::MatrixMin | CollectionFunc::IntAggregate(IntAggregate::MatrixMin) => {
+                "matrix.min"
+            }
+            CollectionFunc::MatrixMax | CollectionFunc::IntAggregate(IntAggregate::MatrixMax) => {
+                "matrix.max"
+            }
             CollectionFunc::MatrixMedian => "matrix.median",
-            CollectionFunc::MatrixMode => "matrix.mode",
+            CollectionFunc::MatrixMode | CollectionFunc::IntAggregate(IntAggregate::MatrixMode) => {
+                "matrix.mode"
+            }
             CollectionFunc::MatrixIsSquare => "matrix.is_square",
             CollectionFunc::MatrixIsIdentity => "matrix.is_identity",
             CollectionFunc::MatrixIsDiagonal => "matrix.is_diagonal",
@@ -2744,9 +2851,13 @@ impl CollectionFunc {
             | F::ArrayRange
             | F::ArrayMode
             | F::ArrayAbs
+            | F::ArrayAbsInt
             | F::ArrayStandardize
             | F::ArrayEvery
-            | F::ArraySome => (&["id"], 1),
+            | F::ArraySome
+            | F::IntAggregate(
+                IntAggregate::ArraySum | IntAggregate::ArrayRange | IntAggregate::ArrayMode,
+            ) => (&["id"], 1),
             F::ArrayGet | F::ArrayRemove => (&["id", "index"], 2),
             F::ArraySet | F::ArrayInsert => (&["id", "index", "value"], 3),
             F::ArrayIncludes | F::ArrayIndexOf | F::ArrayLastIndexOf => (&["id", "value"], 2),
@@ -2757,13 +2868,17 @@ impl CollectionFunc {
             F::ArraySlice => (&["id", "index_from", "index_to"], 3),
             F::ArrayFill => (&["id", "value", "index_from", "index_to"], 2),
             F::ArrayJoin => (&["id", "separator"], 1),
-            F::ArrayMin | F::ArrayMax => (&["id", "nth"], 1),
+            F::ArrayMin
+            | F::ArrayMax
+            | F::IntAggregate(IntAggregate::ArrayMin | IntAggregate::ArrayMax) => {
+                (&["id", "nth"], 1)
+            }
             F::ArrayVariance | F::ArrayStdev => (&["id", "biased"], 1),
             F::ArrayCovariance => (&["id1", "id2", "biased"], 2),
             F::ArrayPercentRank => (&["id", "index"], 2),
-            F::ArrayPercentileNearestRank | F::ArrayPercentileLinearInterpolation => {
-                (&["id", "percentage"], 2)
-            }
+            F::ArrayPercentileNearestRank
+            | F::IntAggregate(IntAggregate::ArrayPercentileNearestRank)
+            | F::ArrayPercentileLinearInterpolation => (&["id", "percentage"], 2),
             F::ArraySort | F::ArraySortIndices => (&["id", "order", "sort_field"], 1),
 
             F::MapNew => (&[], 0),
@@ -2802,7 +2917,13 @@ impl CollectionFunc {
             | F::MatrixRank
             | F::MatrixEigenvalues
             | F::MatrixEigenvectors
-            | F::MatrixPinv => (&["id"], 1),
+            | F::MatrixPinv
+            | F::IntAggregate(
+                IntAggregate::MatrixTrace
+                | IntAggregate::MatrixMin
+                | IntAggregate::MatrixMax
+                | IntAggregate::MatrixMode,
+            ) => (&["id"], 1),
             F::MatrixFill => (
                 &[
                     "id",
@@ -2870,18 +2991,20 @@ impl CollectionFunc {
             | CollectionFunc::ArrayMedian
             | CollectionFunc::ArrayRange
             | CollectionFunc::ArrayMode
-            | CollectionFunc::ArrayAbs
+            | CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt
             | CollectionFunc::ArrayStandardize
             // Boolean reductions are unary `(id)`.
             | CollectionFunc::ArrayEvery
-            | CollectionFunc::ArraySome => (1, 1),
+            | CollectionFunc::ArraySome
+            | CollectionFunc::IntAggregate(IntAggregate::ArraySum | IntAggregate::ArrayRange | IntAggregate::ArrayMode) => (1, 1),
             // min / max: (id, nth) and variance / stdev: (id, biased): the
             // second argument's default is materialized by the checker, so CSIL
             // argc is always 2.
             CollectionFunc::ArrayMin
             | CollectionFunc::ArrayMax
             | CollectionFunc::ArrayVariance
-            | CollectionFunc::ArrayStdev => (2, 2),
+            | CollectionFunc::ArrayStdev
+            | CollectionFunc::IntAggregate(IntAggregate::ArrayMin | IntAggregate::ArrayMax) => (2, 2),
             // sort / sort_indices: (id, order) — the order default is
             // materialized by the checker. An array of user-defined objects
             // adds the index of the compared field, and no other array does.
@@ -2889,7 +3012,7 @@ impl CollectionFunc {
             // percentrank / percentile family: (id, x) where x is an index or a
             // percentage.
             CollectionFunc::ArrayPercentRank
-            | CollectionFunc::ArrayPercentileNearestRank
+            | CollectionFunc::ArrayPercentileNearestRank | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileNearestRank)
             | CollectionFunc::ArrayPercentileLinearInterpolation => (2, 2),
             // binary search variants: (id, val), and the index of the compared
             // field for an array of user-defined objects.
@@ -2964,7 +3087,8 @@ impl CollectionFunc {
             | CollectionFunc::MatrixEigenvalues
             | CollectionFunc::MatrixEigenvectors
             | CollectionFunc::MatrixPinv
-            | CollectionFunc::MatrixRank => (1, 1),
+            | CollectionFunc::MatrixRank
+            | CollectionFunc::IntAggregate(IntAggregate::MatrixTrace | IntAggregate::MatrixMin | IntAggregate::MatrixMax | IntAggregate::MatrixMode) => (1, 1),
             // matrix.sort: (id, column, order) — the column/order defaults are
             // materialized by the checker, so CSIL argc is always 3.
             CollectionFunc::MatrixSort => (4, 4),
@@ -3004,7 +3128,8 @@ impl CollectionFunc {
     pub fn is_linear_cost(self) -> bool {
         matches!(
             self,
-            CollectionFunc::ArrayFrom
+            CollectionFunc::IntAggregate(_)
+            | CollectionFunc::ArrayFrom
             | CollectionFunc::ArrayFromTyped(_)
                 | CollectionFunc::StrSplit
                 | CollectionFunc::ArrayNewObject
@@ -3047,7 +3172,7 @@ impl CollectionFunc {
                 | CollectionFunc::ArrayBinarySearch
                 | CollectionFunc::ArrayBinarySearchLeftmost
                 | CollectionFunc::ArrayBinarySearchRightmost
-                | CollectionFunc::ArrayAbs
+                | CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt
                 | CollectionFunc::ArrayStandardize
                 | CollectionFunc::ArraySort
                 | CollectionFunc::ArraySortIndices
@@ -3168,11 +3293,19 @@ impl CollectionFunc {
             | CollectionFunc::ArrayRange
             | CollectionFunc::ArrayMode
             | CollectionFunc::ArrayAbs
+            | CollectionFunc::ArrayAbsInt
             | CollectionFunc::ArrayStandardize
             | CollectionFunc::ArrayEvery
-            | CollectionFunc::ArraySome => vec![Ref],
+            | CollectionFunc::ArraySome
+            | CollectionFunc::IntAggregate(
+                IntAggregate::ArraySum | IntAggregate::ArrayRange | IntAggregate::ArrayMode,
+            ) => vec![Ref],
             // min / max: (id, nth:int). Top is `nth`.
-            CollectionFunc::ArrayMin | CollectionFunc::ArrayMax => vec![Int, Ref],
+            CollectionFunc::ArrayMin
+            | CollectionFunc::ArrayMax
+            | CollectionFunc::IntAggregate(IntAggregate::ArrayMin | IntAggregate::ArrayMax) => {
+                vec![Int, Ref]
+            }
             // variance / stdev: (id, biased:bool). Top is `biased`.
             CollectionFunc::ArrayVariance | CollectionFunc::ArrayStdev => vec![Bool, Ref],
             // sort / sort_indices of objects: (id, order:int, field:int).
@@ -3185,6 +3318,7 @@ impl CollectionFunc {
             CollectionFunc::ArrayPercentRank => vec![Int, Ref],
             // percentile family: (id, percentage:float). Top is percentage.
             CollectionFunc::ArrayPercentileNearestRank
+            | CollectionFunc::IntAggregate(IntAggregate::ArrayPercentileNearestRank)
             | CollectionFunc::ArrayPercentileLinearInterpolation => vec![Float, Ref],
             // binary search variants over objects: (id, val, field:int). `val`
             // has the type of the field, which is not the element type.
@@ -3278,7 +3412,13 @@ impl CollectionFunc {
             | CollectionFunc::MatrixEigenvalues
             | CollectionFunc::MatrixEigenvectors
             | CollectionFunc::MatrixPinv
-            | CollectionFunc::MatrixRank => vec![Ref],
+            | CollectionFunc::MatrixRank
+            | CollectionFunc::IntAggregate(
+                IntAggregate::MatrixTrace
+                | IntAggregate::MatrixMin
+                | IntAggregate::MatrixMax
+                | IntAggregate::MatrixMode,
+            ) => vec![Ref],
             // (id, index:int). Top is index.
             CollectionFunc::MatrixRemoveRow
             | CollectionFunc::MatrixRemoveCol
@@ -3321,6 +3461,7 @@ impl CollectionFunc {
     pub fn result(self) -> CollectionAbstract {
         use CollectionAbstract::{Bool, Elem, Float, Int, Ref, Str, Void};
         match self {
+            CollectionFunc::IntAggregate(_) => Int,
             CollectionFunc::InternalDistanceScanEligible => Bool,
             CollectionFunc::InternalDistanceScan => Float,
             // Constructors and shallow copies push a new handle.
@@ -3338,7 +3479,7 @@ impl CollectionFunc {
             // concat returns the (mutated) receiver handle.
             | CollectionFunc::ArrayConcat
             // abs / standardize / sort_indices build a new array handle.
-            | CollectionFunc::ArrayAbs
+            | CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt
             | CollectionFunc::ArrayStandardize
             | CollectionFunc::ArraySortIndices
             // Map constructors, key/value array projections, and copy.
@@ -3459,6 +3600,16 @@ impl CollectionFunc {
             | CollectionFunc::MatrixReshape => Void,
         }
     }
+}
+
+/// Pine counts the same Unicode scalar values as `str.length`. The
+/// independent run and instruction budgets account for UTF-8 bytes.
+pub const MAX_STRING_CHARS: usize = 40_960;
+
+/// Whether the UTF-8 text contains more characters than Pine allows.
+pub fn exceeds_string_limit(s: &str) -> bool {
+    s.len() > MAX_STRING_CHARS
+        && (s.len() > MAX_STRING_CHARS * 4 || s.chars().count() > MAX_STRING_CHARS)
 }
 
 #[cfg(test)]

@@ -1,13 +1,16 @@
 //! Rules about where calls may appear and what a script may declare,
 //! checked by these tests:
 //!
+//! - a UDT cannot reuse a fundamental type name;
 //! - an enum may not take the name of a built-in type or namespace;
+//! - a variable of a UDT cannot obscure a built-in namespace;
 //! - a library must export at least one definition, and `library()` binds
 //!   `title`, `overlay` and `dynamic_requests` by name;
 //! - when any declaration sets `dynamic_requests = false`, a `request.*()`
 //!   call may not run in a local scope;
 //! - `alertcondition()` is global-only, and global-only calls may not be
-//!   ternary operands;
+//!   ternary operands or operands of `and` and `or`;
+//! - `na()` takes no plot or hline ID;
 //! - `timeframe_gaps` needs a `timeframe` argument;
 //! - a function may not reassign its parameters;
 //! - a field default is a literal, a built-in variable or constant, or an
@@ -18,7 +21,7 @@
 
 use pinewasm_compiler::{
     compile, compile_and_run, compile_with_libraries, CompileOptions, CompileResult, MarketData,
-    RunOptions, SymInfo,
+    RunOptions, Severity, SymInfo,
 };
 
 fn compile_src(src: &str) -> CompileResult {
@@ -50,6 +53,48 @@ fn has_message(result: &CompileResult, text: &str) -> bool {
 
 fn repeat(n: usize, line: &str) -> String {
     (0..n).map(|_| format!("{line}\n")).collect()
+}
+
+#[test]
+fn udt_variables_cannot_obscure_namespaces() {
+    let prefix = "indicator(\"Objects\")\ntype T\n    int n\n";
+    for body in [
+        "T ta = T.new(3)\nplot(ta.n)",
+        "ta = T.new(3)\nplot(ta.sma(close, 1))",
+        "T syminfo = T.new(3)\nplot(close)",
+        "var T barstate = na\nplot(close)",
+        "if bar_index == 0\n    T line = T.new(3)\nplot(close)",
+        "f() => [T.new(1), 2]\n[math, x] = f()\nplot(x)",
+        "for request in array.from(T.new(1))\n    log.info(str.tostring(request.n))\nplot(close)",
+    ] {
+        let rejected = assert_rejected(&format!("{prefix}{body}"), "E0211");
+        assert!(has_message(&rejected, "namespace"), "{body}");
+    }
+    for body in [
+        "T Ta = T.new(3)\nplot(Ta.n)",
+        "barstate = 1\nplot(barstate.isfirst ? barstate : 0)",
+        "line ta = line.new(0, 1., 1, 1.)\nplot(ta.sma(close, 1))",
+        "ta = array.new<T>()\nplot(ta.sma(close, 1))",
+        "type U\n    int ta\nx = U.new(1)\nplot(x.ta)",
+    ] {
+        assert_compiles(&format!("{prefix}{body}"));
+    }
+    let library = "//@version=6\nlibrary(\"Types\")\nexport type T\n    int n\n";
+    for (name, success) in [("ta", false), ("Ta", true)] {
+        let main = format!("//@version=6\nindicator(\"Caller\")\nimport me/Types/1 as t\n{name} = t.T.new(1)\nplot(close)\n");
+        let result = compile_with_libraries(
+            &main,
+            &[("me/Types/1".to_string(), library.to_string())],
+            CompileOptions::default(),
+        );
+        assert_eq!(result.success, success, "{name}: {:?}", result.diagnostics);
+        if !success {
+            assert!(result
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0211")));
+        }
+    }
 }
 
 #[test]
@@ -161,6 +206,175 @@ fn global_only_calls_stay_out_of_local_scopes_and_ternaries() {
         "indicator(\"A\")\nh = true ? hline(1) : hline(2)\nplot(close)",
         "E0254",
     );
+}
+
+/// The code and message of each error of a script, in order.
+fn errors(body: &str) -> Vec<(String, String)> {
+    compile_src(body)
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+        .collect()
+}
+
+#[test]
+fn plot_and_hline_calls_stay_out_of_and_or_operands() {
+    // `f` ignores its argument, so only the place of the call is wrong.
+    let head = "indicator(\"A\")\nf(p) => close > open\n";
+    for (name, call) in [("plot", "plot(high)"), ("hline", "hline(1)")] {
+        let expected = [(
+            "E0254".to_string(),
+            format!("Cannot use \"{name}\" in an operand of `and` or `or`"),
+        )];
+        for body in [
+            format!("x = close > 10 and f({call})"),
+            format!("x = close > 10 or f({call})"),
+            format!("x = f({call}) and close > 10"),
+            format!("x = f({call}) or close > 10"),
+            format!("x = close > 10 and f(p = {call})"),
+            format!("x = close > 10 and not f({call})"),
+            format!("x = close > 10 and (close > 11 == f({call}))"),
+            format!("x = close > 10 and close > 11 and f({call})"),
+            format!("x = false and f({call})"),
+            format!("x = true or f({call})"),
+            format!("var x = close > 10 and f({call})"),
+            format!("x = false\nx := close > 10 and f({call})"),
+            format!("x = 0\nif close > 10 and f({call})\n    x := 1"),
+            format!("x = 0\nwhile x < 2 and f({call})\n    x += 1"),
+            format!("plotshape(close > 10 and f({call}))"),
+            format!("x = close > 10 and array.from({call}).size() == 1"),
+        ] {
+            let source = format!("{head}{body}\nplot(close)");
+            assert_eq!(errors(&source), expected, "{source}");
+        }
+    }
+    // The IDs of calls at the top level, and `and` or `or` inside an argument, stay valid.
+    assert_compiles(&format!(
+        "{head}p = plot(close > 10 and close > 11 ? high : low)\nx = close > 10 and f(p)\n\
+         y = f(plot(close > 10 or x ? 1 : 0))\nplotshape(x and y)"
+    ));
+}
+
+#[test]
+fn a_refused_plot_call_is_labelled_with_what_to_change() {
+    let own_line = "make this call on a line of its own, outside this expression";
+    let global = "plot-family calls are only allowed in global scope";
+    for (body, expected) in [
+        ("x = close > 10 and f(plot(high))", own_line),
+        ("x = f(hline(1)) or close > 10", own_line),
+        ("x = close > 10 ? f(plot(high)) : false", own_line),
+        // A local scope comes first: a line of its own there does not help.
+        ("x = false\nif close > 10\n    x := f(plot(high))", global),
+        (
+            "x = false\nif close > 10\n    x := close > 11 and f(plot(high))",
+            global,
+        ),
+    ] {
+        let result = compile_src(&format!("indicator(\"A\")\nf(p) => close > open\n{body}"));
+        let labels: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("E0254"))
+            .flat_map(|d| &d.labels)
+            .map(|label| label.message.as_str())
+            .collect();
+        assert_eq!(labels, [expected], "{body}");
+    }
+    // The advice works for both kinds of operand.
+    assert_compiles(
+        "indicator(\"A\")\nf(p) => close > open\np = plot(high)\nh = hline(1)\n\
+         x = close > 10 and f(p)\ny = close > 10 ? f(h) : false\nplotshape(x and y)",
+    );
+}
+
+#[test]
+fn output_calls_without_a_value_stay_out_of_and_or_operands() {
+    for call in [
+        "plotshape(true)",
+        "plotchar(true)",
+        "plotarrow(close)",
+        "plotcandle(open, high, low, close)",
+        "plotbar(open, high, low, close)",
+        "bgcolor(color.red)",
+        "barcolor(color.red)",
+        "fill(a, b)",
+        "alertcondition(true)",
+    ] {
+        for body in [
+            format!("close > 10 and {call}"),
+            format!("{call} or close > 10"),
+            format!("close > 10 and na({call})"),
+        ] {
+            assert_rejected(
+                &format!("indicator(\"A\")\na = plot(high)\nb = plot(low)\nx = {body}"),
+                "E0212",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_library_plot_is_not_in_the_operand_that_first_calls_the_library() {
+    let library = "//@version=6\nlibrary(\"L\")\nk(p) => close > 1\np = plot(close)\ng = k(p)\n\
+                   export f(float x) =>\n    g and x > 1\n";
+    for value in [
+        "L.f(close)",
+        "close > 10 and L.f(close)",
+        "L.f(close) or close > 10",
+        "close > 10 ? L.f(close) : false",
+    ] {
+        let result = compile_with_libraries(
+            &format!(
+                "//@version=6\nindicator(\"A\")\nimport user/L/1 as L\nx = {value}\nplotshape(x)\n"
+            ),
+            &[("user/L/1".to_string(), library.to_string())],
+            CompileOptions::default(),
+        );
+        assert!(result.success, "{value}: {:?}", result.diagnostics);
+    }
+}
+
+#[test]
+fn na_takes_no_plot_or_hline_id() {
+    for (ty, call) in [("plot", "plot(high)"), ("hline", "hline(1)")] {
+        let expected = [(
+            "E0205".to_string(),
+            format!(
+                "`na` argument `x` must be a non-boolean value other than a plot or hline ID, found {ty}"
+            ),
+        )];
+        for body in [
+            format!("x = na({call})"),
+            format!("x = na(x = {call})"),
+            format!("p = {call}\nx = na(p)"),
+            format!("p = {call}\nq = p\nx = close > 10 and na(q)"),
+            format!("p = {call}\nx = na(p) ? 1 : 0"),
+            format!("p = {call}\nx = false\nif close > 10\n    x := na(p)"),
+            format!("f(p) => na(p)\nx = f({call})"),
+            format!(
+                "method missing(float v, p) => na(v) or na(p)\np = {call}\nv = close\nx = v.missing(p)"
+            ),
+        ] {
+            let source = format!("indicator(\"N\")\n{body}\nplot(close)");
+            assert_eq!(errors(&source), expected, "{source}");
+        }
+    }
+    // Drawing IDs and the other values that can be missing are still fine.
+    for value in [
+        "close[1]",
+        "bar_index",
+        "syminfo.ticker",
+        "color.red",
+        "label.new(bar_index, high)",
+        "line.new(bar_index, low, bar_index, high)",
+        "array.new_float()",
+        "map.new<string, float>()",
+    ] {
+        assert_compiles(&format!(
+            "indicator(\"N\")\nx = close > 10 and na({value})\nplotshape(x)"
+        ));
+    }
 }
 
 #[test]
@@ -466,5 +680,41 @@ fn syminfo_current_contract_is_the_hosts_contract_or_na() {
             serde_json::json!([present, present, present]),
             "{contract}"
         );
+    }
+}
+
+#[test]
+fn udt_names_cannot_reuse_fundamental_types_even_in_libraries() {
+    for name in ["int", "float", "bool", "string", "color"] {
+        let local = format!("indicator(\"Types\")\ntype {name}\n    float x\nplot(close)");
+        assert_rejected(&local, "E0236");
+        let body = format!("library(\"Types\")\nexport type {name}\n    float x");
+        assert_rejected(&body, "E0236");
+
+        let library = format!("//@version=6\n{body}\nexport f() => 3\n");
+        let main = "//@version=6\nindicator(\"Caller\")\nimport me/Types/1 as t\nplot(t.f())\n";
+        let result = compile_with_libraries(
+            main,
+            &[("me/Types/1".to_string(), library.clone())],
+            CompileOptions::default(),
+        );
+        assert!(!result.success);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0236")
+                    && d.labels.iter().any(|label| {
+                        let span = label.span;
+                        span.source == pinewasm_span::SourceId(1)
+                            && library.get(span.start as usize..span.end as usize) == Some(name)
+                    })
+            }),
+            "{name}: {:?}",
+            result.diagnostics
+        );
+    }
+    for name in ["Color", "Int", "ta", "math"] {
+        assert_compiles(&format!(
+            "indicator(\"Types\")\ntype {name}\n    float x\nv = {name}.new(3.0)\nplot(v.x)"
+        ));
     }
 }

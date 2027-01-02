@@ -1,6 +1,6 @@
 use crate::{lex, lex_with_source_id, parse, parse_with_source_id, MAX_SOURCE_LEN, MAX_TOKENS};
 use pinewasm_span::{has_errors, SourceId, Span};
-use pinewasm_syntax::{dump_program, TokenKind};
+use pinewasm_syntax::{dump_program, Expr, Item, Stmt, TokenKind};
 use pretty_assertions::assert_eq;
 
 const CORE_EXAMPLE: &str = "//@version=6\nindicator(\"Example\")\nx = close - close[1]\nplot(x)\n";
@@ -275,9 +275,50 @@ fn int_literal_out_of_range_is_a_parse_error() {
 
 #[test]
 fn parse_history_of_history() {
-    let result = parse("x = close[1][2]\n");
+    let result = parse("x = (close[1])[2]\n");
     assert!(result.diagnostics.is_empty());
     insta::assert_snapshot!(dump_program(&result.program));
+}
+
+#[test]
+fn repeated_history_reports_the_second_bracket_and_recovers() {
+    for first in ["close[1]", "x[n] ", "f()[0]", "(a + b)[i]", "(close[1])[2]"] {
+        let source = format!("x = {first}[2][3]\nplot(close)\n");
+        let result = parse(&source);
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "{source}: {:?}",
+            result.diagnostics
+        );
+        let error = &result.diagnostics[0];
+        assert_eq!(error.code.as_deref(), Some("E0110"));
+        assert!(error.message.contains("(close[1])[2]"));
+        let at = u32::try_from("x = ".len() + first.len()).unwrap();
+        let span = error.labels[0].span;
+        assert_eq!((span.start, span.end), (at, at + 1));
+        assert_eq!(result.program.items.len(), 2);
+    }
+}
+
+#[test]
+fn independent_and_grouped_history_reads_still_parse() {
+    for expr in [
+        "a[b[1]]",
+        "a[1] + b[2]",
+        "(a[1])[2]",
+        "((a[0])[n])[m]",
+        "a[1].field[2]",
+        "a[1].get(0)[2]",
+        "[a[1], b[1]]",
+    ] {
+        let result = parse(&format!("x = {expr}\n"));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{expr}: {:?}",
+            result.diagnostics
+        );
+    }
 }
 
 #[test]
@@ -428,22 +469,38 @@ fn parse_string_escapes() {
 }
 
 #[test]
-fn parse_unsupported_string_escapes_as_literal_characters() {
-    let result = parse("message = \"session\\sHigh and \\SLOW\"\n");
-    assert!(
-        result.diagnostics.is_empty(),
-        "diagnostics: {:?}",
-        result.diagnostics
-    );
-    let pinewasm_syntax::Item::Stmt(pinewasm_syntax::Stmt::Assign { value, .. }) =
-        &result.program.items[0]
-    else {
-        panic!("expected string assignment");
-    };
-    let pinewasm_syntax::Expr::Str { value, .. } = value else {
-        panic!("expected string expression");
-    };
-    assert_eq!(value, "session\\sHigh and \\SLOW");
+fn parse_unsupported_escapes_keeps_the_following_character_once() {
+    for (literal, expected) in [
+        (r#""session\sHigh and \SLOW""#, "sessionsHigh and SLOW"),
+        (r#""\This""#, "This"),
+        (r"'a\qb'", "aqb"),
+        (r#""\é\🦀""#, "é🦀"),
+        (r#""\\q""#, r"\q"),
+        (r#""\\\q""#, r"\q"),
+        (r#""\\\\q""#, r"\\q"),
+        (r#""C:\\Users\\price\\Q1\\""#, r"C:\Users\price\Q1\"),
+        (r#""\"a\qb\"""#, "\"aqb\""),
+        (r"'\'\q\''", "'q'"),
+        ("\"a\\q\r\n  b\"", "aq b"),
+        ("\"\"\"a\\q\r\n  b\\t\\n\"\"\"", "aq\n  b\t\n"),
+        ("'''a\\q\\\r\n  b'''", "aq\\\n  b"),
+        (r#""""one\"""two""""#, "one\"\"\"two"),
+    ] {
+        let result = parse(&format!("message = {literal}\n"));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{literal}: {:?}",
+            result.diagnostics
+        );
+        let pinewasm_syntax::Item::Stmt(pinewasm_syntax::Stmt::Assign {
+            value: pinewasm_syntax::Expr::Str { value, .. },
+            ..
+        }) = &result.program.items[0]
+        else {
+            panic!("expected string assignment for {literal}");
+        };
+        assert_eq!(value, expected, "{literal}");
+    }
 }
 
 #[test]
@@ -1484,7 +1541,7 @@ fn deep_call_chain_is_bounded() {
 fn shallow_postfix_chains_still_parse() {
     // A handful of postfix ops must remain fine — the bound only trips deep
     // adversarial chains.
-    let result = parse("z = close[1]\ny = a[1][2][3]\n");
+    let result = parse("z = close[1]\ny = ((a[1])[2])[3]\n");
     assert!(
         !has_errors(&result.diagnostics),
         "diagnostics: {:?}",
@@ -2083,6 +2140,29 @@ fn parse_generic_constructor_rewrites_to_typed_name() {
     );
     let dump = dump_program(&result.program);
     assert!(dump.contains("Call `array.new_float`"), "{dump}");
+}
+
+/// The node says whether the source has type arguments, as the name does not tell.
+#[test]
+fn a_call_with_type_arguments_is_marked_generic() {
+    for (source, expected) in [
+        ("array.new<float>(0)\n", true),
+        ("map.new<string, float>()\n", true),
+        ("array.new<line>(0)\n", true),
+        ("array.new_float(0)\n", false),
+        ("array.new_line(0)\n", false),
+    ] {
+        let result = parse(source);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let [Item::Stmt(Stmt::Expr {
+            expr: Expr::Call { generic, .. },
+            ..
+        })] = result.program.items.as_slice()
+        else {
+            panic!("{source}: not one call");
+        };
+        assert_eq!(*generic, expected, "{source}");
+    }
 }
 
 #[test]

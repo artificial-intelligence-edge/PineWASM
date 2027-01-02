@@ -1066,7 +1066,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
         let pcu = pc as u32;
 
         match &code[pc] {
-            CsilInstr::CallCollection { .. } => {
+            CsilInstr::CallCollection { func, .. } => {
                 let (op, elem) = *plan.coll.get(&pc).ok_or_else(|| {
                     AotError::InvalidProgram(format!("no native plan for collection at pc {pc}"))
                 })?;
@@ -1357,6 +1357,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                             .instruction(&I::End)
                             .instruction(&I::LocalSet(l.ti2));
                         self.emit_extra_or_reroute(l.ti2, pcu);
+                        let exact = matches!(func, pinewasm_hir::CollectionFunc::IntAggregate(_));
                         if matches!(op, N::Stdev | N::Variance) {
                             let (var_f64, var_i64) = fns.var.ok_or_else(|| {
                                 AotError::InvalidProgram(format!(
@@ -1375,9 +1376,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                     _ => var_f64,
                                 }));
                         } else {
-                            let agg = match elem {
-                                VTy::I64 => fns.agg_i64,
-                                _ => fns.agg_f64,
+                            let agg = if exact {
+                                fns.exact.ok_or_else(|| {
+                                    AotError::InvalidProgram(format!(
+                                        "integer aggregate at pc {pc} without its helper"
+                                    ))
+                                })?
+                            } else if elem == VTy::I64 {
+                                fns.agg_i64
+                            } else {
+                                fns.agg_f64
                             };
                             let sel = match op {
                                 N::Sum => agg_op::SUM,
@@ -1389,9 +1397,16 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                                 .instruction(&I::LocalGet(recv))
                                 .instruction(&I::I32Const(sel))
                                 .instruction(&I::Call(agg));
+                            if exact {
+                                if self.int_min_guard(pc) == Some(IntMinGuard::ArraySum) {
+                                    self.emit_int_min_exit(pc);
+                                } else {
+                                    self.f.instruction(&I::Drop);
+                                }
+                            }
                         }
                         self.vstack.truncate(base);
-                        self.pushed(VTy::F64);
+                        self.pushed(if exact { VTy::I64 } else { VTy::F64 });
                     }
                 }
             }
@@ -2665,7 +2680,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
                     .or_else(|| strategy_snap_field(*source).map(|(_, ty)| ty))
                     .or_else(|| self.chart_builtin_vty(pc, *source))
                     .ok_or_else(|| self.unsup(instr))?;
-                let limit = source.history_limit(self.ctx.program.metadata.max_bars_back);
+                let limit = source.history_limit();
                 self.emit_dynamic_offset_guard(pc, ty, limit, |this| {
                     // index = bar - off (off in ti0, already ≤ bar)
                     this.f
@@ -3233,7 +3248,7 @@ impl<'a, 'f> BodyEmitter<'a, 'f> {
     /// f64: hand the run back when the offset is one the interpreter reads
     /// and the cell it fills cannot hold. The interpreter takes a float offset
     /// below 2^64 as that many bars (`vm_f64_ops::history_offset`), and every
-    /// one from 2^63 up is past `max_bars_back`, where it stops the run. The
+    /// one from 2^63 up is past what any series keeps, where it stops the run. The
     /// conversion would make it `na`, which reads as `na` and lets the run go
     /// on. The two agree on every other value. Uses `tf0`.
     ///

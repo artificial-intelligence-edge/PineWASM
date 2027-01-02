@@ -379,16 +379,19 @@ fn a_request_sees_the_path_so_far() {
 
 /// The run after a fill places the bracket. The entry fills at the first
 /// price of the bar, and the bracket fills at a later one. That run sees the
-/// whole chart bar, with and without a run at every price.
+/// whole chart bar. With a run at every price, the fill shares the run of its
+/// own price, which sees the path so far.
 #[test]
 fn a_run_after_a_fill_sees_the_whole_bar() {
     let data = magnified(DIP_FIRST, &DIP_FIRST_HOURS);
-    for (more, profit) in [
-        (", use_bar_magnifier=true", -8.0),
-        ("", 8.0),
+    let whole = "110 89 100 24";
+    for (more, profit, seen) in [
+        (", use_bar_magnifier=true", -8.0, whole),
+        ("", 8.0, whole),
         (
             ", use_bar_magnifier=true, calc_on_every_history_tick=true",
             -8.0,
+            "100 100 100 0.25",
         ),
     ] {
         let source = format!(
@@ -403,7 +406,31 @@ fn a_run_after_a_fill_sees_the_whole_bar() {
         );
         let result = outcome(&source, &data);
         assert_eq!(plot(&result, 0)[2], profit, "{more}");
-        assert_eq!(result.logs[0].message, "110 89 100 24", "{more}");
+        assert_eq!(result.logs[0].message, seen, "{more}");
+    }
+}
+
+/// Every run reverses the position at the next price. The closing run of the
+/// magnified bar is the one at its last lower price, not at the end of each
+/// lower bar, so three lower bars give twelve runs.
+#[test]
+fn a_fill_at_every_lower_price_runs_the_script_once_each() {
+    let data = magnified(DIP_FIRST, &DIP_FIRST_HOURS);
+    for (more, runs) in [
+        (ON, [0.0, 12.0, 16.0]),
+        ("", [0.0, 4.0, 8.0]),
+        (
+            ", use_bar_magnifier=true, calc_on_every_history_tick=true",
+            [3.0, 15.0, 19.0],
+        ),
+    ] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", calc_on_order_fills=true{more})\n\
+             if strategy.position_size <= 0\n    {LONG}\nelse\n    \
+                 strategy.entry(\"b\", strategy.short)\n\
+             varip int n = -1\nn += 1\nplot(n)\n"
+        );
+        assert_eq!(plot(&outcome(&source, &data), 0), runs, "{more}");
     }
 }
 

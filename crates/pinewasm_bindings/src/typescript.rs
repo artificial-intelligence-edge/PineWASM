@@ -285,8 +285,10 @@ export interface SymbolInfo {
   /**
    * The hours the symbol trades, as a session specification on
    * the exchange's clock (`"24x7"`, `"0930-1600"`, `"1700-1600:1234567"`).
-   * Higher-timeframe buckets on a non-UTC exchange need it. Empty declares
-   * none.
+   * Higher-timeframe buckets on a non-UTC exchange need it. A single daytime
+   * period can name the first weekday (`"1;1000-1500"`) and one dated change
+   * of weekdays (`"1;1000-1500:12345#20260105/2;1000-1500:23456"`). Empty
+   * declares none.
    */
   readonly session_hours?: string;
   /**
@@ -376,6 +378,12 @@ export interface RequestTimeframeBars {
 export interface RequestedFeed {
   readonly symbol: string;
   readonly timeframe: string;
+  readonly supplied: boolean;
+}
+
+/** One `requestData` series that a request named while the script ran. */
+export interface RequestedData {
+  readonly name: string;
   readonly supplied: boolean;
 }
 
@@ -526,7 +534,7 @@ export interface RenderingContract {
   readonly automaticColorDefaults: { readonly editable: boolean; readonly palette: ReadonlyArray<StyleColorPaletteEntry> };
   readonly outputColorDefaults: Readonly<Record<string, Readonly<Partial<Record<PlotColorRole, readonly [number, number, number, number]>>>>>;
   readonly enums: Readonly<Record<string, ReadonlyArray<string>>>;
-  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number };
+  readonly programRuntimeAbi: { readonly default: number; readonly taInputBindings: number; readonly distanceScans: number; readonly taInputFormulas: number; readonly taLengthCalls: number; readonly requestPrograms: number; readonly requestSelectors: number; readonly dynamicSecurity: number; readonly taRuntimeParameters: number; readonly taRuntimeLengths: number; readonly dynamicRequests: number };
 }
 
 export type DisplayKind =
@@ -1106,6 +1114,7 @@ export interface VmProfile {
  */
 export interface RunResult {
   readonly requestedFeeds?: ReadonlyArray<RequestedFeed>;
+  readonly requestedData?: ReadonlyArray<RequestedData>;
   readonly diagnostics: ReadonlyArray<Diagnostic>;
   readonly runtimeErrors: ReadonlyArray<RuntimeError>;
   readonly plots: ReadonlyArray<PlotSeries>;

@@ -26,14 +26,14 @@
 //! tick and committing on `is_bar_close` (see [`run`] and docs/runtime.md).
 #![forbid(unsafe_code)]
 
-use fancy_regex::{Regex, RegexBuilder};
 use pinewasm_csil::{
     CalendarField, CsilInstr, CsilProgram, DisplayStyle, OrderKind, PlotColorRole, PureFunc,
-    TickerFunc, TradeAccessor, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
+    TickerFunc, TradeAccessor, MAX_BARS_BACK_LIMIT, MAX_DYNAMIC_WINDOW_DEPTH, MAX_WINDOW_LENGTH,
 };
 use pinewasm_hir::{
-    BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr, InputActiveExpr,
-    InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc, TaInputTarget,
+    text_functions, BuiltinSeries, CellAttr, CollectionFunc, DrawKind, ExternalSourceRef, HtfExpr,
+    InputActiveExpr, InputDecl, InputKind, InputValue, LogLevel, PivotSystem, StrategyInfo, TaFunc,
+    TaInputTarget,
 };
 use pinewasm_mir::heap::{
     CollectionKind, ElemType, Heap, HeapLimitKind, HeapObj, HeapRestoreError,
@@ -268,6 +268,7 @@ mod bar_magnifier;
 mod constant_pow;
 mod display_binding;
 mod format;
+mod int_aggregate;
 mod linalg;
 mod live_security;
 mod loop_bound;
@@ -276,6 +277,7 @@ mod numeric_call;
 mod numeric_stack;
 mod random_streams;
 mod regex_pattern;
+mod request_limit;
 mod request_program;
 mod request_selector;
 mod session;
@@ -288,6 +290,7 @@ mod ta;
 mod ta_input_install;
 mod ta_params;
 mod ta_site;
+mod ticker;
 
 /// Aeneas root for the current VM's bounded Color push transition.
 #[cfg(feature = "aeneas")]
@@ -762,7 +765,9 @@ pub struct SymInfo {
     /// and higher timeframes depends on where a session's day starts, so
     /// such a grouping is computed only for a session whose day start is
     /// unambiguous (see "Exchange time zones and sessions" in
-    /// `docs/runtime.md`). Empty (the default) declares none.
+    /// `docs/runtime.md`). A single daytime period may have a first-weekday
+    /// prefix, e.g. `1;1000-1500`, and one dated change of weekdays.
+    /// Empty (the default) declares none.
     #[serde(default)]
     pub session_hours: String,
     /// Optional regular trading windows within the visible session.
@@ -1852,13 +1857,16 @@ pub struct RunOptions {
     /// Cumulative instruction budget across historical bars and realtime
     /// ticks. Exceeding it aborts with
     /// [`RuntimeErrorKind::RunInstructionLimitExceeded`]. An explicit `0`
-    /// rejects the first instruction, independently of the per-bar limit.
+    /// rejects the first instruction, independently of the per-bar limit. A
+    /// run that starts again with larger history buffers continues this
+    /// count: it does not get a new budget.
     #[serde(default = "default_max_instructions_per_run")]
     pub max_instructions_per_run: u64,
     /// Cumulative bytes reserved for runtime-created scalar strings and regex
     /// pattern storage. Exceeding the limit aborts the run with a structured
     /// [`RuntimeErrorKind::StringLimitExceeded`] error. The counter never
-    /// decreases: this bounds allocation churn as well as live memory.
+    /// decreases: this bounds allocation churn as well as live memory. A run
+    /// that starts again with larger history buffers begins this count anew.
     #[serde(default = "default_max_string_bytes_per_run")]
     pub max_string_bytes_per_run: usize,
     /// Deterministic logical bytes reserved for metered VM-owned slot rings,
@@ -1889,7 +1897,8 @@ pub struct RunOptions {
     pub realtime_trace: bool,
     /// When true, the interpreter collects per-instruction profiling counters
     /// and returns them as [`RunOutcome::profile`]. Counters accumulate
-    /// across every historical bar and every realtime tick. Off by default;
+    /// across every historical bar and every realtime tick. A run that starts
+    /// again with larger history buffers profiles only its last start. Off by default;
     /// the only cost when off is one predictable branch per dispatched
     /// instruction.
     #[serde(default)]
@@ -2014,7 +2023,7 @@ pub struct StrategyRunOverrides {
     pub close_entries_rule: Option<String>,
     /// Whether the strategy recalculates on each realtime tick.
     pub calc_on_every_tick: Option<bool>,
-    /// Whether a fill triggers an additional strategy calculation.
+    /// Whether the strategy also calculates on each tick that fills an order.
     pub calc_on_order_fills: Option<bool>,
     /// Whether historical bars replay their available intrabar ticks.
     pub calc_on_every_history_tick: Option<bool>,
@@ -2428,8 +2437,9 @@ pub enum RuntimeErrorKind {
     MatrixDimensionMismatch,
     /// `matrix.inv` was called on a singular (non-invertible) matrix.
     MatrixSingular,
-    /// A dynamic history offset exceeded the effective `max_bars_back` buffer
-    /// ceiling carried in the CSIL metadata.
+    /// A dynamic history offset is past the most history that its series can
+    /// keep, or, on a live bar, past the history buffer that the historical
+    /// bars settled. On a historical bar a buffer grows up to that limit.
     HistoryBufferLimitExceeded,
     /// A `request.security` call requested a timeframe lower than the actual
     /// chart feed's timeframe. The compile-time check can only sanity-bound
@@ -2621,7 +2631,8 @@ pub struct BarMagnifierReport {
 /// main script, `i + 1` is `libraries[i]`), `count` is how many times the
 /// instruction executed logically, and `units` is the total budget units it charged
 /// (`1` per logical instruction plus the documented "honest metering" extras, exactly
-/// mirroring [`RunOptions::max_instructions_per_bar`] accounting). Counts are
+/// mirroring [`RunOptions::max_instructions_per_bar`] accounting). Work that was
+/// given up to start again with larger history buffers is not in it. Counts are
 /// `f64` on the wire so JS hosts never see `BigInt`; instruction counts cannot
 /// reach 2^53 in practice (the per-bar budget bounds them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2706,12 +2717,29 @@ pub struct RequestedFeed {
     pub supplied: bool,
 }
 
+/// One series that a scalar `request.*` call named while the script ran, such as
+/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+///
+/// A host can supply a missing one under this name in [`MarketData::request_data`]
+/// and rerun the program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedData {
+    /// The key of [`MarketData::request_data`], as constant identifiers give it.
+    pub name: String,
+    /// Whether the host supplied the series. A bar of it can still be `na`.
+    pub supplied: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOutcome {
     /// Unique per-bar request contexts in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
+    /// Host series that requests named in the run, in historical first-use order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_data: Vec<RequestedData>,
     /// Numeric plot outputs in compiled slot order.
     pub plots: Vec<PlotSeries>,
     /// Color-only chart outputs in compiled slot order.
@@ -2799,6 +2827,60 @@ impl PreparedProgram {
     }
 }
 
+/// Whether a one-shot run replays live ticks after its history.
+fn has_ticks(options: &RunOptions) -> bool {
+    let live = options.realtime.as_ref();
+    live.is_some_and(|sim| !sim.ticks.is_empty())
+}
+
+/// The history buffer for a run that a read `offset` bars back stopped, where
+/// `offset` is at most [`MAX_BARS_BACK_LIMIT`]. A ring has a power of two of
+/// cells, so each step uses all the cells of the ring it needs. The result is
+/// at least `offset`, which is past the buffer so far, so a run starts again
+/// at most four times: with 1023, 2047, 4095 and 5000 bars.
+fn grown_history(offset: u32) -> u32 {
+    let ring = offset.saturating_add(1).next_power_of_two();
+    (ring - 1).clamp(GROWN_HISTORY_MIN, MAX_BARS_BACK_LIMIT)
+}
+
+/// The first buffer that [`grown_history`] gives.
+const GROWN_HISTORY_MIN: u32 = 1023;
+
+/// `program` with history buffers that hold a read `offset` bars back.
+fn with_grown_history(program: &CsilProgram, offset: u32) -> Arc<CsilProgram> {
+    let mut grown = program.clone();
+    grown.metadata.max_bars_back = grown_history(offset);
+    Arc::new(grown)
+}
+
+/// Run the historical bars. When a read on one of them is past the history
+/// buffer of its series, start again from the first bar with a larger one.
+/// Nothing of the earlier start stays, except the instructions it used: all
+/// starts share the instruction budget of the run. `live` says whether live
+/// bars follow, which do not grow a buffer.
+fn run_history_with_room(
+    program: &CsilProgram,
+    owner: Option<&Arc<CsilProgram>>,
+    data: &MarketData,
+    options: &RunOptions,
+    live: bool,
+) -> Result<(Vm, u32, Vec<RuntimeError>), RuntimeError> {
+    let mut vm = Vm::new_owned(program, owner, data, options)?;
+    loop {
+        vm.has_realtime = live;
+        let (bars_executed, errors) = vm.run_history();
+        let Some(offset) = vm.history_overrun.filter(|_| !errors.is_empty()) else {
+            return Ok((vm, bars_executed, errors));
+        };
+        let instructions = vm.instructions_remaining;
+        // The memory budget holds one of the two.
+        drop(vm);
+        let grown = with_grown_history(program, offset);
+        vm = Vm::new_owned(&grown, Some(&grown), data, options)?;
+        vm.instructions_remaining = instructions;
+    }
+}
+
 fn run_owned(
     program: &CsilProgram,
     owner: Option<&Arc<CsilProgram>>,
@@ -2836,12 +2918,12 @@ fn run_owned(
         });
     }
 
-    let mut vm = match Vm::new_owned(program, owner, data, options) {
-        Ok(vm) => vm,
-        Err(error) => return empty_outcome(error),
-    };
-
-    let (mut bars_executed, mut errors) = vm.run_history();
+    let live = has_ticks(options);
+    let (mut vm, mut bars_executed, mut errors) =
+        match run_history_with_room(program, owner, data, options, live) {
+            Ok(run) => run,
+            Err(error) => return empty_outcome(error),
+        };
 
     // Realtime segment: replay ticks on the last bar(s), committing only
     // on bar-close. Skipped if history already aborted.
@@ -2975,11 +3057,10 @@ impl IncrementalSession {
 
         let mut session_options = options.clone();
         session_options.realtime = None;
-        let mut vm = Vm::new(program, data, &session_options)?;
         // The historical prefix precedes a realtime segment, so its barstate
         // truth table must match a one-shot run that has realtime ticks.
-        vm.has_realtime = true;
-        let (bars_executed, errors) = vm.run_history();
+        let (vm, bars_executed, errors) =
+            run_history_with_room(program, None, data, &session_options, true)?;
         if let Some(error) = errors.into_iter().next() {
             return Err(error);
         }
@@ -3135,6 +3216,7 @@ fn session_limit_error(attempted_bars: usize) -> RuntimeError {
 fn empty_outcome(error: RuntimeError) -> RunOutcome {
     RunOutcome {
         requested_feeds: Vec::new(),
+        requested_data: Vec::new(),
         plots: Vec::new(),
         visuals: Vec::new(),
         fills: Vec::new(),
@@ -3432,7 +3514,8 @@ struct Vm {
     ///
     /// A ring rather than one cell per bar because nothing deeper than
     /// [`CsilProgram::history_depth`] is observable: dynamic offsets past
-    /// `max_bars_back` abort, literal offsets and `WindowMean` lengths are
+    /// `max_bars_back` stop the bars, and a historical run then starts again
+    /// with larger rings ([`run_history_with_room`]), literal offsets and `WindowMean` lengths are
     /// compile-time constants the ring is sized to cover, and a
     /// runtime-length window with a history observer (`WindowMeanDynamic`,
     /// or `WindowStatisticDynamic` for median, mode and range) is rejected above [`MAX_WINDOW_LENGTH`], so
@@ -3511,6 +3594,13 @@ struct Vm {
     /// local per-bar counter this is never reset at a bar or realtime-tick
     /// boundary.
     instructions_remaining: u64,
+    /// The offset of the read that stopped the bars because the history
+    /// buffer of its series is too small, when a larger one would hold it.
+    /// Set together with the error.
+    history_overrun: Option<u32>,
+    /// Whether this VM executes single instructions for a compiled module
+    /// ([`Vm::from_aot_state`]).
+    hosted: bool,
     /// Draw count shared by the calls that pass no seed and the calls that
     /// pass the built-in one. Its scalar checkpoint is part of the existing
     /// bar-start snapshot. Other keys have their own undo log.
@@ -3638,6 +3728,11 @@ struct Vm {
     /// (see [`request_program`]), kept like the two memos above.
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    /// The values of the `request.security_lower_tf` expressions that are programs of
+    /// their own.
+    intrabar_memo: request_program::IntrabarMemo,
+    /// How many bars the requests with a `calc_bars_count` read.
+    request_limits: request_limit::RequestLimits,
     /// The request programs that have run, shared by their runs.
     request_programs: HashMap<u32, request_program::SharedProgram>,
     /// While live ticks can follow: the engine of each request program, kept so
@@ -3685,15 +3780,11 @@ struct Vm {
     /// How far the feed has been checked against its day session, for a chart
     /// bar past its end ([`Vm::session_bar_open`]).
     session_scan: resample::SessionScan,
-    /// Memoized compiled regex patterns for `str.match`. Most patterns are
-    /// const strings; caching keeps the per-bar pure-call path cheap while
-    /// still allowing dynamic series string patterns.
-    regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
-    /// UTF-8 bytes held by keys and cached compile-error strings in
-    /// `regex_memo`. Compiled automata have separate builder size limits.
-    regex_memo_bytes: usize,
+    /// Memoized compiled regex patterns for `str.match`.
+    regex_memo: regex_pattern::RegexMemo,
     /// Cumulative runtime string bytes reserved during this run. This is an
-    /// allocation-churn bound, so bytes are intentionally never returned.
+    /// allocation-churn bound, so bytes are intentionally never returned,
+    /// except those of a request program that starts again for more history.
     string_bytes_allocated: usize,
     /// Predictable preallocation plus cumulative dynamic VM-owned table/event
     /// reservations. Like the string counter this never decreases. The
@@ -3741,7 +3832,8 @@ const REGISTERED_DRAW_KINDS: usize = 6;
 /// Regex limits are intentionally independent of host input. Patterns remain
 /// expressive enough for Pine-style lookaround while malformed or adversarial
 /// dynamic patterns cannot grow an unbounded compile cache or backtrack
-/// indefinitely.
+/// indefinitely. The pattern limit applies again after the translation in
+/// [`regex_pattern`].
 const MAX_REGEX_PATTERN_BYTES: usize = 16 * 1024;
 const MAX_REGEX_MEMO_ENTRIES: usize = 64;
 const MAX_REGEX_MEMO_BYTES: usize = 256 * 1024;
@@ -4231,7 +4323,7 @@ pub(crate) mod vm_heap_ops {
             Value::Float(f) => ValueView::Float(f.to_bits()),
             Value::String(s) => ValueView::Str(s.len()),
             Value::Color { .. } => ValueView::Color,
-            Value::Ref(h) => ValueView::Ref(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => ValueView::Ref(*h),
         }
     }
 
@@ -4846,7 +4938,7 @@ pub(crate) mod vm_offset {
     pub(crate) enum DynamicRead {
         /// The offset is not a non-negative integer, or reaches before bar 0.
         Na,
-        /// The offset exceeds `max_bars_back`: a structured runtime error.
+        /// The offset exceeds the history buffer (`max_bars_back`).
         TooDeep(u64),
         /// The ring cell holding the value `offset` bars back.
         Cell(usize),
@@ -5194,7 +5286,7 @@ fn elem_type_of_value(value: &Value) -> Option<ElemType> {
         Value::Bool(_) => Some(ElemType::Bool),
         Value::String(_) => Some(ElemType::String),
         Value::Color { .. } => Some(ElemType::Color),
-        Value::Na | Value::DisplacedTable(_) | Value::Ref(_) => None,
+        Value::Na | Value::DisplacedTable(_) | Value::Ref(_) | Value::HistoricalRef(_) => None,
     }
 }
 
@@ -5401,15 +5493,23 @@ fn percentrank(items: &[Value], index: usize) -> f64 {
 /// `ceil(percentage/100 * n)` (1-based), clamped to `1..=n`. Empty → `NaN`.
 /// Rounding: nearest-rank ordinal `ceil(p/100 * n)`.
 fn percentile_nearest_rank(mut xs: Vec<f64>, percentage: f64) -> f64 {
-    if xs.is_empty() || !percentage.is_finite() {
+    let Some(index) = nearest_rank_index(xs.len(), percentage) else {
         return f64::NAN;
-    }
+    };
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = xs.len();
+    xs[index]
+}
+
+/// The 0-based position of the nearest rank among `n` sorted elements. The
+/// float and the integer percentile both use it, so they select the same one.
+fn nearest_rank_index(n: usize, percentage: f64) -> Option<usize> {
+    if n == 0 || !percentage.is_finite() {
+        return None;
+    }
     let p = percentage.clamp(0.0, 100.0);
     // 1-based ordinal rank; `ceil`, with rank 0 promoted to 1.
     let rank = (p / 100.0 * n as f64).ceil().max(1.0) as usize;
-    xs[rank.min(n) - 1]
+    Some(rank.min(n) - 1)
 }
 
 /// The value at `percentage` (0..=100) by linear interpolation between the two
@@ -5670,7 +5770,7 @@ fn render_join_element(value: &Value) -> String {
         Value::Float(f) => Value::from_f64(*f).render(),
         Value::String(s) => s.clone(),
         Value::Color { r, g, b, t, .. } => Value::color_hex(*r, *g, *b, *t),
-        Value::Ref(_) => value.render(),
+        Value::Ref(_) | Value::HistoricalRef(_) => value.render(),
     }
 }
 
@@ -6292,6 +6392,10 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
     }
     for request in &program.request_programs {
         bytes = bytes.checked_add(vm_program_bytes(&request.program)?)?;
+        if let Some(feed) = &request.intrabars {
+            bytes = bytes.checked_add(feed.symbol.len())?;
+            bytes = bytes.checked_add(feed.timeframe.len())?;
+        }
     }
     Some(bytes)
 }
@@ -6363,6 +6467,7 @@ impl vm_dispatch::DispatchHost for RunBarHost<'_> {
 }
 
 impl Vm {
+    #[cfg(test)]
     fn new(
         program: &CsilProgram,
         data: &MarketData,
@@ -6536,13 +6641,12 @@ impl Vm {
             bar: 0,
             bars,
             instructions_remaining: options.max_instructions_per_run,
+            history_overrun: None,
+            hosted: false,
             random_draws: 0,
             seeded_draws: random_streams::SeededDraws::default(),
             realtime_active: false,
-            has_realtime: options
-                .realtime
-                .as_ref()
-                .is_some_and(|rt| !rt.ticks.is_empty()),
+            has_realtime: has_ticks(options),
             bar_is_new: true,
             bar_is_confirmed: true,
             realtime_bar: None,
@@ -6595,6 +6699,8 @@ impl Vm {
             security_expr_memo: HashMap::new(),
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: HashMap::new(),
+            intrabar_memo: request_program::IntrabarMemo::default(),
+            request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -6611,8 +6717,7 @@ impl Vm {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
-            regex_memo: HashMap::new(),
-            regex_memo_bytes: 0,
+            regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: state_bytes,
             transient_vm_bytes: 0,
@@ -6760,7 +6865,7 @@ impl Vm {
                 let depth = self.gc_history_depths[slot] as usize;
                 if depth < mask && bar > depth {
                     let expired = vm_layout::ring_cell(bar - depth - 1, row.len());
-                    if matches!(row[expired], Value::Ref(_)) {
+                    if row[expired].as_ref().is_some() {
                         row[expired] = Value::Na;
                     }
                 }
@@ -6955,6 +7060,7 @@ impl Vm {
 
         RunOutcome {
             requested_feeds: self.request_feeds.discovered.clone(),
+            requested_data: self.request_feeds.requested_data.clone(),
             plots,
             visuals,
             fills,
@@ -7081,6 +7187,18 @@ impl Vm {
                 Err(self.heap_limit_err(error, pc))
             }
         }
+    }
+
+    #[cold]
+    fn string_length_error(&self, pc: usize) -> RuntimeError {
+        self.fail(
+            RuntimeErrorKind::StringLimitExceeded,
+            format!(
+                "string exceeds the limit of {} characters",
+                format::MAX_STRING_CHARS
+            ),
+            pc,
+        )
     }
 
     /// The `StringLimitExceeded` error for a failed cumulative-string charge.
@@ -7327,6 +7445,10 @@ impl Vm {
         let mut bytes = 7usize
             .checked_mul(size_of::<f64>())?
             .checked_add(2usize.checked_mul(size_of::<i64>())?)?;
+        let chart = self.requesting_chart.as_ref();
+        let averages = chart.and_then(|chart| chart.averages.as_ref());
+        let averages = averages.map_or(0, |lanes| lanes.iter().flatten().count());
+        bytes = bytes.checked_add(averages.checked_mul(size_of::<f64>())?)?;
         let output_lanes = self
             .plot_colors
             .iter()
@@ -7454,14 +7576,19 @@ impl Vm {
     }
 
     /// Drop every `request.security` memo, because a tick has changed the feed they
-    /// were built from. Their memory stays reserved for the next ones.
+    /// were built from. Their memory stays reserved for the next ones. The rows of
+    /// `request.security_lower_tf` do not follow the ticks of a history bar, so its
+    /// memo stays here ([`request_program::IntrabarMemo`]).
     fn drop_request_memos(&mut self) {
         self.security_memo.clear();
         self.security_expr_memo.clear();
         self.request_program_memo.clear();
         self.request_memo.used = 0;
         self.request_memo.idle = self.live_security.next_tick();
-        self.request_runs.forget_first_reads(self.bar);
+        self.request_limits.forget_first_reads(self.bar);
+        let intrabars = &self.intrabar_memo;
+        (self.request_runs)
+            .forget_first_reads(self.bar, |read| intrabars.holds(read.program, read.limit));
     }
 
     /// Strategies that recalculate on every historical tick have only the
@@ -7625,6 +7752,20 @@ impl Vm {
 
     #[inline(always)]
     fn push(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
+        if let Value::String(s) = &value {
+            if format::exceeds_string_limit(s) {
+                return Err(self.string_length_error(pc));
+            }
+        }
+        self.push_unlimited_text(value, pc)
+    }
+
+    /// Push what a built-in variable or a slot holds. The host supplies texts
+    /// such as the chart's timeframe, so their length is not the script's to
+    /// answer for. The limit applies to each string the script makes from one.
+    /// A slot holds such a text or a string that was checked when it was made.
+    #[inline(always)]
+    fn push_unlimited_text(&mut self, value: Value, pc: usize) -> Result<(), RuntimeError> {
         if !vm_stack_push::push_within_limit(&mut self.stack, self.options.max_stack_depth, value) {
             return Err(self.overflow(pc));
         }
@@ -7660,15 +7801,16 @@ impl Vm {
         })
     }
 
-    /// `source` is the built-in series the offset reads, if it reads one.
+    /// The check of an offset into values that the run keeps for every bar:
+    /// those of the built-in series `source`, or of a requested calculation.
+    /// No buffer bounds them, only the most history that a series may have.
     fn check_dynamic_history_offset(
         &self,
         source: Option<BuiltinSeries>,
         offset: u64,
         pc: usize,
     ) -> Result<u32, RuntimeError> {
-        let max_bars_back = self.program.metadata.max_bars_back;
-        let limit = source.map_or(max_bars_back, |source| source.history_limit(max_bars_back));
+        let limit = source.map_or(MAX_BARS_BACK_LIMIT, BuiltinSeries::history_limit);
         match vm_ops::dynamic_offset_limit(offset, limit) {
             Some(offset) => Ok(offset),
             None => Err(self.dynamic_history_too_deep(offset, limit, pc)),
@@ -7676,7 +7818,7 @@ impl Vm {
     }
 
     /// The structured error of a dynamic history offset above `limit`, the
-    /// most the series it reads allows.
+    /// most history that the series it reads can have.
     #[cold]
     fn dynamic_history_too_deep(&self, offset: u64, limit: u32, pc: usize) -> RuntimeError {
         self.fail(
@@ -7686,10 +7828,43 @@ impl Vm {
         )
     }
 
+    /// Why `ReadUserSlotDynamic` cannot read `offset` bars back. If a larger
+    /// history buffer would hold the read, note the offset: a historical run
+    /// starts again with one ([`run_history_with_room`]). The error itself
+    /// then reaches a host only from a live bar.
+    #[cold]
+    #[inline(never)]
+    fn history_buffer_overrun(&mut self, offset: u64, pc: usize) -> RuntimeError {
+        let Some(within) = vm_ops::dynamic_offset_limit(offset, MAX_BARS_BACK_LIMIT) else {
+            return self.dynamic_history_too_deep(offset, MAX_BARS_BACK_LIMIT, pc);
+        };
+        self.history_overrun = Some(within);
+        let buffer = self.program.metadata.max_bars_back;
+        self.fail(
+            RuntimeErrorKind::HistoryBufferLimitExceeded,
+            format!("history offset {offset} exceeds the max_bars_back limit of {buffer}, which the historical bars settled. It does not grow on a live bar: declare a larger max_bars_back"),
+            pc,
+        )
+    }
+
     /// A feed series `offset` bars back (`vm_ops::feed_series_read`).
     #[inline(always)]
     fn read_feed(&self, series: vm_ops::FeedSeries, offset: u32) -> Value {
         vm_ops::feed_series_read(series, self.bar, offset, self.bars, &self.feed_cols())
+    }
+
+    /// [`Self::read_feed`], for one of the four averages. On lower-timeframe bars the host
+    /// supplies them, as lane `lane` of [`request_program::RequestingChart::averages`].
+    #[inline(always)]
+    fn read_average(&self, series: vm_ops::FeedSeries, lane: usize, offset: u32) -> Value {
+        let chart = self.requesting_chart.as_ref();
+        let Some(averages) = chart.and_then(|chart| chart.averages.as_ref()) else {
+            return self.read_feed(series, offset);
+        };
+        let () = debug_assert!(averages[lane].is_some(), "{series:?} is a price it reads");
+        vm_ops::history_index(self.bar, offset)
+            .and_then(|bar| averages[lane].as_ref()?.get(bar))
+            .map_or(Value::Na, |value| Value::from_f64(*value))
     }
 
     /// The market-data lanes of the feed kernel.
@@ -7729,10 +7904,10 @@ impl Vm {
             BuiltinSeries::High => return self.read_feed(vm_ops::FeedSeries::High, offset),
             BuiltinSeries::Low => return self.read_feed(vm_ops::FeedSeries::Low, offset),
             BuiltinSeries::Volume => return self.read_feed(vm_ops::FeedSeries::Volume, offset),
-            BuiltinSeries::Hl2 => return self.read_feed(vm_ops::FeedSeries::Hl2, offset),
-            BuiltinSeries::Hlc3 => return self.read_feed(vm_ops::FeedSeries::Hlc3, offset),
-            BuiltinSeries::Ohlc4 => return self.read_feed(vm_ops::FeedSeries::Ohlc4, offset),
-            BuiltinSeries::Hlcc4 => return self.read_feed(vm_ops::FeedSeries::Hlcc4, offset),
+            BuiltinSeries::Hl2 => return self.read_average(vm_ops::FeedSeries::Hl2, 0, offset),
+            BuiltinSeries::Hlc3 => return self.read_average(vm_ops::FeedSeries::Hlc3, 1, offset),
+            BuiltinSeries::Ohlc4 => return self.read_average(vm_ops::FeedSeries::Ohlc4, 2, offset),
+            BuiltinSeries::Hlcc4 => return self.read_average(vm_ops::FeedSeries::Hlcc4, 3, offset),
             BuiltinSeries::BarIndex => return self.read_feed(vm_ops::FeedSeries::BarIndex, offset),
             BuiltinSeries::Time => return self.read_feed(vm_ops::FeedSeries::Time, offset),
             BuiltinSeries::LastBarTime => {
@@ -9632,7 +9807,8 @@ impl Vm {
         }
         let steps = timeframe_bars_back.saturating_neg();
         if steps != 0
-            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n) if n > 1)
+            && matches!(chart_calendar_alignment(&requested), resample::CalendarAlignment::Weeks(n)
+                if n > 1 || self.data.session_shape().week_calendar().changes())
         {
             self.charge_projection(budget, steps, pc)?;
         }
@@ -10407,7 +10583,7 @@ impl Vm {
         pc: usize,
     ) -> Result<HandleId, RuntimeError> {
         match value {
-            Value::Ref(h) => Ok(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Ok(*h),
             Value::Na | Value::DisplacedTable(_) => Err(self.fail_with(
                 RuntimeErrorKind::NaMethodReceiver,
                 || {
@@ -10439,7 +10615,7 @@ impl Vm {
     #[inline]
     fn object_handle(&self, value: &Value, pc: usize) -> Result<HandleId, RuntimeError> {
         match value {
-            Value::Ref(h) => Ok(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Ok(*h),
             Value::Na | Value::DisplacedTable(_) => Err(self.fail_with(
                 RuntimeErrorKind::NaFieldAccess,
                 || {
@@ -10797,7 +10973,7 @@ impl Vm {
     /// rebased cell holds one only if a store put one in its slot.
     #[inline(always)]
     fn store_slot(&mut self, slot: usize, value: Value) -> bool {
-        if matches!(value, Value::Ref(_)) {
+        if value.as_ref().is_some() {
             if let Some(holds_refs) = self.holds_refs.get_mut(slot) {
                 *holds_refs = true;
             }
@@ -10939,6 +11115,24 @@ impl Vm {
         }
     }
 
+    // Mark the reference on a positive history read, including reads whose
+    // offset came from an input. The backing object may still have writable
+    // aliases. Object history (including drawings) keeps its own semantics.
+    fn collection_history(&self, value: Value, historical: bool) -> Value {
+        match value {
+            Value::Ref(id)
+                if historical
+                    && matches!(
+                        self.heap.get(id),
+                        Some(HeapObj::Array { .. } | HeapObj::Matrix { .. } | HeapObj::Map { .. })
+                    ) =>
+            {
+                Value::HistoricalRef(id)
+            }
+            other => other,
+        }
+    }
+
     #[cfg(test)]
     fn call_collection(
         &mut self,
@@ -10962,7 +11156,31 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value, RuntimeError> {
         use CollectionFunc as F;
+        let historical = matches!(args.first(), Some(Value::HistoricalRef(_)));
+        if historical && func.writes_receiver() {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "{} cannot modify a collection through a previous-bar ID",
+                    func.name()
+                ),
+                pc,
+            ));
+        }
+        let result = self.dispatch_collection(func, args, pc, budget)?;
+        Ok(self.collection_history(result, historical && matches!(func, F::ArraySlice)))
+    }
+
+    fn dispatch_collection(
+        &mut self,
+        func: CollectionFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        use CollectionFunc as F;
         match func {
+            F::IntAggregate(kind) => self.int_aggregate(kind, args, pc),
             F::InternalDistanceScanEligible => Ok(Value::Bool(self.distance_scan_eligible(args))),
             F::InternalDistanceScan => Err(self.fail(
                 RuntimeErrorKind::InvalidProgram,
@@ -12159,20 +12377,21 @@ impl Vm {
                 let tr = self.index_arg(func, &args[2], pc)?;
                 let fc = self.index_arg(func, &args[3], pc)?;
                 let tc = self.index_arg(func, &args[4], pc)?;
-                if fr < 0
-                    || tr < fr
-                    || tr as u64 > rows as u64
-                    || fc < 0
-                    || tc < fc
-                    || tc as u64 > cols as u64
-                {
+                // Validate the signed endpoints before forming any indices.
+                // A large positive Pine int can exceed usize on WebAssembly.
+                let axis = |from: i64, to: i64, limit: usize| {
+                    let (from, to) = (usize::try_from(from).ok()?, usize::try_from(to).ok()?);
+                    (from < to && to <= limit).then_some(from..to)
+                };
+                let (Some(row_range), Some(col_range)) = (axis(fr, tr, rows), axis(fc, tc, cols))
+                else {
                     return Err(self.dim_err(
                         func,
                         &format!("range ({fr}..{tr}, {fc}..{tc}) out of bounds for {rows}x{cols}"),
                         pc,
                     ));
-                }
-                let (nr, nc) = ((tr - fr) as usize, (tc - fc) as usize);
+                };
+                let (nr, nc) = (row_range.len(), col_range.len());
                 let count = nr.checked_mul(nc).ok_or_else(|| {
                     self.fail(
                         RuntimeErrorKind::CollectionLimitExceeded,
@@ -12183,9 +12402,9 @@ impl Vm {
                 self.check_capacity(CollectionKind::Matrix, count, pc)?;
                 let clone_bytes = match self.heap.get(h) {
                     Some(HeapObj::Matrix { items, .. }) => self.projected_string_clone_bytes(
-                        (fr as usize..tr as usize).flat_map(|r| {
-                            (fc as usize..tc as usize).map(move |c| &items[r * cols + c])
-                        }),
+                        row_range
+                            .clone()
+                            .flat_map(|r| col_range.clone().map(move |c| &items[r * cols + c])),
                         pc,
                     )?,
                     _ => 0,
@@ -12194,8 +12413,8 @@ impl Vm {
                 self.reserve_string_bytes(clone_bytes, pc)?;
                 let mut out = Vec::with_capacity(count);
                 if let Some(HeapObj::Matrix { items, .. }) = self.heap.get(h) {
-                    for r in fr as usize..tr as usize {
-                        for c in fc as usize..tc as usize {
+                    for r in row_range {
+                        for c in col_range.clone() {
                             out.push(items[r * cols + c].clone());
                         }
                     }
@@ -12286,7 +12505,7 @@ impl Vm {
                 } else {
                     1.0
                 };
-                let out: Vec<f64> = if let Value::Ref(h2) = &args[1] {
+                let out: Vec<f64> = if let Value::Ref(h2) | Value::HistoricalRef(h2) = &args[1] {
                     let (r2, c2, b) = self
                         .matrix_floats(*h2)
                         .ok_or_else(|| self.dim_err(func, "second operand is not a matrix", pc))?;
@@ -12414,7 +12633,7 @@ impl Vm {
             // ---- mult (matrix product or scalar) ------------------------
             F::MatrixMult => {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                if let Value::Ref(h2) = &args[1] {
+                if let Value::Ref(h2) | Value::HistoricalRef(h2) = &args[1] {
                     let (r2, c2, b) = self
                         .matrix_floats(*h2)
                         .ok_or_else(|| self.dim_err(func, "second operand is not a matrix", pc))?;
@@ -12975,8 +13194,8 @@ impl Vm {
         let (elem_ty, len) = self.array_meta(func, h, pc)?;
 
         match func {
-            F::InternalDistanceScanEligible | F::InternalDistanceScan => {
-                unreachable!("internal scan has its own dispatcher")
+            F::InternalDistanceScanEligible | F::InternalDistanceScan | F::IntAggregate(_) => {
+                unreachable!("handled by the collection dispatcher")
             }
             F::ArraySize => Ok(Value::Int(len as i64)),
 
@@ -13313,9 +13532,9 @@ impl Vm {
                 } else {
                     ""
                 };
-                // `render_join_element` allocates one temporary string per
-                // cell and `join` then allocates the result. Reserve an upper
-                // bound for both before either allocation. Direct string
+                // Charge the rendered elements and the final string before
+                // allocating either. Preserve the existing conservative
+                // charge even for elements we can borrow. Direct string
                 // cells use their exact byte length; floats are counted without
                 // allocation. Remaining scalar variants fit in 64 bytes.
                 let (item_count, rendered_bytes) = match self.heap.get(h) {
@@ -13359,14 +13578,29 @@ impl Vm {
                         )
                     })?;
                 self.reserve_string_bytes(allocation_bytes, pc)?;
-                let joined = match self.heap.get(h) {
-                    Some(HeapObj::Array { items, .. }) => items
-                        .iter()
-                        .map(render_join_element)
-                        .collect::<Vec<_>>()
-                        .join(sep),
-                    _ => String::new(),
-                };
+                // The reservation can overestimate numbers and the host may
+                // allow a very large byte budget. Bound the actual output as
+                // it grows, without collecting temporary copies of the array.
+                let byte_limit = format::MAX_STRING_CHARS * 4;
+                let mut joined = String::with_capacity(joined_bytes.min(byte_limit));
+                if let Some(HeapObj::Array { items, .. }) = self.heap.get(h) {
+                    for (index, item) in items.iter().enumerate() {
+                        let rendered;
+                        let text = match item {
+                            Value::String(text) => text.as_str(),
+                            _ => {
+                                rendered = render_join_element(item);
+                                rendered.as_str()
+                            }
+                        };
+                        let separator = if index == 0 { "" } else { sep };
+                        if joined.len() + separator.len() + text.len() > byte_limit {
+                            return Err(self.string_length_error(pc));
+                        }
+                        joined.push_str(separator);
+                        joined.push_str(text);
+                    }
+                }
                 Ok(Value::String(joined))
             }
 
@@ -13496,6 +13730,41 @@ impl Vm {
             }
 
             // ---- numeric transforms --------------------------------------
+            F::ArrayAbsInt => {
+                let Some(HeapObj::Array {
+                    elem_ty: ElemType::Int,
+                    items,
+                }) = self.heap.get(h)
+                else {
+                    return Err(self.fail(
+                        RuntimeErrorKind::TypeMismatch,
+                        "`array.abs` requires an integer array for this overload".to_owned(),
+                        pc,
+                    ));
+                };
+                self.check_capacity(CollectionKind::Array, items.len(), pc)?;
+                let mut values = Vec::with_capacity(items.len());
+                for value in items {
+                    values.push(match value {
+                        Value::Int(n) => n.checked_abs().map_or(Value::Na, Value::Int),
+                        v if v.is_na() => Value::Na,
+                        _ => {
+                            return Err(self.fail(
+                                RuntimeErrorKind::TypeMismatch,
+                                "`array.abs` found a non-integer element".to_owned(),
+                                pc,
+                            ))
+                        }
+                    });
+                }
+                self.heap
+                    .alloc(HeapObj::Array {
+                        elem_ty: ElemType::Int,
+                        items: values,
+                    })
+                    .map(Value::Ref)
+                    .map_err(|e| self.heap_limit_err(e, pc))
+            }
             F::ArrayAbs => {
                 let items: Vec<Value> = match self.heap.get(h) {
                     Some(HeapObj::Array { items, .. }) => items
@@ -13787,11 +14056,8 @@ impl Vm {
         }
     }
 
-    /// Fold a `ticker.*` call's arguments into a deterministic canonical
-    /// ticker-id string. The form is `<prefix>:<arg0>[:<arg1>...]` for the
-    /// derived-chart functions and a joined form for `new`/`modify`/`inherit`.
-    /// Any `na` argument yields `na`.
-    fn eval_ticker(func: TickerFunc, args: &[Value]) -> Value {
+    /// Use the same numeric formatting for current and cached ticker calls.
+    fn eval_ticker(func: TickerFunc, args: &[Value], structured: bool) -> Value {
         // Stringify one argument for the canonical id; `na` short-circuits the
         // whole result to na.
         fn token(v: &Value) -> Option<String> {
@@ -13803,18 +14069,19 @@ impl Vm {
                 // the id is stable and human-readable.
                 Value::Float(f) => Some(format!("{f}")),
                 Value::Bool(b) => Some(b.to_string()),
-                Value::Color { .. } | Value::Ref(_) => None,
+                Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => None,
             }
         }
-        let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
-        parts.push(func.canonical_prefix().to_string());
-        for a in args {
-            match token(a) {
-                Some(t) => parts.push(t),
-                None => return Value::Na,
-            }
+        let Some(mut parts) = args.iter().map(token).collect::<Option<Vec<_>>>() else {
+            return Value::Na;
+        };
+        if structured {
+            ticker::compose(func, &parts).map_or(Value::Na, Value::String)
+        } else {
+            // Older programs can display or compare the opaque spelling.
+            parts.insert(0, func.canonical_prefix().to_string());
+            Value::String(parts.join(":"))
         }
-        Value::String(parts.join(":"))
     }
 
     /// Conservative byte bound for rendering one scalar into a string.
@@ -13829,7 +14096,7 @@ impl Vm {
             | Value::Float(_)
             | Value::Bool(_)
             | Value::Color { .. } => 128,
-            Value::Ref(_) => 0,
+            Value::Ref(_) | Value::HistoricalRef(_) => 0,
         }
     }
 
@@ -13856,7 +14123,7 @@ impl Vm {
             }
             PureFunc::StrTostring => Some(match args.first() {
                 Some(Value::String(s)) => s.len(),
-                Some(Value::Ref(handle)) => {
+                Some(Value::Ref(handle) | Value::HistoricalRef(handle)) => {
                     return self.collection_string_bytes(*handle, args.get(1));
                 }
                 Some(value) => Self::rendered_value_bytes(value).saturating_add(string_len(1)),
@@ -13869,7 +14136,7 @@ impl Vm {
                 // A numeric pattern is applied separately to each referenced
                 // array element. Charge that work and the actual output in
                 // format_message, then reserve the resulting string once.
-                if args[1..].iter().any(|v| matches!(v, Value::Ref(_))) {
+                if args[1..].iter().any(|v| v.as_ref().is_some()) {
                     return None;
                 }
                 // Each opening brace can introduce at most one substitution.
@@ -13886,7 +14153,9 @@ impl Vm {
                         .saturating_add(placeholders.saturating_mul(max_sub)),
                 )
             }
-            PureFunc::SyminfoPrefix
+            PureFunc::TickerPrefix
+            | PureFunc::TickerSymbol
+            | PureFunc::SyminfoPrefix
             | PureFunc::SyminfoTicker
             | PureFunc::StrUpper
             | PureFunc::StrLower
@@ -13977,6 +14246,18 @@ impl Vm {
                 _ => 64,
             }),
             PureFunc::TimeframeFromSeconds => Some(64),
+            PureFunc::StructuredTicker(_) => Some(
+                // Each escaped byte needs at most three bytes. A finite
+                // decimal, even subnormal, fits in 327 bytes. Reserve the
+                // marker, chart kind and field delimiters separately.
+                args.iter()
+                    .map(|v| match v {
+                        Value::String(text) => text.len().saturating_mul(3),
+                        Value::Float(_) => 327,
+                        _ => 20,
+                    })
+                    .fold(64usize, usize::saturating_add),
+            ),
             PureFunc::Ticker(_) => Some(
                 args.iter()
                     .map(Self::rendered_value_bytes)
@@ -14002,7 +14283,9 @@ impl Vm {
                 // `str.tostring` reads an array or matrix element by element
                 // and formats each element with the whole `format` pattern,
                 // whose parsing and fraction digits cost its length.
-                Value::Ref(handle) if func == PureFunc::StrTostring => {
+                Value::Ref(handle) | Value::HistoricalRef(handle)
+                    if func == PureFunc::StrTostring =>
+                {
                     let per_element = match args.get(1) {
                         Some(Value::String(format)) => format.len().saturating_add(1),
                         _ => 1,
@@ -14292,10 +14575,14 @@ impl Vm {
             // A formatted collection's length is known only once it is
             // written: charge the bytes written, whether or not they fit.
             PureFunc::StrTostring => match (&args[0], args.get(1)) {
-                (Value::Ref(handle), Some(Value::String(format))) => {
+                (
+                    Value::Ref(handle) | Value::HistoricalRef(handle),
+                    Some(Value::String(format)),
+                ) => {
                     let (text, written) = self.collection_string(*handle, Some(format), pc)?;
                     self.charge_extra_work(budget, written as u64, pc)?;
-                    text.map_or(Value::Na, Value::String)
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))?
                 }
                 _ => self.str_tostring(&args[0], args.get(1), pc)?,
             },
@@ -14305,9 +14592,12 @@ impl Vm {
             },
             PureFunc::StrLength => match self.pure_str(func, &args[0], pc)? {
                 None => Value::Na,
-                // Unicode code points, not bytes.
-                Some(s) => Value::Int(s.chars().count() as i64),
+                Some(s) => Value::Int(text_functions::length(s)),
             },
+            PureFunc::TickerPrefix | PureFunc::TickerSymbol => self
+                .pure_str(func, &args[0], pc)?
+                .and_then(|symbol| ticker::part(symbol, func == PureFunc::TickerPrefix))
+                .map_or(Value::Na, Value::String),
             // Split a ticker id on its first `:`. An id with no prefix has no
             // exchange to report (`na`) and is entirely its own symbol name.
             PureFunc::SyminfoPrefix | PureFunc::SyminfoTicker => {
@@ -14327,30 +14617,18 @@ impl Vm {
                     },
                 }
             }
-            PureFunc::StrUpper | PureFunc::StrLower => {
-                match self.pure_str(func, &args[0], pc)? {
-                    None => Value::Na,
-                    Some(s) => {
-                        // ASCII-only case change (non-ASCII letters are
-                        // left unchanged).
-                        let mapped: String = if func == PureFunc::StrUpper {
-                            s.chars().map(|c| c.to_ascii_uppercase()).collect()
-                        } else {
-                            s.chars().map(|c| c.to_ascii_lowercase()).collect()
-                        };
-                        Value::String(mapped)
-                    }
-                }
-            }
+            PureFunc::StrUpper | PureFunc::StrLower => match self.pure_str(func, &args[0], pc)? {
+                None => Value::Na,
+                Some(s) => Value::String(if func == PureFunc::StrUpper {
+                    text_functions::upper(s)
+                } else {
+                    text_functions::lower(s)
+                }),
+            },
             PureFunc::StrTrim => match self.pure_str(func, &args[0], pc)? {
                 // na source gives an empty string.
                 None => Value::String(String::new()),
-                // Pine removes ASCII space and controls at either edge.
-                // Unicode whitespace and interior characters are preserved.
-                Some(s) => Value::String(
-                    s.trim_matches(|c: char| c == ' ' || c.is_ascii_control())
-                        .to_owned(),
-                ),
+                Some(s) => Value::String(text_functions::trim(s).to_string()),
             },
             PureFunc::StrContains | PureFunc::StrStartswith | PureFunc::StrEndswith => {
                 match (
@@ -14371,10 +14649,9 @@ impl Vm {
             ) {
                 // Code-point index of the first occurrence, or `na` if absent.
                 // Returns na, not -1, so `na(str.pos(...))` works as a guard.
-                (Some(hay), Some(needle)) => match hay.find(needle) {
-                    Some(byte_idx) => Value::Int(hay[..byte_idx].chars().count() as i64),
-                    None => Value::Na,
-                },
+                (Some(hay), Some(needle)) => {
+                    text_functions::position(hay, needle).map_or(Value::Na, Value::Int)
+                }
                 _ => Value::Na,
             },
             PureFunc::StrMatch => match (
@@ -14382,58 +14659,12 @@ impl Vm {
                 self.pure_str(func, &args[1], pc)?,
             ) {
                 // Regex match: the first matched substring, or "" if absent.
-                // `fancy-regex` supports lookaround in patterns while keeping
-                // invalid/evaluation failures structured.
                 (Some(hay), Some(pat)) => {
-                    if pat.len() > MAX_REGEX_PATTERN_BYTES {
-                        return Err(self.fail(
-                            RuntimeErrorKind::StringLimitExceeded,
-                            format!(
-                                "`str.match` pattern is {} bytes; maximum is {MAX_REGEX_PATTERN_BYTES}",
-                                pat.len()
-                            ),
-                            pc,
-                        ));
-                    }
-                    let compiled = if let Some(cached) = self.regex_memo.get(pat) {
-                        cached.clone()
-                    } else {
-                        // RegexBuilder owns one pattern string and build()
-                        // clones it into the compiled representation. Charge
-                        // both before either allocation.
-                        let translated = self.regex_pattern(pat, pc)?;
-                        self.reserve_string_bytes(translated.len().saturating_mul(2), pc)?;
-                        let mut builder = RegexBuilder::new(&translated);
-                        builder
-                            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
-                            .delegate_size_limit(REGEX_DELEGATE_SIZE_LIMIT)
-                            .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT);
-                        let compiled = builder.build().map(Arc::new).map_err(|err| err.to_string());
-                        let memo_bytes = pat
-                            .len()
-                            .saturating_add(compiled.as_ref().err().map_or(0, String::len));
-                        if self.regex_memo.len() < MAX_REGEX_MEMO_ENTRIES
-                            && self.regex_memo_bytes.saturating_add(memo_bytes)
-                                <= MAX_REGEX_MEMO_BYTES
-                        {
-                            self.reserve_string_bytes(memo_bytes, pc)?;
-                            self.regex_memo_bytes =
-                                self.regex_memo_bytes.saturating_add(memo_bytes);
-                            self.regex_memo.insert(pat.to_string(), compiled.clone());
-                        }
-                        compiled
-                    };
-                    let regex = compiled.map_err(|err| {
-                        self.fail(
-                            RuntimeErrorKind::Unsupported,
-                            format!("`str.match` invalid regex pattern: {err}"),
-                            pc,
-                        )
-                    })?;
+                    let regex = self.regex(pat, hay, pc)?;
                     let matched = regex.find(hay).map_err(|err| {
                         self.fail(
                             RuntimeErrorKind::Unsupported,
-                            format!("`str.match` regex evaluation failed: {err}"),
+                            regex_pattern::search_error_message(&err),
                             pc,
                         )
                     })?;
@@ -14486,7 +14717,13 @@ impl Vm {
                     self.pure_str(func, &args[1], pc)?,
                     self.pure_str(func, &args[2], pc)?,
                 ) {
-                    (Some(src), Some(target), Some(rep)) => str_replace_all(src, target, rep),
+                    (Some(src), Some(target), Some(rep)) => {
+                        let replaced = str_replace_all(src, target, rep);
+                        if matches!(replaced, Value::Na) {
+                            return Err(self.string_length_error(pc));
+                        }
+                        replaced
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14512,7 +14749,17 @@ impl Vm {
                     Some(v) => self.pure_str(func, v, pc)?.map(str::to_string),
                 };
                 match (source, count, separator) {
-                    (Some(s), Some(n), Some(sep)) => str_repeat(s, n, &sep),
+                    (Some(s), Some(n), Some(sep)) => {
+                        let count = n as usize;
+                        if s.len()
+                            .saturating_mul(count)
+                            .saturating_add(sep.len().saturating_mul(count.saturating_sub(1)))
+                            > crate::format::MAX_STRING_CHARS * 4
+                        {
+                            return Err(self.string_length_error(pc));
+                        }
+                        str_repeat(s, n, &sep)
+                    }
                     _ => Value::Na,
                 }
             }
@@ -14702,7 +14949,8 @@ impl Vm {
             // ticker.*(...): fold the arguments into a deterministic canonical
             // ticker-id string. Any na argument yields na. Real symbology resolution is a host
             // concern.
-            PureFunc::Ticker(tf) => Self::eval_ticker(tf, args),
+            PureFunc::Ticker(tf) => Self::eval_ticker(tf, args, false),
+            PureFunc::StructuredTicker(tf) => Self::eval_ticker(tf, args, true),
 
             // weekofyear(time[, timezone]): ISO 8601 week-of-year of the
             // decomposed date. na time/tz -> na; default tz `syminfo.timezone`.
@@ -15011,10 +15259,13 @@ impl Vm {
                 ))
             }
         };
-        if let Value::Ref(handle) = value {
+        if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
             return self
                 .collection_string(*handle, fmt, pc)
-                .map(|(text, _)| text.map_or(Value::Na, Value::String));
+                .and_then(|(text, _)| {
+                    text.map(Value::String)
+                        .ok_or_else(|| self.string_length_error(pc))
+                });
         }
         Ok(Value::String(tostring_value(value, fmt, self.data.mintick)))
     }
@@ -15022,8 +15273,8 @@ impl Vm {
     /// `str.tostring` of an array (`[1, 22, -3]`) or a matrix (one
     /// bracketed row per line). Each element is written as `str.tostring`
     /// writes that scalar, with the same format; `na` elements read "NaN".
-    /// Like the other string-growing operations, a result longer than
-    /// [`MAX_STRING_LEN`] is `na` (`None`). Without a format the length is
+    /// A result past the defensive byte cap returns `None`, which the
+    /// caller turns into a length error. Without a format the length is
     /// known exactly beforehand, so an over-long result is not written at
     /// all; with one, the length is checked after each element, so the text
     /// never grows past the cap by more than one element. Also returns the
@@ -15059,7 +15310,7 @@ impl Vm {
         let complete = match self.heap.get(handle) {
             Some(HeapObj::Array { items, .. }) => write_line(&mut out, items),
             // As in `collection_string_len`: every row writes at least three
-            // bytes, so a taller matrix is `na` without writing.
+            // bytes, so reject taller matrices without writing.
             Some(HeapObj::Matrix { rows, .. })
                 if rows.saturating_mul(3) > MAX_STRING_LEN.saturating_add(1) =>
             {
@@ -15098,7 +15349,7 @@ impl Vm {
                 Value::Int(i) => i.to_string().len(),
                 Value::Float(f) => default_num_string(*f).len(),
                 Value::Na | Value::DisplacedTable(_) => 3,
-                Value::Color { .. } | Value::Ref(_) => return None,
+                Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => return None,
             })
         };
         let line = |items: &[Value]| -> Option<usize> {
@@ -15137,7 +15388,7 @@ impl Vm {
 
     /// The bytes `collection_string` writes, projected before allocation: the
     /// exact length, 0 when that exceeds [`MAX_STRING_LEN`] (the result is
-    /// then `na` and nothing is written, as for `str.repeat`), or `None` with
+    /// rejected before allocation), or `None` with
     /// a `format`, whose output grows with the value (digit grouping on a
     /// large float). A formatted result is charged at the bytes written.
     fn collection_string_bytes(&self, handle: HandleId, format: Option<&Value>) -> Option<usize> {
@@ -15178,8 +15429,8 @@ impl Vm {
     }
 
     /// The same placeholders are used by `str.format` and formatted logs.
-    /// Limit a single expanded result even if the cumulative run limit is
-    /// larger. An array is read only when its placeholder is used. Each use
+    /// The character limit of a string applies here because a log message is
+    /// never pushed on the stack. An array is read only when its placeholder is used. Each use
     /// pays for the entire array and each element's copy of the number pattern.
     fn format_message(
         &mut self,
@@ -15188,28 +15439,15 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<String, RuntimeError> {
-        if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
-            return format::message(fmt, subs, self.data.mintick).ok_or_else(|| {
-                self.fail(
-                    RuntimeErrorKind::StringLimitExceeded,
-                    format!("formatted message exceeds {MAX_STRING_LEN} bytes"),
-                    pc,
-                )
-            });
+        if !subs.iter().any(|v| v.as_ref().is_some()) {
+            return format::message(fmt, subs, self.data.mintick)
+                .ok_or_else(|| self.string_length_error(pc));
         }
-        const MAX_CHARS: usize = 40_960;
-        let too_long = |vm: &Self| {
-            vm.fail(
-                RuntimeErrorKind::StringLimitExceeded,
-                format!("formatted array exceeds the limit of {MAX_CHARS} characters"),
-                pc,
-            )
-        };
         let text = format::format_placeholders(fmt, subs, |out, value, pattern| {
             // Bound the temporary output even when one array or scalar is
             // repeated many times. Count Unicode scalars once on completion.
-            const MAX_BYTES: usize = MAX_CHARS * 4;
-            let written = if let Value::Ref(handle) = value {
+            const MAX_BYTES: usize = format::MAX_STRING_CHARS * 4;
+            let written = if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 // Date and time fields take one timestamp, never an array.
                 let style = match pattern {
                     None => "",
@@ -15223,7 +15461,10 @@ impl Vm {
                 for (index, item) in self.format_array(*handle, pc)?.iter().enumerate() {
                     if matches!(
                         item,
-                        Value::Ref(_) | Value::DisplacedTable(_) | Value::Color { .. }
+                        Value::Ref(_)
+                            | Value::HistoricalRef(_)
+                            | Value::DisplacedTable(_)
+                            | Value::Color { .. }
                     ) {
                         return Err(self.fail(
                             RuntimeErrorKind::TypeMismatch,
@@ -15246,13 +15487,13 @@ impl Vm {
             };
             if out.len() > MAX_BYTES {
                 self.charge_extra_work(budget, out.len() as u64, pc)?;
-                return Err(too_long(self));
+                return Err(self.string_length_error(pc));
             }
             Ok(written)
         })?;
         self.charge_extra_work(budget, text.len() as u64, pc)?;
-        if text.len() > MAX_CHARS && text.chars().nth(MAX_CHARS).is_some() {
-            return Err(too_long(self));
+        if format::exceeds_string_limit(&text) {
+            return Err(self.string_length_error(pc));
         }
         Ok(text)
     }
@@ -15947,8 +16188,8 @@ impl Vm {
     }
 
     /// Push the slot's cell `length` bars back as it is, for the subtraction
-    /// or comparison of a `ta.change` whose source is an int or a bool. A bar
-    /// before the first one is `na`.
+    /// or comparison of a `ta.change` whose source is an int or a bool, or for
+    /// a `ta.roc` that some bars can skip. A bar before the first one is `na`.
     fn exec_past_cell(
         &mut self,
         slot: u32,
@@ -16179,11 +16420,12 @@ impl Vm {
                     }
                 } else {
                     let value = self.read_builtin(*source, *offset);
-                    self.push(value, pc)?;
+                    self.push_unlimited_text(value, pc)?;
                 }
             }
             CsilInstr::ReadUserSlot { slot, offset } => {
-                // Only `ta.change` reads its source's hidden slot back.
+                // Only `ta.change`, and a `ta.mom` or `ta.roc` that some bars
+                // can skip, read their source's hidden slot back.
                 if *offset != 0 {
                     if let Some(binding) = self.invalid_ta_calls.change(*slot).copied() {
                         return Err(self.invalid_ta_length(program, &binding, pc));
@@ -16197,6 +16439,7 @@ impl Vm {
                     *slot as usize,
                 )
                 .unwrap_or(Value::Na);
+                let value = self.collection_history(value, *offset != 0);
                 match &value {
                     Value::Ref(_) => {
                         if let Some(flow) = self.exec_slot_pair(program, &value, pc, budget) {
@@ -16217,7 +16460,7 @@ impl Vm {
                     }
                     _ => {}
                 }
-                self.push(value, pc)?;
+                self.push_unlimited_text(value, pc)?;
             }
             CsilInstr::ReadBuiltinDynamic { source } => {
                 self.exec_read_builtin_dynamic(*source, pc)?;
@@ -16234,9 +16477,11 @@ impl Vm {
                     *slot as usize,
                 ) {
                     Ok(cell) => cell.unwrap_or(Value::Na),
-                    Err(offset) => return Err(self.dynamic_history_too_deep(offset, limit, pc)),
+                    Err(offset) => return Err(self.history_buffer_overrun(offset, pc)),
                 };
-                self.push(value, pc)?;
+                let historical = matches!(value, Value::Ref(_))
+                    && Self::runtime_history_offset(offset).is_some_and(|n| n != 0);
+                self.push_unlimited_text(self.collection_history(value, historical), pc)?;
             }
             CsilInstr::ReadInput { input } => {
                 let value = self.resolve_input(*input, pc)?;
@@ -16244,6 +16489,9 @@ impl Vm {
             }
             CsilInstr::ReadDynamicSecurity { spec } => {
                 self.exec_dynamic_security(*spec, pc, budget)?;
+            }
+            CsilInstr::ReadDynamicRequest { func } => {
+                self.exec_dynamic_request(*func, pc, budget)?;
             }
             CsilInstr::ReadSecurity {
                 selector,
@@ -16317,7 +16565,7 @@ impl Vm {
                 )?;
             }
             CsilInstr::ReadRequest { func: _, selector } => {
-                self.exec_read_request(selector, pc)?;
+                self.exec_read_request(selector, pc, budget)?;
             }
             CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
                 let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
@@ -16329,8 +16577,15 @@ impl Vm {
                 self.push(value, pc)?;
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
+                self.count_intrabars(selector, pc, budget)?;
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)?;
+            }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)?;
+            }
+            CsilInstr::LimitRequest { expression } => {
+                self.exec_limit_request(*expression, pc)?;
             }
             CsilInstr::ReadPivotLevels {
                 system,
@@ -17143,7 +17398,7 @@ impl Vm {
     /// or malformed handle contributes no vertex (defense in depth; a validated
     /// program never produces one).
     fn serialize_polyline_points(&self, points: &Value) -> Vec<PolyPointDto> {
-        let Value::Ref(handle) = points else {
+        let (Value::Ref(handle) | Value::HistoricalRef(handle)) = points else {
             return Vec::new();
         };
         let Some(HeapObj::Array { items, .. }) = self.heap.get(*handle) else {
@@ -17494,7 +17749,9 @@ impl Vm {
     /// persist.
     /// This realizes `calc_on_order_fills` and the
     /// `calc_on_every_history_tick` flag without exposing future high/low data
-    /// to an earlier tick.
+    /// to an earlier tick. A tick runs the script once, with its fills applied,
+    /// even when it also has a regular calculation. A fill between two ticks,
+    /// and a fill that the regular calculation creates, add a run.
     fn run_strategy_history_bar(&mut self, bar: usize) -> Result<(), RuntimeError> {
         let (open, high, low, close, volume) = (
             self.data.open[bar],
@@ -17575,9 +17832,10 @@ impl Vm {
                 }
             }
 
-            // A fill-triggered calculation and the normal close-tick
-            // calculation are distinct events when both apply.
-            if fills > 0 && on_fill {
+            // A fill at this tick is already in the book when the regular
+            // calculation runs, so it needs no run of its own. A fill between
+            // two ticks comes first and keeps one.
+            if fills > 0 && on_fill && (crossed || !regular_execution) {
                 // A historical bar is recalculated after a fill with
                 // the whole bar's prices, not the path up to the fill: an
                 // exit placed from `ta.atr(14)` after a fill at the open uses
@@ -17594,6 +17852,14 @@ impl Vm {
                         if let Some(broker) = self.broker.as_mut() {
                             broker.fill_markets_after_crossing(bar, price);
                         }
+                    }
+                    if regular_execution {
+                        // The calculation below is on the tick of these fills
+                        // and sees them.
+                        if let Some(broker) = self.broker.as_mut() {
+                            broker.take_immediate_fill_count();
+                        }
+                        return Ok(());
                     }
                     self.recalculate_after_immediate_fills(
                         bar,
@@ -17617,17 +17883,9 @@ impl Vm {
                     if let Some(broker) = self.broker.as_mut() {
                         broker.record_snapshot(bar, price, price, price, price);
                     }
-                    self.run_bar()?;
-                    self.recalculate_after_immediate_fills(
-                        bar,
-                        bar_snapshot.as_ref(),
-                        open,
-                        running_high,
-                        running_low,
-                        price,
-                    )?;
                 }
-            } else if regular_execution {
+            }
+            if regular_execution {
                 self.run_bar()?;
                 self.recalculate_after_immediate_fills(
                     bar,
@@ -17866,6 +18124,7 @@ impl Vm {
                 // or too short. Clear them so the next read recomputes over the
                 // current data (including the appended/updated bar); otherwise an
                 // appended bar reads `na` and a re-run reads the pre-tick value.
+                self.intrabar_memo.clear();
                 self.drop_request_memos();
 
                 // Set the driver/barstate context and execute once.
@@ -17895,40 +18154,9 @@ impl Vm {
                     (broker.calc_on_every_tick(), broker.calc_on_order_fills())
                 });
                 let regular_execution = !is_strategy || every_tick || tick.is_bar_close;
-                if fills > 0 && on_fill {
-                    self.run_bar()?;
-                    if let Some(snap) = &driver.bar_snapshot {
-                        self.recalculate_after_immediate_fills(
-                            bar,
-                            Some(snap),
-                            tick.open,
-                            tick.high,
-                            tick.low,
-                            tick.close,
-                        )?;
-                    }
-                    if regular_execution {
-                        if let Some(snap) = &driver.bar_snapshot {
-                            self.restore(bar, snap)?;
-                        }
-                        if let Some(broker) = self.broker.as_mut() {
-                            broker.record_snapshot(
-                                bar, tick.close, tick.close, tick.close, tick.close,
-                            );
-                        }
-                        self.run_bar()?;
-                        if let Some(snap) = &driver.bar_snapshot {
-                            self.recalculate_after_immediate_fills(
-                                bar,
-                                Some(snap),
-                                tick.open,
-                                tick.high,
-                                tick.low,
-                                tick.close,
-                            )?;
-                        }
-                    }
-                } else if regular_execution {
+                // The fills are at this tick's price and already in the book,
+                // so one run serves them and the regular calculation.
+                if regular_execution || (fills > 0 && on_fill) {
                     self.run_bar()?;
                     if let Some(snap) = &driver.bar_snapshot {
                         self.recalculate_after_immediate_fills(
@@ -18452,6 +18680,8 @@ pub(crate) struct AotVmState {
     security_expr_memo: SecurityExprMemo,
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    intrabar_memo: request_program::IntrabarMemo,
+    request_limits: request_limit::RequestLimits,
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
@@ -18460,8 +18690,7 @@ pub(crate) struct AotVmState {
     pivot_states: HashMap<usize, PivotPointState>,
     time_func_memo: HashMap<String, resample::BucketOpens>,
     session_scan: resample::SessionScan,
-    regex_memo: HashMap<String, Result<Arc<Regex>, String>>,
-    regex_memo_bytes: usize,
+    regex_memo: regex_pattern::RegexMemo,
     string_bytes_allocated: usize,
     bytes_reserved: usize,
     /// Empty vectors recycled across calls so per-call Vm assembly never
@@ -18677,6 +18906,8 @@ impl AotVmState {
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
             request_program_memo: HashMap::new(),
+            intrabar_memo: request_program::IntrabarMemo::default(),
+            request_limits: request_limit::RequestLimits::default(),
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
             request_timeframes: HashMap::new(),
@@ -18685,8 +18916,7 @@ impl AotVmState {
             pivot_states: HashMap::new(),
             time_func_memo: HashMap::new(),
             session_scan: resample::SessionScan::default(),
-            regex_memo: HashMap::new(),
-            regex_memo_bytes: 0,
+            regex_memo: regex_pattern::RegexMemo::default(),
             string_bytes_allocated: 0,
             bytes_reserved: 0,
             user_slots: Vec::new(),
@@ -18796,6 +19026,7 @@ impl AotVmState {
                 vm.bar = bar;
                 vm.bars = bars;
                 vm.instructions_remaining = u64::MAX;
+                vm.history_overrun = None;
                 vm.realtime_active = false;
                 vm.has_realtime = false;
                 vm.bar_is_new = true;
@@ -18812,6 +19043,13 @@ impl AotVmState {
             None => Box::new(Vm::from_aot_state(program, options, bars, bar, self)),
         };
         self.parked.insert(vm)
+    }
+
+    /// Whether a hosted instruction stopped because a history buffer of a
+    /// request program is too small. Clears the note.
+    pub(crate) fn take_history_overrun(&mut self) -> bool {
+        let parked = self.parked.as_mut();
+        parked.is_some_and(|vm| vm.history_overrun.take().is_some())
     }
 
     /// Move a parked interpreter's containers back into this state, as
@@ -18890,6 +19128,8 @@ impl Vm {
             // host-op extra charges after each call. Keep the transient Vm's
             // duplicate counter inert so work is charged exactly once.
             instructions_remaining: u64::MAX,
+            history_overrun: None,
+            hosted: true,
             random_draws: st.random_draws,
             seeded_draws: std::mem::take(&mut st.seeded_draws),
             realtime_active: false,
@@ -18916,6 +19156,8 @@ impl Vm {
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: std::mem::take(&mut st.request_program_memo),
+            intrabar_memo: std::mem::take(&mut st.intrabar_memo),
+            request_limits: std::mem::take(&mut st.request_limits),
             request_programs: std::mem::take(&mut st.request_programs),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -18932,7 +19174,6 @@ impl Vm {
             time_func_memo: std::mem::take(&mut st.time_func_memo),
             session_scan: st.session_scan,
             regex_memo: std::mem::take(&mut st.regex_memo),
-            regex_memo_bytes: st.regex_memo_bytes,
             string_bytes_allocated: st.string_bytes_allocated,
             bytes_reserved: st.bytes_reserved,
             transient_vm_bytes: 0,
@@ -18979,6 +19220,8 @@ impl Vm {
         st.security_memo = std::mem::take(&mut self.security_memo);
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
         st.request_program_memo = std::mem::take(&mut self.request_program_memo);
+        st.intrabar_memo = std::mem::take(&mut self.intrabar_memo);
+        st.request_limits = std::mem::take(&mut self.request_limits);
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);
@@ -18988,7 +19231,6 @@ impl Vm {
         st.time_func_memo = std::mem::take(&mut self.time_func_memo);
         st.session_scan = self.session_scan;
         st.regex_memo = std::mem::take(&mut self.regex_memo);
-        st.regex_memo_bytes = self.regex_memo_bytes;
         st.string_bytes_allocated = self.string_bytes_allocated;
         st.bytes_reserved = self.bytes_reserved;
     }

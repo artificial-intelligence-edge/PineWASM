@@ -171,7 +171,8 @@ when present, it must be strictly increasing and bar-aligned.
 `syminfo.timezone` must be a fixed offset (`"UTC-5"`) or an IANA name
 (`"America/New_York"`), and `syminfo.session_hours` a session
 specification (`"24x7"`, `"0930-1600"`) or empty; market data with anything
-else is refused. Higher-timeframe buckets on a non-UTC exchange need the
+else is refused. A prefix names the first day of the trading week
+(`"1;1000-1500"` for Sunday). Higher-timeframe buckets on a non-UTC exchange need the
 session declared (see [exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
 The optional `syminfo.session` string names the active session. Omission
 selects `"regular"`. A supplied string, including a named subsession or
@@ -215,7 +216,8 @@ To distinguish regular and extended trading hours, also supply
 `syminfo.regular_session_hours`. For example, on a chart with
 `session_hours` set to `0400-2000:23456`, set `regular_session_hours` to
 `0930-1600:23456`. The regular schedule must fit within the chart hours,
-including any breaks, with the same weekdays. Intraday feeds must supply
+including any breaks, with the same weekdays and the same dated change of them.
+Intraday feeds must supply
 opening timestamps. A session name alone does not select a schedule.
 
 `RunOptions` controls deterministic resource limits, bar limits, profiling,
@@ -274,7 +276,9 @@ See [the clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
 visual lanes, fill bands, drawings, logs, alerts, optional strategy results,
 bar counts, optional realtime traces, and timing data. It includes
 [`requestedFeeds`](#supplying-feeds-on-demand) when the script runs a
-per-execution price request. A language-level `na` is serialized as `null`.
+per-execution price request, and
+[`requestedData`](#supplying-named-series-on-demand) when another request names its
+data while the script runs. A language-level `na` is serialized as `null`.
 
 ## Wire rules
 
@@ -480,6 +484,33 @@ and bytes, and stop when the host cannot supply another pair. The script
 controls the names. Let the host decide which symbols and periods it can
 serve.
 
+## Supplying named series on demand
+
+`request.financial`, `request.dividends`, `request.earnings`, `request.splits`,
+`request.economic`, `request.currency_rate` and `request.seed` can [take identifiers
+that change while the script runs](runtime.md#identifiers-read-on-each-execution). Each
+name is a key of `market.requestData`, the same one that constant identifiers
+give, such as `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`. The interpreter reads a
+missing one as `na` and reports it in `result.requestedData`, as `{ name, supplied }`. The
+field is absent when no call named its data in the run. Supply one number for each
+chart bar under that name and run the same program again:
+
+```ts
+const result = runProgram(program, { ...chart, requestData });
+for (const { name, supplied } of result.requestedData ?? []) {
+  if (!supplied) requestData.set(name, await loadSeries(name));
+}
+```
+
+A new value can change what the script asks for next, so repeat this with a limit on
+the attempts, as for [feeds](#supplying-feeds-on-demand). The script controls the names.
+Let the host decide which ones it can serve, and do not accept a name with more parts
+than its function has identifiers: one that [holds a
+slash](runtime.md#identifiers-read-on-each-execution) can stand for other identifiers as
+well. A host that does not read
+`requestedData` sees the same `na` values as for a constant name that it does not
+supply. Requests with constant identifiers are not listed.
+
 ## Series for symbols that are worked out in the run
 
 `MarketData.requestData` holds the series that `request.security` reads for other
@@ -549,6 +580,69 @@ from an earlier run is read without an error in two cases:
   when a per-execution request in the program could read that source from a
   host symbol.
 
+## Lower-timeframe values
+
+`request.security_lower_tf` reads `market.securityLowerTfData`. Each entry has the
+values of one price. Its name is
+`security_lower_tf/syminfo.tickerid/<timeframe>/<Price>`:
+
+- `syminfo.tickerid` is this text, and not the name of the chart's symbol. It is the same
+  however the script names the chart: `syminfo.tickerid`, `syminfo.ticker`, an empty symbol
+  or a symbol input.
+- `<timeframe>` is the text in the script, or the default of its timeframe input.
+- `<Price>` is `Open`, `High`, `Low`, `Close`, `Volume`, `Hl2`, `Hlc3`, `Ohlc4` or `Hlcc4`.
+
+A script can let the user pick the symbol. The names of the chart come from
+`market.syminfo`: supply its `ticker`, `prefix` and `tickerid`, so that the script
+recognizes them. [Any other symbol](runtime.md#the-symbol-of-a-lower-timeframe-request)
+stops the script with an error.
+
+Older versions read `security_lower_tf/syminfo.ticker/...` where the script writes
+`syminfo.ticker`. A program that such a version compiled still reads that entry. When you
+compile the script again, supply the `syminfo.tickerid` entry. Without it the arrays are
+empty, and there is no error.
+
+An entry is an array with one row for each chart bar. A row has the values on the
+lower-timeframe bars in that chart bar, earliest first. It can be empty.
+
+```ts
+const market = {
+  ...chart,
+  securityLowerTfData: {
+    "security_lower_tf/syminfo.tickerid/5/Close": [[10, 11], [12], [], [13, 12.5]],
+    "security_lower_tf/syminfo.tickerid/5/High": [[10.5, 11], [12.5], [], [13, 13]],
+  },
+};
+```
+
+The script can request a [calculation](runtime.md#expressions-on-lower-timeframe-bars).
+Then supply the entry of every price that it reads:
+
+| The expression has | Entries |
+| --- | --- |
+| `open`, `high`, `low`, `close`, `volume` | the entry of that price |
+| `hl2`, `hlc3`, `ohlc4`, `hlcc4` | its own entry, with the average already worked out |
+| an `input.source` | the entry of the chosen price |
+| `ta.highest`, `ta.highestbars` or `ta.pivothigh` without a source | `High` |
+| `ta.lowest`, `ta.lowestbars` or `ta.pivotlow` without a source | `Low` |
+| no price, such as `bar_index` | `Close` |
+| `ta.atr`, `ta.tr`, `ta.dmi`, `ta.supertrend`, `ta.sar`, `ta.wpr`, `ta.wad` | `High`, `Low`, `Close` |
+| `ta.kc`, `ta.kcw` | `High`, `Low`, `Close`; without `Close` if `useTrueRange` is `false` |
+| `ta.obv`, `ta.nvi`, `ta.pvi`, `ta.pvt` | `Close`, `Volume` |
+| `ta.accdist`, `ta.iii` | `High`, `Low`, `Close`, `Volume` |
+| `ta.wvad` | `Open`, `High`, `Low`, `Close`, `Volume` |
+| `ta.pivot_point_levels` | `Open`, `High`, `Low`, `Close` |
+| `ta.vwma`, `ta.mfi`, `ta.vwap` with an anchor | `Volume`, and what the source reads |
+
+The rows of these entries must have the same length on each chart bar. If they do not,
+the run stops with an error that names two of them. The same holds for the entries of a
+tuple of prices in a call with a `calc_bars_count`. Always supply the rows of the whole
+history: PineWASM [applies the count](runtime.md#limiting-the-history-of-a-request)
+itself. If one entry is missing, every array
+of that call is empty and nothing reports it: these requests do not appear in
+`requestedFeeds`. A `Tick` has no rows. For live bars, put their rows in the table
+before you create the session.
+
 ## Libraries
 
 Libraries are supplied as an array of `[importPath, source]` pairs. The import path is an arbitrary key that the main source must use:
@@ -573,10 +667,13 @@ import path, 1 MiB per source, and 8 MiB of aggregate library source. A host mus
 provide `TextEncoder`; `String.prototype.isWellFormed` is optional because a
 bounded fallback validates surrogate pairs.
 
-Imports resolve against this array only. The compiler never accesses the
-network. Diagnostic spans use source id `0` for the main buffer and `i + 1`
+Imports resolve against this array only, so it must also hold the libraries that
+the imported libraries import. A missing one is `E0243`, also if nothing uses it.
+The compiler never accesses the network. Diagnostic spans use source id `0` for the main buffer and `i + 1`
 for `libraries[i]`, allowing the host to route each diagnostic back to the
-correct source.
+correct source. A library that declares a version below 6 is rejected with
+`E0249` in the library's own source. A host that offers a conversion for
+`E0249` must convert the source that the span names.
 
 ## Repeated independent evaluations
 
@@ -666,7 +763,8 @@ session is terminal and should be replaced rather than reused.
 metadata. Its `executionMode` is `native` when strict lowering succeeds and
 `hosted` when the artifact delegates to the interpreter. A native
 artifact may still import `host.vm`; importlessness is a separate property.
-An AOT reroute status such as 6 (`ABI_MISMATCH`) requires the embedding host
+An AOT reroute status such as 6 (`ABI_MISMATCH`), and status 4
+(`HISTORY_LIMIT`), requires the embedding host
 to discard the native result and rerun the original request from fresh state
 on the VM. `AotHost.vm` returns the status without performing that
 rerun; it is an import adapter, not a complete run-selection controller.
@@ -693,9 +791,10 @@ value in an auxiliary lane (`requestData`, `requestBars`, `securityLowerTfData`,
 `bid`, `ask`, or a footprint field) declines the run with a reason. The reroute
 statuses mean what they mean above. Every error of a bar is status 5, and
 `chartCommand(0)` returns it as the interpreter raises it, the stops of the
-string budget and of `max_bars_back` included: the loader of a linked
+string budget and of a history offset that no series keeps included: the loader of a linked
 module builds no error itself, and an instruction budget stop of the
-module's own code is handed back (status 6). A program whose colors
+module's own code is handed back (status 6), as is a run that needs a larger
+history buffer than the module has. A program whose colors
 `compileProgramToWasm`
 hosts on the interpreter (color inputs, fractional transparency) compiles
 natively here. The function returns `{ unsupported }` for a program the
@@ -787,7 +886,7 @@ from `MarketData.timeframe`. A module whose script reads it, through
 `timeframe.in_seconds()` or `timeframe.in_seconds` of a string that can be
 empty, `timeframe.multiplier`, a `timeframe.is*` predicate other than
 `timeframe.isticks`, `time_close`, `timenow`, or a fixed-width
-`time(timeframe)` or `timeframe.change`, lists
+`time(timeframe)` or `timeframe.change` (also the daily start of `ta.vwap`), lists
 `"required_fields": ["timeframe"]` in its `pinewasm_capabilities` section and
 refuses a request without it. When the only chart timeframe read is
 `timeframe.isticks`, the field is optional. Omitting it gives the default
@@ -807,13 +906,15 @@ uses UTC and reports no error. Send `syminfo.timezone` with every request to
 such a module.
 
 A module that groups bars into higher-timeframe buckets (a same-symbol
-`request.security`, or a served `time(timeframe)` or `timeframe.change`) also
+`request.security`, a served `time(timeframe)` or `timeframe.change`, or
+`ta.vwap` without an anchor) also
 lists `"timeframe"`, `"timezone"` and `"session_hours"`: the chart
 timeframe and the market data's `syminfo.timezone` and
 `syminfo.session_hours`, sent as strings (`"session_hours":""` for none). It refuses a request without them. It groups
 bars on a fixed offset or on one of the exchange time zones it carries. An
 executed site stops with an `Indicator failure` message on any other timezone,
-an unsettled session, a bar outside a day session, and intraday buckets across
+an unsettled session (such as an overnight one, since a request has no
+`tradingDay`), a bar outside a day session, and intraday buckets across
 a clock change; see
 [the exchange clock and session](aot.md#the-exchange-clock-and-session).
 A module with a request also lists `request_timeframes`, the smallest

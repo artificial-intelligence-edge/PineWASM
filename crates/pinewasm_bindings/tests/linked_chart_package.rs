@@ -145,6 +145,46 @@ const plain = (value) =>
 const interpret = (runOptions) =>
   plain(api.runProgram(program, { ...data, mintick: 0.01 }, runOptions));
 
+// A symbol evaluated at the call site needs the interpreter. A chart
+// can read the same series by its fixed key. Check that it also constructs
+// exactly that key and recovers the standard symbol.
+const modifiedId = '@ticker1+Z|A|extended||||heikinashi';
+const tickerSource = (symbol) => [
+  '//@version=6',
+  'indicator("Ticker")',
+  's = ticker.heikinashi(ticker.new("Z", "A", session.extended))',
+  `v = request.security(${symbol}, "1W", close)`,
+  `plot(s == "${modifiedId}" and ticker.standard(s) == "Z:A" ? v : -1)`,
+].join('\n');
+const dynamicSource = tickerSource('s');
+const ticker = api.compile(dynamicSource);
+assert.equal(ticker.success, true, JSON.stringify(ticker.diagnostics));
+assert.match(api.compileChartWasmProgram(ticker.program).unsupported, /symbol or timeframe/);
+const fixed = api.compile(tickerSource(JSON.stringify(modifiedId)));
+assert.equal(fixed.success, true, JSON.stringify(fixed.diagnostics));
+const tickerWasm = api.compileChartWasmProgram(fixed.program);
+assert.equal(tickerWasm.unsupported, undefined);
+assert.equal(tickerWasm.linkedVm, true);
+const tickerModule = new WebAssembly.Module(tickerWasm.wasm);
+for (const supply of [false, true]) {
+  const requestData = { 'security/Z:A/1W/close': Array(bars).fill(99) };
+  const prices = Array.from({length: bars}, (_, i) => i + 3);
+  if (supply) requestData[`security/${modifiedId}/1W/close`] = prices;
+  const feed = { ...data, requestData };
+  const expected = supply ? prices : Array(bars).fill(null);
+  for (const outcome of [api.runProgram(ticker.program, feed, null),
+                         api.compileAndRun(dynamicSource, feed, null, null),
+                         api.runProgram(fixed.program, feed, null)]) {
+    assert.deepEqual(outcome.runtimeErrors, []);
+    assert.deepEqual(outcome.plots[0].values, expected);
+  }
+  const r = runLinked({}, tickerModule, JSON.stringify({ data: feed, runOptions: {}, bars }));
+  assert.equal(r.status, 0, JSON.stringify(r.command(1)));
+  const offset = new DataView(r.memory.buffer).getUint32(0x18, true);
+  const values = new Float64Array(r.memory.buffer, offset, bars);
+  assert.deepEqual(Array.from(values, n => Number.isNaN(n) ? null : n), expected);
+}
+
 const { status, command, memory } = runLinked({});
 assert.equal(status, 0, JSON.stringify(command(1)));
 const reference = interpret(null);

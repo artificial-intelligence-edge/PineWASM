@@ -45,8 +45,10 @@
 //!   does not tie the two together;
 //! * instructions with an effect the output can observe indirectly
 //!   (`runtime.error`, `math.random`, strategy orders) are always live, as
-//!   are a request whose program holds a `runtime.error` and any opcode this
-//!   pass does not know.
+//!   are a request whose program holds a `runtime.error`, one whose
+//!   `calc_bars_count` is not settled (see `settled_counts`) and any opcode
+//!   this pass does not know. The error that the compiler adds to
+//!   `line.get_price` is live only together with the price that it protects.
 //!
 //! What only erased code read goes with it: a request, the table row of a
 //! length, and the runtime ABI that they needed
@@ -298,7 +300,8 @@ fn slot_read(instr: &CsilInstr) -> Option<usize> {
 fn erasable(program: &CsilProgram, instr: &CsilInstr) -> bool {
     match instr {
         CsilInstr::CallPure { func, .. } => !matches!(func, PureFunc::MathRandom),
-        CsilInstr::ReadRequestProgram { program: index, .. } => {
+        CsilInstr::ReadRequestProgram { program: index, .. }
+        | CsilInstr::ReadLowerTfProgram { program: index, .. } => {
             let mut code = crate::analysis::request_code(program, *index);
             code.all(|instr| !matches!(instr, CsilInstr::RuntimeError))
         }
@@ -428,6 +431,11 @@ fn mutates_heap(instr: &CsilInstr) -> bool {
                 | CollectionFunc::ArrayAvg
                 | CollectionFunc::ArrayMin
                 | CollectionFunc::ArrayMax
+                | CollectionFunc::IntAggregate(
+                    pinewasm_hir::IntAggregate::ArraySum
+                        | pinewasm_hir::IntAggregate::ArrayMin
+                        | pinewasm_hir::IntAggregate::ArrayMax
+                )
         ),
         CsilInstr::SetField { .. }
         | CsilInstr::RegisterDrawing { .. }
@@ -1132,6 +1140,27 @@ fn object_types(code: &[CsilInstr], flow: &Flow, producers: &Producers) -> Optio
     Some(types)
 }
 
+/// The requested expressions for which every request states the same constant count of
+/// bars. Leaving one of those requests out changes no other and hides no bad count. Any
+/// other `LIMIT_REQUEST` stays: it can stop the run, or decide the count of a request
+/// that runs after it.
+fn settled_counts(code: &[CsilInstr], flow: &Flow) -> BTreeSet<u32> {
+    let mut counts: BTreeMap<u32, BTreeSet<Option<i64>>> = BTreeMap::new();
+    for (pc, instr) in code.iter().enumerate() {
+        if let CsilInstr::LimitRequest { expression } = instr {
+            let bars = flow.operands[pc].iter().flatten();
+            let constant = bars.map(|&producer| match code[producer] {
+                CsilInstr::PushI64(bars) if bars >= 0 => Some(bars),
+                _ => None,
+            });
+            counts.entry(*expression).or_default().extend(constant);
+        }
+    }
+    let settled = |bars: &BTreeSet<Option<i64>>| bars.len() == 1 && !bars.contains(&None);
+    counts.retain(|_, bars| settled(bars));
+    counts.into_keys().collect()
+}
+
 /// Per-instruction liveness with respect to `anchor`. A conditional jump
 /// listed in `control.join` is live when what it decides can reach the
 /// output.
@@ -1214,10 +1243,13 @@ fn liveness(
         }
     }
 
+    let settled = settled_counts(code, flow);
     let mut live = vec![false; n];
     let mut observed = vec![false; n];
     let mut work: Vec<usize> = Vec::new();
     let mut designated = false;
+    // Each error of `line.get_price`, and the block that reads the price.
+    let mut price_errors: Vec<(usize, usize)> = Vec::new();
 
     for (pc, instr) in code.iter().enumerate() {
         match instr {
@@ -1237,6 +1269,10 @@ fn liveness(
                 designated = true;
                 work.push(pc);
             }
+            CsilInstr::RuntimeError if crate::is_line_price_error(program, pc) => {
+                price_errors.push((pc, flow.block_of(price_block(code, pc))));
+            }
+            CsilInstr::LimitRequest { expression } if settled.contains(expression) => {}
             _ if is_node(instr) && !erasable(program, instr) => work.push(pc),
             _ => {}
         }
@@ -1266,12 +1302,28 @@ fn liveness(
             continue;
         }
         let Some(pc) = work.pop() else {
-            break;
+            // The error stays with the price that it protects.
+            price_errors.retain(|&(error, price)| {
+                if kept[price] {
+                    work.push(error);
+                }
+                !kept[price]
+            });
+            if work.is_empty() {
+                break;
+            }
+            continue;
         };
         if std::mem::replace(&mut live[pc], true) {
             continue;
         }
         let instr = &code[pc];
+        // The read of a request takes the count before it, so neither goes alone.
+        if matches!(instr, CsilInstr::LimitRequest { .. }) {
+            work.push(pc + 1);
+        } else if pc > 0 && matches!(code[pc - 1], CsilInstr::LimitRequest { .. }) {
+            work.push(pc - 1);
+        }
         // Whatever decides that this instruction runs is live with it.
         keep_block(
             control,
@@ -1309,6 +1361,15 @@ fn liveness(
         }
     }
     Some(live)
+}
+
+/// Where the price is read after the error of `line.get_price` at `pc`: the
+/// error block jumps there or falls through to it.
+fn price_block(code: &[CsilInstr], pc: usize) -> usize {
+    match code.get(pc + 1) {
+        Some(CsilInstr::Jump { target }) => *target as usize,
+        _ => pc + 1,
+    }
 }
 
 /// Records that the output depends on something in `block`: the jumps that
@@ -1458,6 +1519,44 @@ mod tests {
         assert_eq!(conditional_jumps(&random), 1);
         let sliced = project_to_signal(&random, Anchor::Plot(0)).expect("the dead push is erased");
         assert_eq!(conditional_jumps(&sliced.program), 1);
+    }
+
+    #[test]
+    fn the_error_of_a_line_price_stays_exactly_with_the_price() {
+        const LINE: &str = "var l = line.new(0, 1.0, 10, 11.0)\n";
+        const SIGNAL: &str = "plot(close > open ? 1 : -1, \"Signal\")\n";
+        let errors = |program: &CsilProgram| {
+            let code = &program.main().code;
+            code.iter()
+                .filter(|instr| matches!(instr, CsilInstr::RuntimeError))
+                .count()
+        };
+        let sliced = |body: &str| {
+            let program = program(body);
+            let before = errors(&program);
+            let sliced = project_to_signal(&program, Anchor::Plot(0)).expect("sliced");
+            (before, errors(&sliced.program))
+        };
+        let read = "plot(l.get_price(bar_index))\n";
+        // Display code only, the signal only, and one call of each.
+        assert_eq!(sliced(&format!("{LINE}{SIGNAL}{read}")), (1, 0));
+        assert_eq!(sliced(&format!("{LINE}{read}")), (1, 1));
+        assert_eq!(sliced(&format!("{LINE}{read}{read}")), (2, 1));
+        // A call that decides a branch with a live store.
+        assert_eq!(
+            sliced(&format!(
+                "{LINE}s = 0\nif l.get_price(3) > close\n    s := 1\nplot(s)\n"
+            )),
+            (1, 1)
+        );
+        // An error of the script stays, also with the same text.
+        let error = pinewasm_hir::LINE_PRICE_ANCHOR_ERROR;
+        assert_eq!(
+            sliced(&format!(
+                "{SIGNAL}if close > 5\n    runtime.error(\"{error}\")\n"
+            )),
+            (1, 1)
+        );
     }
 
     #[test]

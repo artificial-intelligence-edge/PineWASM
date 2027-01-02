@@ -141,6 +141,9 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadUserSlotDynamic { slot } => format!("READ_USER_SLOT_DYNAMIC {slot}"),
         CsilInstr::ReadInput { input } => format!("READ_INPUT {input}"),
         CsilInstr::ReadDynamicSecurity { spec } => format!("READ_DYNAMIC_SECURITY {spec:?}"),
+        CsilInstr::ReadDynamicRequest { func } => {
+            format!("READ_DYNAMIC_REQUEST {}", func.member())
+        }
         CsilInstr::ReadSecurity {
             selector,
             symbol_input,
@@ -198,6 +201,10 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadSecurityLowerTf { selector } => {
             format!("READ_SECURITY_LOWER_TF {selector}")
         }
+        CsilInstr::ReadLowerTfProgram { program, output } => {
+            format!("READ_LOWER_TF_PROGRAM {program}.{output}")
+        }
+        CsilInstr::LimitRequest { expression } => format!("LIMIT_REQUEST {expression}"),
         CsilInstr::ReadPivotLevels {
             system,
             anchor_seconds,

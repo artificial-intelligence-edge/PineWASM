@@ -678,6 +678,9 @@ pub enum Expr {
         /// (`array.new<float>`) are rewritten by the parser to their named
         /// registry constructors (`array.new_float`) and carry no type args.
         type_args: Vec<Ident>,
+        /// Whether the source has a list of type arguments, scalar ones too. It
+        /// tells `array.new<float>()` from a written `array.new_float()`.
+        generic: bool,
         span: Span,
     },
     /// `receiver.method(args...)` — a method call whose receiver is an
@@ -754,6 +757,8 @@ pub enum NameUse {
 
 enum NameEvent<'a> {
     Use(&'a Ident, NameUse),
+    /// The name of a call. Its `Use` as a read follows.
+    Call(&'a Ident),
     Binding(&'a Ident),
     EnterBlock,
     LeaveBlock,
@@ -784,6 +789,7 @@ where
 {
     let mut locals = Vec::<HashSet<&str>>::new();
     move |event| match event {
+        NameEvent::Call(_) => {}
         NameEvent::EnterBlock => locals.push(HashSet::new()),
         NameEvent::LeaveBlock => {
             locals.pop();
@@ -805,6 +811,24 @@ where
 }
 
 impl FuncDef {
+    /// Named calls in defaults and the body, including nested expressions.
+    /// A read of a variable with the same spelling is not a call.
+    pub fn for_each_named_call(&self, f: &mut dyn FnMut(&Ident)) {
+        let mut visit = |event: NameEvent<'_>| {
+            if let NameEvent::Call(name) = event {
+                f(name);
+            }
+        };
+        for param in &self.params {
+            if let Some(default) = &param.default {
+                default.walk_names(&mut visit);
+            }
+        }
+        for statement in &self.body {
+            statement.walk_names(&mut visit);
+        }
+    }
+
     /// Visit the names used outside this function's parameters and locals.
     pub fn for_each_outer_name<'a>(&'a self, f: &mut dyn FnMut(&'a Ident, NameUse)) {
         let mut visit = outside_blocks(f);
@@ -854,6 +878,7 @@ impl Expr {
                 else_e.walk_names(visit);
             }
             Expr::Call { callee, args, .. } => {
+                visit(NameEvent::Call(callee));
                 visit(NameEvent::Use(callee, NameUse::Read));
                 for arg in args {
                     arg.value.walk_names(visit);
@@ -1507,6 +1532,7 @@ fn dump_expr(out: &mut String, expr: &Expr, depth: usize) {
             args,
             type_args,
             span,
+            ..
         } => {
             let _ = writeln!(out, "Call `{}` @ {}", callee.name, fmt_span(*span));
             for ta in type_args {

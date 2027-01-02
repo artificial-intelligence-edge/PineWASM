@@ -263,9 +263,9 @@ fn history_of_compound_expression_materializes_a_hidden_slot() {
 
 #[test]
 fn history_of_history_composes_through_a_hidden_slot() {
-    // `close[1][2]`: the inner read keeps the direct builtin-offset path;
+    // `(close[1])[2]`: the inner read keeps the direct builtin-offset path;
     // the outer history materializes it into a hidden slot.
-    let (dump, diagnostics) = check("indicator(\"X\")\nx = close[1][2]\nplot(x)\n");
+    let (dump, diagnostics) = check("indicator(\"X\")\nx = (close[1])[2]\nplot(x)\n");
     assert!(
         diagnostics.is_empty(),
         "unexpected diagnostics: {diagnostics:?}"
@@ -734,6 +734,27 @@ fn mixed_comparison_promotes_the_int_side() {
 fn modulo_on_bools_is_rejected() {
     let (_, diagnostics) = check("indicator(\"X\")\nx = true % false\nplot(close)\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0207"]);
+}
+
+#[test]
+fn not_checks_its_operand_before_the_comparison() {
+    for expr in ["not close > 0", "not 3 == 4", "not close[1] <= open"] {
+        let (_, diagnostics) = check(&format!("indicator(\"N\")\nplot({expr} ? 1 : 0)\n"));
+        let error = diagnostic_with_code(&diagnostics, "E0207");
+        assert!(
+            error.message.contains("unary `not` requires bool"),
+            "{expr}: {diagnostics:?}"
+        );
+    }
+    for expr in [
+        "not (close > 0)",
+        "not (3 == 4)",
+        "not (close[1] <= open)",
+        "not true == false",
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"N\")\nplot({expr} ? 1 : 0)\n"));
+        assert!(!has_errors(&diagnostics), "{expr}: {diagnostics:?}");
+    }
 }
 
 #[test]
@@ -1270,9 +1291,9 @@ fn ta_call_in_var_initializer_warns_w0004() {
         .collect();
     assert_eq!(w0004.len(), 1, "diagnostics: {diagnostics:?}");
     assert!(
-        w0004[0].message.contains(
-            "executes only once; the series it records will be permanently `na` after the first bar"
-        ),
+        w0004[0]
+            .message
+            .contains("executes only once and cannot build a history across bars"),
         "diagnostics: {diagnostics:?}"
     );
 }
@@ -2432,7 +2453,7 @@ fn ta_vwap_overloads_allocate_the_expected_engine_states() {
     assert_eq!(result.hir.ta_states.len(), 1);
     assert_eq!(
         result.hir.ta_states[0].func,
-        pinewasm_hir::TaFunc::VwapSource
+        pinewasm_hir::TaFunc::VwapAnchored
     );
 
     let parsed = parse("indicator(\"VW\")\nplot(ta.vwap(close, bar_index % 2 == 0))\n");
@@ -2466,6 +2487,42 @@ fn ta_vwap_overloads_allocate_the_expected_engine_states() {
     );
 }
 
+/// The variable is the anchored call over `hlc3` with a daily start of its
+/// own. No diagnostic names `timeframe.change`, which the script does not call.
+#[test]
+fn ta_vwap_variable_is_an_anchored_call_over_hlc3() {
+    let (dump, diagnostics) = check("indicator(\"VW\")\nplot(ta.vwap)\n");
+    assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+    let parsed = parse("indicator(\"VW\")\nplot(ta.vwap)\n");
+    let states = analyze(&parsed.program).hir.ta_states;
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].func, pinewasm_hir::TaFunc::VwapAnchored);
+    assert!(states[0].params.is_empty());
+    let call = dump.split_once("ta.vwap state0").expect("the call").1;
+    let hlc3 = call.find("hlc3").expect("the source");
+    assert!(hlc3 < call.find("%tfc0").expect("the anchor"), "{dump}");
+
+    let (_, diagnostics) = check("indicator(\"VW\")\nplot(bar_index > 1 ? ta.vwap : na)\n");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code.as_deref(), Some("W0004"));
+    assert!(diagnostics[0].message.starts_with("`ta.vwap`"));
+
+    for (body, code) in [
+        ("plot(hlc3.vwap())", "E0202"),
+        ("ta.vwap := 2", "E0217"),
+        (
+            "float s = 0\nfor i = 0 to 1\n    s += ta.vwap\nplot(s)",
+            "E0222",
+        ),
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"VW\")\n{body}\n"));
+        assert_eq!(error_codes(&diagnostics), vec![code], "{body}");
+        assert!(diagnostics
+            .iter()
+            .all(|d| !d.message.contains("timeframe.change")));
+    }
+}
+
 #[test]
 fn ta_vwap_band_overload_requires_destructuring_and_bool_anchor() {
     let (_, diagnostics) = check("indicator(\"VW\")\nplot(ta.vwap(close, true, 2.0))\n");
@@ -2473,6 +2530,36 @@ fn ta_vwap_band_overload_requires_destructuring_and_bool_anchor() {
 
     let (_, diagnostics) = check("indicator(\"VW\")\nplot(ta.vwap(close, close))\n");
     assert_eq!(error_codes(&diagnostics), vec!["E0205"]);
+}
+
+#[test]
+fn ta_vwap_skipping_the_anchor_still_checks_the_written_signature() {
+    for (body, expected) in [
+        ("plot(ta.vwap())", "E0204"),
+        ("plot(ta.vwap(anchor=true))", "E0204"),
+        ("[m, u, l] = ta.vwap(stdev_mult=2)", "E0204"),
+        ("[m, u, l] = ta.vwap(anchor=true, stdev_mult=2)", "E0204"),
+        ("plot(ta.vwap(close, stdev_mult=1))", "E0225"),
+        ("[m, u, l] = ta.vwap(close)", "E0225"),
+        ("[m, u] = ta.vwap(close, stdev_mult=1)", "E0225"),
+        ("[m, u, l] = ta.vwap(close, stdev_mult=false)", "E0205"),
+        (
+            "[m, u, l] = ta.vwap(close, stdev_mult=1, stdev_mult=2)",
+            "E0228",
+        ),
+        ("plot(ta.vwap(close, 2))", "E0205"),
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"VW\")\n{body}\n"));
+        assert_eq!(error_codes(&diagnostics), vec![expected], "{body}");
+    }
+    let (_, diagnostics) = check("indicator(\"VW\")\nplot(bar_index > 1 ? ta.vwap(close) : na)\n");
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| d.code.as_deref() == Some("W0004"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -4866,35 +4953,40 @@ fn a_request_w0010_says_why_the_length_keeps_its_default() {
 }
 
 #[test]
-fn a_series_helper_parameter_passes_a_calculated_ema_length_on() {
-    // A `series int` parameter is not a `simple int`, but this argument has one
-    // value for the run, which the engine call reads.
-    let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
+fn a_series_helper_parameter_passes_a_calculated_length_on() {
+    // `ta.cci` takes a `series int` length. This argument has one value for the
+    // run, which the engine call reads.
+    let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.cci(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
     let (dump, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
-    assert!(!dump.contains("TaCallDynamic ta.ema"), "{dump}");
+    assert!(!dump.contains("TaCallDynamic ta.cci"), "{dump}");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
 
-    // A literal or a direct input through the same parameter has one meaning.
-    for call in ["f(6)", "f(n)"] {
+#[test]
+fn a_series_parameter_cannot_supply_a_simple_ema_length() {
+    for arg in ["6", "n", "input.int(4)", "n + 1", "n * 2", "bar_index"] {
         let source = format!(
-            "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot({call})\n"
+            "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f({arg}))\n"
         );
         let (_, diagnostics) = check(&source);
-        assert!(!has_errors(&diagnostics), "{call}: {diagnostics:?}");
-        assert!(
-            w0010_warnings(&diagnostics).is_empty(),
-            "{call}: {diagnostics:?}"
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0219"],
+            "{source}\n{diagnostics:?}"
         );
+        let error = diagnostic_with_code(&diagnostics, "E0219");
+        assert_eq!(
+            error.message,
+            "invalid `ta.ema` argument `length`: must be a simple int, found series int"
+        );
+        assert_diagnostic_source(&source, error, "len", 4, 36);
+        assert_eq!(
+            error.labels[0].message,
+            "expected a simple, input, or const int"
+        );
+        assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
     }
-
-    // A parameter that varies by bar still is not a length.
-    let source = "//@version=6\nindicator(\"Series parameter\")\nf(series int len) => ta.ema(close, len)\nplot(f(bar_index))\n";
-    let (_, diagnostics) = check(source);
-    assert!(
-        error_codes(&diagnostics).contains(&"E0219"),
-        "{diagnostics:?}"
-    );
 }
 
 #[test]
@@ -4907,7 +4999,7 @@ fn a_rejected_request_does_not_report_the_length_it_would_have_kept() {
             "E0244",
         ),
         (
-            "array.size(request.security_lower_tf(syminfo.tickerid, \"1\", ta.ema(close, n + 1)))",
+            "array.size(request.security_lower_tf(syminfo.tickerid, \"1\", ta.ema(close, n + 1) + nz(bid)))",
             "E0246",
         ),
     ] {
@@ -5204,7 +5296,7 @@ fn indicator_display_params_value_assert_accept_and_reject() {
         ("shorttitle=\"S\"", "shorttitle=\"S\"", None),
         // overlay: const bool; a string is E0205.
         ("overlay=true", "overlay=true", Some("overlay=\"yes\"")),
-        // format: const string (e.g. format.percent, a string constant).
+        // format: one of the four documented format.* values.
         (
             "format=format.percent",
             "format=format.percent",
@@ -5265,6 +5357,172 @@ fn indicator_display_params_value_assert_accept_and_reject() {
             );
         }
     }
+}
+
+/// The four values that the v6 reference lists for `format` in `indicator()`
+/// and `strategy()`.
+const DOCUMENTED_FORMATS: [&str; 4] = [
+    "format.inherit",
+    "format.price",
+    "format.volume",
+    "format.percent",
+];
+
+/// Analyze `before`, then `<declaration>(<arguments>)`, then a plot. Return the
+/// error codes and messages, and the format that the declaration recorded.
+fn declared_format(
+    declaration: &str,
+    before: &str,
+    arguments: &str,
+) -> (Vec<(String, String)>, Option<String>) {
+    let result = analyze_src(&format!(
+        "{before}{declaration}({arguments})\nplot(close)\n"
+    ));
+    let errors = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+        .collect();
+    let format = match declaration {
+        "indicator" => result.hir.indicator.and_then(|info| info.format),
+        _ => result.hir.strategy.map(|info| info.format),
+    };
+    (errors, format)
+}
+
+#[test]
+fn declaration_format_accepts_only_the_documented_values() {
+    for declaration in ["indicator", "strategy"] {
+        for value in DOCUMENTED_FORMATS {
+            // By name, by position, through an alias, as the same text, and
+            // through an expression with a constant value.
+            for (before, arguments) in [
+                (String::new(), format!("\"I\", format={value}")),
+                (String::new(), format!("\"I\", \"S\", false, {value}")),
+                (format!("F = {value}\n"), "\"I\", format=F".to_string()),
+                (String::new(), format!("\"I\", format=\"{value}\"")),
+                (
+                    String::new(),
+                    format!("\"I\", format=1 > 2 ? format.mintick : ({value})"),
+                ),
+                (String::new(), format!("\"I\", format=string({value})")),
+                (
+                    String::new(),
+                    format!("\"I\", format=str.lower(str.upper({value}))"),
+                ),
+                (
+                    String::new(),
+                    format!("\"I\", format=str.replace(\"x{value}\", \"x\", \"\")"),
+                ),
+            ] {
+                let (errors, format) = declared_format(declaration, &before, &arguments);
+                assert!(errors.is_empty(), "{declaration}({arguments}): {errors:?}");
+                assert_eq!(format.as_deref(), Some(value), "{declaration}({arguments})");
+            }
+        }
+
+        // `format.mintick` is only for `str.tostring()`.
+        for (before, arguments, found) in [
+            ("", "\"I\", format=\"zzz\"", "zzz"),
+            ("", "\"I\", format=format.mintick", "format.mintick"),
+            ("", "\"I\", \"S\", false, \"zzz\"", "zzz"),
+            ("F = \"zz\" + \"z\"\n", "\"I\", format=F", "zzz"),
+            ("", "\"I\", format=\"\"", ""),
+            ("", "\"I\", format=\"price\"", "price"),
+            ("", "\"I\", format=\"Format.Price\"", "Format.Price"),
+            ("", "\"I\", format=\"format.price \"", "format.price "),
+            ("", "\"I\", format=\"#.##\"", "#.##"),
+            ("", "\"I\", format=str.upper(format.price)", "FORMAT.PRICE"),
+        ] {
+            let (errors, _) = declared_format(declaration, before, arguments);
+            assert_eq!(
+                errors,
+                [(
+                    "E0219".to_string(),
+                    format!(
+                        "invalid `{declaration}` argument `format`: must be one of \
+                         {DOCUMENTED_FORMATS:?}, found {found:?}"
+                    )
+                )],
+                "{declaration}({arguments})"
+            );
+        }
+    }
+}
+
+#[test]
+fn declaration_format_reports_a_wrong_kind_of_value_once() {
+    for declaration in ["indicator", "strategy"] {
+        for (value, code) in [
+            ("1", "E0205"),
+            ("true", "E0205"),
+            ("1.5", "E0205"),
+            ("input.string(\"format.price\")", "E0206"),
+            ("str.tostring(close)", "E0206"),
+            ("format.unknown", "E0201"),
+            ("na", "E0220"),
+        ] {
+            let (errors, _) = declared_format(declaration, "", &format!("\"I\", format={value}"));
+            let codes: Vec<_> = errors.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [code], "{declaration}(format={value}): {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn declaration_format_from_a_broken_alias_reports_only_the_first_error() {
+    for declaration in ["indicator", "strategy"] {
+        for (before, value, code) in [
+            ("F = format.unknown\n", "F", "E0201"),
+            ("F = format.unknown\nG = F\n", "G", "E0201"),
+            ("F = format.unknown\n", "F + \"x\"", "E0201"),
+            ("F = 1 + \"a\"\n", "F", "E0207"),
+        ] {
+            let (errors, _) =
+                declared_format(declaration, before, &format!("\"I\", format={value}"));
+            let codes: Vec<_> = errors.iter().map(|(code, _)| code.as_str()).collect();
+            assert_eq!(codes, [code], "{declaration}: {before}{value}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn declaration_format_that_does_not_fold_is_an_error_and_is_not_dropped() {
+    // The compiler does not work out these values for a declaration. The format
+    // would be lost if the script compiled.
+    for declaration in ["indicator", "strategy"] {
+        for (before, value) in [
+            (
+                "F = switch\n    true => format.price\n    => format.volume\n",
+                "F",
+            ),
+            (
+                "F = if true\n    format.price\nelse\n    format.volume\n",
+                "F",
+            ),
+            ("F = format.price\nF := format.volume\n", "F"),
+            ("f() => [format.price, 1]\n[F, G] = f()\n", "F"),
+        ] {
+            let (errors, _) =
+                declared_format(declaration, before, &format!("\"I\", format={value}"));
+            assert_eq!(
+                errors,
+                [(
+                    "E0205".to_string(),
+                    format!("`{declaration}` format must be a constant string")
+                )],
+                "{declaration}: {before}{value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_indicator_without_a_format_records_none() {
+    let (errors, format) = declared_format("indicator", "", "\"I\"");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(format, None);
 }
 
 #[test]
@@ -5539,7 +5797,7 @@ fn indicator_max_bars_back_must_not_be_negative() {
 
 #[test]
 fn top_level_max_bars_back_function_raises_the_ceiling_regardless_of_order() {
-    // The top-level `max_bars_back(source, length)` form. It may appear
+    // The `max_bars_back(source, length)` form. It may appear
     // *after* the offset that reads history, because the ceiling is settled
     // at end of program.
     let ok = analyze_ok("indicator(\"I\")\nx = close[1500]\nmax_bars_back(close, 2000)\nplot(x)\n");
@@ -5670,7 +5928,7 @@ fn max_bars_back_in_a_function_raises_the_ceiling() {
         ),
         // Every call counts, and the deepest one wins.
         (
-            "f(x, int n) =>\n    max_bars_back(x, n)\n    x\nplot(f(close, 600) + f(open, 800) + f(low, 10))",
+            "f(x, const int n) =>\n    max_bars_back(x, n)\n    x\nplot(f(close, 600) + f(open, 800) + f(low, 10))",
             800,
         ),
         // A request never lowers the ceiling.
@@ -5892,6 +6150,132 @@ fn str_split_non_string_arg_is_e0234() {
 }
 
 #[test]
+fn historical_collection_mutators_reject_the_receiver() {
+    let setup = "indicator(\"History\")\na=array.from(1)\nm=map.new<string,int>()\nz=matrix.new<int>(1,1,0)\n";
+    for call in [
+        "array.push(a[1], 9)",
+        "array.pop(a[1])",
+        "array.set(a[1], 0, 9)",
+        "array.clear(a[1])",
+        "array.shift(a[1])",
+        "array.unshift(a[1], 9)",
+        "array.insert(a[1], 0, 9)",
+        "array.remove(a[1], 0)",
+        "array.reverse(a[1])",
+        "array.concat(a[1], a)",
+        "array.fill(a[1], 9)",
+        "array.sort(a[1])",
+        "map.put(m[1], \"x\", 1)",
+        "map.remove(m[1], \"x\")",
+        "map.clear(m[1])",
+        "map.put_all(m[1], m)",
+        "matrix.set(z[1], 0, 0, 9)",
+        "matrix.fill(z[1], 9)",
+        "matrix.add_row(z[1])",
+        "matrix.add_col(z[1])",
+        "matrix.remove_row(z[1], 0)",
+        "matrix.remove_col(z[1], 0)",
+        "matrix.swap_rows(z[1], 0, 0)",
+        "matrix.swap_columns(z[1], 0, 0)",
+        "matrix.reverse(z[1])",
+        "matrix.reshape(z[1], 1, 1)",
+        "matrix.concat(z[1], z)",
+        "matrix.sort(z[1])",
+    ] {
+        let source = format!("{setup}if bar_index > 0\n    {call}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0235"],
+            "{call}: {diagnostics:?}"
+        );
+        let error = diagnostic_with_code(&diagnostics, "E0235");
+        assert!(
+            error.message.contains("previous-bar ID"),
+            "{call}: {error:?}"
+        );
+        let span = error.labels[0].span;
+        let receiver = &source[span.start as usize..span.end as usize];
+        assert!(
+            matches!(receiver, "a[1]" | "m[1]" | "z[1]"),
+            "{call}: {receiver}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_aliases_follow_the_access_path() {
+    for operation in [
+        "(a[1]).push(9)",
+        "array.push(value=1, id=a[1])",
+        "b=a[1]\nc=b\nc.push(9)",
+        "b=a[1]\nb[0].push(9)",
+        "b=a\nb:=a[1]\nb.push(9)",
+        "b=a\nif bar_index>0\n    b:=a[1]\n    b.push(9)",
+        "b=a\nif close>0\n    b:=a[1]\nelse\n    b:=a[2]\nb.push(9)",
+        "b=close>0?a[1]:a[2]\nb.push(9)",
+        "b=true?a[1]:a\nb.push(9)",
+        "b=a\nif true\n    b:=a[1]\nb.push(9)",
+        "b=a[1]\nn=input.int(0)\nb[n].push(9)",
+        "array.push(a[close>0?1:2],9)",
+        "plot(bar_index==1?a[a[1].pop()].size():0)",
+        "while a[1].pop()==1\n    break",
+        "for i=0 to a[1].pop()\n    a.push(i)",
+        "for i=0 to 1\n    b=a[1]\n    b.push(7)",
+        "b=array.slice(a[1],0,1)\nb.set(0,9)",
+        "const int n=1\narray.push(a[n],9)",
+        "array.push(array.copy(a)[1],9)",
+        "array.push((bar_index>0?a:a)[1],9)",
+        "mut(a[1])",
+        "array.push(id(a[1]),9)",
+        "plot(bar_index==1?(a[1]).pop():0)",
+        "(m[1]).put(\"x\",2)",
+        "(z[1]).set(0,0,8)",
+    ] {
+        let source = format!("indicator(\"History\")\nmut(array<int> q) => q.push(8)\nid(array<int> q) => q\nvar a=array.from(0)\nm=map.new<string,int>()\nz=matrix.new<int>(1,1,0)\n{operation}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0235"],
+            "{operation}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostic_with_code(&diagnostics, "E0235")
+                .message
+                .contains("previous-bar ID"),
+            "{operation}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_reads_copies_and_current_ids_stay_usable() {
+    for operation in [
+        "plot(bar_index==0?na:(a[1]).get(0))",
+        "plot((m[1]).get(\"x\"))\nplot((z[1]).get(0,0))",
+        "b=a[1]\na.push(9)\nplot(b.size())",
+        "b=a\nb.push(9)\na[0].push(4)",
+        "b=a[1]\nb:=a\nb.push(9)",
+        "b=false?a[1]:a\nb.push(9)",
+        "b=a[1]\nif true\n    b:=a\nb.push(9)",
+        "b=a[1]\nif close>0\n    b=a\n    b.push(9)",
+        "b=a[1]\nif close>0\n    b:=a\nif close>0\n    b.push(9)",
+        "b=a[1]\nfor i=0 to 1\n    b:=a\n    b.push(9)\nb.push(3)",
+        "b=array.copy(a[1])\nb.push(9)",
+        "b=array.slice(a[1],0,1).copy()\nb.set(0,9)",
+        "b=map.copy(m[1])\nb.put(\"x\",3)",
+        "b=matrix.copy(z[1])\nb.set(0,0,9)",
+        "array.concat(a,a[1])\nmap.put_all(m,m[1])\nmatrix.concat(z,z[1])",
+        "n=input.int(0)\narray.push(a[n],9)",
+        "l=line.new(bar_index,high,bar_index+1,low)\nline.delete(l[1])",
+    ] {
+        let source = format!("indicator(\"History\")\nvar a=array.from(0)\nm=map.new<string,int>()\nz=matrix.new<int>(1,1,0)\n{operation}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert!(!has_errors(&diagnostics), "{operation}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn array_join_rejects_bool_array() {
     let (_, diagnostics) =
         check("indicator(\"C\")\na = array.new_bool(0)\nx = array.join(a, \",\")\nplot(close)\n");
@@ -5914,6 +6298,42 @@ fn array_result_types_are_correct() {
 // ---------------------------------------------------------------------------
 // array.* aggregates / transforms / ordering type checking.
 // ---------------------------------------------------------------------------
+
+#[test]
+fn exact_integer_aggregates_follow_the_static_receiver() {
+    for (kind, op) in [
+        ("array", "min()"),
+        ("array", "max()"),
+        ("array", "max(1)"),
+        ("array", "sum()"),
+        ("array", "range()"),
+        ("array", "mode()"),
+        ("array", "percentile_nearest_rank(50)"),
+        ("matrix", "min()"),
+        ("matrix", "max()"),
+        ("matrix", "mode()"),
+        ("matrix", "trace()"),
+    ] {
+        for (ty, expected) in [
+            ("int", None),
+            ("float", Some("E0226")),
+            (
+                "string",
+                Some(if kind == "array" { "E0235" } else { "E0234" }),
+            ),
+        ] {
+            let size = if kind == "array" { "3" } else { "1, 3" };
+            let (_, diagnostics) = check(&format!(
+                "//@version=6\nindicator(\"T\")\na = {kind}.new<{ty}>({size})\nint n = a.{op}\nplot(close)\n"
+            ));
+            assert_eq!(
+                error_codes(&diagnostics),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{kind}<{ty}>.{op}: {diagnostics:?}"
+            );
+        }
+    }
+}
 
 #[test]
 fn array_aggregates_check_clean_and_return_float() {
@@ -5944,13 +6364,66 @@ fn array_aggregate_on_string_array_is_e0235() {
 }
 
 #[test]
-fn array_abs_returns_float_array() {
-    // array.abs on an int array yields array<float>; get is float.
-    let (dump, diagnostics) = check(
-        "indicator(\"C\")\na = array.from(-1, 2, -3)\nb = array.abs(a)\nplot(array.get(b, 0))\n",
-    );
-    assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
-    assert!(dump.contains("array<float>"), "dump: {dump}");
+fn array_abs_preserves_the_element_type() {
+    for (a, ty, wrong) in [
+        ("array.from(-1, 2, -3)", "int", "float"),
+        ("array.from(-1.0, 2.0, -3.0)", "float", "int"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{ty}> b = array.abs(a)\nplot(b.get(0))\n"
+        ));
+        assert!(diagnostics.is_empty(), "unexpected: {diagnostics:?}");
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"C\")\na = {a}\narray<{wrong}> b = a.abs()\nplot(close)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), vec!["E0226"]);
+    }
+}
+
+#[test]
+fn other_statistics_of_integers_return_float() {
+    for (kind, op) in [
+        ("array", "median()"),
+        ("array", "avg()"),
+        ("array", "stdev()"),
+        ("array", "variance()"),
+        ("array", "percentrank(0)"),
+        ("array", "percentile_linear_interpolation(50)"),
+        ("matrix", "median()"),
+        ("matrix", "avg()"),
+        ("matrix", "det()"),
+    ] {
+        let size = if kind == "array" { "3" } else { "1, 3" };
+        for (ty, expected) in [("float", vec![]), ("int", vec!["E0226"])] {
+            let (_, diagnostics) = check(&format!(
+                "//@version=6\nindicator(\"T\")\na = {kind}.new<int>({size})\n{ty} n = a.{op}\nplot(close)\n"
+            ));
+            assert_eq!(error_codes(&diagnostics), expected, "{ty} {kind}.{op}");
+        }
+    }
+    for (ty, expected) in [("float", vec![]), ("int", vec!["E0226"])] {
+        let (_, diagnostics) = check(&format!(
+            "//@version=6\nindicator(\"T\")\narray<{ty}> z = array.standardize(array.from(1, 2))\nplot(close)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), expected);
+    }
+}
+
+#[test]
+fn a_variable_inferred_from_an_integer_aggregate_rejects_a_fraction() {
+    for (declaration, expected) in [
+        ("x = array.from(1, 2).range()", vec!["E0218"]),
+        ("float x = array.from(1, 2).range()", vec![]),
+        ("x = array.from(1.0, 2.0).range()", vec![]),
+        ("x = array.from(1, 2).median()", vec![]),
+        ("x = matrix.new<int>(2, 2, 1).max()", vec!["E0218"]),
+        ("float x = matrix.new<int>(2, 2, 1).max()", vec![]),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "//@version=6\nindicator(\"T\")\n{declaration}\nx := 0.5\nplot(x)\n"
+        ));
+        assert_eq!(error_codes(&diagnostics), expected, "{declaration}");
+    }
 }
 
 #[test]
@@ -7050,7 +7523,7 @@ fn self_referential_field_type_is_allowed() {
 
 // -----------------------------------------------------------------------
 // Drawing-style constant namespaces (xloc/yloc/extend/line.style_*/
-// hline.style_*/label.style_*/size/text.align_*/text.wrap_*).
+// label.style_*/size/text.align_*/text.wrap_*).
 // Registered as opaque string tokens (like format.*): each resolves to a
 // const string carrying its registered string value. Other namespaces keep
 // their existing token representation.
@@ -7066,7 +7539,6 @@ fn d1_drawing_style_constants_are_const_string() {
         ("yloc.abovebar", "ab"),
         ("extend.both", "b"),
         ("line.style_dashed", "dsh"),
-        ("hline.style_dotted", "hline.style_dotted"),
         ("label.style_label_up", "lup"),
         ("size.large", "large"),
         ("text.align_center", "center"),
@@ -7212,7 +7684,7 @@ fn fa1_barmerge_constants_are_const_string() {
 #[test]
 fn display_style_constants_are_const_strings() {
     // A representative from each namespace preserves its declared type and
-    // value. Formatting constants are nominal, unlike the string selectors.
+    // value. Display, formatting and ticker options have nominal types.
     for member in [
         "plot.style_area",
         "plot.style_columns",
@@ -7255,12 +7727,18 @@ fn display_style_constants_are_const_strings() {
                     "font.family_monospace" => "monospace",
                     _ => member.strip_prefix("position.").unwrap_or(member),
                 },
-                if formatting {
+                if member.starts_with("backadjustment.") {
+                    "backadjustment"
+                } else if member.starts_with("settlement_as_close.") {
+                    "settlement"
+                } else if formatting {
                     "text_format"
                 } else if matches!(member, "display.all" | "display.none") {
                     "plot_simple_display"
                 } else if display {
                     "plot_display"
+                } else if member.starts_with("plot.style_") {
+                    "plot_style"
                 } else {
                     "string"
                 }
@@ -7275,10 +7753,16 @@ fn display_style_constants_are_const_strings() {
             c.ty,
             if formatting {
                 pinewasm_hir::Type::TextFormat
+            } else if member.starts_with("backadjustment.") {
+                pinewasm_hir::Type::BackAdjustment
+            } else if member.starts_with("settlement_as_close.") {
+                pinewasm_hir::Type::Settlement
             } else if matches!(member, "display.all" | "display.none") {
                 pinewasm_hir::Type::PlotSimpleDisplay
             } else if display {
                 pinewasm_hir::Type::PlotDisplay
+            } else if member.starts_with("plot.style_") {
+                pinewasm_hir::Type::PlotStyle
             } else {
                 pinewasm_hir::Type::String
             }
@@ -7311,6 +7795,9 @@ fn display_style_member_lists_are_registered() {
         "plot.style_areabr",
         "plot.style_columns",
         "plot.style_circles",
+        "hline.style_solid",
+        "hline.style_dotted",
+        "hline.style_dashed",
         "plot.linestyle_solid",
         "plot.linestyle_dotted",
         "plot.linestyle_dashed",
@@ -7370,10 +7857,18 @@ fn display_style_member_lists_are_registered() {
             c.ty,
             if member.starts_with("text.format_") {
                 pinewasm_hir::Type::TextFormat
+            } else if member.starts_with("backadjustment.") {
+                pinewasm_hir::Type::BackAdjustment
+            } else if member.starts_with("settlement_as_close.") {
+                pinewasm_hir::Type::Settlement
             } else if matches!(member, "display.all" | "display.none") {
                 pinewasm_hir::Type::PlotSimpleDisplay
             } else if member.starts_with("display.") {
                 pinewasm_hir::Type::PlotDisplay
+            } else if member.starts_with("plot.style_") {
+                pinewasm_hir::Type::PlotStyle
+            } else if member.starts_with("hline.style_") {
+                pinewasm_hir::Type::HlineStyle
             } else {
                 pinewasm_hir::Type::String
             },
@@ -9590,7 +10085,8 @@ fn scalar_request_interfaces_bind_the_canonical_named_parameters() {
          h = request.quandl(ticker = \"DATASET/SERIES\", gaps = barmerge.gaps_off, index = 0, ignore_invalid_symbol = true)\n\
          plot(a + b + c + d + e + f + g + h)\n",
     );
-    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code.as_deref(), Some("W0014"));
 }
 
 #[test]
@@ -9669,12 +10165,33 @@ fn security_lower_tf_enforces_max_arity_and_tail_types() {
 }
 
 #[test]
-fn security_lower_tf_runtime_symbol_expression_is_e0246() {
-    let (_, diags) = check(
-        "//@version=6\nindicator(\"L\")\ns = str.tostring(close)\n\
-         plot(array.size(request.security_lower_tf(s, \"1\", close)))\n",
-    );
-    assert!(error_codes(&diags).contains(&"E0246"), "got {diags:?}");
+fn security_lower_tf_rejects_bad_selectors_and_flags_even_when_ignored() {
+    for (timeframe, flag, code) in [
+        ("1H", "true", "E0219"),
+        ("1/5", "true", "E0219"),
+        ("0", "true", "E0219"),
+        ("9999999999999999999999999", "true", "E0219"),
+        ("1", "1", "E0205"),
+    ] {
+        let (_, diagnostics) = check(&format!(
+            "indicator(\"L\")\nxs=request.security_lower_tf(\"\",\"{timeframe}\",close,ignore_invalid_timeframe={flag})\nplot(xs.size())\n",
+        ));
+        assert!(error_codes(&diagnostics).contains(&code), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn security_lower_tf_symbol_can_come_from_the_run() {
+    let source = "//@version=6\nindicator(\"L\")\ns = str.tostring(close)\n\
+                  plot(array.size(request.security_lower_tf(s, \"1\", close)))\n";
+    let (_, diags) = check(source);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    let (_, diags) = check(&source.replace("\"L\")", "\"L\", dynamic_requests = false)"));
+    assert_eq!(error_codes(&diags), ["E0242"], "got {diags:?}");
+    for (symbol, code) in [("\"NYSE:IBM\"", "E0246"), ("7", "E0205"), ("na", "E0220")] {
+        let (_, diags) = check(&source.replace("(s,", &format!("({symbol},")));
+        assert_eq!(error_codes(&diags), [code], "{symbol}: {diags:?}");
+    }
 }
 
 #[test]
@@ -9746,8 +10263,7 @@ fn security_rejects_non_price_float_sources() {
     // A host supplies `dividends.future_*`, `earnings.future_*` and `bid`/`ask`
     // for the chart's bars alone, so a request must reject them instead of
     // reading `na`: `request.security` → E0244; `request.security_lower_tf` →
-    // E0246, which also takes no other non-price source. `syminfo.*` is the same
-    // on every timeframe.
+    // E0246. `syminfo.*` is the same on every timeframe.
     for (source, requested) in [
         ("dividends.future_amount", false),
         ("earnings.future_revenue", false),
@@ -9768,9 +10284,10 @@ fn security_rejects_non_price_float_sources() {
             "//@version=6\nindicator(\"L\")\n\
              plot(array.size(request.security_lower_tf(syminfo.tickerid, \"1\", {source})))\n"
         ));
-        assert!(
+        assert_eq!(
             error_codes(&diags).contains(&"E0246"),
-            "{source}: expected E0246, got {diags:?}"
+            !requested,
+            "{source}: {diags:?}"
         );
     }
 
@@ -10125,17 +10642,34 @@ fn doc_comment_annotations_compile() {
     );
 }
 
-// ---- Deprecated request.quandl stub ----------------------------------------
+// ---- Deprecated request.quandl ----------------------------------------
 
 #[test]
-fn request_quandl_compiles_as_deprecated_stub() {
+fn request_quandl_warns_at_the_call_site() {
     let (_dump, diagnostics) = check(
         "indicator(\"Q\")\nq = request.quandl(\"CFTC/SB_FO_ALL\", barmerge.gaps_off, 0)\nplot(na(q) ? 0.0 : q)\n",
     );
-    assert!(
-        diagnostics.is_empty(),
-        "unexpected diagnostics: {diagnostics:?}"
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let warning = &diagnostics[0];
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.code.as_deref(), Some("W0014"));
+    assert!(warning.message.contains("request.quandl"));
+    assert!(warning.primary_span().is_some());
+
+    let (_, invalid) =
+        check("indicator('Q')\nplot(request.quandl('DATASET/SERIES', barmerge.gaps_off, 'bad'))\n");
+    assert_eq!(error_codes(&invalid), ["E0205"]);
+}
+
+#[test]
+fn request_quandl_rejects_a_per_bar_ignore_flag() {
+    let (_, diagnostics) = check(
+        "indicator('Q')\nplot(request.quandl('DATASET/SERIES', barmerge.gaps_off, 0, close > 0))\n",
     );
+    assert_eq!(error_codes(&diagnostics), ["E0206"]);
+    assert!(diagnostics
+        .iter()
+        .any(|d| d.message.contains("ignore_invalid_symbol")));
 }
 
 // ---- weekofyear variable and function typing -------------------------------
@@ -11225,7 +11759,7 @@ fn structured_generic_guard_nodes_do_not_borrow_plain_helper_facts() {
     let mut parsed = parse(source);
     assert!(parsed.diagnostics.iter().all(|d| !d.is_error()));
     let registry = crate::BuiltinRegistry::standard_ref();
-    let ordinary = crate::persistent_writes::summarize(&parsed.program, registry);
+    let ordinary = crate::persistent_writes::summarize(&parsed.program, registry, &|_| false);
     assert_eq!(ordinary.known_carried_reads.len(), 1);
     assert_eq!(
         ordinary
@@ -11258,7 +11792,7 @@ fn structured_generic_guard_nodes_do_not_borrow_plain_helper_facts() {
         name: "GuardType".to_string(),
         span: callee.span,
     });
-    let generic = crate::persistent_writes::summarize(&parsed.program, registry);
+    let generic = crate::persistent_writes::summarize(&parsed.program, registry, &|_| false);
     assert!(generic.known_carried_reads.is_empty());
     assert_eq!(generic.floors.len(), 1);
     assert!(generic
@@ -11299,6 +11833,7 @@ fn helper_body_proofs_share_the_existing_nesting_bound() {
     let summary = crate::persistent_writes::summarize(
         &parsed.program,
         crate::BuiltinRegistry::standard_ref(),
+        &|_| false,
     );
     assert!(summary.known_carried_reads.is_empty());
     assert_eq!(summary.floors.len(), 1);
@@ -12330,5 +12865,31 @@ fn array_from_rejects_nested_collections_and_requires_a_type_for_na() {
             error_codes(&diagnostics).contains(&"E0220"),
             "{args}: {diagnostics:?}"
         );
+    }
+}
+
+#[test]
+fn library_declarations_keep_folded_settings_in_their_own_scope() {
+    for (header, title, overlay, dynamic_requests) in [
+        (r#"library("Test")"#, "Test", false, true),
+        (
+            r#"const bool flag = false
+const string prefix = "T"
+library(dynamic_requests = flag, title = prefix + "ools_2", overlay = not flag)"#,
+            "Tools_2",
+            true,
+            false,
+        ),
+    ] {
+        let program = parse(&format!("//@version=6\n{header}\nexport f() => 2\n")).program;
+        let expected = Some(crate::LibraryDeclaration {
+            title: title.into(),
+            overlay,
+            dynamic_requests,
+        });
+        assert_eq!(analyze(&program).library, expected);
+        let (actual, diagnostics) = crate::analyze_library_declaration(&program);
+        assert!(!has_errors(&diagnostics), "{diagnostics:?}");
+        assert_eq!(actual, expected);
     }
 }

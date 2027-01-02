@@ -93,10 +93,10 @@ The reviewed runtime checksums for this source revision are:
 
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
-| `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `7acc5192d6b51bccbb19b524b2f1850390e6f70d5476e2d88d3c8ee45e2414f4` |
-| `pinewasm_aot_runtime_broker.wasm` | `886cc41ec7a17dc38e4f99485139a28db80c3543603164afde101195861a5685` |
-| `pinewasm_aot_runtime_ta.wasm` | `dd707367641b2e971bd8bef9d82f4f0767cecba0c6a9fcf8552dca3c481f6e48` |
+| `pinewasm_aot_runtime.wasm` | `0760e06840e0e734301c3ce010079232a46c80db00b6c3ecad8bca31168744b9` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `a326e9952a7d039deba3dff033cd85026d22c1485943b7faa8551b031f00f4ad` |
+| `pinewasm_aot_runtime_broker.wasm` | `ff22f49b76a6a276a269b68aba7ed9bb2a1a93daefd8ae1572ab3b574804b359` |
+| `pinewasm_aot_runtime_ta.wasm` | `f552da2139b23e70603707018ff9baf129c2714f3975dab40b476a9e0a48ed82` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
 dedicated hosted-CI reproducibility job then reject any byte difference from
@@ -484,7 +484,7 @@ cargo xtask aot-census
 ```
 
 On the current 52 compiler-supported fixtures, 50 compile natively and
-2 use the interpreter-hosted tier. Of the native modules, 32 also pass the
+2 use the interpreter-hosted tier. Of the native modules, 31 also pass the
 zero-import standalone audit. The unused tint in `inputs.pine` allows a
 native build, though the free-form string input still needs a host.
 One hosted fixture is the `strategy()` source that places no orders and
@@ -612,7 +612,8 @@ A `ta.sma`, `ta.vwma`, `ta.wma`, `ta.mom`, `ta.roc`, `ta.highest` or
 window (two for `ta.vwma`). The slot itself needs only its current value.
 Each window normally reserves 131,072 cells, or 1 MiB. This covers the
 100,001 observations needed for momentum and rate of change at the maximum
-offset. A changing `ta.change` offset uses the slot's bar history instead.
+offset. A changing `ta.change` offset uses the slot's bar history instead, and
+so do `ta.mom` and `ta.roc` where a changing condition can skip them.
 
 At 250 full-sized windows the six builtin lanes and the windows alone would
 fill the 256 MiB standalone memory at 131,072 bars. With that many windows
@@ -739,7 +740,8 @@ alike. The module then answers these reads itself:
   carries no clock for `timenow`. A module that has a VM, linked or hosted,
   follows the `timeNow` run option.
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
-  lowers onto it (below).
+  lowers onto it (below). The daily start of `ta.vwap` without an anchor is one
+  of these, over `"1D"`.
 
 The runtime accepts ASCII text without escapes and trims spaces. A bare
 number names minutes. The other time-based units are `S`, `D`, `W` and `M`.
@@ -819,7 +821,7 @@ group on.
 
 A module with a same-symbol `request.security` lane, a chart-relative one
 included, or a served `time(timeframe)` or `timeframe.change` on a fixed
-width, requires the request's `timeframe`, `timezone` and
+width (also the daily start of `ta.vwap` without an anchor), requires the request's `timeframe`, `timezone` and
 `session_hours` strings and lists them in `"required_fields"`. They are the market data's
 `syminfo.timezone` and `syminfo.session_hours` (`docs/runtime.md`, "Exchange
 time zones and sessions"); a host sends `"session_hours":""` when the feed
@@ -898,9 +900,12 @@ calculated close minus one millisecond on the exchange clock, using the same
 calendar as the interpreter. A `1D` bar counts as 24 hours long here. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
-A week starts on Monday; `n` weeks are
-blocks counted from the first Monday of the year that holds the week's
-Monday, so they restart each year; `n` months divide the absolute month index
+The exchange can name the first weekday of a daytime session and one
+dated change in `session_hours`. For these sessions a daily bar belongs to
+the week of the day it covers. Otherwise weeks start after the longest
+declared weekly break, with Monday as the default. Multiweek blocks restart
+annually on the corresponding shifted Monday calendar. A dated change
+splits a block at the first new week. Blocks of `n` months divide the absolute month index
 (`year * 12 + month - 1`) by `n`, so `3M` is calendar quarters and `12M`
 calendar years, while `5M` does not restart each year. Gaps and lookahead work
 as for a fixed width. Around the clock, a daily bar stamped at 14:30 UTC
@@ -1173,7 +1178,10 @@ grouped into alias classes (a value that provably cannot be a heap handle,
 such as a number read from an object field every write to which is a number,
 joins none), and `runtime.error`, a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) holds one,
-`math.random` and unknown opcodes are always live. A `ta.sma` or `ta.change` call
+some requests with a `calc_bars_count` (see the list below),
+`math.random` and unknown opcodes are always live. The error that the compiler adds
+to `line.get_price`, for a line with `xloc.bar_time`, is live only when the price is
+(`a_display_price_of_a_line_leaves_the_module_with_its_check`). A `ta.sma` or `ta.change` call
 of the chart whose length follows inputs stays in place, with the check of that length,
 unless the call reads the length on each bar. What else only erased code read goes with
 it: a request, also one that the module cannot serve, a pivot whose widths are read on
@@ -1190,7 +1198,15 @@ Display code can still refuse the script in these cases
 - `runtime.error`, `math.random`, and a request whose program holds a
   `runtime.error`. They always stay, and a module can run none of them. That includes
   the errors that the compiler adds: for a step in `for ... by` that is not a positive
-  literal, and for a map that changes while a `for ... in` walks it.
+  literal, for a map that changes while a `for ... in` walks it, for a
+  `request.security_lower_tf` timeframe above the chart's, unless
+  `ignore_invalid_timeframe` is a constant `true`, and for a symbol of that function that
+  only the run knows, such as an input.
+- A request with a [`calc_bars_count`](runtime.md#limiting-the-history-of-a-request) that
+  can stop the run or decide the count of another request. That is one whose count is not
+  a constant, such as an input, or one whose expression another request reads with
+  another count. The slice leaves out a request with a constant count if every request of
+  the same expression has that count (`a_counted_request_of_display_code_is_erased`).
 - A drawing, an object or a collection that is in one alias class with a collection or
   an object that the output reads. It is stored there, it takes a value straight out of
   there, or a choice gives a value from either. What a call on the collection returns
@@ -1507,7 +1523,10 @@ collection calls are the constructors (`array.new_float`/`new_int`/`new_bool`/
 `stdev` and `variance`. With an `na` index, `get` returns `na`, or `false` from
 a `bool` array, and `set` leaves the array unchanged, even when it is empty.
 The aggregates need an `int` or `float` lane; they skip
-`na` and add in element order, as the interpreter does. The heap is all or
+`na` and add in element order, as the interpreter does. The integer forms of
+`sum`, `min` and `max` need an `int` lane and return an exact `int`. A present
+sum equal to the smallest 64-bit integer stops the module, because its integer
+lane uses that value for `na`. The heap is all or
 nothing: one collection call outside this list keeps every heap operation of
 the program on `host.vm`. So does a request whose
 [program](runtime.md#requested-expressions-that-run-as-programs) has collections or
@@ -1762,13 +1781,20 @@ specification) are what they were.
   instruction that spends the bar's budget runs the interpreter's own code,
   so its error stands, with status 5, unless the program carries that
   earlier code, and then it is handed back as well.
-- **History offsets.** A history offset computed at run time that passes
-  `max_bars_back` stops the run with status 5. The module leaves the offset
-  in scratch cell 1, and the error names it and the limit, as the
-  interpreter's does. One offset is handed back with status 6 instead. The
+- **History offsets.** A history offset computed at run time that passes the
+  most history of its series (10,000 bars for `open`, `high`, `low`, `close`
+  and `time`, else 5000) stops the run with status 5. The module leaves the
+  offset in scratch cell 1, and the error names it and the limit, as the
+  interpreter's does. A read within that limit but past the history buffer of
+  a series of the script is handed back with status 6: the interpreter
+  [starts again with a larger buffer](runtime.md#max_bars_back-how-far-history-reaches),
+  and the buffers of a module are fixed. The same holds when a request
+  program that the host runs needs a larger buffer. What such a program gave up
+  counts toward the run and not toward the bar, and a host call has one
+  counter for both. One more offset is handed back. The
   interpreter reads a fractional offset (the value of a kept `int / int`
   quotient, §3) as a number of bars up to 2^64, and the module's cell holds
-  one below 2^63. An offset between the two is past every `max_bars_back`,
+  one below 2^63. An offset between the two is past what any series keeps,
   and only the interpreter can name it.
 - **String budget.** The interpreter reserves bytes of
   `maxStringBytesPerRun` at three instructions a module runs itself. A

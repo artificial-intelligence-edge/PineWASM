@@ -161,8 +161,9 @@ impl<'r> Analyzer<'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 span,
-            } => self.analyze_call_expr(callee, args, type_args, *span, allow_tuple),
+            } => self.analyze_call_expr(callee, args, type_args, *generic, *span, allow_tuple),
             ast::Expr::MethodCall {
                 receiver,
                 method,
@@ -287,6 +288,15 @@ impl<'r> Analyzer<'r> {
                 );
                 self.error_expr(span)
             }
+            Some(ty) if ty.is_ticker_option() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply an option on every branch or omit the parameter",
+                );
+                self.error_expr(span)
+            }
             Some(ty) if ty.is_text_format() => {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have built-in text_format type")
@@ -300,6 +310,17 @@ impl<'r> Analyzer<'r> {
                 self.diagnostics.push(
                     Diagnostic::error(codes::E0220, "`na` cannot have built-in plot_display type")
                         .with_label(span, "use display.none to hide the output"),
+                );
+                self.error_expr(span)
+            }
+            // Pine v6 takes no `na` for the constants of `plot.style_*` and
+            // `hline.style_*` either.
+            Some(ty) if ty.is_output_style() => {
+                self.error(
+                    codes::E0220,
+                    format!("`na` cannot have built-in {} type", ty.describe()),
+                    span,
+                    "supply a style on every branch or omit the parameter",
                 );
                 self.error_expr(span)
             }
@@ -572,8 +593,9 @@ impl<'r> Analyzer<'r> {
         }
         if let Some(func) = self.registry.lookup_function(&ident.name) {
             if let Some(ta) = func.variable_ta() {
-                // Bare `ta.tr` means `ta.tr(false)`. Other variable forms
-                // have no operands, including VWAP accumulated from bar 0.
+                // Bare `ta.tr` means `ta.tr(false)`. Bare `ta.vwap` is
+                // the VWAP of `hlc3` since the start of the day. The other
+                // variable forms have no operands.
                 let call = if ta == TaFunc::Vwap {
                     self.build_bare_vwap_call(func, ident.span)
                 } else {
@@ -745,7 +767,7 @@ impl<'r> Analyzer<'r> {
     /// qualifier join on `:=` and for `W0004`: a series-materializing
     /// construct (a hidden history slot or a `ta.*` call site) in such a
     /// branch only stores on bars where the branch executes, so its history
-    /// reads gaps as `na` for skipped bars. Input/simple-controlled branches
+    /// can differ from a site run on every bar. Input/simple-controlled branches
     /// are run-stable and do not increment the depth.
     pub(crate) fn in_conditional_branch(&self) -> bool {
         self.branch_depth > 0
@@ -1292,6 +1314,7 @@ impl<'r> Analyzer<'r> {
         // this function once per term.
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
+        self.logical_operand_depth += u32::from(logical);
         let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
@@ -1325,6 +1348,7 @@ impl<'r> Analyzer<'r> {
             let expected = (lhs_na != rhs_na).then(|| Self::operand_expectation(op, &first.ty));
             self.analyze_expr_expecting(second_e, expected.as_ref())
         };
+        self.logical_operand_depth -= u32::from(logical);
         self.finish_binary(op, first, second, rhs_first, rhs_lazy_stmts, span)
     }
 
@@ -1416,12 +1440,15 @@ impl<'r> Analyzer<'r> {
                 if both_numeric
                     || drawing_ids
                     || (lhs_hir.ty.is_plot_display() && rhs_hir.ty.is_plot_display())
+                    || (lhs_hir.ty == rhs_hir.ty && lhs_hir.ty.is_output_style())
                     || (lhs_hir.ty == rhs_hir.ty
                         && matches!(
                             lhs_hir.ty,
                             Type::Bool
                                 | Type::String
                                 | Type::TextFormat
+                                | Type::BackAdjustment
+                                | Type::Settlement
                                 | Type::Color
                                 | Type::Enum(_)
                         ))
@@ -1485,8 +1512,8 @@ impl<'r> Analyzer<'r> {
                     format!(
                         "operator `{}` cannot be applied to {} and {}",
                         hir_op.symbol(),
-                        lhs_hir.ty.describe(),
-                        rhs_hir.ty.describe()
+                        lhs_hir.ty.describe_beside(&rhs_hir.ty),
+                        rhs_hir.ty.describe_beside(&lhs_hir.ty)
                     ),
                     span,
                     "operand types do not match this operator",
@@ -1631,7 +1658,9 @@ impl<'r> Analyzer<'r> {
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
     /// them, as it does for the same expression written in place.
+    /// So are the typed parameters that the value depends on.
     fn keep_run_constant_facts(&mut self, slot: SymbolId, value: &HirExpr) {
+        self.parameter_source(slot, value);
         let origin = self.active_origin(value);
         let source_closed = self.source_closed_active_expr_is_proven(value);
         if let Some(request) = self.request_input_expr_origin(value, &origin) {
@@ -1639,6 +1668,7 @@ impl<'r> Analyzer<'r> {
         }
         self.record_slot_origin(slot, origin, source_closed);
         self.keep_const_input_value(slot, value);
+        self.note_slot_sources(slot, value);
     }
 
     /// The ternary conditional `cond ? a : b`. The condition always expects
@@ -1732,6 +1762,7 @@ impl<'r> Analyzer<'r> {
         if callee.name != "ta.valuewhen"
             || cond_hir.qualifier != Qualifier::Const
             || !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+            || self.library_call(&callee.name, false).is_some()
         {
             return None;
         }
@@ -1867,8 +1898,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0207,
                 format!(
                     "`?:` branches have mismatched types: {} and {}",
-                    then_hir.ty.describe(),
-                    else_hir.ty.describe()
+                    then_hir.ty.describe_beside(&else_hir.ty),
+                    else_hir.ty.describe_beside(&then_hir.ty)
                 ),
                 span,
                 "both branches must produce the same type",
@@ -2115,8 +2146,21 @@ impl<'r> Analyzer<'r> {
         if_expr: &ast::IfExpr,
         expected: Option<&Type>,
     ) -> HirExpr {
-        let span = if_expr.span;
         let cond_hir = self.analyze_expr_expecting(&if_expr.cond, Some(&Type::Bool));
+        self.begin_parameter_control();
+        self.parameter_control(&cond_hir);
+        let value = self.analyze_if_branches(if_expr, expected, cond_hir);
+        self.end_parameter_control();
+        value
+    }
+
+    fn analyze_if_branches(
+        &mut self,
+        if_expr: &ast::IfExpr,
+        expected: Option<&Type>,
+        cond_hir: HirExpr,
+    ) -> HirExpr {
+        let span = if_expr.span;
         let control_qualifier = cond_hir.qualifier;
         let request_control = self.unresolved_request_control(&cond_hir);
         if !cond_hir.ty.is_error() && cond_hir.ty != Type::Bool {
@@ -2227,7 +2271,9 @@ impl<'r> Analyzer<'r> {
                 } else {
                     then_val.ty.clone()
                 };
-                if na_ty.is_error() {
+                if na_ty.is_error()
+                    || self.refuse_missing_option(&then_val, "`if` has no `else`", span)
+                {
                     return self.error_expr(span);
                 }
                 let default = if matches!(then_val.kind, HirExprKind::Tuple { .. }) {
@@ -2261,9 +2307,12 @@ impl<'r> Analyzer<'r> {
             || matches!(else_val.kind, HirExprKind::Tuple { .. })
         {
             let mut branches = vec![(then_block, then_val), (else_block, else_val)];
-            let Some(value) =
-                self.prepare_tuple_value_blocks(&mut branches, cond_hir.qualifier, span)
-            else {
+            let Some(value) = self.prepare_tuple_value_blocks(
+                &mut branches,
+                cond_hir.qualifier,
+                span,
+                std::iter::once(&cond_hir),
+            ) else {
                 return self.error_expr(span);
             };
             let (else_branch, _) = branches.pop().expect("else branch");
@@ -2294,9 +2343,10 @@ impl<'r> Analyzer<'r> {
         // branch already promotes the join to `Series`.
         self.symbols[slot_symbol.0 as usize].qualifier = qualifier;
 
-        self.temporal_binding(slot_symbol, &cond_hir);
-        self.temporal_binding(slot_symbol, &then_val);
-        self.temporal_binding(slot_symbol, &else_val);
+        for value in [&cond_hir, &then_val, &else_val] {
+            self.temporal_binding(slot_symbol, value);
+            self.note_slot_sources(slot_symbol, value);
+        }
         let selected = [(cond_hir.clone(), then_val.clone())];
         self.record_selected_value(slot_symbol, qualifier, &selected, &else_val, true);
         let branches = crate::branch_prefixes::finish_branches(
@@ -2375,6 +2425,7 @@ impl<'r> Analyzer<'r> {
         );
         let mut request_control = false;
         let mut links = 0;
+        self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
                 ok = false;
@@ -2405,6 +2456,7 @@ impl<'r> Analyzer<'r> {
             }
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
+                self.parameter_control(condition);
                 request_control |= self.unresolved_request_control(condition);
             }
             let is_na = Self::value_block_is_na(&arm.body);
@@ -2432,6 +2484,7 @@ impl<'r> Analyzer<'r> {
                 is_na,
             });
         }
+        self.end_parameter_control();
         self.leave_nesting(links);
         if !ok {
             return self.error_expr(span);
@@ -2455,19 +2508,29 @@ impl<'r> Analyzer<'r> {
                     branches.push((arm.block, arm.value));
                 }
             }
-            let default = default.unwrap_or_else(|| {
-                let value = branches
-                    .iter()
-                    .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
-                    .expect("tuple arm");
-                (
-                    Vec::new(),
-                    Self::tuple_default(&value.1, span, Self::missing_value),
-                )
-            });
+            let default = match default {
+                Some(default) => default,
+                None => {
+                    let (_, value) = branches
+                        .iter()
+                        .find(|(_, value)| matches!(value.kind, HirExprKind::Tuple { .. }))
+                        .expect("tuple arm");
+                    if self.refuse_missing_option(value, "`switch` has no default arm", span) {
+                        return self.error_expr(span);
+                    }
+                    (
+                        Vec::new(),
+                        Self::tuple_default(value, span, Self::missing_value),
+                    )
+                }
+            };
             branches.push(default);
-            let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
-            else {
+            let Some(value) = self.prepare_tuple_value_blocks(
+                &mut branches,
+                qualifier,
+                span,
+                conds.iter().map(|(_, cond)| cond),
+            ) else {
                 return self.error_expr(span);
             };
             let (tail_else, _) = branches.pop().expect("default branch");
@@ -2493,8 +2556,8 @@ impl<'r> Analyzer<'r> {
                             codes::E0207,
                             format!(
                                 "`switch` arms have mismatched types: {} and {}",
-                                prev.describe(),
-                                arm.value.ty.describe()
+                                prev.describe_beside(&arm.value.ty),
+                                arm.value.ty.describe_beside(&prev)
                             ),
                             span,
                             "all arms must produce the same type",
@@ -2518,6 +2581,9 @@ impl<'r> Analyzer<'r> {
                 return self.error_expr(span);
             }
         };
+        if !has_default && result_ty.is_ticker_option() {
+            return self.analyze_na_literal(span, Some(&result_ty));
+        }
         if result_ty.is_text_format() && !arms.iter().any(|arm| arm.is_default) {
             self.error(
                 codes::E0220,
@@ -2525,6 +2591,11 @@ impl<'r> Analyzer<'r> {
                 span,
                 "use text.format_none in the default arm",
             );
+            return self.error_expr(span);
+        }
+
+        if !has_default && self.refuse_missing_type(&result_ty, "`switch` has no default arm", span)
+        {
             return self.error_expr(span);
         }
 
@@ -2544,9 +2615,9 @@ impl<'r> Analyzer<'r> {
         let mut plain = true;
         for arm in arms {
             let value = self.coerce_arm_value(arm.value, arm.is_na, &result_ty, span);
-            self.temporal_binding(slot_symbol, &value);
-            if let Some(condition) = &arm.cond {
-                self.temporal_binding(slot_symbol, condition);
+            for value in [&value].into_iter().chain(&arm.cond) {
+                self.temporal_binding(slot_symbol, value);
+                self.note_slot_sources(slot_symbol, value);
             }
             qualifier = qualifier.join(value.qualifier);
             plain &= arm.block.is_empty() && arm.before.is_empty();
@@ -2633,6 +2704,34 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Report a branch that is `missing` where the others give a style or a display
+    /// set, alone or in a tuple: nothing can stand for its value.
+    fn refuse_missing_option(&mut self, value: &HirExpr, missing: &str, span: Span) -> bool {
+        match &value.kind {
+            HirExprKind::Tuple { elements } => elements
+                .iter()
+                .any(|element| self.refuse_missing_type(&element.ty, missing, span)),
+            _ => self.refuse_missing_type(&value.ty, missing, span),
+        }
+    }
+
+    /// [`Self::refuse_missing_option`] for a value of type `ty`.
+    fn refuse_missing_type(&mut self, ty: &Type, missing: &str, span: Span) -> bool {
+        if !ty.is_output_option() {
+            return false;
+        }
+        self.error(
+            codes::E0220,
+            format!(
+                "this {missing}, and a {} value cannot be missing",
+                ty.describe()
+            ),
+            span,
+            "give a value on every branch",
+        );
+        true
+    }
+
     /// What a path without a value gives: false for a bool, and `na` for any other
     /// type.
     pub(crate) fn missing_value(ty: &Type, span: Span) -> HirExpr {
@@ -2670,6 +2769,10 @@ impl<'r> Analyzer<'r> {
         otherwise: &HirExpr,
         active_only: bool,
     ) {
+        let choices = selected.iter().map(|(condition, value)| (condition, value));
+        if self.selection_reads_text_call(choices, otherwise) {
+            self.values_from_text_calls.insert(slot);
+        }
         let source_closed =
             !active_only && self.source_closed_selection_is_proven(selected, otherwise);
         if qualifier > Qualifier::Input && !(qualifier == Qualifier::Simple && source_closed) {
@@ -2706,11 +2809,12 @@ impl<'r> Analyzer<'r> {
 
     /// Lower a conditional tuple to component slots filled by one selected
     /// block. Conditions and block effects must not be repeated per element.
-    pub(crate) fn prepare_tuple_value_blocks(
+    pub(crate) fn prepare_tuple_value_blocks<'e>(
         &mut self,
         branches: &mut [(Vec<HirStmt>, HirExpr)],
         mut qualifier: Qualifier,
         span: Span,
+        conditions: impl Iterator<Item = &'e HirExpr>,
     ) -> Option<HirExpr> {
         let mut types: Option<Vec<Option<Type>>> = None;
         for (_, value) in branches.iter() {
@@ -2813,6 +2917,7 @@ impl<'r> Analyzer<'r> {
                 span,
             });
         }
+        self.parameter_tuple_sources(&reads, conditions, branches);
         for (block, value) in branches {
             let HirExprKind::Tuple { elements } = &value.kind else {
                 unreachable!("validated tuple branch")
@@ -2852,8 +2957,13 @@ impl<'r> Analyzer<'r> {
         result_ty: &Type,
         span: Span,
     ) -> HirExpr {
+        // A missing tuple default already has the component type, while
+        // an explicit `na` arm only acquires it during unification.
+        if result_ty.is_ticker_option() && (is_na || matches!(value.kind, HirExprKind::ConstNa)) {
+            return self.analyze_na_literal(value.span, Some(result_ty));
+        }
         if is_na {
-            if result_ty.is_text_format() || result_ty.is_plot_display() {
+            if result_ty.is_text_format() || result_ty.is_output_option() {
                 return self.analyze_na_literal(span, Some(result_ty));
             }
             return HirExpr {
@@ -2865,6 +2975,10 @@ impl<'r> Analyzer<'r> {
         }
         if *result_ty == Type::Float && value.ty == Type::Int {
             return Self::coerce_int_to_float(value);
+        }
+        // The value of a path that gives none.
+        if result_ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+            return self.analyze_na_literal(value.span, Some(result_ty));
         }
         value
     }
@@ -2892,6 +3006,12 @@ impl<'r> Analyzer<'r> {
         mut else_val: HirExpr,
         span: Span,
     ) -> Option<(Type, HirExpr, HirExpr)> {
+        for value in [&then_val, &else_val] {
+            if value.ty.is_ticker_option() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(value.span, Some(&value.ty));
+                return None;
+            }
+        }
         if (then_val.ty.is_text_format() && matches!(then_val.kind, HirExprKind::ConstNa))
             || (else_val.ty.is_text_format() && matches!(else_val.kind, HirExprKind::ConstNa))
         {
@@ -2902,6 +3022,12 @@ impl<'r> Analyzer<'r> {
                 "provide an explicit text.format_none result",
             );
             return None;
+        }
+        for value in [&then_val, &else_val] {
+            if value.ty.is_output_option() && matches!(value.kind, HirExprKind::ConstNa) {
+                self.analyze_na_literal(value.span, Some(&value.ty));
+                return None;
+            }
         }
         let ty = if then_val.ty == else_val.ty {
             then_val.ty.clone()
@@ -2916,8 +3042,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0207,
                 format!(
                     "branches have mismatched types: {} and {}",
-                    then_val.ty.describe(),
-                    else_val.ty.describe()
+                    then_val.ty.describe_beside(&else_val.ty),
+                    else_val.ty.describe_beside(&then_val.ty)
                 ),
                 span,
                 "all branches must produce the same type",
@@ -2979,7 +3105,16 @@ impl<'r> Analyzer<'r> {
         true
     }
 
-    fn reject_text_format_history(&mut self, value: &HirExpr, span: Span) -> bool {
+    fn reject_option_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if value.ty.is_ticker_option() {
+            self.error(
+                codes::E0209,
+                "history references are not defined for ticker options",
+                span,
+                "supply a simple ticker option",
+            );
+            return true;
+        }
         if !value.ty.is_text_format() {
             return false;
         }
@@ -2988,6 +3123,23 @@ impl<'r> Analyzer<'r> {
             "history references are not defined for built-in text_format values",
             span,
             "compute the formatting flags for the current bar",
+        );
+        true
+    }
+
+    /// The bars before the first one have no value, and a style is never `na`.
+    fn reject_output_style_history(&mut self, value: &HirExpr, span: Span) -> bool {
+        if !value.ty.is_output_style() {
+            return false;
+        }
+        self.error(
+            codes::E0209,
+            format!(
+                "history references are not defined for built-in {} values",
+                value.ty.describe()
+            ),
+            span,
+            "use the value of the current bar",
         );
         true
     }
@@ -3104,15 +3256,16 @@ impl<'r> Analyzer<'r> {
 
     /// Whether `[]` refuses `target`, whose analyzed value is `value`. Every
     /// type has history; what has none is a literal, a constant, an object
-    /// field and a built-in `text_format` value. Reports the reason (`E0209`).
+    /// field and a built-in `text_format` or ticker option value. Reports the reason (`E0209`).
     pub(crate) fn reject_history_target(
         &mut self,
         target: &ast::Expr,
         value: &HirExpr,
         span: Span,
     ) -> bool {
-        self.reject_text_format_history(value, span)
+        self.reject_option_history(value, span)
             || self.reject_object_field_history(target, value)
+            || self.reject_output_style_history(value, span)
             || self.reject_unmaterializable_history_target(target)
     }
 
@@ -3135,7 +3288,8 @@ impl<'r> Analyzer<'r> {
             // when the read executes. Non-numeric offsets are still `E0210`.
             // The read is resolved at run time against the slot's history
             // (out-of-range / `na` offset → `na`), so the static `E0233`
-            // limit does not apply.
+            // limit does not apply. A constant one still counts toward the
+            // history buffer.
             return self.analyze_history_dynamic(target, offset, span);
         };
 
@@ -3174,7 +3328,7 @@ impl<'r> Analyzer<'r> {
                     ..base
                 }
             }
-            // Compound target (`(close - open)[1]`, `close[1][2]`, ...):
+            // Compound target (`(close - open)[1]`, `(close[1])[2]`, ...):
             // materialize the expression into a hidden series slot, then
             // read the slot at the requested offset. Computed targets keep
             // their history independently of their current value qualifier.
@@ -3277,6 +3431,7 @@ impl<'r> Analyzer<'r> {
         }
         let ty = base.ty.clone();
         let direct_identifier = matches!(target_expr, ast::Expr::Ident(_));
+        let constant = self.constant_history_offset(&offset_hir);
         let kind = match base.kind {
             HirExprKind::ReadBuiltin { series, offset: 0 } if direct_identifier => {
                 HirExprKind::ReadBuiltinDynamic {
@@ -3285,6 +3440,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
             HirExprKind::ReadVar { symbol, offset: 0 } if direct_identifier => {
+                self.note_history_offset(constant, offset.span());
                 HirExprKind::ReadVarDynamic {
                     symbol,
                     offset: Box::new(offset_hir),
@@ -3301,6 +3457,7 @@ impl<'r> Analyzer<'r> {
                     "the hidden series backing this history",
                     span,
                 );
+                self.note_history_offset(constant, offset.span());
                 let slot = self.allocate_synthetic_slot(ty.clone(), span);
                 HirExprKind::MaterializeHistoryDynamic {
                     slot,
@@ -3316,6 +3473,30 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         }
+    }
+
+    /// The bars back that a constant name or a calculation on constants reads,
+    /// when a history buffer can hold them. A larger one stays with the run,
+    /// which stops at the read if it gets there.
+    fn constant_history_offset(&self, offset: &HirExpr) -> Option<u32> {
+        let bars = match self.fold_const(offset).ok()? {
+            ConstValue::Int(bars) => u32::try_from(bars).ok()?,
+            // Dropping the fraction rounds down here, as the read does.
+            ConstValue::Float(bars) if bars >= 0.0 => bars as u32,
+            _ => return None,
+        };
+        (bars <= MAX_BARS_BACK_LIMIT).then_some(bars)
+    }
+
+    /// Count a constant offset of the script's own series toward its history
+    /// buffer, as a literal is. A built-in series has no buffer.
+    fn note_history_offset(&mut self, constant: Option<u32>, span: Span) {
+        self.max_bars_back_offsets
+            .extend(constant.map(|offset| HistoryOffset {
+                offset,
+                span,
+                extended: false,
+            }));
     }
 }
 

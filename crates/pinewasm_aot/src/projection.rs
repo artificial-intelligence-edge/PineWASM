@@ -826,6 +826,8 @@ pub(crate) enum SecurityRefusal {
     Shape(HtfShapeError),
     /// Its expression is a program of its own.
     Program,
+    /// Its `calc_bars_count` makes its expression a program of its own.
+    Limited,
 }
 
 impl SecurityRefusal {
@@ -905,6 +907,10 @@ impl std::fmt::Display for SecurityRefusal {
             Self::Shape(error) => write!(f, "{error}"),
             Self::Program => f.write_str(
                 "its expression runs as a program of its own, which the module does not carry",
+            ),
+            Self::Limited => f.write_str(
+                "its `calc_bars_count` makes it run as a program of its own, which the module \
+                 does not carry",
             ),
         }
     }
@@ -1593,6 +1599,23 @@ impl StandaloneWasmProjection {
             .any(|site| *site == ChartSite::PeriodHandle)
     }
 
+    /// Whether a run can count more requests than the interpreter allows
+    /// (`docs/runtime.md`, "Counting distinct requests"). It counts the prices and
+    /// expressions of one timeframe and one pair of merge modes once.
+    pub fn exceeds_request_limit(&self) -> bool {
+        let mut counted: Vec<(&SecurityTimeframe, bool, bool)> = Vec::new();
+        for spec in &self.security_specs {
+            let call = (&spec.timeframe, spec.gaps_on, spec.lookahead_on);
+            if spec.time_open.is_none() && !counted.contains(&call) {
+                counted.push(call);
+                if counted.len() > pinewasm_hir::MAX_UNIQUE_REQUESTS {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Same-symbol requests read a lane the runtime fills, so they stop being
     /// host sites. Runs after the chart-only proof, which therefore still
     /// sees them as the host values they are everywhere else.
@@ -1619,7 +1642,11 @@ impl StandaloneWasmProjection {
                     {
                         Ok(spec) => (spec, false),
                         Err(SecurityRefusal::NotARequest) => continue,
-                        Err(refusal) => {
+                        Err(mut refusal) => {
+                            let before = pc.checked_sub(1).map(|at| &program.main().code[at]);
+                            if let Some(CsilInstr::LimitRequest { .. }) = before {
+                                refusal = SecurityRefusal::Limited;
+                            }
                             self.security_refusals.insert(pc, refusal);
                             continue;
                         }
@@ -1917,9 +1944,11 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::CallCollection { .. }
             | CsilInstr::ReadDrawingsAll { .. }
             | CsilInstr::ReadDynamicSecurity { .. }
+            | CsilInstr::ReadDynamicRequest { .. }
             | CsilInstr::ReadSecurity { .. }
             | CsilInstr::ReadSecurityExpr { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadLowerTfProgram { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::BuildFootprintRows { .. }

@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "abfb4c191280e4e2c9f67557ec9926c5c9e085c20e1ff60765cb8ce19759a92c",
+        "44691d17b2844b13f72f2533528c62934928591075705ec63db7241730c4f80c",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "3fef4849fa2b795f766a39251e950212731c02ea960dbdb349ebc822ef19a372",
+        "e803ea951a0ffc10b7956337f9c6891a7fc7acbdb3cf1e2c28444e4d92c2cd42",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "09d2b19b37b2c80794d52724799107a979288b00a895351b493422b5b86e7e2c",
+        "3b394aeab7e6604c49345a5ffa423094ebd125235f7a460640b1c907f30495ce",
     ),
 ];
 
@@ -658,14 +658,14 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-base", sha256_hex(&standalone.wasm)));
     expected_identities.push((
         "standalone-base",
-        "1472b9eef67b2f29767c0e81516ec457ead52b0d0c7104a0279457831c7fca10".to_owned(),
+        "0b0a1ab77667b32a26a3dd2c198cc11394f7605d1d4808b4a24600fff1957996".to_owned(),
     ));
     let ta = compile_csil("indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n");
     let ta_standalone = pinewasm_aot::compile_standalone_program(&ta).expect("ta standalone");
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "dca8e0b985966aab76dd44b4d4d045b72a9a17d3f0cca8397077bf1676e60a5f".to_owned(),
+        "c3553556be8b16ff4adecd7631c15134c2e576afbd1a1e7ee31e63ad58224f65".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -1948,6 +1948,22 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
             "xs = array.from(close, open)\nx = array.median(xs)\n"
         )),
         "array.median"
+    );
+    // The typed selector has the same unsupported surface as its float sibling.
+    assert_eq!(
+        feature_of(&gated("xs = array.from(2, 3, 2)\nx = array.mode(xs)\n")),
+        "array.mode"
+    );
+    assert_eq!(
+        feature_of(&gated("xs = array.from(-2, 3)\nx = array.abs(xs).get(0)\n")),
+        "array.abs"
+    );
+    // The count of a request is named beside the request that it limits.
+    assert_eq!(
+        feature_of(&gated(
+            "x = request.security(syminfo.tickerid, \"1W\", close, calc_bars_count = 5)\n"
+        )),
+        "a request with calc_bars_count, request.security"
     );
     // A drawing read back into the signal, was "NewObject".
     assert_eq!(
@@ -4977,6 +4993,42 @@ fn a_position_opened_and_stopped_inside_one_bar_is_a_closed_trade() {
     assert_eq!(num(strategy, "grossLoss"), -num(strategy, "netProfit"));
     assert_eq!(num(&strategy["position"], "size"), 0.0);
     assert_eq!(num(strategy, "openProfit"), 0.0);
+}
+
+#[test]
+fn an_entry_that_every_bar_cancels_and_places_again_fills() {
+    // Every flat bar moves the limit to two points under its close. Bars 1 to
+    // 3 do not reach it. Bar 4 falls to the limit of bar 3, 101, and the
+    // script closes the trade at the next open.
+    for cancel in ["strategy.cancel_all()", "strategy.cancel(\"L\")"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"Moved limit\", initial_capital=10000)\n\
+             if strategy.position_size == 0\n    {cancel}\n    \
+             strategy.entry(\"L\", strategy.long, limit = close - 2.0)\n\
+             else\n    strategy.close_all()\nplot(close)\n"
+        );
+        let bars = [
+            bar(0, 100.0, 100.0, 100.0, 100.0),
+            bar(1, 100.0, 101.0, 99.0, 101.0),
+            bar(2, 101.0, 102.0, 100.0, 102.0),
+            bar(3, 102.0, 103.0, 101.0, 103.0),
+            bar(4, 103.0, 103.0, 100.5, 102.0),
+            bar(5, 104.0, 104.0, 104.0, 104.0),
+        ];
+        let document = assert_trade_results("moved limit", &source, &bars, DEFAULT_ECONOMICS);
+        let rows = rows(&document);
+        assert_eq!(rows.len(), 1, "{cancel}");
+        assert_eq!(
+            (int(&rows[0], "entryBar"), num(&rows[0], "entryPrice")),
+            (4, 101.0),
+            "{cancel}"
+        );
+        assert_eq!(
+            (int(&rows[0], "exitBar"), num(&rows[0], "exitPrice")),
+            (5, 104.0),
+            "{cancel}"
+        );
+    }
 }
 
 #[test]

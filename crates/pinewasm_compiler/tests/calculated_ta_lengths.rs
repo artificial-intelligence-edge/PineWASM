@@ -697,10 +697,11 @@ fn a_price_of_a_changing_feed_may_come_from_a_helper_with_an_unused_input_length
 }
 
 /// The variables of a library are the chart's own code. A request that is the
-/// first to use the library leaves out no call of theirs.
+/// first to use the library leaves out no call of theirs. (An export cannot
+/// read the library's inputs, so the length is a constant.)
 #[test]
-fn a_library_that_a_request_uses_first_keeps_its_input_lengths() {
-    let library = "//@version=6\nlibrary(\"CalcLib\")\nn = input.int(3, minval=1)\nfloat mean = ta.sma(close, n)\nexport level() => mean\nexport twice(float p) =>\n    unused = ta.sma(p, n)\n    p * 2\n";
+fn a_library_that_a_request_uses_first_keeps_its_own_calls() {
+    let library = "//@version=6\nlibrary(\"CalcLib\")\nconst int n = 3\nfloat mean = ta.sma(close, n)\nexport level() => mean\nexport twice(float p) =>\n    unused = ta.sma(p, n)\n    p * 2\n";
     let libraries = vec![("me/CalcLib/1".to_string(), library.to_string())];
     let source = |first: &str| {
         format!(
@@ -708,14 +709,10 @@ fn a_library_that_a_request_uses_first_keeps_its_input_lengths() {
         )
     };
     let requested = source("request.security(syminfo.tickerid, \"1D\", L.twice(close))");
-    let mut found = Vec::new();
-    for selected in [&[][..], &[(0, 9)][..]] {
-        let values = plots(&run_with(&requested, &libraries, selected));
-        let expected = plots(&run_with(&source("0"), &libraries, selected));
-        assert_eq!(values, expected);
-        found.push(values);
-    }
-    assert_ne!(found[0], found[1]);
+    let values = plots(&run_with(&requested, &libraries, &[]));
+    let expected = plots(&run_with(&source("0"), &libraries, &[]));
+    assert_eq!(values, expected);
+    assert_ne!(values[0].first(), values[0].last(), "the average moves");
 }
 
 /// A chart call and a request for another symbol reach one target through
@@ -1106,11 +1103,12 @@ fn a_float_input_in_int_arithmetic_is_not_frozen() {
 }
 
 #[test]
-fn a_series_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
+fn a_parameter_forwarding_a_direct_input_preserves_the_length_guard() {
     for func in ["wma", "ema", "hma", "rma"] {
+        let qualifier = if func == "wma" { "series" } else { "simple" };
         let source = format!(
             "//@version=6\nindicator('Guarded length')\nn = input.int(0)\n\
-             f(series int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
+             f({qualifier} int len) => len >= 2 ? ta.{func}(close, len) : close\nplot(f(n))\n"
         );
         let reference = plots(&run(
             &script("", &format!("plot(close)\nplot(ta.{func}(close, 3))")),
@@ -2359,8 +2357,8 @@ fn a_series_helper_parameter_has_no_formula() {
     for (call, version) in [
         ("ta.change(close, len)", 0),
         ("ta.sma(close, len)", 0),
-        ("ta.rsi(close, len)", 9),
-        ("ta.ema(close, math.max(len, 2))", 9),
+        ("ta.cci(close, len)", 9),
+        ("ta.cci(close, math.max(len, 2))", 9),
     ] {
         let source = script(&format!("f(series int len) => {call}\n"), "plot(f(n + 1))");
         let program = program(&source);

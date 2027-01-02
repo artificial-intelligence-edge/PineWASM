@@ -389,7 +389,6 @@ fn an_unknown_function_in_an_uncalled_function_is_an_error() {
         "math.pi.m",
         "syminfo.tickerid.contains",
         "close.push",
-        "line.all.m",
         "f0.m",
         "color.red.m",
     ] {
@@ -397,6 +396,18 @@ fn an_unknown_function_in_an_uncalled_function_is_an_error() {
         let body = format!("f0() => 1\nf() => «{name}»(1)");
         refused_like_called(&body, "f()", &[("E0202", &message)]);
     }
+    // A list of drawings is a receiver of its own type.
+    refused_like_called(
+        "f() => «line.all.m»(1)",
+        "f()",
+        &[("E0237", "type `array<line>` has no method `m`")],
+    );
+    // An import with the name of the namespace does not hide the list.
+    let source = library("export m(int x) => x");
+    let main = "import P/L1/1 as line\nf() => line.all.m(1)\ng() => line.all.size()\nplot(close)";
+    let found = errors(&linked(main, &[&source]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "E0237");
     refused_like_called(
         "f() => «nope»(«nosuch»)",
         "f()",
@@ -800,27 +811,29 @@ fn an_import_without_that_function_is_an_error_in_an_uncalled_function() {
 #[test]
 fn the_names_of_a_library_that_was_not_supplied_are_not_reported() {
     let uses = "import P/Missing/1 as k\n\
-        export f() => k.kf(2)\n\
-        export g(int z) => k.KT.new(1).v + z\n\
-        export h() => k.E.a\n\
-        export i() => close.km()\n";
-    let source = library(&format!("{uses}export ok(int x) => x"));
-    let main = "import P/L1/1 as l\nplot(l.ok(1))";
-    assert_eq!(linked(main, &[&source]), []);
-    // The other names in the library are still checked.
-    let (source, places) = marked(1, &library(&format!("{uses}export ok(int x) => «nosuch»")));
-    let main = "import P/L1/1 as l\nplot(close)";
-    let expected = at_places(&[NOSUCH], &places, "the other names");
-    assert_eq!(errors(&linked(main, &[&source])), expected);
-    // On its own, the library is refused for the import alone. So is a script.
-    for text in [
-        library(uses),
-        script("import P/Missing/1 as k\nf() => k.kf(2)\nplot(close)"),
+        f() => k.kf(2)\n\
+        g(int z) => k.KT.new(1).v + z\n\
+        h() => k.E.a\n\
+        i() => close.km()\n";
+    let missing = "unresolved import `P/Missing/1`";
+    for main in [
+        script(&format!("{uses}plot(close)")),
+        library(&format!("{uses}export ok(int x) => x")),
     ] {
-        let found = errors(&compile(&text, CompileOptions::default()).diagnostics);
+        let found = errors(&compile(&main, CompileOptions::default()).diagnostics);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].1, "unresolved import `P/Missing/1`");
+        assert_eq!(found[0].1, missing);
     }
+    // The other names are still checked.
+    let main = script(&format!("{uses}j() => nosuch\nplot(close)"));
+    let found = errors(&compile(&main, CompileOptions::default()).diagnostics);
+    let messages: Vec<_> = found.iter().map(|error| error.1.as_str()).collect();
+    assert_eq!(messages, [missing, NOSUCH.1]);
+    // Inside a linked library, the import alone stops the compile.
+    let source = library(&format!("{uses}export ok(int x) => nosuch"));
+    let found = errors(&linked("import P/L1/1 as l\nplot(l.ok(1))", &[&source]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, missing);
 }
 
 /// Recursion that leads through an import is left to a call.

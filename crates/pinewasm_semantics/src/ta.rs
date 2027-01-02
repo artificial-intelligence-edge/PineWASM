@@ -12,6 +12,17 @@ enum TaLengthArg {
     Dynamic(HirExpr, Option<i64>),
 }
 
+/// Where a `timeframe.change` lowering comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeframeChange {
+    /// A call in the script.
+    Written,
+    /// The anchor that a `ta.vwap(...)` call leaves out.
+    ImplicitAnchor,
+    /// The daily start of the variable `ta.vwap`. Its first run is a start.
+    RunningDay,
+}
+
 /// How a run-constant integer TA parameter follows the selected inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaParamInput {
@@ -318,6 +329,14 @@ impl<'r> Analyzer<'r> {
     /// `switch` arm.
     fn call_may_be_skipped(&self) -> bool {
         !self.assignment_controls.is_empty() || self.conditional_operand_depth > 0
+    }
+
+    /// Whether a condition that can change from bar to bar decides if the call
+    /// being analyzed runs: the calls that report `W0004` or `W0008`. A branch
+    /// that an input or a constant controls runs on every bar or on none, so
+    /// unlike [`Self::call_may_be_skipped`] this does not count it.
+    fn call_can_skip_bars(&self) -> bool {
+        self.in_conditional_branch() || self.conditional_stateful_context.is_some()
     }
 
     /// A lower bound of a length formula over the values its inputs can be
@@ -794,6 +813,15 @@ impl<'r> Analyzer<'r> {
                         "the window size is fixed at compile time",
                     );
                 }
+                if param.max_qualifier == Qualifier::Simple
+                    && self.limited_qualifier(&hir, Qualifier::Simple) == Qualifier::Series
+                {
+                    return e0219(
+                        self,
+                        format!("must be a simple int, found series {}", hir.ty.describe()),
+                        "expected a simple, input, or const int",
+                    );
+                }
                 if !allow_dynamic {
                     self.defer_baked_value_at(&hir, func.name, param.name, arg.span());
                 }
@@ -945,11 +973,13 @@ impl<'r> Analyzer<'r> {
                     let length = Self::signed_length(hir, negated, arg.span());
                     return Some(TaLengthArg::Dynamic(length, None));
                 }
-                e0219(
-                    self,
-                    "must be an int literal".to_string(),
-                    "the window size is fixed at compile time",
+                let diag = Diagnostic::error(
+                    codes::E0219,
+                    format!("invalid `{}` length: must be an int literal", func.name),
                 )
+                .with_label(arg.span(), "the window size is fixed at compile time");
+                self.diagnostics.push(Self::with_names_note(diag, arg));
+                None
             }
         }
     }
@@ -978,7 +1008,7 @@ impl<'r> Analyzer<'r> {
         // Every timeframe, literal or not, is lowered onto `time(timeframe)`
         // (`analyze_timeframe_change`), which validates a literal one.
         if ta == TaFunc::TimeframeChange && args.len() == 1 {
-            return self.analyze_timeframe_change(func, args[0], span);
+            return self.analyze_timeframe_change(args[0], span, TimeframeChange::Written);
         }
         // The length's declared qualifier decides whether a length that has no
         // value before the first bar takes a run-time route, so the published
@@ -996,19 +1026,22 @@ impl<'r> Analyzer<'r> {
         }
         if length_qualifier == Some(Qualifier::Simple) && ta == TaFunc::Ema && args.len() == 2 {
             let length = &args[1];
+            // A series parameter can carry a literal or an input binding
+            // after inlining. Check its actual qualifier before either fixed
+            // route can turn that value into an engine length.
+            if self.ast_reads_series_name(length) {
+                return self.analyze_simple_length_ema(func, args, span);
+            }
             // Direct inputs bind to the engine. Calculated lengths depending
-            // on input defaults use the simple-int EMA path when eligible; it
-            // checks the length when the call runs. Keep fixed analysis for
-            // series reads and, for a request's secondary context or the host,
-            // for out-of-range calculated defaults so it can issue the
-            // corresponding diagnostic.
+            // on input defaults use the simple-int EMA path when eligible.
+            // Keep the fixed diagnostic for out-of-range calculated defaults
+            // in a request's secondary context or on the host.
             let fixed = match self.ast_known_int(length) {
                 Some((value, uses_input_default)) => {
-                    self.ast_reads_series_name(length)
-                        || (!self.keeps_runtime_length(length, TA_LENGTH_RANGE)
-                            && (!uses_input_default
-                                || (self.in_request_expression
-                                    && !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value))))
+                    !self.keeps_runtime_length(length, TA_LENGTH_RANGE)
+                        && (!uses_input_default
+                            || (self.in_request_expression
+                                && !(TA_LENGTH_RANGE.0..=TA_LENGTH_RANGE.1).contains(&value)))
                 }
                 None => false,
             };
@@ -1033,10 +1066,9 @@ impl<'r> Analyzer<'r> {
         if ta == TaFunc::Wma && args.len() == 2 && self.loop_depth > 0 {
             return self.analyze_looped_wma(func, args, span);
         }
-        // `ta.vwap(...)` shares one registry entry across three tags; the scalar
-        // forms map to `VwapSource`/`VwapAnchored`, while the 3-arg banded form
-        // maps to tuple-only `VwapBands` (rejected as a scalar value below).
-        let ta = Self::vwap_tag_for_arity(ta, args.len());
+        if matches!(ta, TaFunc::Mom | TaFunc::Roc) && self.call_can_skip_bars() {
+            return self.analyze_skipped_lag(func, ta, args, span);
+        }
         // A tuple-returning function is only valid as a destructuring RHS.
         if ta.is_tuple() {
             self.diagnostics.push(
@@ -1120,6 +1152,8 @@ impl<'r> Analyzer<'r> {
     /// A call needs a previous execution to report a change. A timeframe
     /// shorter than the chart's gives `na` on every bar, so the previous
     /// opening time alone cannot distinguish those bars from the first call.
+    /// For [`TimeframeChange::RunningDay`] the first execution counts as a
+    /// change, so there is no `%tfcN_seen`: `%tfcN_prev` is `na` then.
     ///
     /// A literal timeframe, or one that folds to a `const` string, goes to
     /// `time` as a literal so a standalone WebAssembly module can serve a
@@ -1131,11 +1165,15 @@ impl<'r> Analyzer<'r> {
     /// a different time. This compiler's rule for that case is the one stated above.
     fn analyze_timeframe_change(
         &mut self,
-        func: &BuiltinFunction,
         arg: &ast::Expr,
         span: Span,
+        form: TimeframeChange,
     ) -> HirExpr {
-        if self.reject_stateful_in_loop("stateful `timeframe.change`", span) {
+        // The call that a compiler-supplied anchor belongs to was checked and
+        // noted under its own name, at this same span.
+        if form == TimeframeChange::Written
+            && self.reject_stateful_in_loop("stateful `timeframe.change`", span)
+        {
             let _ = self.analyze_expr(arg);
             return self.error_expr(span);
         }
@@ -1164,6 +1202,7 @@ impl<'r> Analyzer<'r> {
                 })
                 .collect(),
             type_args: Vec::new(),
+            generic: false,
             span,
         };
         let binary = |op: ast::BinaryOp, lhs: ast::Expr, rhs: ast::Expr| ast::Expr::Binary {
@@ -1184,7 +1223,7 @@ impl<'r> Analyzer<'r> {
         let timeframe = if let ast::Expr::Str { .. } = arg {
             // `E0219` when the literal does not name a timeframe.
             if self
-                .ta_const_timeframe(func.name, "timeframe", arg)
+                .ta_const_timeframe("timeframe.change", "timeframe", arg)
                 .is_none()
             {
                 return self.error_expr(span);
@@ -1215,7 +1254,7 @@ impl<'r> Analyzer<'r> {
                     span: arg_span,
                 };
                 if self
-                    .ta_const_timeframe(func.name, "timeframe", &literal)
+                    .ta_const_timeframe("timeframe.change", "timeframe", &literal)
                     .is_none()
                 {
                     return self.error_expr(span);
@@ -1247,17 +1286,29 @@ impl<'r> Analyzer<'r> {
                 read(&tf)
             }
         };
-        self.warn_if_not_executed_every_bar(
-            "`timeframe.change` call",
-            "this call's series state",
-            span,
-        );
+        // A compiler-supplied anchor has no separate source call to warn on.
+        if form == TimeframeChange::Written {
+            self.warn_if_not_executed_every_bar(
+                "`timeframe.change` call",
+                "this call's series state",
+                span,
+            );
+        }
 
         let prev = format!("{base}_prev");
         let seen = format!("{base}_seen");
         let bucket = format!("{base}_bucket");
         let changed = base;
-        let lowered = [
+        let mut opens = binary(
+            ast::BinaryOp::Or,
+            call("na", vec![read(&prev)]),
+            binary(ast::BinaryOp::Ne, read(&bucket), read(&prev)),
+        );
+        let needs_seen = form != TimeframeChange::RunningDay;
+        if needs_seen {
+            opens = binary(ast::BinaryOp::And, read(&seen), opens);
+        }
+        let mut lowered = vec![
             ast::Stmt::Assign {
                 name: ident(prev.clone()),
                 value: ast::Expr::Na { span },
@@ -1270,41 +1321,35 @@ impl<'r> Analyzer<'r> {
                 }),
                 span,
             },
-            ast::Stmt::Assign {
-                name: ident(seen.clone()),
-                value: ast::Expr::Bool { value: false, span },
-                is_var: true,
-                is_varip: false,
-                annotation: None,
-                span,
-            },
             // The bucket's opening time: opening times taken under
             // different timeframes stay comparable when the timeframe
             // changes between bars.
             declare(&bucket, call("time", vec![timeframe])),
-            declare(
-                &changed,
-                binary(
-                    ast::BinaryOp::And,
-                    read(&seen),
-                    binary(
-                        ast::BinaryOp::Or,
-                        call("na", vec![read(&prev)]),
-                        binary(ast::BinaryOp::Ne, read(&bucket), read(&prev)),
-                    ),
-                ),
-            ),
+            declare(&changed, opens),
             ast::Stmt::Reassign {
                 name: ident(prev),
                 value: read(&bucket),
                 span,
             },
-            ast::Stmt::Reassign {
+        ];
+        if needs_seen {
+            lowered.insert(
+                1,
+                ast::Stmt::Assign {
+                    name: ident(seen.clone()),
+                    value: ast::Expr::Bool { value: false, span },
+                    is_var: true,
+                    is_varip: false,
+                    annotation: None,
+                    span,
+                },
+            );
+            lowered.push(ast::Stmt::Reassign {
                 name: ident(seen),
                 value: ast::Expr::Bool { value: true, span },
                 span,
-            },
-        ];
+            });
+        }
         for stmt in &lowered {
             if let Some(stmt) = self.analyze_stmt(stmt) {
                 self.pending_stmts.push(stmt);
@@ -1538,6 +1583,130 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// `ta.mom` or `ta.roc` behind a condition that can skip bars. Like
+    /// `source[length]`, the past value is the last one the call stored as of
+    /// `length` bars ago, so the call reads the history of a slot. The engine
+    /// state of the other form counts the bars that ran the call.
+    ///
+    /// Momentum is the difference that `ta.change` calculates. The rate of
+    /// change needs the past value twice, and a length that follows an input
+    /// may size only one read, so a second slot holds that value for the bar.
+    #[inline(never)]
+    fn analyze_skipped_lag(
+        &mut self,
+        func: &BuiltinFunction,
+        ta: TaFunc,
+        args: &[&ast::Expr],
+        span: Span,
+    ) -> HirExpr {
+        if !self.check_engine_call(func, args, span) {
+            return self.error_expr(span);
+        }
+        let param = &func.ta_engine.as_ref().expect("checked signature")[1];
+        let TaParamKind::ConstInt { min, max, .. } = param.kind else {
+            unreachable!("the second parameter of a lag is its length");
+        };
+        let source = self.ta_source_argument(func.name, "source", args[0]);
+        let mode = IntArgumentMode {
+            allow_runtime: true,
+            validate_direct_input_on_call: false,
+            pivot_width: false,
+            simple_runtime: true,
+            window_equals_fixed: true,
+        };
+        let length = self.ta_int_argument(func.name, param.name, args[1], min..=max, true, mode);
+        let Some((source, _)) = source else {
+            return self.error_expr(span);
+        };
+        let float = |kind| HirExpr {
+            kind,
+            ty: Type::Float,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let read = |slot: SeriesSlot| {
+            float(HirExprKind::ReadVar {
+                symbol: SymbolId(slot.0),
+                offset: 0,
+            })
+        };
+        let slot = self.allocate_synthetic_slot(Type::Float, span);
+        let length = match length {
+            IntArgument::Rejected => return self.error_expr(span),
+            IntArgument::Fixed(length, input) => {
+                if let Some(input) = input {
+                    self.push_ta_param_input(
+                        input,
+                        pinewasm_hir::TaInputTarget::Change { slot: slot.0 },
+                        args[1].span(),
+                        func.name,
+                        param.name,
+                    );
+                }
+                Ok(length as u32)
+            }
+            // No request for another symbol evaluates a call that can be
+            // skipped, so none needs the default.
+            IntArgument::Runtime(length, _) => Err(Box::new(length)),
+            IntArgument::OnCall(..) => unreachable!("the history read takes every length"),
+        };
+        self.warn_if_not_executed_every_bar(
+            &format!("`{}` call", func.name),
+            "this call's series state",
+            span,
+        );
+        if ta == TaFunc::Mom {
+            let func = TaFunc::Change;
+            let source = Box::new(source);
+            return float(match length {
+                Ok(length) => HirExprKind::TaCall {
+                    func,
+                    slot,
+                    source,
+                    length,
+                },
+                Err(length) => HirExprKind::TaCallDynamic {
+                    func,
+                    slot,
+                    source,
+                    length,
+                },
+            });
+        }
+        debug_assert_eq!(ta, TaFunc::Roc);
+        let binary = |op, lhs, rhs| {
+            float(HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        };
+        let past = self.allocate_synthetic_slot(Type::Float, span);
+        // Each form stores the source, then gives the value `length` bars
+        // back. Loop tests and requests know both as calls that keep state.
+        let source = Box::new(source);
+        let earlier = float(match length {
+            Ok(offset) => HirExprKind::MaterializeHistory {
+                slot,
+                expr: source,
+                offset,
+            },
+            Err(length) => HirExprKind::TaCallDynamic {
+                func: TaFunc::ValueWhen,
+                slot,
+                source,
+                length,
+            },
+        });
+        let change = binary(BinOp::Sub, read(slot), read(past));
+        let hundred = float(HirExprKind::ConstFloat(100.0));
+        let scaled = binary(BinOp::Mul, hundred, change);
+        float(HirExprKind::EvalSequence {
+            bindings: vec![(past, earlier)],
+            result: Box::new(binary(BinOp::Div, scaled, read(past))),
+        })
+    }
+
     fn analyze_simple_length_ema(
         &mut self,
         func: &BuiltinFunction,
@@ -1554,20 +1723,22 @@ impl<'r> Analyzer<'r> {
             return self.error_expr(span);
         };
         let length = self.analyze_expr(args[1]);
+        let found = self.limited_qualifier(&length, Qualifier::Simple);
         self.defer_temporal_fixedness_at(&length, func.name, "length", args[1].span());
         if length.ty.is_error() {
             return self.error_expr(span);
         }
-        if length.ty != Type::Int || length.qualifier > Qualifier::Simple {
-            self.e0219(
-                func.name,
-                "length",
+        if length.ty != Type::Int || found > Qualifier::Simple {
+            self.error(
+                codes::E0219,
                 format!(
-                    "must be a simple int, found {} {}",
-                    length.qualifier.describe(),
+                    "invalid `{}` argument `length`: must be a simple int, found {} {}",
+                    func.name,
+                    found.describe(),
                     length.ty.describe()
                 ),
                 args[1].span(),
+                "expected a simple, input, or const int",
             );
             return self.error_expr(span);
         }
@@ -1718,19 +1889,6 @@ impl<'r> Analyzer<'r> {
     /// [`TaFunc::engine_result_arity`] — and reports the element type and
     /// arity for the caller's arity check. Every tuple element is
     /// `series float`.
-    /// Resolve `ta.vwap`'s overload by its (dense, post-binding) argument
-    /// count. The explicit `ta.vwap` analyzer normally handles this before the
-    /// generic TA path; this stays as a defensive fallback for callers that
-    /// already resolved the shared registry entry.
-    pub(crate) fn vwap_tag_for_arity(ta: TaFunc, argc: usize) -> TaFunc {
-        match ta {
-            TaFunc::Vwap if argc >= 3 => TaFunc::VwapBands,
-            TaFunc::Vwap if argc == 2 => TaFunc::VwapAnchored,
-            TaFunc::Vwap if argc == 1 => TaFunc::VwapSource,
-            other => other,
-        }
-    }
-
     pub(crate) fn analyze_ta_tuple_call(
         &mut self,
         func: &BuiltinFunction,
@@ -1744,7 +1902,6 @@ impl<'r> Analyzer<'r> {
             None => return TupleRhs::Error,
         };
         let args = bound.as_slice();
-        let ta = Self::vwap_tag_for_arity(ta, args.len());
         match self.build_ta_engine_call(func, ta, args, span, false) {
             Some(EngineCall::RuntimeLength { .. }) => {
                 unreachable!("tuple calls do not allow a run-time length")
@@ -1810,10 +1967,34 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Build one of the overloaded function signatures for `ta.vwap(...)`.
-    /// The registry is keyed by name, so the call analyzer intercepts these
-    /// overloads instead of trying to store all signatures under one key.
-    pub(crate) fn ta_vwap_overload(ta: TaFunc, params: Vec<TaParam>) -> BuiltinFunction {
+    /// Check written positions and names before binding. A named anchor
+    /// without a source is still an anchor, and the missing source must be
+    /// diagnosed independently.
+    fn vwap_supplied(args: &[ast::CallArg], index: usize) -> bool {
+        args.get(index).is_some_and(|arg| arg.name.is_none())
+            || args.iter().any(|arg| {
+                arg.name
+                    .as_ref()
+                    .is_some_and(|n| n.name == VWAP_PARAM_NAMES[index])
+            })
+    }
+
+    /// Supplying the multiplier selects the tuple even when the optional
+    /// anchor was skipped by name. Share this decision across all call sites.
+    pub(crate) fn ta_vwap_bands(args: &[ast::CallArg]) -> bool {
+        Self::vwap_supplied(args, 2)
+    }
+
+    /// Bind only the written arguments. An omitted anchor is a stateful
+    /// expression in the call's context.
+    fn ta_vwap_overload(ta: TaFunc, args: &[ast::CallArg]) -> BuiltinFunction {
+        let mut params = vec![TaParam::new(VWAP_PARAM_NAMES[0], TaParamKind::Source)];
+        if Self::vwap_supplied(args, 1) {
+            params.push(TaParam::new(VWAP_PARAM_NAMES[1], TaParamKind::Condition));
+        }
+        if ta == TaFunc::VwapBands {
+            params.push(TaParam::new(VWAP_PARAM_NAMES[2], TaParamKind::Source));
+        }
         BuiltinFunction {
             name: "ta.vwap",
             params: Vec::new(),
@@ -1825,81 +2006,37 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    pub(crate) fn ta_vwap_source_param() -> TaParam {
-        TaParam::new(VWAP_PARAM_NAMES[0], TaParamKind::Source)
+    fn implicit_vwap_anchor(ta: TaFunc, argc: usize) -> bool {
+        matches!(
+            (ta, argc),
+            (TaFunc::VwapAnchored, 1) | (TaFunc::VwapBands, 2)
+        )
     }
 
-    pub(crate) fn ta_vwap_anchor_param() -> TaParam {
-        TaParam::new(VWAP_PARAM_NAMES[1], TaParamKind::Condition)
-    }
-
-    pub(crate) fn ta_vwap_stdev_mult_param() -> TaParam {
-        TaParam::new(VWAP_PARAM_NAMES[2], TaParamKind::Source)
-    }
-
-    /// `ta.vwap(source)` and `ta.vwap(source, anchor)` scalar overloads. The
-    /// bare variable-style `ta.vwap` continues to resolve through the registry
-    /// as a zero-operand TA engine call over `hlc3`.
     pub(crate) fn analyze_ta_vwap_function_call(
         &mut self,
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
-        match args.len() {
-            1 => {
-                let func =
-                    Self::ta_vwap_overload(TaFunc::VwapSource, vec![Self::ta_vwap_source_param()]);
-                self.analyze_ta_engine_call(&func, TaFunc::VwapSource, args, span)
+        if !(1..=3).contains(&args.len()) {
+            self.error(
+                codes::E0204,
+                format!("`ta.vwap` expects 1 to 3 argument(s), found {}", args.len()),
+                span,
+                "expected 1 to 3 argument(s)",
+            );
+            for arg in args {
+                let _ = self.analyze_expr(&arg.value);
             }
-            2 => {
-                let func = Self::ta_vwap_overload(
-                    TaFunc::VwapAnchored,
-                    vec![Self::ta_vwap_source_param(), Self::ta_vwap_anchor_param()],
-                );
-                self.analyze_ta_engine_call(&func, TaFunc::VwapAnchored, args, span)
-            }
-            3 => {
-                let func = Self::ta_vwap_overload(
-                    TaFunc::VwapBands,
-                    vec![
-                        Self::ta_vwap_source_param(),
-                        Self::ta_vwap_anchor_param(),
-                        Self::ta_vwap_stdev_mult_param(),
-                    ],
-                );
-                let defaults = Self::ta_engine_defaults(&func, span);
-                let bound = match self.bind_ta_engine_args(&func, &defaults, args, span) {
-                    Some(a) => a,
-                    None => return self.error_expr(span),
-                };
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0225,
-                        "`ta.vwap` with `stdev_mult` returns a tuple; destructure it with `[vwap, upper, lower] = ta.vwap(...)`",
-                    )
-                    .with_label(
-                        span,
-                        "a tuple-returning call cannot be used as a scalar value",
-                    ),
-                );
-                for arg in bound {
-                    let _ = self.analyze_expr(arg);
-                }
-                self.error_expr(span)
-            }
-            _ => {
-                self.error(
-                    codes::E0204,
-                    format!("`ta.vwap` expects 1 to 3 argument(s), found {}", args.len()),
-                    span,
-                    "expected 1 to 3 argument(s)",
-                );
-                for arg in args {
-                    let _ = self.analyze_expr(&arg.value);
-                }
-                self.error_expr(span)
-            }
+            return self.error_expr(span);
         }
+        let ta = if Self::ta_vwap_bands(args) {
+            TaFunc::VwapBands
+        } else {
+            TaFunc::VwapAnchored
+        };
+        let func = Self::ta_vwap_overload(ta, args);
+        self.analyze_ta_engine_call(&func, ta, args, span)
     }
 
     pub(crate) fn analyze_ta_vwap_tuple_call(
@@ -1907,14 +2044,7 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> TupleRhs {
-        let func = Self::ta_vwap_overload(
-            TaFunc::VwapBands,
-            vec![
-                Self::ta_vwap_source_param(),
-                Self::ta_vwap_anchor_param(),
-                Self::ta_vwap_stdev_mult_param(),
-            ],
-        );
+        let func = Self::ta_vwap_overload(TaFunc::VwapBands, args);
         self.analyze_ta_tuple_call(&func, TaFunc::VwapBands, args, span)
     }
 
@@ -1969,26 +2099,43 @@ impl<'r> Analyzer<'r> {
             .collect()
     }
 
-    /// Build the bare **variable** `ta.vwap` call site: a zero-operand
-    /// `TaFunc::Vwap` state (empty params) reading `hlc3` cumulatively from bar
-    /// 0. Applies the same in-loop rejection and not-every-bar warning as the
+    /// Build the bare **variable** `ta.vwap`: the anchored engine call over
+    /// `hlc3`, which starts again each day and has a value from its first run
+    /// on. Applies the same in-loop rejection and not-every-bar warning as the
     /// generic engine path.
     pub(crate) fn build_bare_vwap_call(&mut self, func: &BuiltinFunction, span: Span) -> HirExpr {
         if self.reject_stateful_in_loop("stateful `ta.vwap`", span) {
             return self.error_expr(span);
         }
         self.warn_if_not_executed_every_bar("`ta.vwap`", "this call's series state", span);
+        let source = HirExpr {
+            kind: HirExprKind::ReadBuiltin {
+                series: BuiltinSeries::Hlc3,
+                offset: 0,
+            },
+            ty: Type::Float,
+            qualifier: Qualifier::Series,
+            span,
+        };
+        let day = ast::Expr::Str {
+            value: "1D".into(),
+            span,
+        };
+        let anchor = self.analyze_timeframe_change(&day, span, TimeframeChange::RunningDay);
+        if anchor.ty.is_error() {
+            return self.error_expr(span);
+        }
         let state = self.ta_states.len() as u32;
         self.ta_states.push(TaStateDecl {
-            func: TaFunc::Vwap,
+            func: TaFunc::VwapAnchored,
             params: Vec::new(),
             runtime_params: 0,
         });
         HirExpr {
             kind: HirExprKind::CallTaState {
-                func: TaFunc::Vwap,
+                func: TaFunc::VwapAnchored,
                 state,
-                args: Vec::new(),
+                args: vec![source, anchor],
             },
             ty: func.ret.clone(),
             qualifier: Qualifier::Series,
@@ -2123,6 +2270,21 @@ impl<'r> Analyzer<'r> {
                                 };
                             }
                             runtime_args.push(hir);
+                            if Self::implicit_vwap_anchor(ta, sig.len()) && runtime_args.len() == 1
+                            {
+                                // The same bucket state and requested context as a
+                                // written timeframe.change("1D"), between source and
+                                // multiplier. Old VwapSource artifacts keep their sum.
+                                let day = ast::Expr::Str {
+                                    value: "1D".into(),
+                                    span,
+                                };
+                                runtime_args.push(self.analyze_timeframe_change(
+                                    &day,
+                                    span,
+                                    TimeframeChange::ImplicitAnchor,
+                                ));
+                            }
                         }
                         None => ok = false,
                     }
@@ -2205,9 +2367,7 @@ impl<'r> Analyzer<'r> {
                     }
                 },
                 TaParamKind::ConstFloat { positive, optional } => match arg {
-                    // An omitted optional const float bakes no param (its
-                    // presence/absence selects an overload, e.g. `ta.vwap`'s
-                    // `stdev_mult` gating the banded tuple form).
+                    // An omitted optional constant float bakes no parameter.
                     None => debug_assert!(optional, "non-optional const float was omitted"),
                     Some(arg) => {
                         let kind = FloatParameter {
@@ -2431,6 +2591,58 @@ impl<'r> Analyzer<'r> {
             span,
             "this argument is fixed for the run",
         );
+    }
+
+    /// [`Self::e0219`] for an argument that needs a value at compile time and has
+    /// none.
+    fn e0219_not_known(
+        &mut self,
+        func_name: &str,
+        param_name: &str,
+        reason: &str,
+        arg: &ast::Expr,
+    ) {
+        let diag = Diagnostic::error(
+            codes::E0219,
+            format!("invalid `{func_name}` argument `{param_name}`: {reason}"),
+        )
+        .with_label(arg.span(), "this argument is fixed at compile time");
+        self.diagnostics.push(Self::with_names_note(diag, arg));
+    }
+
+    /// Add a note to the error for `arg`, which has no value at compile time, when
+    /// it calls a built-in with argument names. They are easy to miss as the reason.
+    fn with_names_note(diag: Diagnostic, arg: &ast::Expr) -> Diagnostic {
+        match Self::folding_call_with_names(arg) {
+            Some(callee) => diag.with_note(format!(
+                "`{callee}` is calculated at compile time only when its arguments have no names"
+            )),
+            None => diag,
+        }
+    }
+
+    /// The first call in a calculation that [`Self::ast_known_int`] or
+    /// [`Self::ast_foldable_number`] does not read because of an argument name.
+    fn folding_call_with_names(expr: &ast::Expr) -> Option<&str> {
+        match expr {
+            ast::Expr::Group { inner, .. } => Self::folding_call_with_names(inner),
+            ast::Expr::Unary { operand, .. } => Self::folding_call_with_names(operand),
+            ast::Expr::Binary { lhs, rhs, .. } => {
+                Self::folding_call_with_names(lhs).or_else(|| Self::folding_call_with_names(rhs))
+            }
+            ast::Expr::Call { callee, args, .. } => match callee.name.as_str() {
+                name @ ("int" | "float" | "nz" | "math.abs" | "math.ceil" | "math.floor"
+                | "math.max" | "math.min" | "math.round" | "math.sqrt") => {
+                    if args.iter().any(|arg| arg.name.is_some()) {
+                        return Some(name);
+                    }
+                    args.iter()
+                        .find_map(|arg| Self::folding_call_with_names(&arg.value))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Unwrap grouping parentheses and one leading unary minus around a
@@ -2749,6 +2961,38 @@ impl<'r> Analyzer<'r> {
         self.resolve_int_argument(func_name, param_name, arg, hir, bounds, bind_input, mode)
     }
 
+    /// A fixed engine parameter can support a narrower set of expressions
+    /// than its Pine type. Only the documented simple arguments constrain
+    /// function inference. A series length stays series even if it folds.
+    fn simple_ta_argument(function: &str, parameter: &str) -> bool {
+        matches!(
+            (function, parameter),
+            (
+                "ta.ema"
+                    | "ta.rma"
+                    | "ta.rsi"
+                    | "ta.hma"
+                    | "ta.atr"
+                    | "ta.rci"
+                    | "ta.kc"
+                    | "ta.kcw",
+                "length"
+            ) | ("ta.linreg", "offset")
+                | ("ta.valuewhen", "occurrence")
+                | ("ta.supertrend", "atrPeriod")
+                | ("ta.tsi", "short_length" | "long_length")
+                | ("ta.macd", "fastlen" | "slowlen" | "siglen")
+                | ("ta.dmi", "diLength" | "adxSmoothing")
+                | ("ta.bb" | "ta.bbw" | "ta.kc" | "ta.kcw", "mult")
+                | ("ta.alma", "offset" | "sigma")
+                | ("ta.sar", "start" | "inc" | "max")
+                | (
+                    "ta.percentile_linear_interpolation" | "ta.percentile_nearest_rank",
+                    "percentage"
+                )
+        )
+    }
+
     /// Resolve an int argument of a stateful builtin. `hir` is the analyzed
     /// argument without its sign; a number literal needs none. A compile-time
     /// value (a literal, a known binding, a value folded from input defaults,
@@ -2812,6 +3056,24 @@ impl<'r> Analyzer<'r> {
             other => {
                 let hir = hir.expect("an argument that is no literal is analyzed");
                 if hir.ty.is_error() {
+                    return IntArgument::Rejected;
+                }
+                if Self::simple_ta_argument(func_name, param_name)
+                    && hir.ty == Type::Int
+                    && self.limited_qualifier(&hir, Qualifier::Simple) == Qualifier::Series
+                    && (hir.qualifier < Qualifier::Series
+                        || self.ast_known_int(other).is_some()
+                        || self.ast_ta_input(other).is_some()
+                        || self.selected_ta_int_input(&hir).is_some()
+                        || (self.ast_foldable_number(other)
+                            && self.ta_known_number(&hir).is_some()))
+                {
+                    self.e0219(
+                        func_name,
+                        param_name,
+                        "must be a simple int, found series int".to_owned(),
+                        arg.span(),
+                    );
                     return IntArgument::Rejected;
                 }
                 // A run-time length is not a fixed use, so with a run-time
@@ -3031,7 +3293,14 @@ impl<'r> Analyzer<'r> {
         if let Some(hir) = &deferred {
             self.defer_temporal_fixedness_at(hir, func_name, param_name, arg.span());
         }
-        self.e0219(func_name, param_name, error, arg.span());
+        // A call reads every other int when it runs, also from a call with
+        // argument names.
+        let read_by_the_call = allow_runtime || mode.pivot_width || mode.simple_runtime;
+        if value.is_none() && !read_by_the_call {
+            self.e0219_not_known(func_name, param_name, &error, arg);
+        } else {
+            self.e0219(func_name, param_name, error, arg.span());
+        }
         IntArgument::Rejected
     }
 
@@ -3211,6 +3480,11 @@ impl<'r> Analyzer<'r> {
                 if !is_numeric(&hir.ty) {
                     let found = hir.ty.describe();
                     return refuse(self, format!("must be a number, found {found}"));
+                }
+                if parameter.limit < Qualifier::Series
+                    && self.limited_qualifier(&hir, parameter.limit) > parameter.limit
+                {
+                    return refuse(self, "must be a simple number, found series".to_string());
                 }
                 if parameter.limit == Qualifier::Series {
                     // The initial value of a variable that changes later says

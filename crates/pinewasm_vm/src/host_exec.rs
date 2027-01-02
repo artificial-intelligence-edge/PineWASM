@@ -116,6 +116,14 @@ impl Vm {
                 "per-bar request.security requires the interpreter".into(),
                 pc,
             )),
+            CsilInstr::ReadDynamicRequest { func } => Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "request.{} with per-bar identifiers requires the interpreter",
+                    func.member()
+                ),
+                pc,
+            )),
             CsilInstr::ReadSecurity {
                 selector,
                 symbol_input,
@@ -181,7 +189,9 @@ impl Vm {
                 pc,
                 budget,
             ),
-            CsilInstr::ReadRequest { func: _, selector } => self.exec_read_request(selector, pc),
+            CsilInstr::ReadRequest { func: _, selector } => {
+                self.exec_read_request(selector, pc, budget)
+            }
             CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
                 let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });
                 let value = self.build_footprint(selector, levels, pc, budget)?;
@@ -192,9 +202,14 @@ impl Vm {
                 self.push(value, pc)
             }
             CsilInstr::ReadSecurityLowerTf { selector } => {
+                self.count_intrabars(selector, pc, budget)?;
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)
             }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)
+            }
+            CsilInstr::LimitRequest { expression } => self.exec_limit_request(*expression, pc),
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,
@@ -220,7 +235,7 @@ impl Vm {
             }
             CsilInstr::ReadBuiltin { source, offset } => {
                 let value = self.read_builtin(*source, *offset);
-                self.push(value, pc)
+                self.push_unlimited_text(value, pc)
             }
             CsilInstr::ReadBuiltinDynamic { source } => self.exec_read_builtin_dynamic(*source, pc),
             // A strategy chart module's orders: the host's broker is the
@@ -985,7 +1000,8 @@ impl Vm {
                 .min(history.len() - 1);
             for offset in 0..=depth {
                 let index = crate::vm_layout::ring_cell(self.bar - offset, history.len());
-                if let Some(Value::Ref(handle)) = history.get(index) {
+                if let Some(Value::Ref(handle) | Value::HistoricalRef(handle)) = history.get(index)
+                {
                     roots.push(*handle);
                     if realtime_active
                         && index != current_index
@@ -998,7 +1014,7 @@ impl Vm {
             }
         }
         for value in self.stack.iter().chain(&self.call_args) {
-            if let Value::Ref(handle) = value {
+            if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 roots.push(*handle);
             }
         }
@@ -1277,7 +1293,7 @@ impl Vm {
             // The one-argument overload is literal text, not a format string.
             Value::String(f) if subs.is_empty() => f.clone(),
             Value::String(f) => {
-                if subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+                if subs.iter().any(|v| v.as_ref().is_some()) {
                     self.charge_extra_work(budget, f.len() as u64, pc)?;
                 }
                 self.format_message(f, subs, pc, budget)?
@@ -1434,28 +1450,26 @@ impl Vm {
                 Ok(None) => Value::Na,
                 Ok(Some((l, r))) => {
                     let combined = l.len().saturating_add(r.len());
-                    // Hard cap (like `str_repeat`): refuse to build a
-                    // string past MAX_STRING_LEN, so a doubling loop
-                    // (`s := s + s`) yields `na` instead of allocating
-                    // gigabytes.
+                    // Two strings of the script stay below this cap, and `push`
+                    // checks their characters. Long host texts can pass it:
+                    // refuse those before the result is allocated.
                     if combined > MAX_STRING_LEN {
-                        Value::Na
-                    } else {
-                        // Honest metering (like `WindowMean`): `+`
-                        // allocates `combined` bytes, so charge budget
-                        // proportional to that length. Without this a
-                        // loop of large-but-capped concatenations could
-                        // do unbounded work for a flat 1-unit cost.
-                        let extra = (combined as u64).saturating_sub(1);
-                        self.charge_extra_work(budget, extra, pc)?;
-                        self.reserve_string_bytes(combined, pc)?;
-                        // The charge already established the exact UTF-8
-                        // length. Build the result in one allocation.
-                        let mut text = String::with_capacity(combined);
-                        text.push_str(l);
-                        text.push_str(r);
-                        Value::String(text)
+                        return Err(self.string_length_error(pc));
                     }
+                    // Honest metering (like `WindowMean`): `+`
+                    // allocates `combined` bytes, so charge budget
+                    // proportional to that length. Without this a
+                    // loop of large-but-capped concatenations could
+                    // do unbounded work for a flat 1-unit cost.
+                    let extra = (combined as u64).saturating_sub(1);
+                    self.charge_extra_work(budget, extra, pc)?;
+                    self.reserve_string_bytes(combined, pc)?;
+                    // The charge already established the exact UTF-8
+                    // length. Build the result in one allocation.
+                    let mut text = String::with_capacity(combined);
+                    text.push_str(l);
+                    text.push_str(r);
+                    Value::String(text)
                 }
                 Err(crate::vm_ops::OpMismatch) => {
                     return Err(self.fail(
@@ -1540,10 +1554,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
             if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                Some(source),
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security(
@@ -1573,10 +1597,20 @@ impl Vm {
             spec.calendar_months,
             pc,
         )?;
+        self.prepare_request_counts(pc, budget)?;
         if let Some(selector) = spec.selector {
             if let Some(value) = self.read_host_series(selector, spec.symbol_input, pc)? {
                 return self.push(value, pc);
             }
+        } else {
+            self.count_chart_price(
+                None,
+                htf_seconds,
+                calendar,
+                spec.gaps_on,
+                spec.lookahead_on,
+                pc,
+            )?;
         }
         self.check_security_timeframe(htf_seconds, pc)?;
         let value = self.read_security_expr(
@@ -1600,7 +1634,9 @@ impl Vm {
         &mut self,
         selector: &str,
         pc: usize,
+        budget: &mut u64,
     ) -> Result<(), RuntimeError> {
+        self.prepare_request_counts(pc, budget)?;
         let value = self.read_host_series(selector, None, pc)?;
         self.push(value.unwrap_or(Value::Na), pc)
     }
@@ -1621,12 +1657,16 @@ impl Vm {
         let timeframe =
             self.security_timeframe(htf_seconds, timeframe_expr, calendar_months, pc)?;
         self.check_security_timeframe(timeframe.0, pc)?;
+        self.prepare_request_counts(pc, budget)?;
+        self.count_chart_price(None, timeframe.0, timeframe.1, gaps_on, lookahead_on, pc)?;
         let (program, output) = read;
+        let limit = self.request_limit(timeframe, pc)?;
         let read = crate::request_program::RequestProgramRead {
             program,
             timeframe,
             gaps_on,
             lookahead_on,
+            limit,
         };
         self.read_request_program(read, output, pc, budget)
     }

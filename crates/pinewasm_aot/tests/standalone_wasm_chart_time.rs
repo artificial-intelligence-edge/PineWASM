@@ -1007,6 +1007,27 @@ fn a_calendar_timeframe_change_still_needs_a_host() {
 }
 
 #[test]
+fn full_width_array_reductions_match_in_both_standalone_modules() {
+    let source = r#"//@version=6
+strategy("Arrays", initial_capital = 100000)
+b = 9007199254740992
+a = array.from(b+1, int(na), b+bar_index)
+plot(a.min()-b)
+plot(a.max()-b)
+plot(a.sum()-2*b)
+plot(array.sum(array.from(9223372036854775807, 1)))
+"#;
+    let bars = walk(10, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, kind).unwrap();
+        assert_matches_interpreter(source, &wasm, &bars, "60");
+    }
+}
+
+#[test]
 fn every_served_form_matches_the_interpreter_in_either_module_type() {
     let hourly = walk(120, JAN_2024 - 5 * HOUR, HOUR);
     let edges = calendar_bars();
@@ -1713,12 +1734,12 @@ fn held_budget_request(bars: &[Bar], calls: i64) -> String {
 
 #[test]
 fn timeframe_in_seconds_of_a_known_string_is_charged_for_its_length() {
-    // A held timeframe that reads as one minute and is 65,536 bytes long, the
-    // most a held input takes. The interpreter stops on the first bar at
+    // A held timeframe that reads as one minute and is 40,960 characters
+    // long, the most a string holds. The interpreter stops on the first bar at
     // some count of calls; the module must run one call fewer and stop at
     // that count. The choices that do not pick the held text cost no more
     // than the dispatch.
-    let held = format!("{}1", "0".repeat(65_535));
+    let held = format!("{}1", "0".repeat(pinewasm_hir::MAX_STRING_CHARS - 1));
     let program = compile_csil(HELD_BUDGET);
     let wasm = held_budget_module(&program, &held);
     let bars = walk(2, JAN_2024, HOUR);
@@ -1736,15 +1757,44 @@ fn timeframe_in_seconds_of_a_known_string_is_charged_for_each_byte() {
     let program = compile_csil(HELD_BUDGET);
     let bars = walk(2, JAN_2024, HOUR);
     let held = |length: i64| format!("{}1", "0".repeat(length as usize - 1));
-    let calls = 1_200;
+    let calls = 2_000;
     assert_same_budget_boundary(
-        (2, 65_536),
+        (2, 40_960),
         |length| held_budget_interpreter(&program, &bars, calls, &held(length)),
         |length| {
             let wasm = held_budget_module(&program, &held(length));
             evaluate(&wasm, held_budget_request(&bars, calls).as_bytes())
         },
     );
+}
+
+#[test]
+fn a_held_text_over_the_string_limit_is_refused() {
+    let program = compile_csil(HELD_BUDGET);
+    for (length, fits) in [(40_960, true), (40_961, false)] {
+        let held = format!("{}1", "0".repeat(length - 1));
+        let built = compile_standalone_wasm_program_with_config(
+            &program,
+            &StandaloneWasmOptions {
+                signal_plot: None,
+                module_type: StandaloneWasmModuleType::Strategy,
+            },
+            &StandaloneWasmBuildConfig {
+                held_text_inputs: [(1, held)].into_iter().collect(),
+                ..StandaloneWasmBuildConfig::default()
+            },
+        );
+        match built {
+            Ok(_) => assert!(fits, "{length}"),
+            Err(error) => {
+                assert!(!fits, "{length}: {error}");
+                assert!(
+                    error.to_string().contains("40960-character limit"),
+                    "{error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1972,6 +2022,38 @@ fn module_error(wasm: &[u8], bars: &[Bar], chart: &str, timezone: &str, session:
         serde_json::Value::from(session),
     );
     evaluate(wasm, request(bars, &fields).as_bytes()).expect_err("the module ran")
+}
+
+/// A module that reads the variable `ta.vwap` needs the exchange's days, and a
+/// request has no `tradingDay` with which a host could settle an overnight
+/// session.
+#[test]
+fn the_ta_vwap_variable_stops_where_the_day_is_not_settled() {
+    let source = concat!(
+        "strategy(\"VW\")\nplot(ta.vwap)\n",
+        "if ta.crossover(close, ta.vwap)\n    strategy.entry(\"L\", strategy.long)\n",
+        "if ta.crossunder(close, ta.vwap)\n    strategy.close(\"L\")\n",
+    );
+    let wasm = build(source).expect("standalone");
+    let hourly = walk(60, JAN_2024 + 13 * HOUR, HOUR);
+    assert!(assert_matches_interpreter(source, &wasm, &hourly, "60") > 0);
+
+    let overnight = "1700-1600:23456";
+    let interpreter = interpreter_error(source, &hourly, "60", "America/New_York", overnight);
+    assert!(
+        interpreter.starts_with("`time(\"1D\")`: PineWASM does not group these bars"),
+        "{interpreter}"
+    );
+    assert_eq!(
+        module_error(&wasm, &hourly, "60", "America/New_York", overnight),
+        "Indicator failure: where this market's session starts each requested bucket is not settled in PineWASM yet"
+    );
+    // The interpreter knows more time zones than a module carries.
+    assert!(
+        module_error(&wasm, &hourly, "60", "America/Winnipeg", "24x7").starts_with(
+            "Indicator failure: standalone WebAssembly groups bars only on a fixed-offset"
+        )
+    );
 }
 
 #[test]

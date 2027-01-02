@@ -180,6 +180,8 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::WindowExtremumDynamic { .. }
         | CsilInstr::WindowStatisticDynamic { .. }
         | CsilInstr::WindowPivotDynamic { .. } => true,
+        // How many bars a request reads.
+        CsilInstr::LimitRequest { .. } => true,
         // (source, length): the source is a float.
         CsilInstr::EmaSimpleDynamic { .. } => operand == 1,
         // (ticks per row, value area, imbalance): the percentages are floats.
@@ -231,6 +233,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::RuntimeError
         | CsilInstr::FootprintRowByPrice
         | CsilInstr::ReadDynamicSecurity { .. }
+        | CsilInstr::ReadDynamicRequest { .. }
         | CsilInstr::CallPivotPointLevels { .. }
         | CsilInstr::CopyObject { .. }
         | CsilInstr::GetField { .. }
@@ -262,6 +265,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::ReadTimeTf { .. }
         | CsilInstr::WindowMean { .. }
@@ -428,7 +432,9 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         | PureFunc::StrategyConvertToAccount
         | PureFunc::StrategyConvertToSymbol
         | PureFunc::StrategyDefaultEntryQty => false,
-        PureFunc::Ticker(func) => ticker_reads_whole_part(func, operand),
+        PureFunc::Ticker(func) | PureFunc::StructuredTicker(func) => {
+            ticker_reads_whole_part(func, operand)
+        }
         // String, color or symbol parameters only.
         PureFunc::StrTonumber
         | PureFunc::StrLength
@@ -451,6 +457,8 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         | PureFunc::ColorTFloat
         | PureFunc::TimeframeInSeconds
         | PureFunc::CastColor
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker => false,
     }
@@ -511,7 +519,7 @@ pub(crate) fn mark_requested_fractions(
 
 /// For each output of a request program, whether it is an int that may hold a
 /// fraction. An output that the analysis cannot follow may.
-pub(crate) fn fractional_outputs(request: &RequestProgram<CsilProgram>) -> Vec<bool> {
+pub fn fractional_outputs(request: &RequestProgram<CsilProgram>) -> Vec<bool> {
     let code = &request.program.main().code;
     let ints = request.outputs.iter().map(|lane| *lane == Lane::I64);
     if leaves_unchanged(code) {

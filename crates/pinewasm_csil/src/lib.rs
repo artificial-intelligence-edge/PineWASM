@@ -20,6 +20,7 @@ mod plot_table;
 mod proof_branch_view;
 mod proof_literal;
 mod proof_scalar_view;
+mod request_limits;
 mod request_selectors;
 mod ta_inputs;
 mod text;
@@ -130,6 +131,11 @@ pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
 /// everything the lower versions allow. Readers of version 8 accept only the
 /// other parameters there.
 pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
+
+/// A scalar `request.*` call that reads its identifiers from the stack, and a run
+/// that lists the host series it asked for. It includes everything the lower
+/// versions allow.
+pub const DYNAMIC_REQUEST_ABI_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
@@ -424,8 +430,9 @@ pub struct ProgramMetadata {
     /// by the VM's `DrawingRegistry`. Defaults to all-`None`.
     #[serde(default, skip_serializing_if = "DrawingCaps::is_empty")]
     pub drawing_caps: DrawingCaps,
-    /// Effective history-buffer ceiling used by runtime dynamic history-offset
-    /// checks. Defaults to `default_max_bars_back()` when the field is absent.
+    /// The history buffer that slots read at a dynamic offset start with. A
+    /// historical run that needs more starts again with a larger one. Defaults
+    /// to `default_max_bars_back()` when the field is absent.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
 }
@@ -492,7 +499,8 @@ pub struct CsilProgram {
     #[serde(default)]
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by the
-    /// `program` operand of `READ_REQUEST_PROGRAM`. Requires runtime ABI 5.
+    /// `program` operand of `READ_REQUEST_PROGRAM` and `READ_LOWER_TF_PROGRAM`.
+    /// Requires runtime ABI 5.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<CsilProgram>>,
     /// `functions[0]` is `main`, executed once per bar. User functions are
@@ -533,11 +541,12 @@ impl CsilProgram {
     /// Four things set the bound, and it is the largest of them:
     ///
     /// * `max_bars_back`, but only when the program reads a slot at a
-    ///   *dynamic* offset (`ReadUserSlotDynamic`). It caps every such read,
-    ///   and reads past it abort with `HistoryBufferLimitExceeded`, so
-    ///   nothing beyond it is observable. A program with no dynamic slot read
-    ///   cannot observe `max_bars_back` through slot history at all, so it
-    ///   does not pay for it: slots of such programs keep only the minimum ring.
+    ///   *dynamic* offset (`ReadUserSlotDynamic`). It caps every such read:
+    ///   one past it stops the bars, and a historical run starts again with a
+    ///   larger value, so nothing beyond it is observable. A program with no
+    ///   dynamic slot read cannot observe `max_bars_back` through slot history
+    ///   at all, so it does not pay for it: slots of such programs keep only
+    ///   the minimum ring.
     /// * literal `ReadUserSlot { offset }`, which is not checked at runtime
     ///   because the offset is a compile-time constant.
     /// * `WindowMean { length }` reserves `length - 1` past cells. Runtime
@@ -971,7 +980,8 @@ pub enum CsilInstr {
     /// `ta.mom` and `ta.roc` use a per-site ring for the endpoints `length`
     /// executions apart, missing ones included. The `ta.valuewhen` tags
     /// ([`reads_past_cell`]) push the cell `length` bars back as it is, for
-    /// a `ta.change` whose int or bool source must not pass through a float.
+    /// a `ta.change` whose int or bool source must not pass through a float,
+    /// and for a `ta.roc` that some bars can skip.
     WindowStatisticDynamic {
         slot: u32,
         func: TaFunc,
@@ -1259,6 +1269,36 @@ pub enum CsilInstr {
     BuildFootprintRows {
         selector: String,
     },
+
+    /// Build and push an array of the `request.security_lower_tf` values for an
+    /// `expression` that is a program of its own: entry `program` of
+    /// [`CsilProgram::request_programs`] runs over the lower-timeframe bars that the
+    /// host supplies ([`pinewasm_hir::RequestProgram::intrabars`]), and the array has
+    /// the values of its plot number `output` on those in the current chart bar.
+    /// The elements have the output's declared type. Without the bars the array is
+    /// empty. Metering: 1 unit and one for each element, plus what the run itself
+    /// cost when it is first read.
+    ReadLowerTfProgram {
+        program: u32,
+        output: u32,
+    },
+
+    /// Pop an int, the `calc_bars_count` of a request. The next instruction is the
+    /// `ReadRequestProgram` or `ReadLowerTfProgram` that it applies to: the program runs
+    /// over at most that many of the last requested bars of the history, and zero is all
+    /// of them. Of the reads that name the same `expression` and timeframe, the first one
+    /// to run with a count above zero decides for all. `expression` is the lowest-numbered
+    /// request program behind this instruction that has the same code. A count that is negative or `na` stops the run.
+    /// Metering: 1 unit.
+    LimitRequest {
+        expression: u32,
+    },
+
+    /// Pop a bool, then the strings of [`RequestFunc::identifiers`], last one first.
+    /// Push the current bar's value of the host series that they name.
+    ReadDynamicRequest {
+        func: RequestFunc,
+    },
 }
 
 // Each instruction of a program takes the room of the largest one, and the limits on
@@ -1340,6 +1380,7 @@ impl CsilInstr {
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::BuildFootprintRows { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadLowerTfProgram { .. }
             | CsilInstr::ReadPivotLevels { .. }
             | CsilInstr::ReadTimeTf { .. }
             | CsilInstr::WindowMean { .. } => Fixed { pops: 0, pushes: 1 },
@@ -1349,12 +1390,17 @@ impl CsilInstr {
             CsilInstr::ReadDynamicSecurity { .. }
             | CsilInstr::EmaSimpleDynamic { .. }
             | CsilInstr::WindowPivotDynamic { .. } => Fixed { pops: 2, pushes: 1 },
+            CsilInstr::ReadDynamicRequest { func } => Fixed {
+                pops: func.identifiers().len() as u32 + 1,
+                pushes: 1,
+            },
             CsilInstr::Dup => Fixed { pops: 1, pushes: 2 },
             CsilInstr::Pop
             | CsilInstr::StoreUserSlotCurrent { .. }
             | CsilInstr::JumpIfFalse { .. }
             | CsilInstr::JumpIfExact { .. }
             | CsilInstr::PlotF64 { .. }
+            | CsilInstr::LimitRequest { .. }
             | CsilInstr::RuntimeError => Fixed { pops: 1, pushes: 0 },
             CsilInstr::PlotStyledF64 { color_count, .. } => Payload {
                 pops: 1 + usize::from(*color_count),

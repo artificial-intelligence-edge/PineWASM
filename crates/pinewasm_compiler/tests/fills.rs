@@ -332,3 +332,30 @@ fill(hline(100), hline(0), close, low, close > 10.5 ? #00FF00 : #FF0000, color.n
         assert_eq!(rgba(value), (0, 0, 255, 70.0));
     }
 }
+
+#[test]
+fn a_bare_na_in_the_third_position_is_the_color() {
+    let errors = |call: &str| -> Vec<(String, String)> {
+        let source =
+            format!("//@version=6\nindicator(\"f\")\na = plot(high)\nb = plot(low)\n{call}\n");
+        compile(&source, CompileOptions::default())
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .map(|d| (d.code.clone().unwrap_or_default(), d.message.clone()))
+            .collect()
+    };
+    assert_eq!(errors("fill(a, b, na)"), []);
+    assert_eq!(errors("fill(a, b, na, \"Title\")"), []);
+    // `float(na)` is a number, so it selects the gradient form.
+    let gradient = "fill(a, b, float(na), low, color.red, color.blue)";
+    assert_eq!(errors(gradient), []);
+    let refused = errors("fill(a, b, na, low, color.red, color.blue)");
+    assert_eq!(
+        refused[0],
+        (
+            "E0205".to_string(),
+            "`fill` argument `title` must be string, found float".to_string()
+        )
+    );
+}

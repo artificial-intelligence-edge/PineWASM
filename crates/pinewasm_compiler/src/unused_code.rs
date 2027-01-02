@@ -600,11 +600,9 @@ fn is_whole(expr: &HirExpr, reads: &mut dyn FnMut(u32)) -> bool {
                 | PureFunc::WeekOfYear
                 | PureFunc::Calendar(_) => true,
                 PureFunc::MathFloor | PureFunc::MathCeil | PureFunc::MathRound => args.len() == 1,
-                PureFunc::Nz
-                | PureFunc::MathAbs
-                | PureFunc::MathSign
-                | PureFunc::MathMin
-                | PureFunc::MathMax => args.iter().all(|arg| is_whole(arg, reads)),
+                PureFunc::Nz | PureFunc::MathAbs | PureFunc::MathMin | PureFunc::MathMax => {
+                    args.iter().all(|arg| is_whole(arg, reads))
+                }
                 _ => false,
             },
             // Sizes and positions. An element has a result kind of its own.
