@@ -1672,14 +1672,10 @@ Each branch body is an indented block. `else if` chains desugar to an
 - Redeclaring within the *same* scope is `E0211` (see above).
 - Name lookup searches scopes innermost-first.
 - Plot-family calls and `alertcondition()` are global-scope-only. Using one in
-  an `if` branch, loop, or user function, or a `plot()`/`hline()` call in a
-  branch of a ternary or in an operand of `and` or `or`, is `E0254`; compute a
-  conditional series locally and pass that value to one top-level plot call. A
-  user function is checked also when [no call reaches it](#uncalled-functions).
-  A `plot()` or `hline()` call in the condition of a `switch` arm is not refused
-  yet, for example as an argument of a user function. After the first arm, such
-  a call does not run on a bar where an earlier arm matched, and its output is
-  empty there. Make the call on a line of its own before the `switch`.
+  an `if` branch, loop, or user function, or a `plot()`/`hline()` call as a
+  ternary operand, is `E0254`; compute a conditional series locally and pass
+  that value to one top-level plot call. A user function is checked also when
+  [no call reaches it](#uncalled-functions).
 - A scope may declare at most 1,200 variables, and a script may use at most 64
   plot counts (one per plotted value series, plus one per color argument in
   the series form; see the [coverage matrix](pine-v6-coverage.md)). Going over
@@ -2339,12 +2335,6 @@ type Point
     Point next
     array<float> samples
 ```
-
-A **variable** holding a user-defined object cannot share a
-built-in namespace name (`E0211`). For example, `Point ta = Point.new()`
-is invalid even if the script never calls a `ta.*` function. This rule
-applies to inferred variable types too, but not to function parameters. A scalar variable named `barstate`
-can coexist with `barstate.isfirst`.
 
 Each field declares a type, a name, and an optional `= default` value. Field
 types may be a scalar (`int`/`float`/`bool`/`string`), `color`, `array<T>`, or a
@@ -3609,7 +3599,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 
 | Function | Result | Notes |
 |---|---|---|
-| `na(value)` | `bool` | Returns true for unavailable values and empty strings. `bool`, `plot` and `hline` operands are rejected (`E0205`). |
+| `na(value)` | `bool` | Returns true for unavailable values and empty strings. A Boolean operand is rejected. |
 | `nz(source)` | source's type | `na` replaced by the default of the type: `0`, `0.0`, or fully transparent black for a color. `source` must be int, float, or color (`E0205`). |
 | `nz(source, replacement)` | source's type | `na` replaced by `replacement`, which must match the source's type — mixed int/float widens both to float; any other mix is `E0221`. |
 | `math.abs(x)` | int → int, float → float | Checked: `math.abs` of the most negative int is `na`. |
@@ -4304,14 +4294,14 @@ assignment.
 | E0201 | error | Unknown identifier (with "did you mean" suggestion when close to a built-in) |
 | E0202 | error | Unknown function |
 | E0203 | error | Called a name that is a value, not a function |
-| E0204 | error | An explicit `indicator()` timeframe conflicts with drawing operations and `alert()` calls, even when the default is empty. Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
+| E0204 | error | Wrong argument count, including a missing required script-declaration title or too many positional arguments; also an `indicator()` `timeframe_gaps` argument without a `timeframe` argument |
 | E0205 | error | Argument type mismatch, including a script or output title that is not a string, a script or `plot` title without a value known at compile time, a value that is needed at compile time and depends on constant strings that are joined or made to more than 65,536 bytes, or made to more than 40,960 characters, or that take more than 16,777,216 bytes in the whole script, a copy of a string that the program needs after those bytes (a literal of a function that is called again, the default of a field, an option, the condition of an input, the title of an enum member, the symbol of a request), and a user-function parameter default that does not have the parameter's declared type |
 | E0206 | error | Argument qualifier too strong for the parameter (e.g. series value where const required) |
 | E0207 | error | Operand type mismatch for a unary or binary operator; also mismatched `if`/`switch`-expression branch types, or a `switch` case label not comparable to the subject |
 | E0208 | error | `if` or `while` condition is not `bool`; also a subjectless `switch` case condition that is not `bool` |
 | E0209 | error | History is written directly on a literal, a built-in value without direct-history capability, enum member, object field (`obj.field[1]`), or a built-in `text_format`, `plot_style` or `hline_style` value, or one of these, other than a number, is the `var` of `max_bars_back`; computed weak-qualifier values can materialize history |
 | E0210 | error | History offset is not numeric (`int` or `float`); fractional offsets round down |
-| E0211 | error | Duplicate declaration in the same scope, shadowing a built-in variable the script also uses, or a UDT variable with a built-in namespace name |
+| E0211 | error | Duplicate declaration in the same scope, or shadowing a built-in variable the script also uses |
 | E0212 | error | Void misuse: assigning a void value, or using an effect call inside an expression |
 | E0213 | error | Duplicate declaration of the same script kind (`indicator`, `strategy`, or `library`) |
 | E0214 | error | An `indicator(...)` declaration appears in local scope |
@@ -4353,7 +4343,7 @@ assignment.
 | E0251 | error | A `strategy.risk.*` argument cannot be evaluated ahead of the script. Either it is too large: with the variables it reads replaced by the expressions that define them, it has more than 4096 expression nodes or 256 nested levels, or the risk arguments of the script have more than 262144 nodes together. Or it has no single value: it stands in a loop and reads a variable that the same loop changes |
 | E0252 | error | The compiler cannot prove that a persistent value or request control is fixed before a metadata or other weak-qualified consumer. A possible later write can reach an earlier read across executions. This is a local compiler limitation, not a claim that the script is invalid; data and per-bar paint keep their runtime meaning. |
 | E0253 | error | A script limit is exceeded: more than 64 plot counts (reported once, with the script's total), or more than 1,200 variables declared in one scope. |
-| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call in a branch of a ternary or in an operand of `and` or `or` |
+| E0254 | error | Cannot use a plot-family call or `alertcondition()` in local scope, or a `plot()`/`hline()` call as a ternary operand |
 | E9999 | error | Internal compiler error (a compiler bug, not an error in the script) |
 | W0001 | warning | Script has no `indicator(...)`, `strategy(...)`, or `library(...)` declaration |
 | W0002 | warning | Expression result is discarded. Side-effect-first drawing creation, `array.pop`/`array.shift`/`array.remove`, and `matrix.remove_row`/`matrix.remove_col` calls are exempt because their optional return values may be ignored. The result of a `request.*` call has `W0017` |
@@ -4475,9 +4465,7 @@ explicit mention. The
 status.
 
 1. **Plot-family calls are global-scope only.** Calls inside an
-   `if`, loop, or user function are rejected with `E0254`, and so are
-   `plot()` and `hline()` calls in a branch of a ternary or in an operand of
-   `and` or `or`.
+   `if`, loop, or user function are rejected with `E0254`.
    The diagnostic covers the complete call span and is pinned by
    [`plot_family_calls_in_local_scope_are_rejected_with_e0254_and_full_call_spans`](../crates/pinewasm_semantics/src/tests.rs).
 2. **History offsets accept a literal or a numeric expression.** A

@@ -68,80 +68,7 @@ const DECLARATION_FORMATS: [&str; 4] = [
     "format.percent",
 ];
 
-/// Check the finished body so inlined helpers and library calls count, even
-/// in conditional blocks. A declaration or an unused helper has no effect.
-fn first_timeframe_conflict(body: &[HirStmt]) -> Option<(Span, &'static str)> {
-    fn drawing(obj: &HirExpr) -> bool {
-        matches!(&obj.ty, Type::Object(name) if DrawKind::all().iter().any(|kind|
-            kind.is_registered() && kind.type_name() == name))
-    }
-
-    // The finished program may contain long chains of nested branches.
-    // Keep the walk in source order without recursing through statement blocks.
-    let mut pending = vec![body.iter()];
-    while let Some(block) = pending.last_mut() {
-        let Some(stmt) = block.next() else {
-            pending.pop();
-            continue;
-        };
-        if let HirStmt::Alert { span, .. } = stmt {
-            return Some((*span, "`alert()` call"));
-        }
-        if let HirStmt::SetField { obj, span, .. } = stmt {
-            if drawing(obj) {
-                return Some((*span, "drawing update"));
-            }
-        }
-        let mut effect = None;
-        request_program::own_expressions(stmt, &mut |value| {
-            temporal_fixedness::visit_expr(value, &mut |expr| {
-                let draws = match &expr.kind {
-                    HirExprKind::RegisterDrawing { .. }
-                    | HirExprKind::DeleteDrawing { .. }
-                    | HirExprKind::SetCell { .. }
-                    | HirExprKind::ClearCells { .. }
-                    | HirExprKind::MergeCells { .. } => true,
-                    HirExprKind::SetFieldExpr { obj, .. } | HirExprKind::SetFields { obj, .. } => {
-                        drawing(obj)
-                    }
-                    _ => false,
-                };
-                if draws && effect.is_none() {
-                    effect = Some((expr.span, "drawing operation"));
-                }
-            });
-        });
-        if effect.is_some() {
-            return effect;
-        }
-        for child in request_program::blocks(stmt).into_iter().rev() {
-            if !child.is_empty() {
-                pending.push(child.iter());
-            }
-        }
-    }
-    None
-}
-
 impl<'r> Analyzer<'r> {
-    pub(super) fn check_indicator_timeframe(&mut self, body: &[HirStmt]) {
-        let Some(timeframe) = self.indicator_timeframe else {
-            return;
-        };
-        let Some((span, effect)) = first_timeframe_conflict(body) else {
-            return;
-        };
-        self.diagnostics.push(
-            Diagnostic::error(
-                codes::E0204,
-                "`indicator` cannot specify `timeframe` when the script draws objects or calls `alert()`",
-            )
-            .with_label(timeframe, "this argument enables timeframe selection even when empty")
-            .with_label(span, effect)
-            .with_note("remove the `timeframe` and `timeframe_gaps` arguments to keep these outputs on the chart timeframe"),
-        );
-    }
-
     /// Bind and fold a library declaration before any chart imports it.
     pub(crate) fn analyze_library_decl(&mut self, decl: &ast::LibraryDecl) {
         if self.indicator.is_some() || self.strategy.is_some() {
@@ -527,7 +454,6 @@ impl<'r> Analyzer<'r> {
                 Some(InputValue::Bool(value)) => Some(value),
                 _ => None,
             });
-        self.indicator_timeframe = named("timeframe").map(ast::Expr::span);
         // `timeframe_gaps` is allowed only alongside a `timeframe` argument.
         if let (Some(gaps), None) = (named("timeframe_gaps"), named("timeframe")) {
             self.error(
@@ -2335,7 +2261,6 @@ impl<'r> Analyzer<'r> {
             }
             _ => Vec::new(),
         };
-        self.check_udt_variable_name(name, &declared_ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {
@@ -3087,31 +3012,6 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Only variables of a script-declared object type can obscure a
-    /// namespace this way. Drawing and order-flow objects also use
-    /// `Type::Object`, but their synthetic types have no source declaration.
-    fn check_udt_variable_name(&mut self, name: &ast::Ident, ty: &Type) {
-        let Type::Object(type_name) = ty else {
-            return;
-        };
-        if self
-            .types
-            .get(type_name)
-            .is_some_and(|info| !info.name_span.is_empty())
-            && self.registry.is_builtin_namespace(&name.name)
-        {
-            self.error(
-                codes::E0211,
-                format!(
-                    "user-defined object variable `{}` obscures a built-in namespace",
-                    name.name
-                ),
-                name.span,
-                "use a different variable name to keep the namespace accessible",
-            );
-        }
-    }
-
     /// Declare one destructuring target as a fresh variable of the given type
     /// and qualifier (the same rules as `=`: `E0211` on a redeclaration or a
     /// built-in collision, after which a placeholder symbol is still returned
@@ -3143,7 +3043,6 @@ impl<'r> Analyzer<'r> {
                 .with_note("to change an existing variable, reassign with `:=`"),
             );
         }
-        self.check_udt_variable_name(name, &ty);
         let id = SymbolId(self.symbols.len() as u32);
         let slot = SeriesSlot(id.0);
         self.add_symbol(Symbol {

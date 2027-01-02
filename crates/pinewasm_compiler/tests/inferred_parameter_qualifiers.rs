@@ -82,7 +82,6 @@ fn arguments_are_independent_and_callers_cannot_restrict_a_returned_parameter() 
         "apply(int n) =>\n    simple int z = 1\n    switch n\n        2 => z := 3\n        => z := 1\n    z\nplot(apply(3))",
         "pair(x, y) => [x,y]\napply(int n) =>\n    [a,b] = pair(n,3)\n    fixed(a)\nplot(apply(3))",
         "apply(int n) =>\n    [a,b] = if n > 1\n        [2,3]\n    else\n        [3,4]\n    fixed(a)\nplot(apply(3))",
-        "method keep(simple int n) => n\napply(int n) => n.keep()\nplot(fixed(apply(3)))",
     ] {
         accepts(&format!("{sink}{body}"));
     }

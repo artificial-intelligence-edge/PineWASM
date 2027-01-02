@@ -2515,7 +2515,7 @@ written(table z) =>
     z.cell(0, 0, \"x\")
     0
 var bag = new_bag()
-var holder = Box.new(new_bag(), label.new(0, 0))
+var box = Box.new(new_bag(), label.new(0, 0))
 var grid = table.new(position.top_left, 1, 1)
 var q = array.from(3.0, 1.0, 2.0)
 var m = map.new<int, float>()
@@ -2564,33 +2564,33 @@ fn a_request_cannot_change_an_object_of_the_script() {
     let groups = [
         (
             "array<float>",
-            [("q", "q"), ("bag.q", "bag"), ("holder.bag.q", "holder")],
+            [("q", "q"), ("bag.q", "bag"), ("box.bag.q", "box")],
             &arrays[..],
         ),
         (
             "map<int, float>",
-            [("m", "m"), ("bag.m", "bag"), ("holder.bag.m", "holder")],
+            [("m", "m"), ("bag.m", "bag"), ("box.bag.m", "box")],
             &maps[..],
         ),
         (
             "matrix<float>",
-            [("x", "x"), ("bag.x", "bag"), ("holder.bag.x", "holder")],
+            [("x", "x"), ("bag.x", "bag"), ("box.bag.x", "box")],
             &matrices[..],
         ),
         (
             "Bag",
-            [("bag", "bag"), ("ob", "ob"), ("holder.bag", "holder")],
+            [("bag", "bag"), ("ob", "ob"), ("box.bag", "box")],
             &objects[..],
         ),
         // What a copy of the object holds is the object's own.
         (
             "array<float>",
-            [("bag", "bag"), ("ob", "ob"), ("holder.bag", "holder")],
+            [("bag", "bag"), ("ob", "ob"), ("box.bag", "box")],
             &["copied(@)"][..],
         ),
         (
             "label",
-            [("tag", "tag"), ("holder.tag", "holder"), ("tag[1]", "tag")],
+            [("tag", "tag"), ("box.tag", "box"), ("tag[1]", "tag")],
             &["moved(@)", "deleted(@)"][..],
         ),
         ("table", [("grid", "grid"); 3], &["written(@)"][..]),
@@ -2730,7 +2730,7 @@ fn a_request_cannot_change_an_object_through_a_library() {
 /// requested bars'.
 #[test]
 fn a_request_leaves_the_chart_as_it_is() {
-    let state = "q.sum() + m.size() * 10 + x.avg() * 100 + bag.n * 1000 + bag.q.size() * 10000 + holder.bag.q.last() * 100000 + tag.get_x()";
+    let state = "q.sum() + m.size() * 10 + x.avg() * 100 + bag.n * 1000 + bag.q.size() * 10000 + box.bag.q.last() * 100000 + tag.get_x()";
     let code = |request: &str| {
         script(
             &format!("{OBJECTS}\nq.push(close)\nm.put(bar_index, close)\nbag.bump()\nown(float v) =>\n    var kept = array.new_float(0)\n    kept.push(v)\n    var made = new_bag()\n    made.n += 1\n    made.q.push(v)\n    clear(array.from(v)) + kept.size() + made.n + made.q.last()\nseen(Bag z) =>\n    copy = z.q.copy()\n    copy.push(1)\n    copy.sort()\n    part = Bag.new(copy, z.m.copy(), z.x.copy(), z.n)\n    part.n += 1\n    part.x.set(0, 0, 9)\n    part.m.put(1, 1)\n    part.n + part.x.avg() + copy.first()\ntaken(Bag z) =>\n    held = array.from(z)\n    held.push(z)\n    held.reverse()\n    held.last().n\nsafe(float v) =>\n    if timeframe.period == \"5\"\n        runtime.error(\"the chart ran it\")\n    v\nr = {request}\nq.unshift(1)"),

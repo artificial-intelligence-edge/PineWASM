@@ -1314,7 +1314,6 @@ impl<'r> Analyzer<'r> {
         // this function once per term.
         let rhs_first = !logical && lhs_na && !rhs_na;
         let (first_e, second_e) = if rhs_first { (rhs, lhs) } else { (lhs, rhs) };
-        self.logical_operand_depth += u32::from(logical);
         let first = self.analyze_expr_expecting(first_e, logical.then_some(&Type::Bool));
         // Statements the rhs desugared into — an if/switch-expression chain, or
         // an inlined UDF's leading statements and argument temps. For a logical
@@ -1348,7 +1347,6 @@ impl<'r> Analyzer<'r> {
             let expected = (lhs_na != rhs_na).then(|| Self::operand_expectation(op, &first.ty));
             self.analyze_expr_expecting(second_e, expected.as_ref())
         };
-        self.logical_operand_depth -= u32::from(logical);
         self.finish_binary(op, first, second, rhs_first, rhs_lazy_stmts, span)
     }
 

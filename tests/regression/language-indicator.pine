@@ -19,7 +19,7 @@
 // Covers declarations, types, operators, control flow, functions, na handling, and series and history.
 //
 // Directives & declarations: `//@version=6` and the indicator() call below.
-indicator("PineWASM Language Regression", overlay = true, shorttitle = "PW-LANG", format = format.price, precision = 4, scale = scale.left, max_bars_back = 700, explicit_plot_zorder = false, max_lines_count = 100, max_labels_count = 20, max_boxes_count = 30, max_polylines_count = 40, calc_bars_count = 0, dynamic_requests = true, behind_chart = false)  // Drawings and alerts use chart bars.
+indicator("PineWASM Language Regression", overlay = true, shorttitle = "PW-LANG", format = format.price, precision = 4, scale = scale.left, max_bars_back = 700, timeframe = "", timeframe_gaps = false, explicit_plot_zorder = false, max_lines_count = 100, max_labels_count = 20, max_boxes_count = 30, max_polylines_count = 40, calc_bars_count = 0, dynamic_requests = true, behind_chart = false)
 
 // doc-comment annotations: //@description, //@function, //@param,
 // //@returns, //@type, //@field are recognized and skipped like comments.

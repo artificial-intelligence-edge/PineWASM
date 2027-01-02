@@ -53,7 +53,7 @@ pub const E0202: &str = "E0202";
 /// Called a name that is a value, not a function.
 pub const E0203: &str = "E0203";
 /// Wrong argument count (also: missing `indicator` title, extra arguments,
-/// `timeframe_gaps` without `timeframe`, or `timeframe` with drawings or `alert()`).
+/// `timeframe_gaps` without `timeframe`).
 pub const E0204: &str = "E0204";
 /// Argument type mismatch (also: non-string `indicator` title, and a
 /// user-function parameter default that is not of the declared type).
@@ -71,8 +71,8 @@ pub const E0208: &str = "E0208";
 pub const E0209: &str = "E0209";
 /// History offset is not an `int`.
 pub const E0210: &str = "E0210";
-/// Duplicate declaration in one scope, shadowing a built-in variable the
-/// script also uses, or obscuring a namespace with a UDT variable.
+/// Duplicate declaration in the same scope, or shadowing a built-in variable
+/// the script also uses.
 pub const E0211: &str = "E0211";
 /// Void misuse: assigning a void value, or an effect call inside an
 /// expression.
@@ -205,7 +205,7 @@ pub const E0252: &str = "E0252";
 /// or more than 1,200 variables in one scope.
 pub const E0253: &str = "E0253";
 /// Cannot use a plot-family call or `alertcondition()` in local scope, or a
-/// `plot()` or `hline()` call in a branch of a ternary or an operand of `and` or `or`.
+/// plot handle as a ternary operand.
 pub const E0254: &str = "E0254";
 
 // -- internal ------------------------------------------------------------------

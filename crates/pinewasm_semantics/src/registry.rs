@@ -509,8 +509,7 @@ pub enum ParamTypeRule {
     NumericOrColor,
     /// Any value-producing type.
     AnyValue,
-    /// Value-producing types other than bool, plot and hline: booleans cannot
-    /// be na, and the reference lists no plot or hline type for `na()`.
+    /// Value-producing types other than bool; booleans cannot be na.
     NonBooleanValue,
     /// Exactly `string` (the `str.*` string parameters).
     StringOnly,
@@ -527,7 +526,7 @@ impl ParamTypeRule {
             ParamTypeRule::NumericOrBool => "int, float, or bool",
             ParamTypeRule::NumericOrColor => "int, float, or color",
             ParamTypeRule::AnyValue => "any value",
-            ParamTypeRule::NonBooleanValue => "a non-boolean value other than a plot or hline ID",
+            ParamTypeRule::NonBooleanValue => "a non-boolean value",
             ParamTypeRule::StringOnly => "string",
             ParamTypeRule::Stringable => "int, float, bool, string, or an array of them",
         }
@@ -1800,17 +1799,16 @@ impl BuiltinRegistry {
     }
 
     /// Whether `name` is a built-in type or the namespace of a built-in
-    /// function, variable or constant (`ta`, `color`, `syminfo`, ...).
-    /// An enum may not take such a name.
+    /// function, variable or constant (`ta`, `color`, `syminfo`, ...). The
+    /// An enum may not take such a name. The drawing,
+    /// collection and order-flow types are listed explicitly because some of
+    /// their calls are analyzed outside the registry.
     pub fn is_builtin_type_or_namespace(&self, name: &str) -> bool {
-        matches!(name, "int" | "float" | "bool" | "string") || self.is_builtin_namespace(name)
-    }
-
-    /// A namespace can be obscured by the fields of a UDT variable.
-    /// Drawing, collection and order-flow calls can bypass the registry,
-    /// so their namespaces are also listed explicitly.
-    pub(crate) fn is_builtin_namespace(&self, name: &str) -> bool {
-        const NAMESPACES: &[&str] = &[
+        const TYPES_AND_NAMESPACES: &[&str] = &[
+            "int",
+            "float",
+            "bool",
+            "string",
             "color",
             "array",
             "matrix",
@@ -1826,7 +1824,7 @@ impl BuiltinRegistry {
             "volume_row",
         ];
         let in_namespace = |full: &str| full.split_once('.').is_some_and(|(ns, _)| ns == name);
-        NAMESPACES.contains(&name)
+        TYPES_AND_NAMESPACES.contains(&name)
             || self.series.keys().any(|full| in_namespace(full))
             || self.functions.keys().any(|full| in_namespace(full))
             || self.constants.keys().any(|full| in_namespace(full))
