@@ -209,6 +209,37 @@ fn changing_offsets_reach_ten_thousand_bars_on_the_named_series_only() {
     }
 }
 
+/// A fraction rounds down before the depth is checked, so 10,000.5 bars back is
+/// still the deepest bar there is, and -0.5 is -1, a bar that does not exist.
+#[test]
+fn a_fractional_offset_rounds_down_on_the_named_series() {
+    const COUNT: usize = 10_050;
+    let data = bars(COUNT);
+    for (offset, bars_back) in [
+        ("9999.5", Some(9_999)),
+        ("10000.5", Some(10_000)),
+        ("-0.5", None),
+    ] {
+        for target in EXTENDED {
+            for read in [
+                format!("plot({target}[bar_index < 10040 ? 0 : {offset}])"),
+                format!(
+                    "n = input.float({offset})\nplot(request.security(syminfo.tickerid, \"1\", {target}[n]))"
+                ),
+            ] {
+                let source = script(", max_bars_back = 5000", &read);
+                let run = execute(&source, &data, &RunOptions::default());
+                assert!(run.runtime_errors.is_empty(), "{:?}", run.runtime_errors);
+                assert_eq!(
+                    number(run.plots[0].values.last().unwrap()),
+                    bars_back.map(|back| value(target, COUNT - 1 - back)),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
 /// What a script declares still bounds a changing offset below the most a
 /// script may declare, and a deep literal is such a request.
 #[test]
@@ -298,6 +329,7 @@ fn realtime_ticks_read_committed_bars_at_full_depth() {
         close,
         volume: 1.0,
         trading_day: None,
+        time_now: None,
         is_bar_close: last,
     };
     let mut ticks = Vec::new();

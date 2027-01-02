@@ -2,7 +2,11 @@
 //! resolution, user-function and library-call inlining, and the cast /
 //! pure-builtin / `timestamp` call families.
 
+use crate::exprs::{declared_below_note, head_segment};
 use crate::*;
+use pinewasm_hir::footprint::{
+    FpField, FOOTPRINT_FIELDS, FOOTPRINT_TYPE, VOLUME_ROW_FIELDS, VOLUME_ROW_TYPE,
+};
 use pinewasm_hir::TickerFunc;
 
 /// Resolve the fast path for a user-function call with exactly one collected
@@ -22,6 +26,27 @@ enum BuiltinOverload {
     /// A built-in method has the name, and no user's method fits. This is
     /// the analyzed built-in call.
     Builtin(HirExpr),
+}
+
+/// Whether the built-in object type `name` has the functions of its namespace
+/// as methods (`fp.poc()`).
+fn is_footprint_type(name: &str) -> bool {
+    matches!(name, FOOTPRINT_TYPE | VOLUME_ROW_TYPE)
+}
+
+/// The accessors of a footprint object type: those that read a field, and the
+/// one that looks for a row.
+fn footprint_accessors(type_name: &str) -> (&'static [FpField], Option<&'static str>) {
+    match type_name {
+        FOOTPRINT_TYPE => (FOOTPRINT_FIELDS, Some("get_row_by_price")),
+        VOLUME_ROW_TYPE => (VOLUME_ROW_FIELDS, None),
+        _ => (&[], None),
+    }
+}
+
+fn is_footprint_accessor(type_name: &str, method: &str) -> bool {
+    let (fields, row_scan) = footprint_accessors(type_name);
+    row_scan == Some(method) || fields.iter().any(|field| field.name == method)
 }
 
 impl<'r> Analyzer<'r> {
@@ -216,7 +241,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// A method on an object receiver with no user-defined method of that
-    /// name. `obj.copy()` is the method form of `Type.copy(obj)`; any
+    /// name. `obj.copy()` is the method form of `Type.copy(obj)`, and a
+    /// `footprint` or `volume_row` accessor called on its object is the method
+    /// form of the namespace call (`fp.poc()` is `footprint.poc(fp)`). Any
     /// other name is an unknown method.
     fn object_method_fallback(
         &mut self,
@@ -227,23 +254,36 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         span: Span,
     ) -> HirExpr {
+        let receiver = ast::CallArg {
+            name: None,
+            value: ast::Expr::Ident(ast::Ident {
+                name: receiver.to_string(),
+                span: callee.span,
+            }),
+            span: callee.span,
+        };
         if method == "copy" && args.is_empty() {
-            let receiver = ast::CallArg {
-                name: None,
-                value: ast::Expr::Ident(ast::Ident {
-                    name: receiver.to_string(),
-                    span: callee.span,
-                }),
+            return self.analyze_object_copy(type_name, &[receiver], span);
+        }
+        if is_footprint_type(type_name) {
+            let accessor = ast::Ident {
+                name: format!("{type_name}.{method}"),
                 span: callee.span,
             };
-            return self.analyze_object_copy(type_name, &[receiver], span);
+            let mut full_args = Vec::with_capacity(args.len() + 1);
+            full_args.push(receiver);
+            full_args.extend_from_slice(args);
+            if let Some(result) = self.analyze_footprint_call(&accessor, &full_args, span) {
+                return result;
+            }
         }
         self.unknown_object_method(type_name, method, args, callee, span)
     }
 
     /// Report an unknown method on an object receiver (`E0237`), analyzing the
     /// argument expressions for their own errors and offering a did-you-mean
-    /// over the methods declared for this receiver type.
+    /// over the methods declared for this receiver type and, for a footprint
+    /// object, its built-in accessors.
     pub(crate) fn unknown_object_method(
         &mut self,
         type_name: &str,
@@ -258,10 +298,13 @@ impl<'r> Analyzer<'r> {
         )
         .with_label(callee.span, "unknown method on this object type");
         let methods = &self.methods;
+        let (accessors, row_scan) = footprint_accessors(type_name);
         if let Some(suggestion) = self.suggestions.among(method, || {
             methods
                 .keys()
                 .map(|(ty, name)| (ty == type_name).then_some(name.as_str()))
+                .chain(accessors.iter().map(|accessor| Some(accessor.name)))
+                .chain(row_scan.map(Some))
         }) {
             diag = diag.with_note(format!("did you mean `{suggestion}`?"));
         }
@@ -372,12 +415,7 @@ impl<'r> Analyzer<'r> {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
                     _ => {
-                        self.error(
-                            codes::E0237,
-                            format!("type `{type_name}` has no method `{method}`"),
-                            callee.span,
-                            "a user-defined type supports `.new(...)` and `.copy(obj)`",
-                        );
+                        self.report_unknown_type_member(type_name, method, callee.span);
                         for arg in args {
                             let _ = self.analyze_expr(&arg.value);
                         }
@@ -402,12 +440,7 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::AlertCondition | BuiltinFunctionKind::Display(_)
                         if self.in_local_scope() =>
                     {
-                        self.error(
-                            codes::E0254,
-                            format!("Cannot use \"{}\" in local scope", func.name),
-                            span,
-                            "plot-family calls are only allowed in global scope",
-                        );
+                        self.report_global_only_call(func.name, span);
                         for arg in args {
                             let _ = self.analyze_expr(&arg.value);
                         }
@@ -557,22 +590,10 @@ impl<'r> Analyzer<'r> {
                         "this name is a value, not a function",
                     );
                 } else {
-                    let mut diag = Diagnostic::error(
-                        codes::E0202,
-                        format!("unknown function `{}`", callee.name),
-                    )
-                    .with_label(callee.span, "not a known built-in function");
-                    if let Some(suggestion) = self.suggestions.builtin(self.registry, &callee.name)
-                    {
-                        diag = diag.with_note(format!("did you mean `{suggestion}`?"));
-                    }
-                    let head = callee.name.split('.').next().unwrap_or(&callee.name);
-                    if self.global_declared_below_function(head).is_some() {
-                        diag = diag.with_note(crate::exprs::declared_below_note(head));
-                    } else if callee.name.contains('.') {
-                        diag = diag.with_note(NAMESPACE_NOTE);
-                    }
-                    self.diagnostics.push(diag);
+                    let declared_below = self
+                        .global_declared_below_function(head_segment(&callee.name))
+                        .is_some();
+                    self.report_unknown_function(callee, declared_below);
                 }
                 for arg in args {
                     let _ = self.analyze_expr(&arg.value);
@@ -580,6 +601,83 @@ impl<'r> Analyzer<'r> {
                 self.error_expr(span)
             }
         }
+    }
+
+    /// Report a call of a name that no function has (`E0202`). `declared_below`
+    /// tells that a global of that name is declared below the calling function.
+    pub(crate) fn report_unknown_function(&mut self, callee: &ast::Ident, declared_below: bool) {
+        let mut diag =
+            Diagnostic::error(codes::E0202, format!("unknown function `{}`", callee.name))
+                .with_label(callee.span, "not a known built-in function");
+        if let Some(suggestion) = self.suggestions.builtin(self.registry, &callee.name) {
+            diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        if declared_below {
+            diag = diag.with_note(declared_below_note(head_segment(&callee.name)));
+        } else if callee.name.contains('.') {
+            diag = diag.with_note(NAMESPACE_NOTE);
+        }
+        self.diagnostics.push(diag);
+    }
+
+    /// Report a call `Type.member(...)` other than `new` and `copy` (`E0237`).
+    pub(crate) fn report_unknown_type_member(&mut self, type_name: &str, member: &str, span: Span) {
+        self.error(
+            codes::E0237,
+            format!("type `{type_name}` has no method `{member}`"),
+            span,
+            "a user-defined type supports `.new(...)` and `.copy(obj)`",
+        );
+    }
+
+    /// Report an output call outside the global scope (`E0254`).
+    pub(crate) fn report_global_only_call(&mut self, name: &str, span: Span) {
+        self.error(
+            codes::E0254,
+            format!("Cannot use \"{name}\" in local scope"),
+            span,
+            if name == "alertcondition" {
+                "alertcondition() is only allowed in global scope"
+            } else {
+                "plot-family calls are only allowed in global scope"
+            },
+        );
+    }
+
+    /// Report a call through an import alias of a function that the library
+    /// does not export, or does not define at all (`E0243`).
+    pub(crate) fn report_missing_export(
+        &mut self,
+        alias: &str,
+        fname: &str,
+        defined: bool,
+        span: Span,
+    ) {
+        if defined {
+            self.error(
+                codes::E0243,
+                format!("`{fname}` is not exported by library `{alias}`"),
+                span,
+                "only functions declared with `export` are callable through an import alias",
+            );
+        } else {
+            self.error(
+                codes::E0243,
+                format!("library `{alias}` has no exported function `{fname}`"),
+                span,
+                "the library does not define a function of this name",
+            );
+        }
+    }
+
+    /// Report a call that makes the function `name` recursive (`E0224`).
+    pub(crate) fn report_recursion(&mut self, name: &str, span: Span) {
+        self.error(
+            codes::E0224,
+            format!("function `{name}` is recursive"),
+            span,
+            "recursion (direct or mutual) is not supported",
+        );
     }
 
     /// Analyze a chained method call `receiver.method(args)`, where the
@@ -769,21 +867,8 @@ impl<'r> Analyzer<'r> {
             return self.expand_lib_method_as_function(unit, alias, fname, callee, args, span);
         }
         if candidates.is_empty() {
-            if functions.is_empty() && methods.is_empty() {
-                self.error(
-                    codes::E0243,
-                    format!("library `{alias}` has no exported function `{fname}`"),
-                    callee.span,
-                    "the library does not define a function of this name",
-                );
-            } else {
-                self.error(
-                    codes::E0243,
-                    format!("`{fname}` is not exported by library `{alias}`"),
-                    callee.span,
-                    "only functions declared with `export` are callable through an import alias",
-                );
-            }
+            let defined = !(functions.is_empty() && methods.is_empty());
+            self.report_missing_export(alias, fname, defined, callee.span);
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -1102,7 +1187,16 @@ impl<'r> Analyzer<'r> {
         // normally sequence argument effects. Restore the builtin frame.
         let result = self.with_ordered_call_args(args, |this| match collection {
             Some(func) => Some(this.analyze_collection_call(func, args, span)),
-            None => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+            None => match &ty {
+                Type::Object(name) if is_footprint_type(name) => {
+                    let accessor = ast::Ident {
+                        name: format!("{name}.{}", key.1),
+                        span,
+                    };
+                    this.analyze_footprint_call(&accessor, args, span)
+                }
+                _ => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+            },
         });
         result.map_or(BuiltinOverload::User(first), BuiltinOverload::Builtin)
     }
@@ -1143,8 +1237,8 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The type of the receiver `recv` when it has a built-in method called
-    /// `method`, with the collection function behind it. A drawing's method
-    /// has none.
+    /// `method`, with the collection function behind it. A method of a drawing
+    /// or a footprint object has none.
     fn builtin_method(&self, recv: &str, method: &str) -> Option<(Type, Option<CollectionFunc>)> {
         let id = self.lookup_variable(recv)?;
         let ty = self.symbols[id.0 as usize].ty.clone();
@@ -1156,6 +1250,9 @@ impl<'r> Analyzer<'r> {
             _ => return None,
         };
         let name = format!("{namespace}.{method}");
+        if is_footprint_type(namespace) {
+            return is_footprint_accessor(namespace, method).then_some((ty, None));
+        }
         if matches!(ty, Type::Object(_)) {
             pinewasm_hir::drawing::drawing_function_spec(&name)?;
             return Some((ty, None));
@@ -1255,7 +1352,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The arena units the current namespace imports, ascending and distinct.
-    fn imported_units(&self) -> Vec<usize> {
+    pub(crate) fn imported_units(&self) -> Vec<usize> {
         let mut units: Vec<usize> = match self.lib_ctx.last() {
             Some(frame) => self.libs.units[frame.unit]
                 .imports
@@ -2452,7 +2549,7 @@ impl<'r> Analyzer<'r> {
             self.function_parameters.insert(*id);
         }
         self.call_stack.push(frame);
-        if self.temporal_summarized_functions.insert(def.span) {
+        if self.analyzed_functions.insert(def.span) {
             self.persistent_write_plan.potential_carried_reads.extend(
                 persistent_writes::function_potential_reads(&def.body, self.registry),
             );
@@ -2609,10 +2706,10 @@ impl<'r> Analyzer<'r> {
     /// Whether a helper called as a statement runs its body as statements:
     /// its tail is a loop (nothing uses its value, so its body needs none),
     /// a `once` structure, a declaration of `_`, a call to a void runtime
-    /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders), a call
-    /// to a user function, method or library function, or an `if`/`switch`
-    /// with such a tail. A helper called as a statement may return void; its effects still
-    /// run in the function's local scope. A helper's result is discarded
+    /// effect (`log.*`, `alert`, `runtime.error`, `strategy.*` orders) or to
+    /// `max_bars_back`, a call to a user function, method or library function,
+    /// or an `if`/`switch` with such a tail. A helper called as a statement may
+    /// return void; its effects still run in the function's local scope. A helper's result is discarded
     /// here, so a called helper is analyzed as a statement call too and
     /// decides its own tail when it is expanded: the check never follows
     /// another helper, and its cost is the size of this body's tail.
@@ -2636,7 +2733,8 @@ impl<'r> Analyzer<'r> {
                 .is_none_or(|func| {
                     matches!(
                         func.kind,
-                        BuiltinFunctionKind::Log(_)
+                        BuiltinFunctionKind::MaxBarsBack
+                            | BuiltinFunctionKind::Log(_)
                             | BuiltinFunctionKind::Alert
                             | BuiltinFunctionKind::RuntimeErrorFn
                             | BuiltinFunctionKind::Order(_)
@@ -3393,12 +3491,23 @@ impl<'r> Analyzer<'r> {
             }
         }
 
-        if pure == PureFunc::TimeframeInSeconds
-            && checked
+        if pure == PureFunc::TimeframeInSeconds {
+            if checked
                 .first()
                 .is_some_and(|arg| !self.check_const_timeframe(func.name, arg))
-        {
-            return self.error_expr(span);
+            {
+                return self.error_expr(span);
+            }
+            // A constant "" is the omitted timeframe, whose default is filled
+            // in below. The VM reads any other string that turns out empty
+            // the same way.
+            if checked
+                .first()
+                .and_then(|arg| self.const_timeframe(arg))
+                .is_some_and(|text| text.trim().is_empty())
+            {
+                checked.clear();
+            }
         }
 
         // Result rule: decide the result type, coerce int arguments where
@@ -4002,13 +4111,7 @@ impl binder::ExpandHost for ExpandCtx<'_, '_, '_> {
     }
 
     fn report_recursive(&mut self, dense: &[binder::Choice]) {
-        let name = self.name;
-        self.an.error(
-            codes::E0224,
-            format!("function `{name}` is recursive"),
-            self.span,
-            "recursion (direct or mutual) is not supported",
-        );
+        self.an.report_recursion(self.name, self.span);
         self.analyze_dense(dense);
     }
 

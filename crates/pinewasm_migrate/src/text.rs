@@ -145,6 +145,23 @@ impl EditSet {
         self.push_insert(line_start, text.into(), InsertClass::Line, 0)
     }
 
+    /// Put `text`, which starts with a line break, in place of the `comma`
+    /// between two statements (see [`separating_comma`]). A comment between
+    /// the comma and the statement at `next` stays on the first line.
+    pub(crate) fn break_line(
+        &mut self,
+        source: &str,
+        comma: usize,
+        next: usize,
+        text: impl Into<String>,
+    ) -> bool {
+        let comment = source[comma + 1..next].trim_end();
+        if comment.is_empty() {
+            return self.replace(comma, next, text);
+        }
+        self.replace(comma + 1 + comment.len(), next, text) && self.replace(comma, comma + 1, "")
+    }
+
     /// Insert `text` at `pos` (after any wraps closing there).
     pub(crate) fn insert_at(&mut self, pos: usize, text: impl Into<String>) -> bool {
         self.push_insert(pos, text.into(), InsertClass::Point, 0)
@@ -300,6 +317,25 @@ pub(crate) fn indent_at(source: &str, pos: usize) -> &str {
     let rest = &source[start..];
     let width = rest.len() - rest.trim_start_matches([' ', '\t']).len();
     &rest[..width]
+}
+
+/// The comma between a statement that ends at `end` and the next one, at
+/// `next`, when both are on one line. `None` when the next statement starts
+/// a line of a block with this `indent`; a trailing comma may precede it.
+pub(crate) fn separating_comma(
+    source: &str,
+    end: usize,
+    next: usize,
+    indent: &str,
+) -> Option<usize> {
+    if &source[line_start(source, next)..next] == indent {
+        return None;
+    }
+    let mut comment = false;
+    source.get(end..next)?.char_indices().find_map(|(i, c)| {
+        comment = c != '\n' && (comment || source[end + i..].starts_with("//"));
+        (c == ',' && !comment).then_some(end + i)
+    })
 }
 
 /// The block indentation unit the script uses: a tab when the first indented

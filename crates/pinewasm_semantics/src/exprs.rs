@@ -382,12 +382,7 @@ impl<'r> Analyzer<'r> {
                 // `Name` is an enum but has no such member: a targeted E0239
                 // (a bare `Name.typo`, not a chained `Name.member.x`).
                 if !member.contains('.') {
-                    self.error(
-                        codes::E0239,
-                        format!("enum `{enum_name}` has no member `{member}`"),
-                        ident.span,
-                        format!("`{enum_name}` has no member named `{member}`"),
-                    );
+                    self.report_unknown_enum_member(&enum_name, member, ident.span);
                     return self.error_expr(ident.span);
                 }
             }
@@ -484,7 +479,7 @@ impl<'r> Analyzer<'r> {
             // The `strategy.*` broker-state getters require a `strategy()`
             // declaration, exactly like the order primitives (E0241). Read in an
             // indicator (or an undeclared) script, they are a compile error.
-            if series.is_strategy() && self.strategy.is_none() {
+            if series.is_strategy() && self.strategy.is_none() && !self.strategy_field_defaults {
                 self.error(
                     codes::E0241,
                     format!("`{name}` requires a `strategy(...)` declaration"),
@@ -619,29 +614,49 @@ impl<'r> Analyzer<'r> {
                 ident.span,
                 format!("write `{}(...)`", ident.name),
             );
-        } else if ident.name == DISCARD_NAME {
+        } else {
+            let declared_below = self
+                .global_declared_below_function(head_segment(&ident.name))
+                .is_some();
+            self.report_unknown_identifier(ident, declared_below);
+        }
+        self.error_expr(ident.span)
+    }
+
+    /// Report a member that the enum does not have (`E0239`).
+    pub(crate) fn report_unknown_enum_member(&mut self, enum_name: &str, member: &str, span: Span) {
+        self.error(
+            codes::E0239,
+            format!("enum `{enum_name}` has no member `{member}`"),
+            span,
+            format!("`{enum_name}` has no member named `{member}`"),
+        );
+    }
+
+    /// Report a value name that means nothing here (`E0201`). `declared_below`
+    /// tells that a global of that name is declared below the function.
+    pub(crate) fn report_unknown_identifier(&mut self, ident: &ast::Ident, declared_below: bool) {
+        if ident.name == DISCARD_NAME {
             self.error(
                 codes::E0201,
                 "a variable named `_` cannot be read",
                 ident.span,
                 "`_` marks an unused value; give the variable a name to use it",
             );
-        } else {
-            let mut diag =
-                Diagnostic::error(codes::E0201, format!("unknown identifier `{}`", ident.name))
-                    .with_label(ident.span, "not found in this scope");
-            if let Some(suggestion) = self.suggestions.builtin(self.registry, &ident.name) {
-                diag = diag.with_note(format!("did you mean `{suggestion}`?"));
-            }
-            let head = ident.name.split('.').next().unwrap_or(&ident.name);
-            if self.global_declared_below_function(head).is_some() {
-                diag = diag.with_note(declared_below_note(head));
-            } else if ident.name.contains('.') {
-                diag = diag.with_note(NAMESPACE_NOTE);
-            }
-            self.diagnostics.push(diag);
+            return;
         }
-        self.error_expr(ident.span)
+        let mut diag =
+            Diagnostic::error(codes::E0201, format!("unknown identifier `{}`", ident.name))
+                .with_label(ident.span, "not found in this scope");
+        if let Some(suggestion) = self.suggestions.builtin(self.registry, &ident.name) {
+            diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        if declared_below {
+            diag = diag.with_note(declared_below_note(head_segment(&ident.name)));
+        } else if ident.name.contains('.') {
+            diag = diag.with_note(NAMESPACE_NOTE);
+        }
+        self.diagnostics.push(diag);
     }
 
     /// The variable `name` refers to here, searching scopes innermost first.
@@ -3038,8 +3053,8 @@ impl<'r> Analyzer<'r> {
                     && !self.in_var_initializer => {}
             _ => return,
         }
-        // An offset that truncates to zero reads only this bar. Input
-        // defaults can change, so they cannot prove an offset is always zero.
+        // An offset that rounds down to zero reads only this bar, and one below
+        // zero reads no bar. Input defaults can change, so they prove neither.
         match kind {
             HirExprKind::ReadVar { offset: 0, .. }
             | HirExprKind::MaterializeHistory { offset: 0, .. } => return,
@@ -3087,6 +3102,20 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// Whether `[]` refuses `target`, whose analyzed value is `value`. Every
+    /// type has history; what has none is a literal, a constant, an object
+    /// field and a built-in `text_format` value. Reports the reason (`E0209`).
+    pub(crate) fn reject_history_target(
+        &mut self,
+        target: &ast::Expr,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        self.reject_text_format_history(value, span)
+            || self.reject_object_field_history(target, value)
+            || self.reject_unmaterializable_history_target(target)
+    }
+
     pub(crate) fn analyze_history(
         &mut self,
         target: &ast::Expr,
@@ -3102,11 +3131,11 @@ impl<'r> Analyzer<'r> {
             _ => None,
         };
         let Some(offset_value) = offset_value else {
-            // Not a literal. A numeric offset, including a float, truncates
-            // toward zero when the read executes. Non-numeric
-            // offsets are still `E0210`. The read is resolved at run time against the
-            // slot's history (out-of-range / `na` offset → `na`), so the
-            // static `E0233` limit does not apply.
+            // Not a literal. A numeric offset, including a float, rounds down
+            // when the read executes. Non-numeric offsets are still `E0210`.
+            // The read is resolved at run time against the slot's history
+            // (out-of-range / `na` offset → `na`), so the static `E0233`
+            // limit does not apply.
             return self.analyze_history_dynamic(target, offset, span);
         };
 
@@ -3122,13 +3151,7 @@ impl<'r> Analyzer<'r> {
                 if base.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&base, span) {
-                    return self.error_expr(span);
-                }
-                if self.reject_object_field_history(target_expr, &base) {
-                    return self.error_expr(span);
-                }
-                if self.reject_unmaterializable_history_target(target_expr) {
+                if self.reject_history_target(target_expr, &base, span) {
                     return self.error_expr(span);
                 }
                 // Record the (valid) literal offset for the `max_bars_back`
@@ -3160,13 +3183,7 @@ impl<'r> Analyzer<'r> {
                 if target_hir.ty.is_error() {
                     return self.error_expr(span);
                 }
-                if self.reject_text_format_history(&target_hir, span) {
-                    return self.error_expr(span);
-                }
-                if self.reject_object_field_history(other, &target_hir) {
-                    return self.error_expr(span);
-                }
-                if self.reject_unmaterializable_history_target(other) {
+                if self.reject_history_target(other, &target_hir, span) {
                     return self.error_expr(span);
                 }
                 // Compound-history materialization allocates a per-site hidden
@@ -3204,7 +3221,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `expr[offset]` where `offset` is not an integer literal. The offset must
-    /// be a numeric expression; fractional values truncate toward zero at
+    /// be a numeric expression; fractional values round down at
     /// run time (`current_bar - offset`, out-of-range / `na` → `na`). A
     /// nonnumeric offset is `E0210`.
     pub(crate) fn analyze_history_dynamic(
@@ -3252,16 +3269,10 @@ impl<'r> Analyzer<'r> {
         if base.ty.is_error() {
             return self.error_expr(span);
         }
-        if self.reject_text_format_history(&base, span) {
-            return self.error_expr(span);
-        }
-        if self.reject_object_field_history(target_expr, &base) {
-            return self.error_expr(span);
-        }
         // Direct reads already have storage; computed values receive a hidden
         // slot below. Both may carry weaker-than-Series value qualifiers.
         // Reject forbidden source targets rather than constant-folded HIR.
-        if self.reject_unmaterializable_history_target(target_expr) {
+        if self.reject_history_target(target_expr, &base, span) {
             return self.error_expr(span);
         }
         let ty = base.ty.clone();
@@ -3312,8 +3323,13 @@ impl<'r> Analyzer<'r> {
 /// definition at `definition`. Both are spans in one source: a script's
 /// functions see its globals and a library's functions see the library's.
 /// A declaration in another source is never treated as above.
-fn declared_above(declaration: Span, definition: Span) -> bool {
+pub(crate) fn declared_above(declaration: Span, definition: Span) -> bool {
     declaration.source == definition.source && declaration.end <= definition.start
+}
+
+/// The part of a dotted name before its first dot, or the whole name.
+pub(crate) fn head_segment(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }
 
 /// The note on a diagnostic for a global that a function cannot see because

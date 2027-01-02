@@ -482,12 +482,11 @@ fn wma_routes_lengths_without_a_compile_time_value_to_run_time() {
     assert!(result.csil_text.as_deref().unwrap().contains("CALL_TA"));
     assert!(diagnostic_codes(&result).is_empty());
     assert_eq!(result.program.as_ref().unwrap().ta_input_formulas.len(), 1);
-    // A division folds at the input default instead, with its W0010 warning.
+    // The run-time window reads a division when the call runs.
     let result = csil_compile("len = input.int(4)\nplot(ta.wma(close, int(len / 2)))");
     assert!(result.success, "{:?}", result.diagnostics);
-    assert!(!has_dynamic_window(&result));
-    assert!(result.csil_text.as_deref().unwrap().contains("CALL_TA"));
-    assert_eq!(diagnostic_codes(&result), ["W0010"]);
+    assert!(is_runtime_wma(&result));
+    assert!(diagnostic_codes(&result).is_empty());
     assert!(result
         .program
         .as_ref()

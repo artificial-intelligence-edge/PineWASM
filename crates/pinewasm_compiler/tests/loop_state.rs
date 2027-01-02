@@ -451,6 +451,7 @@ fn an_open_bar_starts_each_run_from_the_last_closed_bar() {
                 volume: 100.0,
                 time: 1_700_000_000_000 + bar as i64 * 60_000,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: closing,
             }]);
             assert!(
