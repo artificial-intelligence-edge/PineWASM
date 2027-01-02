@@ -292,6 +292,16 @@ impl LowerPath {
             .unwrap_or(price)
     }
 
+    /// [`ohlc_path`] of a lower bar. As with prices, two distances from the open that
+    /// differ by less than half a tick are the same. The difference is float noise.
+    fn path_of(&self, open: f64, high: f64, low: f64, close: f64) -> [f64; 4] {
+        if (high - open) - (open - low) < self.same {
+            [open, high, low, close]
+        } else {
+            [open, low, high, close]
+        }
+    }
+
     fn next(&mut self) -> Option<PathPoint> {
         let (bar, index) = (self.bars.start, self.next);
         if self.bars.is_empty() {
@@ -307,7 +317,7 @@ impl LowerPath {
         } else if last {
             self.close
         } else {
-            self.shown(ohlc_path(open, high, low, close)[index])
+            self.shown(self.path_of(open, high, low, close)[index])
         };
         let lower_volume = self.feed.volume[bar];
         let traded = self.finished_volume + lower_volume * (index as f64 + 1.0) / 4.0;

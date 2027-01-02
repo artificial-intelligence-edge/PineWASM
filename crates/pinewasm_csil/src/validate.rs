@@ -314,7 +314,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         | PureFunc::MathRoundToMintick => vec![Req::Exact(F64)],
         // ---- str.* namespace ---------------------------------------------
         // Requirements are top-of-stack first. `Str` operands are the string
-        // arguments; `AnyValue` covers the scalar values tostring/format
+        // arguments; `AnyValue` covers the values tostring/format
         // stringify.
         PureFunc::StrTonumber
         | PureFunc::StrLength
@@ -373,7 +373,7 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
             _ => vec![Req::Exact(Int)],
         },
         // format(fmt, arg0, ...): a string format (deepest operand) plus any
-        // scalar substitution args above it.
+        // scalar or array substitution args above it.
         PureFunc::StrFormat => {
             let mut reqs = vec![Req::AnyValue; n.saturating_sub(1)];
             reqs.push(Req::Exact(Str));
@@ -435,7 +435,8 @@ pub(crate) fn pure_operand_reqs(func: PureFunc, argc: u8) -> Vec<Req> {
         // Six int operands (the checker materializes the optional-argument
         // defaults). The overload with a leading timezone has the timezone
         // string under the six ints.
-        PureFunc::Timestamp => vec![Req::Exact(Int); 6],
+        PureFunc::Timestamp | PureFunc::TimestampExchange => vec![Req::Exact(Int); 6],
+        PureFunc::TimestampString => vec![Req::Exact(Str)],
         PureFunc::TimestampTz => {
             let mut reqs = vec![Req::Exact(Int); 6];
             reqs.push(Req::Exact(Str));
@@ -507,7 +508,10 @@ pub fn pure_result_ty(func: PureFunc, argc: u8, popped: &[AbstractTy]) -> Abstra
         PureFunc::TimeframeFromSeconds => Str,
         PureFunc::TimeOpen | PureFunc::TimeClose => Int,
         // timestamp: UNIX time in ms (int). ticker.*: a ticker-id string.
-        PureFunc::Timestamp | PureFunc::TimestampTz => Int,
+        PureFunc::Timestamp
+        | PureFunc::TimestampExchange
+        | PureFunc::TimestampTz
+        | PureFunc::TimestampString => Int,
         PureFunc::Ticker(_) => Str,
         // type casts: the cast names its own result type.
         PureFunc::CastInt => Int,
@@ -1297,9 +1301,10 @@ fn request_program_allows(instr: &CsilInstr) -> bool {
                 | CsilInstr::ReadRequestProgram { .. }
                 | CsilInstr::ReadRequest { .. }
                 | CsilInstr::BuildFootprint { .. }
+                | CsilInstr::BuildFootprintRows { .. }
                 | CsilInstr::ReadSecurityLowerTf { .. }
                 | CsilInstr::ReadPivotLevels { .. }
-                | CsilInstr::CallPivotPointLevels { .. }
+                | CsilInstr::BuildFootprintRequest
                 | CsilInstr::FootprintRowByPrice
                 | CsilInstr::VisualColor { .. }
                 | CsilInstr::FillColor { .. }
@@ -1404,6 +1409,26 @@ fn validate_ta_declaration(program: &CsilProgram, index: usize, errors: &mut Vec
             decl.params.len()
         ));
         return;
+    }
+    for param in decl.runtime_param_indexes() {
+        if decl.runtime_param_name(param).is_none() {
+            bad(format!(
+                "`{}` param {param} cannot be read on each call",
+                decl.func.name()
+            ));
+        }
+        let bound = |binding: &pinewasm_hir::TaInputBinding| match binding.target {
+            pinewasm_hir::TaInputTarget::State { state, param: row } => {
+                state as usize == index && row == param
+            }
+            _ => false,
+        };
+        if program.ta_input_bindings.iter().any(bound) {
+            bad(format!(
+                "`{}` param {param} is both bound to an input and read on each call",
+                decl.func.name()
+            ));
+        }
     }
     for (i, (rule, value)) in rules.iter().zip(&decl.params).enumerate() {
         match rule {
@@ -2399,18 +2424,18 @@ impl TypedTables for ProgramTables<'_> {
     fn ta_reqs(&self, state: u32) -> Vec<Req> {
         // Requirements are listed top-of-stack first: reverse the
         // argument-order operand table (last operand on top).
-        self.program.ta_states[state as usize]
-            .func
-            .engine_operands()
-            .iter()
-            .rev()
-            .map(|op| match op {
-                TaOperand::Num => Req::Exact(AbstractTy::F64),
-                TaOperand::Cond => Req::Exact(AbstractTy::Bool),
-                TaOperand::Bool => Req::Exact(AbstractTy::Bool),
-                TaOperand::Color => Req::Exact(AbstractTy::Color),
-            })
-            .collect()
+        // The parameters read on each call lie above the operands.
+        let decl = &self.program.ta_states[state as usize];
+        let parameters = decl
+            .runtime_param_indexes()
+            .map(|_| Req::Exact(AbstractTy::F64));
+        let operands = decl.func.engine_operands().iter().rev().map(|op| match op {
+            TaOperand::Num => Req::Exact(AbstractTy::F64),
+            TaOperand::Cond => Req::Exact(AbstractTy::Bool),
+            TaOperand::Bool => Req::Exact(AbstractTy::Bool),
+            TaOperand::Color => Req::Exact(AbstractTy::Color),
+        });
+        parameters.chain(operands).collect()
     }
     fn ta_result_ty(&self, state: u32) -> AbstractTy {
         match self.program.ta_states[state as usize].func.engine_result() {
@@ -2507,6 +2532,9 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
         CsilInstr::CallPivotPointLevels { .. } => {
             vec![Req::Exact(Bool), Req::Exact(Bool), Req::Exact(Str)]
         }
+        CsilInstr::BuildFootprintRequest => {
+            vec![Req::Exact(F64), Req::Exact(F64), Req::Exact(Int)]
+        }
         CsilInstr::Order { kind } => tables.order_reqs(*kind),
         // NEW_OBJECT pops `field_count` field values (any type each).
         CsilInstr::NewObject { field_count, .. } => {
@@ -2545,9 +2573,8 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
             Req::Numeric,
             Req::AnyValue,
         ],
-        // LOG pops the format string plus its substitution args (any scalar
-        // each; the format string, deepest, is guaranteed Str by the
-        // checker). Requirements are top-first — all `AnyValue`.
+        // LOG pops the format string and its scalar or array substitutions.
+        // The checker guarantees a string in the deepest position.
         CsilInstr::Log { argc, .. } => repeat_req(Req::AnyValue, *argc as usize),
         // ALERT pops freq (top) then message (both strings; freq may be na).
         CsilInstr::Alert => vec![Req::Exact(Str), Req::Exact(Str)],
@@ -2582,7 +2609,7 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
             vec![Req::Numeric, Req::Numeric]
         }
         CsilInstr::F64Neg | CsilInstr::PlotF64 { .. } => vec![Req::Exact(F64)],
-        // Numeric offsets are accepted and fractional values are truncated at
+        // Numeric offsets are accepted and fractional values round down at
         // runtime; dynamic numeric windows likewise accept numeric lengths.
         CsilInstr::ReadBuiltinDynamic { .. }
         | CsilInstr::ReadUserSlotDynamic { .. }
@@ -2686,8 +2713,10 @@ fn typed_pushes<T: TypedTables>(
         // `request.footprint(...)`, `request.security_lower_tf(...)` and
         // `ta.pivot_point_levels(...)` build and push a handle (a Ref).
         CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadPivotLevels { .. }
+        | CsilInstr::BuildFootprintRequest
         | CsilInstr::CallPivotPointLevels { .. } => vec![Ref],
         // `time(timeframe)` / `time_close(timeframe)` push the enclosing
         // bucket's open/close time — a `series int` (epoch ms).
@@ -2720,6 +2749,7 @@ fn typed_pushes<T: TypedTables>(
         | CsilInstr::EmaSimpleDynamic { .. } => vec![F64],
         CsilInstr::WindowStatisticDynamic { func, .. } => vec![match func.engine_result() {
             pinewasm_hir::TaResult::Int => Int,
+            pinewasm_hir::TaResult::Bool => Bool,
             _ => F64,
         }],
         CsilInstr::CallPure { func, argc } => vec![pure_result_ty(*func, *argc, popped)],
@@ -3027,7 +3057,8 @@ pub struct HeightErr {
 /// tables; the only implementation is [`pinewasm_hir::TaStateDecl`], whose
 /// methods read the engine's operand and result metadata and owned rules.
 pub(crate) trait TaStateFacts {
-    /// `func.engine_operands().len()`: the operands `CALL_TA` pops.
+    /// The values `CALL_TA` pops: the function's operands and the parameters
+    /// read on each call.
     fn operand_count(&self) -> usize;
     /// `func.engine_result_arity()`: the values `CALL_TA` pushes.
     fn result_arity(&self) -> u32;
@@ -3037,7 +3068,7 @@ pub(crate) trait TaStateFacts {
 
 impl TaStateFacts for pinewasm_hir::TaStateDecl {
     fn operand_count(&self) -> usize {
-        self.func.engine_operands().len()
+        pinewasm_hir::TaStateDecl::operand_count(self)
     }
     fn result_arity(&self) -> u32 {
         self.func.engine_result_arity()
@@ -3905,7 +3936,13 @@ fn validate_ta_input_formulas(
         .iter()
         .flat_map(|f| &f.code)
         .any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
-    let required = if dynamic {
+    let runtime_parameters = program
+        .ta_states
+        .iter()
+        .any(|decl| decl.runtime_params != 0);
+    let required = if runtime_parameters {
+        Some(crate::TA_RUNTIME_PARAMETER_ABI_VERSION)
+    } else if dynamic {
         Some(crate::DYNAMIC_SECURITY_ABI_VERSION)
     } else if crate::request_selectors::needs_selector_abi(program) {
         Some(crate::REQUEST_SELECTOR_ABI_VERSION)
@@ -3915,12 +3952,18 @@ fn validate_ta_input_formulas(
         Some(crate::REQUEST_PROGRAM_ABI_VERSION)
     };
     match required {
+        _ if abi == crate::TA_RUNTIME_PARAMETER_ABI_VERSION && !runtime_parameters => {
+            errors.push(ValidationError::Header(
+                "runtime ABI 8 requires a TA parameter read on each call".into(),
+            ));
+        }
         _ if abi == crate::DYNAMIC_SECURITY_ABI_VERSION && !dynamic => {
             errors.push(ValidationError::Header(
                 "runtime ABI 7 requires a per-execution price request".into(),
             ));
         }
         _ if !dynamic
+            && !runtime_parameters
             && abi == crate::REQUEST_SELECTOR_ABI_VERSION
             && crate::request_selectors::works_out_a_symbol(program) => {}
         Some(required) if abi != required => {
@@ -4228,6 +4271,7 @@ impl binding_state::Stages<SecondaryMap, SlotsMap, BindingTargets, Vec<Validatio
             crate::REQUEST_PROGRAM_ABI_VERSION,
             crate::REQUEST_SELECTOR_ABI_VERSION,
             crate::DYNAMIC_SECURITY_ABI_VERSION,
+            crate::TA_RUNTIME_PARAMETER_ABI_VERSION,
         ]
         .contains(&program.header.runtime_abi_version)
         {
@@ -4326,6 +4370,7 @@ mod glue_diff_tests {
         TaStateDecl {
             func,
             params: Vec::new(),
+            runtime_params: 0,
         }
     }
 

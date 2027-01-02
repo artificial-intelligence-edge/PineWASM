@@ -674,10 +674,11 @@ pub fn compile(
 /// Compile and execute against data described by the generated `MarketData`
 /// contract. `mintick` defaults to 0.01. The generated `RunOptions` contract
 /// covers budgets, input and external-source maps, realtime execution,
-/// profiling, and strategy overrides. The cumulative instruction, string, and
-/// VM-owned-memory defaults are four billion units, 256 MiB, and 256 MiB
-/// respectively; exhaustion returns the corresponding structured runtime
-/// error. `realtime` is `{ ticks: Tick[] }`; when
+/// profiling, the seed of random numbers, the clock that `timenow` reads, and
+/// strategy overrides. The cumulative instruction, string, and VM-owned-memory
+/// defaults are four billion units, 256 MiB, and 256 MiB respectively;
+/// exhaustion returns the corresponding structured runtime error. `realtime` is
+/// `{ ticks: Tick[] }`; when
 /// `realtimeTrace` is true the `RunResult` carries a per-tick `realtimeTrace`.
 /// Returns a `RunResult`; plot values use `null` for `na`.
 #[wasm_bindgen(js_name = compileAndRun, unchecked_return_type = "RunResult")]
@@ -1766,11 +1767,10 @@ fn classify_standalone_wasm_refusal(
         | AotError::StandaloneWasmMetadata(_)
         | AotError::NotStandalone(_) => ("StandaloneWasmAuditFailed", None, None),
         // A strategy() source compiles to standalone WebAssembly natively; what
-        // remains is the per-feature gate — calc_on_order_fills,
-        // use_bar_magnifier, non-default currency, the per-trade accessors —
-        // each named so the dialog can say exactly which declaration argument
-        // to change. This narrowed code replaces the former blanket strategy
-        // refusal.
+        // remains is the per-feature gate — calc_on_order_fills, non-default
+        // currency, the per-trade accessors — each named so the dialog can
+        // say exactly which declaration argument to change. This narrowed
+        // code replaces the former blanket strategy refusal.
         AotError::StrategyFeatureUnsupported { feature, .. } => (
             "StandaloneWasmStrategyFeatureUnsupported",
             None,
@@ -1996,8 +1996,7 @@ fn compile_standalone_wasm_bytes(
 ///   An engine bug to report, never a user error.
 /// - `StandaloneWasmStrategyFeatureUnsupported` — a `strategy()` script using a feature
 ///   the native broker cannot export yet (`calc_on_order_fills`,
-///   `use_bar_magnifier`, unsupported currency codes, per-trade accessors, …);
-///   `feature` names it.
+///   unsupported currency codes, per-trade accessors, …); `feature` names it.
 /// - `StandaloneWasmProgramUnsupported` — outside the AOT subset entirely (unsupported
 ///   opcode, invalid/tampered CSIL, CSIL-version skew).
 #[wasm_bindgen(js_name = compileStandaloneWasmProgram, unchecked_return_type = "StandaloneWasmCompileResult")]
@@ -2864,7 +2863,14 @@ mod tests {
     fn structured_binding_seeds(program: &pinewasm_compiler::Program) -> Vec<serde_json::Value> {
         vec![
             serde_json::to_value(CompileOptions::default()).unwrap(),
-            serde_json::to_value(RunOptions::default()).unwrap(),
+            // The default options leave `randomSeed` and `timeNow` out of
+            // their JSON form.
+            serde_json::to_value(RunOptions {
+                random_seed: Some(7),
+                time_now: Some(7),
+                ..RunOptions::default()
+            })
+            .unwrap(),
             serde_json::to_value(MarketData::default()).unwrap(),
             serde_json::json!([["library.pine", "library(\"Fixture\")"]]),
             serde_json::json!({
@@ -3024,6 +3030,14 @@ mod tests {
         assert_structured_field_refusal::<CompileOptions>(&cases, compile);
         let mut options = seeds[1].clone();
         options["maxBars"] = invalid.clone();
+        assert_structured_field_refusal::<RunOptions>(&cases, options);
+        let mut options = seeds[1].clone();
+        assert_eq!(options["randomSeed"], serde_json::json!(7));
+        options["randomSeed"] = invalid.clone();
+        assert_structured_field_refusal::<RunOptions>(&cases, options);
+        let mut options = seeds[1].clone();
+        assert_eq!(options["timeNow"], serde_json::json!(7));
+        options["timeNow"] = invalid.clone();
         assert_structured_field_refusal::<RunOptions>(&cases, options);
         let mut market = seeds[2].clone();
         market["open"] = serde_json::json!([invalid]);
@@ -3198,7 +3212,8 @@ mod tests {
         .program
         .expect("first-party binding seed must compile");
         let compile_options = br#"{"emitIl":true}"#;
-        let run_options = br#"{"maxInstructionsPerBar":64,"maxBars":1}"#;
+        let run_options =
+            br#"{"maxInstructionsPerBar":64,"maxBars":1,"randomSeed":-7,"timeNow":-7}"#;
         let market_data = br#"{"open":[1],"high":[2],"low":[0],"close":[1],"volume":[5]}"#;
         let libraries = br#"[["library.pine","library(\"Fixture\")"]]"#;
         let standalone_wasm_options = br#"{"signal_plot":null,"module_type":"indicator"}"#;

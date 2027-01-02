@@ -137,6 +137,24 @@ fn the_leg_that_the_lower_bars_reach_first_fills() {
     assert_eq!(profits(&short, bar, &peak_first), (-8.0, 8.0));
 }
 
+/// The high and the low are four ticks from the open. In floats the high looks
+/// farther away, but the path visits it first, as for any two equal distances.
+#[test]
+fn the_high_comes_first_when_both_extremes_are_equally_near() {
+    let (open, high, low) = (25.74, 25.78, 25.7);
+    assert!(high - open > open - low);
+    let bar = (open, high, low, open);
+    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.78, stop=25.7)"];
+    let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
+    assert_eq!(counts(&result), (1, 2, 0));
+    assert_eq!(exit_price(&result), high);
+    // One tick decides.
+    let bar = (open, 25.79, low, open);
+    let orders = [LONG, "strategy.exit(\"x\", \"a\", limit=25.79, stop=25.7)"];
+    let result = outcome(&script(ON, &orders), &magnified(bar, &[bar]));
+    assert_eq!(exit_price(&result), low);
+}
+
 /// The run option turns the setting on and off, over the declaration.
 #[test]
 fn a_run_option_selects_the_magnifier() {
@@ -198,6 +216,53 @@ fn a_favorable_gap_moves_a_trailing_stop() {
             exit_price(&outcome(&script("", &[entry, exit]), &data)),
             expected
         );
+    }
+}
+
+/// A daily bar ends with its session: a lower bar after it does not belong to
+/// the bar, and one before the end does, also over a weekend.
+#[test]
+fn lower_bars_belong_to_the_session_of_a_daily_bar() {
+    let source = script(ON, &[LONG, BRACKET]);
+    let [first, second, third] = DIP_FIRST_HOURS;
+    let after = (120.0, 121.0, 119.0, 120.0);
+    // Tuesday 5 March 2024, 09:30 in New York. The market closes at 16:00.
+    let tuesday = 1_709_649_000_000;
+    // Friday 5 January 2024, 21:00 in Shanghai, opens the trading day that ends
+    // on Monday at 15:00.
+    let friday = 1_704_459_600_000;
+    for (zone, hours, opens, rows) in [
+        (
+            "America/New_York",
+            "0930-1600:23456",
+            [tuesday - DAY, tuesday, tuesday + DAY],
+            vec![
+                (tuesday, first, 1.0),
+                (tuesday + HOUR, second, 1.0),
+                (tuesday + 6 * HOUR, third, 1.0),
+                (tuesday + 13 * HOUR / 2, after, 1.0),
+            ],
+        ),
+        (
+            "Asia/Shanghai",
+            "2100-2300,0900-1500:23456",
+            [friday - DAY, friday, friday + 3 * DAY],
+            vec![
+                (friday, first, 1.0),
+                (friday + HOUR, second, 1.0),
+                (friday + 60 * HOUR, third, 1.0),
+                (friday + 66 * HOUR, after, 1.0),
+            ],
+        ),
+    ] {
+        let mut data = daily(&[FLAT, DIP_FIRST, FLAT]);
+        data.time = opens.to_vec();
+        data.syminfo.timezone = zone.into();
+        data.syminfo.session_hours = hours.into();
+        data.request_bars.insert("60".into(), feed(HOUR / 2, &rows));
+        let result = outcome(&source, &data);
+        assert_eq!(counts(&result), (1, 2, 0), "{zone}");
+        assert_eq!(plot(&result, 0), [0.0, -8.0, -8.0], "{zone}");
     }
 }
 
@@ -401,6 +466,9 @@ fn magnifier_timeframes() {
         ("12M", Some("1D")),
         ("", Some("60")),
         ("hourly", None),
+        // Bars of ticks have no length in time.
+        ("1T", None),
+        ("100T", None),
         ("0", None),
     ] {
         assert_eq!(magnifier_timeframe(chart), expected, "{chart}");
@@ -698,6 +766,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: bar_index as i64 * DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
