@@ -3250,7 +3250,8 @@ impl<'r> Analyzer<'r> {
             // when the read executes. Non-numeric offsets are still `E0210`.
             // The read is resolved at run time against the slot's history
             // (out-of-range / `na` offset → `na`), so the static `E0233`
-            // limit does not apply.
+            // limit does not apply. A constant one still counts toward the
+            // history buffer.
             return self.analyze_history_dynamic(target, offset, span);
         };
 
@@ -3392,6 +3393,7 @@ impl<'r> Analyzer<'r> {
         }
         let ty = base.ty.clone();
         let direct_identifier = matches!(target_expr, ast::Expr::Ident(_));
+        let constant = self.constant_history_offset(&offset_hir);
         let kind = match base.kind {
             HirExprKind::ReadBuiltin { series, offset: 0 } if direct_identifier => {
                 HirExprKind::ReadBuiltinDynamic {
@@ -3400,6 +3402,7 @@ impl<'r> Analyzer<'r> {
                 }
             }
             HirExprKind::ReadVar { symbol, offset: 0 } if direct_identifier => {
+                self.note_history_offset(constant, offset.span());
                 HirExprKind::ReadVarDynamic {
                     symbol,
                     offset: Box::new(offset_hir),
@@ -3416,6 +3419,7 @@ impl<'r> Analyzer<'r> {
                     "the hidden series backing this history",
                     span,
                 );
+                self.note_history_offset(constant, offset.span());
                 let slot = self.allocate_synthetic_slot(ty.clone(), span);
                 HirExprKind::MaterializeHistoryDynamic {
                     slot,
@@ -3431,6 +3435,30 @@ impl<'r> Analyzer<'r> {
             qualifier: Qualifier::Series,
             span,
         }
+    }
+
+    /// The bars back that a constant name or a calculation on constants reads,
+    /// when a history buffer can hold them. A larger one stays with the run,
+    /// which stops at the read if it gets there.
+    fn constant_history_offset(&self, offset: &HirExpr) -> Option<u32> {
+        let bars = match self.fold_const(offset).ok()? {
+            ConstValue::Int(bars) => u32::try_from(bars).ok()?,
+            // Dropping the fraction rounds down here, as the read does.
+            ConstValue::Float(bars) if bars >= 0.0 => bars as u32,
+            _ => return None,
+        };
+        (bars <= MAX_BARS_BACK_LIMIT).then_some(bars)
+    }
+
+    /// Count a constant offset of the script's own series toward its history
+    /// buffer, as a literal is. A built-in series has no buffer.
+    fn note_history_offset(&mut self, constant: Option<u32>, span: Span) {
+        self.max_bars_back_offsets
+            .extend(constant.map(|offset| HistoryOffset {
+                offset,
+                span,
+                extended: false,
+            }));
     }
 }
 

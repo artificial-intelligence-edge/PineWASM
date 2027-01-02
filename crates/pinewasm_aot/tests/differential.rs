@@ -5935,15 +5935,30 @@ fn integer_fixnan_matches_interpreter() {
 
 #[test]
 fn history_limit_error_matches_interpreter() {
-    // A dynamic offset beyond max_bars_back must abort both engines with
-    // the same structured error on the same bar.
+    // The bars hold every value of a built-in series, past max_bars_back too.
     let source = "indicator(\"H\")\nn = bar_index\nplot(close[n])\n";
+    differential(source, &synthetic_data(508));
+
+    // The module's buffer for a series of the script is fixed. It stops where
+    // the interpreter starts again with a larger one, and the host reruns it.
+    let source = "indicator(\"H\")\nx = close * 2\nplot(x[bar_index])\n";
     let program = compile_csil(source);
-    let mbb = program.metadata.max_bars_back as usize;
-    let data = synthetic_data(mbb + 8);
+    let mbb = program.metadata.max_bars_back;
+    let data = synthetic_data(mbb as usize + 8);
+    let outcome = run(&program, &data, &RunOptions::default());
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let aot = compile_program(&program).unwrap();
+    let aot_run = run_aot(&aot, &program, &data, &RunOptions::default());
+    assert_eq!(aot_run.status, status::HISTORY_LIMIT);
+    assert_eq!(aot_run.err_bar, mbb + 1);
+
+    // An offset that no buffer holds must abort both engines with the same
+    // structured error on the same bar.
+    let source = "indicator(\"H\")\nx = close * 2\nplot(x[bar_index < 501 ? bar_index : 5001])\n";
+    let program = compile_csil(source);
 
     let outcome = run(&program, &data, &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "interpreter must abort past mbb");
+    assert_eq!(outcome.errors.len(), 1, "interpreter must abort");
     let interp_bar = outcome.errors[0].bar_index.expect("bar index");
 
     let aot = compile_program(&program).unwrap();
@@ -5968,7 +5983,7 @@ fn history_limit_error_matches_interpreter() {
 #[test]
 fn deep_history_matches_interpreter() {
     // `close` keeps 10,000 bars and `volume` 5,000.
-    let source = |body: &str| format!("indicator(\"D\", max_bars_back = 5000)\n{body}\n");
+    let source = |body: &str| format!("indicator(\"D\")\n{body}\n");
     for bars in [4_000, 10_020] {
         differential(
             &source("plot(close[5001])\nplot(close[10000])\nplot(close[bar_index < 10010 ? 1 : 10000])\nplot(volume[bar_index < 10010 ? 1 : 5000])"),
@@ -13083,14 +13098,13 @@ fn a_carried_chart_module_meters_and_reports_like_the_interpreter() {
         }
     }
 
-    // A history offset past `max_bars_back`, read through a carried value.
+    // A history offset that no series keeps, read through a carried value.
     let program = compile_csil(
-        "//@version=6\nindicator(\"history\")\nfar = bar_index * 4 / 2 + 0\nplot(close[far])\n",
+        "//@version=6\nindicator(\"history\")\nfar = bar_index * 400 / 2 + 0\nplot(close[far])\n",
     );
-    let bars = program.metadata.max_bars_back as usize + 8;
-    let data = synthetic_data(bars);
+    let data = synthetic_data(60);
     let outcome = run(&program, &data, &RunOptions::default());
-    assert_eq!(outcome.errors.len(), 1, "interpreter must abort past mbb");
+    assert_eq!(outcome.errors.len(), 1, "interpreter must abort");
     let aot = compile_program(&program).expect("carried offset compiles");
     let aot_run = run_aot(&aot, &program, &data, &RunOptions::default());
     assert_eq!(aot_run.status, status::HISTORY_LIMIT);
@@ -14462,7 +14476,7 @@ fn chart_fuel_groups_preserve_every_budget_cut() {
 /// then a `for` loop with `continue` and `break` and a `while` loop. `host`
 /// adds a `host.vm` site (text formatting) inside the large block;
 /// `stop_after` adds a dynamic history read after that group that passes
-/// `max_bars_back` on a later bar.
+/// the most a series keeps on a later bar.
 fn split_body_source(groups: usize, host: bool, stop_after: Option<usize>) -> String {
     let mut source = String::from("//@version=6\n");
     source.push_str(if stop_after.is_some() {
@@ -14498,7 +14512,7 @@ fn split_body_source(groups: usize, host: bool, stop_after: Option<usize>) -> St
             group.push_str("string shown = str.tostring(total)\ntotal += str.length(shown)\n");
         }
         if stop_after == Some(i) {
-            group.push_str("far = bar_index * 2\ntotal += nz(close[far], 0.0) * 0.5\n");
+            group.push_str("far = bar_index * 1000\ntotal += nz(close[far], 0.0) * 0.5\n");
         }
         for line in group.lines() {
             source.push_str(indent);
@@ -14600,7 +14614,7 @@ fn a_split_chart_body_matches_the_vm_at_every_budget() {
     assert!(cuts > 300, "{cuts} cuts");
 
     // The host and stop fixture: a `host.vm` site in a middle piece, and a
-    // history read past `max_bars_back` raised from a middle piece.
+    // history read past the most a series keeps raised from a middle piece.
     let program = compile_csil(&split_body_source(60, true, Some(30)));
     let aot = compile_program(&program).unwrap();
     assert!(aot.layout.imports_vm, "the fixture must call the host");
@@ -14610,7 +14624,7 @@ fn a_split_chart_body_matches_the_vm_at_every_budget() {
     assert_eq!(
         expected.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back"
+        "the fixture must read past every buffer"
     );
     // The default budgets: a run counter above the per-bar one, so the host
     // site runs natively instead of rerouting.
@@ -14850,14 +14864,14 @@ fn a_split_body_returns_any_nonzero_host_status_unchanged() {
 }
 
 /// An instruction that stops the run from inside a window: the history read
-/// passes `max_bars_back` with the whole window already debited. The stop,
+/// passes the most a series keeps with the whole window already debited. The stop,
 /// its bar and instruction, and every earlier bar's output are the
 /// interpreter's, at every budget.
 #[test]
 fn a_chart_window_can_stop_the_run_from_its_middle() {
     let program = compile_csil(concat!(
         "//@version=6\nindicator(\"Chart fuel stop\", max_bars_back = 20)\n",
-        "far = bar_index * 2\nplot(close * 2.0 + close[far] - open / 4.0)\n",
+        "far = bar_index * 1000\nplot(close * 2.0 + close[far] - open / 4.0)\n",
     ));
     let data = synthetic_data(16);
     let aot = compile_program(&program).unwrap();
@@ -14866,7 +14880,7 @@ fn a_chart_window_can_stop_the_run_from_its_middle() {
     assert_eq!(
         stop.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back"
+        "the fixture must read past every buffer"
     );
     assert_eq!(
         chart_budget_cut_matches(&program, &aot, &data, u64::MAX, u64::MAX),
@@ -14952,14 +14966,14 @@ fn standalone_fuel_windows_preserve_every_budget_cut() {
 }
 
 /// An instruction that stops a standalone run from inside a window: the
-/// history read passes `max_bars_back` with the whole window already
+/// history read passes the most a series keeps with the whole window already
 /// debited. The stop, its bar and instruction, and every earlier bar's output
 /// are the interpreter's, at every budget.
 #[test]
 fn a_standalone_window_can_stop_the_run_from_its_middle() {
     let program = compile_csil(concat!(
         "//@version=6\nindicator(\"Standalone fuel stop\", max_bars_back = 20)\n",
-        "far = bar_index * 2\nplot(close * 2.0 + close[far] - open / 4.0)\n",
+        "far = bar_index * 1000\nplot(close * 2.0 + close[far] - open / 4.0)\n",
     ));
     let data = synthetic_data(16);
     let aot = standalone_wasm_heap_fuel_test_module(&program);
@@ -14967,7 +14981,7 @@ fn a_standalone_window_can_stop_the_run_from_its_middle() {
     assert_eq!(
         stop.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back"
+        "the fixture must read past every buffer"
     );
     assert_eq!(
         chart_budget_cut_matches(&program, &aot, &data, u64::MAX, u64::MAX),
@@ -15072,14 +15086,14 @@ fn standalone_fuel_windows_hold_across_var_state_loops_and_history() {
     }
 }
 
-/// A history read past `max_bars_back` inside a loop body stops the run from
+/// A history read past the most a series keeps inside a loop body stops the run from
 /// the middle of a window inside `bar_step`, at every budget.
 #[test]
 fn a_standalone_window_can_stop_the_run_inside_a_loop() {
     let program = compile_csil(concat!(
         "//@version=6\nindicator(\"Standalone loop stop\", max_bars_back = 20)\n",
         "var float acc = 0.0\nfloat s = 0.0\n",
-        "for i = 0 to 2\n    s += close[bar_index * 2 + i] * 2.0 - open / 4.0\n",
+        "for i = 0 to 2\n    s += close[bar_index * 1000 + i] * 2.0 - open / 4.0\n",
         "acc += s\nplot(acc)\n",
     ));
     let data = synthetic_data(16);
@@ -15088,7 +15102,7 @@ fn a_standalone_window_can_stop_the_run_inside_a_loop() {
     assert_eq!(
         stop.errors.first().map(|error| error.kind),
         Some(pinewasm_vm::RuntimeErrorKind::HistoryBufferLimitExceeded),
-        "the fixture must pass max_bars_back inside the loop"
+        "the fixture must read past every buffer inside the loop"
     );
     assert!(sweep_standalone_budget_cuts(&program, &aot, &data, 20_000) > 0);
 }

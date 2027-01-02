@@ -406,16 +406,18 @@ struct Analyzer<'r> {
     /// The `strategy(...)` declaration, when the script declared one.
     /// Mutually exclusive with `indicator` (`E0240`).
     strategy: Option<StrategyInfo>,
-    /// The history ceiling that `indicator(max_bars_back=n)` or
-    /// `strategy(max_bars_back=n)` declares for every series. `None` leaves the
+    /// The history buffer that `indicator(max_bars_back=n)` or
+    /// `strategy(max_bars_back=n)` declares as a minimum. `None` leaves the
     /// default, [`MAX_BARS_BACK_DEFAULT`].
     declared_max_bars_back: Option<u32>,
     /// The deepest history that one series is known to need: the largest
     /// `max_bars_back(var, n)` call or (settled at the end of
-    /// analysis, see [`Self::check_max_bars_back_offsets`]) literal history
-    /// offset, 0 without either. It raises the ceiling and never lowers it.
+    /// analysis, see [`Self::check_max_bars_back_offsets`]) constant history
+    /// offset, 0 without either. It raises the buffer that a run starts with
+    /// and never lowers it.
     requested_max_bars_back: u32,
-    /// Every literal history offset seen during analysis, paired with its
+    /// Every literal history offset seen during analysis, and every other
+    /// constant one that a buffer can hold, paired with its
     /// source span, kept until the whole program is analyzed. Each one is a
     /// buffer requirement known at compile time, and a
     /// `max_bars_back(var, n)` call or the `indicator(max_bars_back=n)`
@@ -1293,7 +1295,7 @@ const MAX_REQUEST_STEPS_PER_SCRIPT: usize = 1 << 23;
 /// its expression. Only a script that has such an error already can reach it.
 const MAX_REFUSED_EXPRESSIONS: usize = 1 << 18;
 
-/// A literal history offset of the script.
+/// A constant history offset of the script.
 struct HistoryOffset {
     offset: u32,
     span: Span,
@@ -1302,17 +1304,14 @@ struct HistoryOffset {
     extended: bool,
 }
 
-/// The default history ceiling: how far back a history offset computed at run
-/// time may reach in a script that asks for nothing more. A script raises it,
+/// The default history buffer: how far back a history offset computed at run
+/// time may read one of the script's own series before the run has to start
+/// again with a larger buffer. A script raises it,
 /// up to [`MAX_BARS_BACK_LIMIT`] (an explicit request for more is `E0219`), with `indicator(max_bars_back=N)`, a
-/// `max_bars_back(var, N)` call, or simply a deeper literal
+/// `max_bars_back(var, N)` call, or simply a deeper constant
 /// offset, which states its own requirement.
 ///
-/// Buffers are sized from the history references a script makes, and
-/// `max_bars_back` extends that. This compiler models that part with a fixed,
-/// documented default so the extension is visible. This fixed default of 500
-/// bars is a PineWASM constant, and the history ceiling is a compile-time
-/// constant in this crate.
+/// The default of 500 bars is a PineWASM constant.
 const MAX_BARS_BACK_DEFAULT: u32 = 500;
 
 /// Plot counts a script may use.
@@ -2504,7 +2503,7 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// The effective history ceiling: what the script declares, else the
+    /// The history buffer that a run starts with: what the script declares, else the
     /// default [`MAX_BARS_BACK_DEFAULT`], raised to its largest request.
     fn effective_max_bars_back(&self) -> u32 {
         self.declared_max_bars_back
@@ -2526,19 +2525,19 @@ impl<'r> Analyzer<'r> {
     /// declaration: a constant offset sizes its own buffer, and
     /// `max_bars_back` is for the offsets it cannot see. The deepest literal
     /// therefore counts as one more request, and the ceiling rises to it when
-    /// it is deeper than the ceiling so far. Only an offset past
+    /// it is deeper than the ceiling so far. A constant name, or a calculation
+    /// on constants, counts in the same way. Only a literal offset past
     /// the most history its series keeps cannot be met by any buffer; that is
     /// `E0233`. The limit is [`EXTENDED_BARS_BACK_LIMIT`] for the few built-in
     /// series that keep more, and [`MAX_BARS_BACK_LIMIT`] for the rest. The
-    /// ceiling itself never passes the second: a deeper offset raises it to
-    /// there, from where those series answer up to their own limit
-    /// ([`BuiltinSeries::history_limit`]).
+    /// ceiling itself never passes the second. A read of a built-in series
+    /// does not depend on it ([`BuiltinSeries::history_limit`]).
     ///
     /// Raising the ceiling, and not merely admitting the offset, keeps what
     /// the stages after this one may rely on: no literal offset in an
-    /// analyzed program is deeper than the ceiling the program carries. The
-    /// ceiling settled here is also the one a history offset computed at run
-    /// time is checked against (`HistoryBufferLimitExceeded`).
+    /// analyzed program that reads one of the script's own series is deeper
+    /// than the ceiling the program carries. The ceiling settled here is also
+    /// the history buffer that a run starts with.
     fn check_max_bars_back_offsets(&mut self) {
         let offsets = std::mem::take(&mut self.max_bars_back_offsets);
         let mut deepest = 0;

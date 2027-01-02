@@ -5797,7 +5797,7 @@ fn indicator_max_bars_back_must_not_be_negative() {
 
 #[test]
 fn top_level_max_bars_back_function_raises_the_ceiling_regardless_of_order() {
-    // The top-level `max_bars_back(source, length)` form. It may appear
+    // The `max_bars_back(source, length)` form. It may appear
     // *after* the offset that reads history, because the ceiling is settled
     // at end of program.
     let ok = analyze_ok("indicator(\"I\")\nx = close[1500]\nmax_bars_back(close, 2000)\nplot(x)\n");

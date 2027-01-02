@@ -346,10 +346,10 @@ pub enum BuiltinFunctionKind {
     Plot,
     /// `indicator(title)` — script metadata declaration.
     Indicator,
-    /// `max_bars_back(var, num)` — requests a history ceiling of
-    /// `num` bars: the depth a history offset computed at run time may
-    /// reach. The call itself has no runtime effect and lowers to nothing; it
-    /// only raises the ceiling carried in the program's metadata. Callable at
+    /// `max_bars_back(var, num)` — requests a history buffer of at least
+    /// `num` bars, which is how far back a live bar may read a series of
+    /// the script. The call itself has no runtime effect and lowers to nothing;
+    /// it only raises the buffer size in the program's metadata. Callable at
     /// any statement position, also in a function body.
     MaxBarsBack,
     /// A stateful `ta.*` function (`ta.change`, `ta.sma`, ...).

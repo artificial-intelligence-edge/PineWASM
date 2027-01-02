@@ -1352,16 +1352,25 @@ fn dynamic_history_offset_on_compound_expression() {
     );
 }
 
+/// The bars hold every value of `close`, so no declared buffer bounds the
+/// read. The most history that the series can have does.
 #[test]
-fn dynamic_builtin_history_offset_beyond_max_bars_back_errors() {
-    let program = compile(
-        "indicator(\"Dyn\", max_bars_back=2)\n\
-offset = bar_index\n\
-plot(close[offset])\n",
-    );
+fn dynamic_builtin_history_offset_ignores_max_bars_back() {
+    let source = |offset: &str| {
+        format!("indicator(\"Dyn\", max_bars_back=2)\noffset = {offset}\nplot(close[offset])\n")
+    };
+    let data = data_from_close(&[10.0, 20.0, 30.0, 40.0]);
     let outcome = run(
-        &program,
-        &data_from_close(&[10.0, 20.0, 30.0, 40.0]),
+        &compile(&source("bar_index")),
+        &data,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(10.0); 4]);
+
+    let outcome = run(
+        &compile(&source("bar_index < 3 ? bar_index : 10001")),
+        &data,
         &RunOptions::default(),
     );
     assert_eq!(outcome.bars_executed, 3);
@@ -1370,20 +1379,14 @@ plot(close[offset])\n",
         outcome.errors[0].kind,
         RuntimeErrorKind::HistoryBufferLimitExceeded
     );
-    assert!(
-        outcome.errors[0]
-            .message
-            .contains("history offset 3 exceeds the max_bars_back limit of 2"),
-        "error: {:?}",
-        outcome.errors[0]
-    );
     assert_eq!(
-        floats(&outcome.plots[0].values),
-        vec![Some(10.0), Some(10.0), Some(10.0)]
+        outcome.errors[0].message,
+        "history offset 10001 exceeds the max_bars_back limit of 10000"
     );
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(10.0); 3]);
 }
 
-/// A dynamic slot read is the one read `max_bars_back` bounds, so it alone
+/// A dynamic slot read is the one read that needs the `max_bars_back` buffer, so it alone
 /// keeps the declared buffer: reading exactly `max_bars_back` back must see
 /// the right bar long after the ring has wrapped, while the same program
 /// without the dynamic read keeps only the two-cell floor.
@@ -1648,17 +1651,25 @@ plot(y[bar_index % 50])\nplot(x[bar_index % 50])\nplot(open[bar_index % 50])\n",
     }
 }
 
+/// The declared buffer is a minimum: a historical bar that reads past it
+/// starts the run again with a larger one, up to the most a series can have.
 #[test]
-fn dynamic_user_slot_history_offset_beyond_max_bars_back_errors() {
-    let program = compile(
-        "indicator(\"DynVar\", max_bars_back = 1)\n\
-x = close + 1.0\n\
-offset = bar_index\n\
-plot(x[offset])\n",
-    );
+fn dynamic_user_slot_history_offset_grows_the_buffer() {
+    let source = |offset: &str| {
+        format!("indicator(\"DynVar\", max_bars_back = 1)\nx = close + 1.0\noffset = {offset}\nplot(x[offset])\n")
+    };
+    let data = data_from_close(&[10.0, 20.0, 30.0]);
     let outcome = run(
-        &program,
-        &data_from_close(&[10.0, 20.0, 30.0]),
+        &compile(&source("bar_index")),
+        &data,
+        &RunOptions::default(),
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(11.0); 3]);
+
+    let outcome = run(
+        &compile(&source("bar_index < 2 ? bar_index : 5001")),
+        &data,
         &RunOptions::default(),
     );
     assert_eq!(outcome.bars_executed, 2);
@@ -1667,17 +1678,54 @@ plot(x[offset])\n",
         outcome.errors[0].kind,
         RuntimeErrorKind::HistoryBufferLimitExceeded
     );
-    assert!(
-        outcome.errors[0]
-            .message
-            .contains("history offset 2 exceeds the max_bars_back limit of 1"),
-        "error: {:?}",
-        outcome.errors[0]
-    );
     assert_eq!(
-        floats(&outcome.plots[0].values),
-        vec![Some(11.0), Some(11.0)]
+        outcome.errors[0].message,
+        "history offset 5001 exceeds the max_bars_back limit of 5000"
     );
+    assert_eq!(floats(&outcome.plots[0].values), vec![Some(11.0); 2]);
+}
+
+/// Each step uses all the cells of the ring it needs, is past the buffer that
+/// was too small, and never passes the most history of a series.
+#[test]
+fn a_history_buffer_grows_in_four_steps() {
+    for (offset, bars) in [
+        (1, 1023),
+        (501, 1023),
+        (1023, 1023),
+        (1024, 2047),
+        (2047, 2047),
+        (2048, 4095),
+        (4096, 5000),
+        (5000, 5000),
+    ] {
+        assert_eq!(crate::grown_history(offset), bars, "{offset}");
+    }
+}
+
+/// The run that starts again allocates the larger rings of the declared run,
+/// and a run that never reads past its buffer keeps the small ones.
+#[test]
+fn only_a_read_past_the_buffer_makes_the_rings_larger() {
+    let data = data_from_close(&(0..2_000).map(f64::from).collect::<Vec<_>>());
+    let options = RunOptions::default();
+    let plan = |arguments: &str, offset: &str| {
+        let program = compile(&format!(
+            "indicator(\"R\"{arguments})\nx = close * 2\nplot(x[{offset}])\n"
+        ));
+        let (vm, bars, errors) =
+            crate::run_history_with_room(&program, None, &data, &options, false).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(bars, 2_000);
+        let longest = vm.user_slots.iter().map(Vec::len).max().unwrap();
+        (longest, vm.bytes_reserved)
+    };
+    let small = plan("", "bar_index % 400");
+    assert_eq!(small.0, 512);
+    let grown = plan("", "bar_index % 1500");
+    assert_eq!(grown.0, 2_048);
+    assert_eq!(grown, plan(", max_bars_back = 2047", "bar_index % 1500"));
+    assert!(grown.1 > small.1);
 }
 
 #[test]

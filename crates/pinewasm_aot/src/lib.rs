@@ -178,8 +178,11 @@ pub mod status {
     pub const ALLOC_FAILED: i32 = 2;
     /// `prepare`: `bars` exceeds this module's exact wasm32 layout bound.
     pub const TOO_MANY_BARS: i32 = 3;
-    /// `run`: a dynamic history offset exceeded `max_bars_back`
-    /// (`RuntimeErrorKind::HistoryBufferLimitExceeded`).
+    /// `run`: a dynamic history offset exceeded the history that the module
+    /// keeps for the series. The loader reruns the request on the
+    /// interpreter, which can start again with a larger history buffer, or
+    /// reports `RuntimeErrorKind::HistoryBufferLimitExceeded`. A standalone
+    /// module has no interpreter, so there the stop is final.
     pub const HISTORY_LIMIT: i32 = 4;
     /// `run`: a value did not fit its static cell. The interpreter host
     /// returns it from a `host.vm` site, and native code raises it where an
