@@ -156,21 +156,72 @@ fn formatting_history_charges_the_same_work_and_bytes_as_the_current_array() {
     }
 }
 
+/// A formatted message reads an array through a previous bar's reference as it
+/// reads the current one, in `str.format` and in a formatted log.
 #[test]
-fn a_polyline_from_an_earlier_reference_owns_its_points() {
+fn a_formatted_message_reads_an_array_from_an_earlier_bar() {
     let program = compile(
         r#"//@version=6
-indicator("Polyline history", overlay = true)
-var pts = array.new<chart.point>()
-pts.push(chart.point.from_index(bar_index, close))
-if bar_index == 2
-    polyline.new(pts[1])
-plot(close)
+indicator("Formatted history")
+var a = array.from(1, 2)
+shift = input.int(1)
+b = bar_index > 0 ? a[shift] : a
+log.info(str.format("{0}", b))
+log.info("{0,number,#.0}", b)
+plot(str.length(str.format("{0}", a[1])))
 "#,
     );
-    let data = data_from_close(&[1., 2., 3., 4., 5., 6.]);
-    let out = run(&program, &data, &RunOptions::default());
+    let data = data_from_close(&[1.0; 3]);
+    let messages = |shift| {
+        let mut options = RunOptions::default();
+        options.inputs.insert(0, InputValue::Int(shift));
+        let out = run(&program, &data, &options);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(floats(&out.plots[0].values)[1..], [Some(6.0); 2]);
+        out.logs
+            .into_iter()
+            .map(|log| log.message)
+            .collect::<Vec<_>>()
+    };
+    let expected = ["[1, 2]", "[1.0, 2.0]"].repeat(3);
+    assert_eq!(messages(0), expected);
+    assert_eq!(messages(1), expected);
+}
+
+/// A bar retires the `varip` reference that no offset reads any more, also one
+/// that came from an earlier bar. Otherwise the rollback finds a dead object.
+#[test]
+fn an_expired_varip_reference_from_an_earlier_bar_is_retired() {
+    let program = compile(
+        r#"//@version=6
+indicator("Varip history")
+a = array.new_int(2, bar_index)
+varip c = array.new_int(2, 0)
+if bar_index > 0 and barstate.isnew
+    c := a[1]
+int e = -1
+if bar_index >= 2
+    p = c[2]
+    e := p.get(0)
+plot(e)
+plot(c.get(0))
+"#,
+    );
+    let ticks = (6..8)
+        .flat_map(|bar| (1..=4).map(move |update| super::tick(bar, f64::from(update), update == 4)))
+        .collect();
+    let out = run(
+        &program,
+        &data_from_close(&[1.0; 6]),
+        &RunOptions {
+            realtime: Some(crate::RealtimeSim { ticks }),
+            max_collection_elements: 16,
+            ..RunOptions::default()
+        },
+    );
     assert!(out.errors.is_empty(), "{:?}", out.errors);
-    let line = &out.drawings.polylines[0];
-    assert_eq!(line.points.len(), 3);
+    assert_eq!(
+        floats(&out.plots[1].values),
+        [0., 0., 1., 2., 3., 4., 5., 6.].map(Some)
+    );
 }

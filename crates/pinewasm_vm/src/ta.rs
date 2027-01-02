@@ -19,7 +19,7 @@ use pinewasm_mir::Value;
 use pinewasm_ta::{cells_for, scratch_for, Decl, Engine, Lanes, Layout, Out, State};
 
 use crate::ta_site::{self, SiteDecoded, SiteOperand, SiteResultKind, SiteSlot};
-use crate::MarketData;
+use crate::{missing_value, MarketData};
 
 /// Every engine state for one run: one [`State`] per declaration plus the
 /// shared cell region the ring buffers index into.
@@ -27,6 +27,8 @@ use crate::MarketData;
 /// Sized once from the declarations (every ring capacity is a baked const
 /// param), so a run never reallocates and a realtime snapshot is a plain
 /// clone of its fixed-capacity vectors, including exact color capture values.
+/// The one exception is a site that reads its length when it runs: it gets a
+/// table of its own, in `sized`, on its first call.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaStates {
     decls: Vec<Decl>,
@@ -34,6 +36,18 @@ pub(crate) struct TaStates {
     cells: Vec<f64>,
     scratch: Vec<f64>,
     color_captures: Vec<Option<ColorCaptures>>,
+    /// The sites that size their window when they first run
+    /// ([`TaStateDecl::sizes_window_on_call`]), each a table of one. Empty
+    /// where the program has no such site.
+    sized: Vec<Option<SizedSite>>,
+}
+
+/// A site whose window was allocated when its call first ran.
+#[derive(Debug, Clone)]
+struct SizedSite {
+    /// The parameter that sized it.
+    size: i64,
+    table: TaStates,
 }
 
 /// Slots mirror the numeric engine's bounded capture ring. Engine cells carry
@@ -89,7 +103,59 @@ impl TaStates {
     /// treats as its defaults. No current engine signature is that wide, and
     /// `every_engine_signature_fits_the_decl_table` keeps it that way.
     pub(crate) fn new(decls: &[TaStateDecl]) -> TaStates {
-        ta_site::fresh_table::<_, _, EngineInit>(decls)
+        let mut table: TaStates = ta_site::fresh_table::<_, _, EngineInit>(decls);
+        if decls.iter().any(TaStateDecl::sizes_window_on_call) {
+            table.sized = vec![None; decls.len()];
+        }
+        table
+    }
+
+    /// The bytes that [`Self::new`] adds for sites that size their window when
+    /// they run, without the windows.
+    pub(crate) fn sized_header_bytes(decls: &[TaStateDecl]) -> Option<usize> {
+        if !decls.iter().any(TaStateDecl::sizes_window_on_call) {
+            return Some(0);
+        }
+        let site = std::mem::size_of::<Option<SizedSite>>() + std::mem::size_of::<usize>();
+        decls.len().checked_mul(site)
+    }
+
+    /// The parameter that sized the window of site `index`, if it has one yet.
+    pub(crate) fn window_size(&self, index: u32) -> Option<i64> {
+        Some(self.sized.get(index as usize)?.as_ref()?.size)
+    }
+
+    /// Allocate the window of site `index` for `decl`, which has the
+    /// parameters of this call and reads none.
+    pub(crate) fn size_window(&mut self, index: u32, decl: &TaStateDecl) {
+        if let Some(site) = self.sized.get_mut(index as usize) {
+            *site = Some(SizedSite {
+                size: decl.params.first().copied().unwrap_or(0),
+                table: Self::new(std::slice::from_ref(decl)),
+            });
+        }
+    }
+
+    /// Install what this call of site `index`, which has a window, read beside
+    /// the parameter that sizes it.
+    pub(crate) fn set_beside_window(&mut self, index: u32, decl: &TaStateDecl, call: &CallParams) {
+        let (table, place) = self.site(index);
+        for param in decl.runtime_param_indexes().filter(|param| *param != 0) {
+            if let Some(bits) = call.as_slice().get(param as usize) {
+                table.set_param(place, param, *bits);
+            }
+        }
+    }
+
+    /// The table that holds site `index`, and its place there.
+    fn site(&mut self, index: u32) -> (&mut Self, u32) {
+        if self.window_size(index).is_none() {
+            return (self, index);
+        }
+        match &mut self.sized[index as usize] {
+            Some(site) => (&mut site.table, 0),
+            None => unreachable!("the site has a window"),
+        }
     }
 
     /// Re-initialize every site (a fresh run over the same program).
@@ -100,6 +166,79 @@ impl TaStates {
     #[allow(dead_code)]
     pub(crate) fn reset(&mut self) {
         ta_site::reset_table::<&[TaStateDecl], _, EngineInit>(self);
+    }
+
+    /// Set parameter `param` of site `index` for the calls from here on.
+    fn set_param(&mut self, index: u32, param: u32, bits: i64) {
+        let Some(decl) = self.decls.get_mut(index as usize) else {
+            return;
+        };
+        let Some(func) = decl.func() else { return };
+        let mut params = [0; pinewasm_ta::MAX_PARAMS];
+        let mut count = 0;
+        while let Some(value) = decl.param(count) {
+            params[count] = value;
+            count += 1;
+        }
+        if let Some(slot) = params[..count].get_mut(param as usize) {
+            *slot = bits;
+        }
+        if let Some(updated) = Decl::new(func, &params[..count]) {
+            *decl = updated;
+        }
+    }
+
+    /// Install the parameters that this call of site `index` reads, given in
+    /// the order `CALL_TA` takes them.
+    ///
+    /// Each value is checked by the rule a fixed value has to pass, except
+    /// that a missing multiplier, factor or `ta.alma` offset is allowed: the
+    /// result calculated from it is `na`. Anything else out of range is an
+    /// error, as for a length read at run time.
+    pub(crate) fn install_runtime_params(
+        &mut self,
+        index: u32,
+        decl: &TaStateDecl,
+        values: &[Value],
+    ) -> Result<(), RuntimeParamError> {
+        for (param, value) in decl.runtime_param_indexes().zip(values) {
+            let bits = runtime_param(decl, param, value)?;
+            self.set_param(index, param, bits);
+        }
+        Ok(())
+    }
+
+    /// Whether the factor that this `ta.supertrend` call read is `na`.
+    fn missing_factor(&self, index: u32) -> bool {
+        self.decls
+            .get(index as usize)
+            .and_then(|decl| decl.param(0))
+            .is_some_and(|bits| f64::from_bits(bits as u64).is_nan())
+    }
+
+    /// A `ta.supertrend` call whose factor is `na`: there are no bands on this
+    /// bar, so both results are `na` and the bands carried to the next call
+    /// stay as they are, as on a bar without prices. The average true range
+    /// does not depend on the factor and takes this bar in.
+    fn advance_without_factor(
+        &mut self,
+        index: u32,
+        data: &MarketData,
+        bar: usize,
+    ) -> Option<[Value; 3]> {
+        let before = *self.states.get(index as usize)?;
+        // Any factor gives the same average.
+        self.set_param(index, 0, 1.0_f64.to_bits() as i64);
+        self.advance_raw(index, [f64::NAN; 3], data, bar)?;
+        let state = self.states.get_mut(index as usize)?;
+        if let (State::Supertrend { atr: stepped, .. }, State::Supertrend { .. }) = (*state, before)
+        {
+            *state = before;
+            if let State::Supertrend { atr, .. } = state {
+                *atr = stepped;
+            }
+        }
+        Some([Value::Na, Value::Na, Value::Na])
     }
 
     /// Advance site `index` with operands already in the engine's `f64`
@@ -120,6 +259,89 @@ impl TaStates {
             &mut self.scratch,
         )
         .advance(index, args, &lanes, bar as u32)
+    }
+}
+
+/// The stored form of parameter `param` that a call read as `value`.
+fn runtime_param(decl: &TaStateDecl, param: u32, value: &Value) -> Result<i64, RuntimeParamError> {
+    let number = match value {
+        Value::Float(value) => *value,
+        Value::Int(value) => *value as f64,
+        Value::Na => f64::NAN,
+        other => return Err(RuntimeParamError::Type(other.type_name())),
+    };
+    decl.func
+        .engine_param_rule(param)
+        .and_then(|rule| crate::ta_params::runtime_param_bits(rule, number))
+        .ok_or(RuntimeParamError::Range { param, number })
+}
+
+/// The parameters of one call: those of the declaration, with the ones that
+/// the call read, given in the order `CALL_TA` takes them, in place of their
+/// placeholders.
+pub(crate) struct CallParams {
+    params: [i64; pinewasm_ta::MAX_PARAMS],
+    len: usize,
+}
+
+impl CallParams {
+    pub(crate) fn read(decl: &TaStateDecl, values: &[Value]) -> Result<Self, RuntimeParamError> {
+        let len = decl.params.len().min(pinewasm_ta::MAX_PARAMS);
+        let mut params = [0; pinewasm_ta::MAX_PARAMS];
+        params[..len].copy_from_slice(&decl.params[..len]);
+        for (param, value) in decl.runtime_param_indexes().zip(values) {
+            let bits = runtime_param(decl, param, value)?;
+            if let Some(slot) = params[..len].get_mut(param as usize) {
+                *slot = bits;
+            }
+        }
+        Ok(Self { params, len })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[i64] {
+        &self.params[..self.len]
+    }
+}
+
+/// The values that a table of `decl` alone keeps, and those it works with.
+pub(crate) fn window_cells(decl: &TaStateDecl) -> u64 {
+    Decl::new(decl.func, &decl.params).map_or(0, |decl| {
+        u64::from(cells_for(&decl)) + u64::from(scratch_for(&decl))
+    })
+}
+
+/// Why a call cannot use a parameter it read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RuntimeParamError {
+    /// The value is not a number: its type.
+    Type(&'static str),
+    /// The rule of parameter `param` refuses the number (`NaN` for `na`).
+    Range { param: u32, number: f64 },
+}
+
+impl RuntimeParamError {
+    /// The message of a refused number.
+    pub(crate) fn range_message(decl: &TaStateDecl, param: u32, number: f64) -> String {
+        use pinewasm_hir::TaParamRule as Rule;
+        let wanted = match decl.func.engine_param_rule(param) {
+            Some(Rule::FloatBits { positive: true }) => "greater than zero".to_owned(),
+            Some(Rule::Percent) => "between 0 and 100".to_owned(),
+            Some(rule) => match crate::ta_params::int_bounds(rule) {
+                Some((min, max)) => format!("between {min} and {max}"),
+                None => "a number".to_owned(),
+            },
+            None => "a number".to_owned(),
+        };
+        let found = if number.is_nan() {
+            "na".to_owned()
+        } else {
+            number.to_string()
+        };
+        format!(
+            "{} {} must be {wanted}, found {found}",
+            decl.func.name(),
+            decl.runtime_param_name(param).unwrap_or("parameter")
+        )
     }
 }
 
@@ -367,6 +589,7 @@ impl<'a> ta_site::SiteInit<&'a [TaStateDecl], TaStates> for EngineInit {
             Vec::new()
         };
         TaStates {
+            sized: Vec::new(),
             color_captures,
             states: vec![State::Invalid; decls.len()],
             cells: vec![f64::NAN; layout.cells as usize],
@@ -570,7 +793,7 @@ pub(super) fn decode(func: TaFunc, value: f64) -> Value {
         TaResult::Color => unreachable!("color results have a packed RGBT decoder"),
     };
     match ta_site::decode(kind, value) {
-        SiteDecoded::Na => Value::Na,
+        SiteDecoded::Na => missing_value(kind == SiteResultKind::Bool),
         SiteDecoded::Int(v) => Value::Int(v),
         SiteDecoded::Float(v) => Value::Float(v),
         SiteDecoded::Bool(b) => Value::Bool(b),
@@ -594,6 +817,7 @@ pub(crate) fn advance(
     if decl.func.is_tuple() {
         return Ok(None);
     }
+    let (states, index) = states.site(index);
     if decl.func == TaFunc::ValueWhenColor {
         if !matches!(args.first(), Some(Value::Bool(_) | Value::Na))
             || !matches!(args.get(1), Some(Value::Color { .. } | Value::Na))
@@ -649,7 +873,11 @@ pub(crate) fn advance_tuple(
     if !decl.func.is_tuple() {
         return Ok(None);
     }
+    let (states, index) = states.site(index);
     let packed = pack(decl.func, args)?;
+    if decl.func == TaFunc::Supertrend && states.missing_factor(index) {
+        return Ok(states.advance_without_factor(index, data, bar));
+    }
     Ok(states.advance_raw(index, packed, data, bar).map(|out| {
         [
             Value::from_f64(out.value),
@@ -1081,6 +1309,7 @@ mod tests {
         TaStateDecl {
             func,
             params: params.to_vec(),
+            runtime_params: 0,
         }
     }
 
@@ -1316,10 +1545,19 @@ mod tests {
     }
 
     #[test]
-    fn nan_result_decodes_as_na_for_every_kind() {
+    fn nan_result_decodes_as_false_for_a_bool_and_as_na_otherwise() {
+        for func in [TaFunc::ValueWhenBool, TaFunc::Crossover] {
+            assert_eq!(decode(func, f64::NAN), Value::Bool(false), "{func:?}");
+        }
+        for func in [
+            TaFunc::ValueWhen,
+            TaFunc::ValueWhenInt,
+            TaFunc::ValueWhenColor,
+        ] {
+            assert_eq!(decode(func, f64::NAN), Value::Na, "{func:?}");
+        }
         // Int result (ta.barssince), Bool result (ta.crossover), Float (ta.rma).
         assert_eq!(decode(TaFunc::BarsSince, f64::NAN), Value::Na);
-        assert_eq!(decode(TaFunc::Crossover, f64::NAN), Value::Na);
         assert_eq!(decode(TaFunc::Rma, f64::NAN), Value::Na);
         assert_eq!(decode(TaFunc::Rma, f64::INFINITY), Value::Na);
         assert_eq!(decode(TaFunc::BarsSince, 4.0), Value::Int(4));
@@ -1349,12 +1587,13 @@ mod tests {
 
     #[test]
     fn na_round_trips_through_the_engine_encoding() {
-        // A numeric na operand is NaN on the way in, and that NaN decodes as na
-        // for every result kind (Float, Int, Bool).
+        // A numeric na operand is NaN on the way in. That NaN decodes as na for
+        // a Float or Int result, and as false for a Bool one.
         let raw = pack(TaFunc::Rma, &[Value::Na]).unwrap()[0];
-        for func in [TaFunc::Rma, TaFunc::HighestBars, TaFunc::Rising] {
+        for func in [TaFunc::Rma, TaFunc::HighestBars] {
             assert_eq!(decode(func, raw), Value::Na, "{func:?}");
         }
+        assert_eq!(decode(TaFunc::Rising, raw), Value::Bool(false));
     }
 
     fn regions(t: &TaStates) -> (Vec<Decl>, Vec<State>, Vec<u64>) {
@@ -1452,7 +1691,11 @@ mod color_allocation_tests {
     }
 
     fn decl(func: TaFunc, params: Vec<i64>) -> TaStateDecl {
-        TaStateDecl { func, params }
+        TaStateDecl {
+            func,
+            params,
+            runtime_params: 0,
+        }
     }
 
     // Test-only copy of the Color wrapper's expressions, with numeric sizes as test inputs.
