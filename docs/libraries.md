@@ -26,6 +26,12 @@ for the main script and `i + 1` for `libraries[i]`, so a host can route each
 diagnostic to the correct source buffer. An import with no matching map entry
 fails with `E0243`.
 
+The map must also hold every library that an imported library imports itself, even
+if no called function uses it. A missing one is `E0243`, `unresolved import` with its
+path, on the import in the library, with a second label on the script's import
+that led there. A host can therefore collect libraries in rounds: compile, add
+the paths that these errors name, and compile again until none is left.
+
 The compiler checks each reachable declaration once, including libraries
 imported through other libraries. An imported file must declare a library
 and export at least one function, method, type or enum. Its title is a
@@ -97,8 +103,7 @@ a parameter or create it inside the function.
 The names in every function and method of a linked library are checked,
 exported or not, called or not. A reassigned parameter or global, a plot call,
 an unknown name or recursion in an unused function therefore refuses the
-importing script. The error carries the library's source id. Names from a
-library that the host did not supply are not reported in an unused function. See
+importing script. The error carries the library's source id. See
 [bodies that no call reaches](language-support.md#uncalled-functions).
 
 ## Request policy

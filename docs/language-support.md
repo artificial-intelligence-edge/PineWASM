@@ -400,10 +400,16 @@ Notes on the grammar:
   `as` is omitted): `alias.dbl(21)` calls the exported `dbl`. Imports resolve
   **only** against a caller-provided source map (`compile_with_libraries`,
   docs/browser.md) — never the network; an import path absent from the map is
-  `E0243`, and calling a private (non-exported) function through an alias, or an
-  unknown exported name, is `E0243`. Each script must use distinct import
-  aliases and may import a given library version only once (`E0243`).
-  Two scripts may share a dependency. Each library is compiled as an **independent
+  `E0243`. This also holds for an import inside a library, whether or not anything
+  uses it, and also when its alias has the name of a built-in namespace such as
+  `ta`: the error is on the import in that library, with a second label on the
+  script's import that led there first. Calling a private (non-exported) function
+  through an alias, or an unknown exported name, is `E0243`. A duplicate `import`
+  alias is `E0243` in the script and in a library, whether or not anything uses it
+  (no binding silently wins); the second import gets only this error, also if its
+  path is absent. The script and each library may import a given library version
+  only once (`E0243`), but two of them may share a dependency. Each library is
+  compiled as an **independent
   unit in its own namespace**: an exported function's body and its parameter
   defaults resolve their free names — sibling/private helper calls, top-level
   library globals, and the library's own imports — against the *library's*
@@ -427,7 +433,18 @@ Notes on the grammar:
   offsets and are never clamped onto the main buffer (a host maps the marker to
   the right library editor; see docs/browser.md). A library that fails to parse
   or declares a version below 6 also emits a summary `E0243` anchored to the
-  `import` statement so a main-buffer-only host still surfaces the failure.
+  `import` statement that names it, which is in another library when the import is
+  indirect. A library that is too large, fails to parse, declares a version below
+  6, has an invalid `library()` declaration, requests data in an export although it
+  turns dynamic requests off, repeats a function definition, has an invalid
+  parameter declaration, or has an unresolved import, a duplicate import alias or
+  the same import twice stops the compile before the script is analyzed; the
+  script's own version and unresolved imports are still reported. A library path
+  that the caller supplies twice stops it before any import is read. The editor,
+  `pinewasm check` and the language query also mark the script's import line for
+  an error in any used library (see
+  [language-server.md](language-server.md#libraries-and-workspaces)). The results
+  of `compile_with_libraries` have no such extra error.
   **Overloads and methods.** Every overload of a library function links, and
   `alias.f(...)` picks among the *exported* ones like a local call (see
   [Functions](#functions-user-defined)). A library's methods link too: its own
@@ -2167,12 +2184,11 @@ These names are not reported:
 - an output, `indicator` or recursion through a function in a call `name(...)`,
   when the same script or library also has a method `name`. A method can be
   called like a function, so the call can mean the method;
-- names under the alias of a library that was not supplied. When a script or a
-  library compiled on its own has such an import, the import is `E0243`.
+- names under the alias of a library that was not supplied. The import itself is
+  `E0243`, and inside an imported library it stops the compile before this check.
 
 A body that a call reaches can still be refused for the first two. For example,
-`close.m()` needs a method `m` for a `float`, and a call finds no methods of
-`line.all`. The body is also refused for a method that calls the built-in method of
+`close.m()` needs a method `m` for a `float`. The body is also refused for a method that calls the built-in method of
 its own name, and where `name(...)` means a method but an output, `indicator` or a
 function has that name too.
 
@@ -4164,7 +4180,7 @@ assignment.
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
 | E0242 | error | A direct request in an export of a library with dynamic requests disabled. A request in local scope or under unresolved if/switch control, or a changing selector, when `indicator`, `strategy` or `library` sets `dynamic_requests=false`. For `request.security` this also covers unsupported or oversized [fixed selectors](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run), including restrictions on loop writes and `for` bounds, a malformed or out-of-range constant timeframe, an invalid `barmerge.*` flag, or `gaps_on` or `lookahead_on` for a plain price of an external literal symbol or a [per-execution price](runtime.md#prices-selected-on-each-execution) whose symbol may be external. |
-| E0243 | error | Library/import/export error: an unresolved `import` (path absent from the provided source map), an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that is oversized, fails to parse or declares a version below 6 |
+| E0243 | error | Library/import/export error: an unresolved `import` in the script or in a library (path absent from the provided source map), a duplicate `import` alias in either, in the editor tools the mark at the import of a library with an error, an `export` in a non-library script, a call to a private (non-exported) function through an alias, a library that exports nothing, an imported export that depends on a library-global object, or a library source that is oversized, fails to parse or declares a version below 6 |
 | E0244 | error | A `request.security(...)` expression that cannot run on the requested bars. A [changing selector](runtime.md#prices-selected-on-each-execution) accepts only one unmodified price source. With fixed selectors on the chart's own symbol the message names what it uses or changes: a change to a collection, an object or a drawing that the script holds outside of the request, a collection or an object that the call's own statement changes before the call, state that a `once` block or the initializer of a `var` around the call changes, or something that a loop around the call changes, a projected close, trading day or confirmation flag (`time_close(...)`, `time_tradingday`, `barstate.isconfirmed`, `barstate.islastconfirmedhistory`), a read of which bar of its session it is (`session.isfirstbar`, `session.islastbar` and their `_regular` forms), a `varip` variable, another request, a drawing, `log.*`, `alert`, `math.random`, `strategy.*`, a host value of the chart's bars alone, or a result other than float, int or bool. For another symbol the host evaluates the expression, which can hold constants, OHLCV/derived prices, fixed history reads, unary negation, arithmetic, and `ta.sma`, `ta.ema`, `ta.change`, `ta.rsi`, `ta.atr`, `ta.wma`, `ta.hma` and `ta.vwma` with constant lengths; `ta.macd` with constant lengths is rewritten into `ta.ema`. It cannot hold a bool, the fraction of an `int / int` or an int of which a part can reach 2^53, it cannot be over 200 levels deep or take over 65,536 steps once its variables are replaced by their values, nor take the expanded requests of the script together over 1,048,576 nodes or the work to expand them over 8,388,608 steps, and it cannot depend on what a loop around the call changes either. The same holds for a symbol that the run works out, such as `input.symbol("")`, because it can be another one. For every symbol, the end of a `for` holds only requests of a float or a bool that published versions accept there; any other is E0244, whatever it depends on, or E0242 where its symbol or timeframe is the reason ([Requests in loops](runtime.md#requests-in-loops)). Once the compiler has analyzed over 262,144 expressions, those of functions once for each call, for requests that a loop then refused, each later request in a loop is E0244 without being checked. See the [`request.security` runtime contract](runtime.md#requested-expressions-that-run-as-programs). |
 | E0245 | error | Order-flow footprint accessor error (`footprint.*` / `volume_row.*`): wrong arity, a receiver that is not the expected footprint/volume-row object, or named arguments after the leading string of PineWASM's own `request.footprint` form |
 | E0246 | error | Restriction on a chart-feed-only `request.*` interface. `request.security_lower_tf` accepts its seven canonical positional/named parameters but requires the chart's own symbol, a constant timeframe, and a plain price-source expression. |

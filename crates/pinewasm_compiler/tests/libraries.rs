@@ -3958,3 +3958,294 @@ fn a_refused_library_does_not_hide_the_version_diagnostic_of_the_script() {
         assert_eq!(codes_of(&result.diagnostics), [code]);
     }
 }
+
+/// The error an import without a source gives. Its first label is on the import
+/// and, inside a library, its second label is on the script's import.
+fn unresolved(
+    path: &str,
+    source: u32,
+    text: &str,
+    statement: &str,
+    script: Option<(&str, &str)>,
+) -> pinewasm_span::Diagnostic {
+    use pinewasm_span::{codes, Diagnostic, SourceId, Span};
+    let span = |id, text: &str, part: &str| {
+        let start = text.find(part).unwrap();
+        Span::new(SourceId(id), start as u32, (start + part.len()) as u32)
+    };
+    let error = Diagnostic::error(codes::E0243, format!("unresolved import `{path}`")).with_label(
+        span(source, text, statement),
+        "the library is not in the provided source map; imports never reach the network",
+    );
+    match script {
+        Some((text, part)) => error.with_label(span(0, text, part), "reached through this import"),
+        None => error,
+    }
+}
+
+/// The error an import gives when an earlier import in the same source has its alias.
+fn repeated_alias(
+    alias: &str,
+    source: u32,
+    text: &str,
+    first: &str,
+    second: &str,
+) -> pinewasm_span::Diagnostic {
+    use pinewasm_span::{codes, Diagnostic, SourceId, Span};
+    let span = |part: &str| {
+        let start = text.find(part).unwrap();
+        Span::new(SourceId(source), start as u32, (start + part.len()) as u32)
+    };
+    Diagnostic::error(
+        codes::E0243,
+        format!("import alias `{alias}` is already used"),
+    )
+    .with_label(span(second), "reused here")
+    .with_label(span(first), "first bound here")
+    .with_note("each import must bind a distinct alias")
+}
+
+fn named(libs: &[(&str, &str)]) -> Vec<(String, String)> {
+    libs.iter()
+        .map(|(path, source)| (path.to_string(), source.to_string()))
+        .collect()
+}
+
+fn diagnostics(main: &str, libs: &[(&str, &str)]) -> Vec<pinewasm_span::Diagnostic> {
+    let compiled = compile_with_libraries(main, &named(libs), CompileOptions::default());
+    assert_eq!(
+        compiled.success,
+        compiled.diagnostics.is_empty(),
+        "{:?}",
+        compiled.diagnostics
+    );
+    compiled.diagnostics
+}
+
+const IMPORTS_L: &str = "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n";
+
+#[test]
+fn a_missing_import_inside_a_library_is_the_only_error() {
+    // The last forms compiled before, although `me/K/1` was missing: a built-in
+    // took the place of `ta`, or nothing reached the import.
+    for body in [
+        "import me/K/1 as k\nexport g() => k.kf()\n",
+        "import me/K/1 as k\nexport g() =>\n    k.T t = k.T.new()\n    t.x\n",
+        "import me/K/1 as k\nexport g(float x = k.C) => x\n",
+        "import me/K/1 as k\nexport method m(float x) => k.kf(x)\nexport g() => 1.0.m()\n",
+        "import me/K/1 as ta\nexport g() => ta.sma(close, 2)\n",
+        "import me/K/1 as k\nexport g() => 1\nh() => k.kf()\n",
+        "import me/K/1 as k\nexport g() => 1\n",
+        "import me/K/1\nexport g() => 1\n",
+    ] {
+        let library = format!("//@version=6\nlibrary(\"L\")\n{body}");
+        let statement = body.lines().next().unwrap();
+        for main in [
+            IMPORTS_L.to_string(),
+            IMPORTS_L.replace("indicator", "strategy"),
+            IMPORTS_L.replace("plot(l.g())", "plot(1)"),
+        ] {
+            assert_eq!(
+                diagnostics(&main, &[("me/L/1", &library)]),
+                [unresolved(
+                    "me/K/1",
+                    1,
+                    &library,
+                    statement,
+                    Some((&main, "import me/L/1 as l"))
+                )],
+                "{library}{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_later_import_does_not_take_the_alias_of_a_missing_one() {
+    let library = "//@version=6\nlibrary(\"L\")\nimport me/M/1 as k\nimport me/K/1 as k\nexport g() => k.kf()\n";
+    let k = "//@version=6\nlibrary(\"K\")\nexport kf() => 5\n";
+    assert_eq!(
+        diagnostics(IMPORTS_L, &[("me/L/1", library), ("me/K/1", k)]),
+        [
+            unresolved(
+                "me/M/1",
+                1,
+                library,
+                "import me/M/1 as k",
+                Some((IMPORTS_L, "import me/L/1 as l"))
+            ),
+            repeated_alias("k", 1, library, "import me/M/1 as k", "import me/K/1 as k"),
+        ]
+    );
+
+    // The same rule in the script itself.
+    let main = "//@version=6\nindicator(\"T\")\nimport me/M/1 as k\nimport me/K/1 as k\nplot(1)\n";
+    assert_eq!(
+        diagnostics(main, &[("me/K/1", k)]),
+        [
+            unresolved("me/M/1", 0, main, "import me/M/1 as k", None),
+            repeated_alias("k", 0, main, "import me/M/1 as k", "import me/K/1 as k"),
+        ]
+    );
+}
+
+#[test]
+fn an_alias_used_twice_inside_a_library_is_an_error() {
+    // These compiled before, with the first import behind the alias.
+    let m = "//@version=6\nlibrary(\"M\")\nexport f() => 1.0\n";
+    let n = "//@version=6\nlibrary(\"N\")\nexport f() => 2.0\n";
+    for (alias, first, second, body) in [
+        ("k", "import me/M/1 as k", "import me/N/1 as k", "k.f()"),
+        ("k", "import me/M/1 as k", "import me/N/1 as k", "1.0"),
+        ("M", "import me/M/1", "import you/M/1", "M.f()"),
+        ("ta", "import me/M/1 as ta", "import me/N/1 as ta", "1.0"),
+    ] {
+        let library =
+            format!("//@version=6\nlibrary(\"L\")\n{first}\n{second}\nexport g() => {body}\n");
+        let expected = [repeated_alias(alias, 1, &library, first, second)];
+        let through = "//@version=6\nlibrary(\"A\")\nimport me/L/1 as l\nexport g() => l.g()\n";
+        let main = IMPORTS_L.replace("me/L/1", "me/A/1");
+        let used = [
+            ("me/L/1", library.as_str()),
+            ("me/M/1", m),
+            ("me/N/1", n),
+            ("you/M/1", n),
+            ("me/A/1", through),
+        ];
+        assert_eq!(diagnostics(IMPORTS_L, &used), expected, "{library}");
+        assert_eq!(diagnostics(&main, &used), expected, "{library}");
+        // One error for the statement, also when its own library is missing.
+        assert_eq!(diagnostics(IMPORTS_L, &used[..2]), expected, "{library}");
+
+        let distinct = library.replace(second, "import me/N/1 as other");
+        let used = [("me/L/1", distinct.as_str()), ("me/M/1", m), ("me/N/1", n)];
+        assert_eq!(first_plot(IMPORTS_L, &named(&used)), Value::Float(1.0));
+    }
+}
+
+#[test]
+fn a_missing_import_behind_a_chain_and_a_cycle_names_the_script_import() {
+    let main = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nplot(a.g())\n";
+    let a = "//@version=6\nlibrary(\"A\")\nimport me/B/1 as b\nexport g() => b.g()\n";
+    let b =
+        "//@version=6\nlibrary(\"B\")\nimport me/A/1 as a\nimport me/K/1 as k\nexport g() => 3\n";
+    assert_eq!(
+        diagnostics(main, &[("me/A/1", a), ("me/B/1", b)]),
+        [unresolved(
+            "me/K/1",
+            2,
+            b,
+            "import me/K/1 as k",
+            Some((main, "import me/A/1 as a"))
+        )]
+    );
+}
+
+#[test]
+fn each_statement_with_a_missing_import_gives_one_error() {
+    let main = "//@version=6\nindicator(\"T\")\nimport me/A/1 as a\nimport me/B/1 as b\nplot(a.g() + b.g())\n";
+    let through = |name: &str, imported: &str| {
+        format!(
+            "//@version=6\nlibrary(\"{name}\")\nimport me/{imported}/1 as x\nexport g() => x.g()\n"
+        )
+    };
+
+    // A and B share D, which is read once: the first script import that led to
+    // it is named.
+    let (a, b, d) = (through("A", "D"), through("B", "D"), through("D", "K"));
+    assert_eq!(
+        diagnostics(main, &[("me/A/1", &a), ("me/B/1", &b), ("me/D/1", &d)]),
+        [unresolved(
+            "me/K/1",
+            3,
+            &d,
+            "import me/K/1 as x",
+            Some((main, "import me/A/1 as a"))
+        )]
+    );
+
+    // A and B each import K themselves.
+    let (a, b) = (through("A", "K"), through("B", "K"));
+    assert_eq!(
+        diagnostics(main, &[("me/A/1", &a), ("me/B/1", &b)]),
+        [
+            unresolved(
+                "me/K/1",
+                1,
+                &a,
+                "import me/K/1 as x",
+                Some((main, "import me/A/1 as a"))
+            ),
+            unresolved(
+                "me/K/1",
+                2,
+                &b,
+                "import me/K/1 as x",
+                Some((main, "import me/B/1 as b"))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_library_does_not_hide_a_missing_import_of_the_script() {
+    let main = "//@version=6\nindicator(\"T\")\nimport me/M/1 as m\nimport me/L/1 as l\nplot(l.g() + m.f())\n";
+    let own = unresolved("me/M/1", 0, main, "import me/M/1 as m", None);
+
+    let library = "//@version=6\nlibrary(\"L\")\nimport me/K/1 as k\nexport g() => k.kf()\n";
+    assert_eq!(
+        diagnostics(main, &[("me/L/1", library)]),
+        [
+            unresolved(
+                "me/K/1",
+                1,
+                library,
+                "import me/K/1 as k",
+                Some((main, "import me/L/1 as l"))
+            ),
+            own.clone()
+        ]
+    );
+
+    let unparsable = "//@version=6\nlibrary(\"L\")\nexport g() =>\n    1 +\n";
+    let found = diagnostics(main, &[("me/L/1", unparsable)]);
+    assert_eq!(found[0].message, "library `me/L/1` failed to parse");
+    assert_eq!(found.last(), Some(&own));
+    assert_eq!(found.iter().filter(|d| **d == own).count(), 1, "{found:?}");
+
+    // The error limit still ends the list.
+    let repeated = "export g() => 1\n".repeat(1002);
+    let repeated = format!("//@version=6\nlibrary(\"L\")\n{repeated}");
+    let found = diagnostics(main, &[("me/L/1", &repeated)]);
+    assert_eq!(found.len(), 1001);
+    assert_eq!(found[1000].code.as_deref(), Some("E0002"));
+}
+
+#[test]
+fn a_script_with_only_its_own_missing_import_still_gets_its_other_errors() {
+    let main = "//@version=6\nindicator(\"T\")\nimport me/M/1 as m\nplot(m.f())\n";
+    let found = diagnostics(main, &[]);
+    assert_eq!(
+        found[0],
+        unresolved("me/M/1", 0, main, "import me/M/1 as m", None)
+    );
+    assert_eq!(found[1].message, "unknown function `m.f`");
+    assert_eq!(found.len(), 2);
+}
+
+#[test]
+fn a_supplied_chain_links_and_a_library_error_stays_one_compile_error() {
+    let library = "//@version=6\nlibrary(\"L\")\nimport me/K/1 as k\nexport g() => k.kf()\n";
+    let k = "//@version=6\nlibrary(\"K\")\nexport kf() => 42.0\n";
+    assert_eq!(
+        first_plot(IMPORTS_L, &named(&[("me/L/1", library), ("me/K/1", k)])),
+        Value::Float(42.0)
+    );
+
+    // Hosts route each error by its source, so there is no summary for the script.
+    let broken = "//@version=6\nlibrary(\"L\")\nexport g() => nosuch(1)\n";
+    let found = diagnostics(IMPORTS_L, &[("me/L/1", broken)]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].message, "unknown function `nosuch`");
+    assert_eq!(found[0].primary_span().unwrap().source.0, 1);
+}

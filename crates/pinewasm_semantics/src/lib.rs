@@ -1002,17 +1002,15 @@ pub struct LibUnit {
     /// The library's own `import`s, mapping each local alias to the arena index
     /// of the imported unit. A body's `alias.fn(...)` resolves through this map.
     pub imports: HashMap<String, usize>,
-    /// The aliases of the library's `import`s whose path was not in the source
-    /// map. They are not in [`Self::imports`].
-    pub unresolved_imports: HashSet<String>,
 }
 
 /// The full set of libraries linked into one compile, as a flat arena.
 /// `units` is the arena (a library may appear once and be referenced by several
 /// importers); `main_aliases` maps each *main-script* import alias to its unit.
-/// An import whose path was not in the source map has no entry (the analyzer
-/// reports that alias as `E0243`). Built by the compiler's `resolve_imports`
-/// and handed to [`analyze_with_libraries`].
+/// A main-script import whose path was not in the source map has no entry (the
+/// analyzer reports that alias as `E0243`). A library import without a source
+/// stops the compile earlier. Built by the compiler's `resolve_imports` and
+/// handed to [`analyze_with_libraries`].
 #[derive(Debug, Clone, Default)]
 pub struct ImportedLibraries {
     /// The library arena. A unit's index is stable and referenced by
@@ -2561,31 +2559,43 @@ impl<'r> Analyzer<'r> {
                 continue;
             };
             if let Some(&first) = seen.get(decl.alias.name.as_str()) {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0243,
-                        format!("import alias `{}` is already used", decl.alias.name),
-                    )
-                    .with_label(decl.span, "reused here")
-                    .with_label(first, "first bound here")
-                    .with_note("each import must bind a distinct alias"),
-                );
+                self.diagnostics.push(repeated_import_alias(decl, first));
                 continue;
             }
             seen.insert(decl.alias.name.as_str(), decl.span);
             if !self.libs.main_aliases.contains_key(&decl.alias.name) {
-                self.error(
-                    codes::E0243,
-                    format!(
-                        "unresolved import `{}/{}/{}`",
-                        decl.publisher.name, decl.library.name, decl.version
-                    ),
-                    decl.span,
-                    "the library is not in the provided source map; imports never reach the network",
-                );
+                self.diagnostics.push(unresolved_import(decl));
             }
         }
     }
+}
+
+/// The error (`E0243`) for an `import` whose path is not in the provided source
+/// map. The analyzer reports it for the main script, the compiler for a library.
+pub fn unresolved_import(decl: &ast::ImportDecl) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!(
+            "unresolved import `{}/{}/{}`",
+            decl.publisher.name, decl.library.name, decl.version
+        ),
+    )
+    .with_label(
+        decl.span,
+        "the library is not in the provided source map; imports never reach the network",
+    )
+}
+
+/// The error (`E0243`) for an `import` whose alias the import at `first` in the
+/// same source already has. Reported like [`unresolved_import`].
+pub fn repeated_import_alias(decl: &ast::ImportDecl, first: Span) -> Diagnostic {
+    Diagnostic::error(
+        codes::E0243,
+        format!("import alias `{}` is already used", decl.alias.name),
+    )
+    .with_label(decl.span, "reused here")
+    .with_label(first, "first bound here")
+    .with_note("each import must bind a distinct alias")
 }
 
 /// Validate parameter declaration rules shared by local scripts and imported

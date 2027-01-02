@@ -185,7 +185,8 @@ impl<'r> Analyzer<'r> {
                         .cloned()
                         .collect()
                 }
-                Some(unit) => self.libs.units[unit].unresolved_imports.clone(),
+                // Such an import inside a library stops the compile earlier.
+                Some(_) => HashSet::new(),
             };
             // A library's names mean what they mean in the library.
             if let Some(unit) = unit {

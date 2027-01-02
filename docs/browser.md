@@ -573,8 +573,9 @@ import path, 1 MiB per source, and 8 MiB of aggregate library source. A host mus
 provide `TextEncoder`; `String.prototype.isWellFormed` is optional because a
 bounded fallback validates surrogate pairs.
 
-Imports resolve against this array only. The compiler never accesses the
-network. Diagnostic spans use source id `0` for the main buffer and `i + 1`
+Imports resolve against this array only, so it must also hold the libraries that
+the imported libraries import. A missing one is `E0243`, also if nothing uses it.
+The compiler never accesses the network. Diagnostic spans use source id `0` for the main buffer and `i + 1`
 for `libraries[i]`, allowing the host to route each diagnostic back to the
 correct source. A library that declares a version below 6 is rejected with
 `E0249` in the library's own source. A host that offers a conversion for
