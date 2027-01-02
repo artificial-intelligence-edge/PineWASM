@@ -1643,7 +1643,9 @@ impl<'r> Analyzer<'r> {
     /// statements that store the slot. The inputs it reads are kept even when
     /// the value cannot be described for the host, so `active =` still lists
     /// them, as it does for the same expression written in place.
+    /// So are the typed parameters that the value depends on.
     fn keep_run_constant_facts(&mut self, slot: SymbolId, value: &HirExpr) {
+        self.parameter_source(slot, value);
         let origin = self.active_origin(value);
         let source_closed = self.source_closed_active_expr_is_proven(value);
         if let Some(request) = self.request_input_expr_origin(value, &origin) {
@@ -2127,8 +2129,21 @@ impl<'r> Analyzer<'r> {
         if_expr: &ast::IfExpr,
         expected: Option<&Type>,
     ) -> HirExpr {
-        let span = if_expr.span;
         let cond_hir = self.analyze_expr_expecting(&if_expr.cond, Some(&Type::Bool));
+        self.begin_parameter_control();
+        self.parameter_control(&cond_hir);
+        let value = self.analyze_if_branches(if_expr, expected, cond_hir);
+        self.end_parameter_control();
+        value
+    }
+
+    fn analyze_if_branches(
+        &mut self,
+        if_expr: &ast::IfExpr,
+        expected: Option<&Type>,
+        cond_hir: HirExpr,
+    ) -> HirExpr {
+        let span = if_expr.span;
         let control_qualifier = cond_hir.qualifier;
         let request_control = self.unresolved_request_control(&cond_hir);
         if !cond_hir.ty.is_error() && cond_hir.ty != Type::Bool {
@@ -2275,9 +2290,12 @@ impl<'r> Analyzer<'r> {
             || matches!(else_val.kind, HirExprKind::Tuple { .. })
         {
             let mut branches = vec![(then_block, then_val), (else_block, else_val)];
-            let Some(value) =
-                self.prepare_tuple_value_blocks(&mut branches, cond_hir.qualifier, span)
-            else {
+            let Some(value) = self.prepare_tuple_value_blocks(
+                &mut branches,
+                cond_hir.qualifier,
+                span,
+                std::iter::once(&cond_hir),
+            ) else {
                 return self.error_expr(span);
             };
             let (else_branch, _) = branches.pop().expect("else branch");
@@ -2389,6 +2407,7 @@ impl<'r> Analyzer<'r> {
         );
         let mut request_control = false;
         let mut links = 0;
+        self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
                 ok = false;
@@ -2419,6 +2438,7 @@ impl<'r> Analyzer<'r> {
             }
             if let Some(condition) = &cond {
                 control_qualifier = control_qualifier.join(condition.qualifier);
+                self.parameter_control(condition);
                 request_control |= self.unresolved_request_control(condition);
             }
             let is_na = Self::value_block_is_na(&arm.body);
@@ -2446,6 +2466,7 @@ impl<'r> Analyzer<'r> {
                 is_na,
             });
         }
+        self.end_parameter_control();
         self.leave_nesting(links);
         if !ok {
             return self.error_expr(span);
@@ -2486,8 +2507,12 @@ impl<'r> Analyzer<'r> {
                 }
             };
             branches.push(default);
-            let Some(value) = self.prepare_tuple_value_blocks(&mut branches, qualifier, span)
-            else {
+            let Some(value) = self.prepare_tuple_value_blocks(
+                &mut branches,
+                qualifier,
+                span,
+                conds.iter().map(|(_, cond)| cond),
+            ) else {
                 return self.error_expr(span);
             };
             let (tail_else, _) = branches.pop().expect("default branch");
@@ -2759,11 +2784,12 @@ impl<'r> Analyzer<'r> {
 
     /// Lower a conditional tuple to component slots filled by one selected
     /// block. Conditions and block effects must not be repeated per element.
-    pub(crate) fn prepare_tuple_value_blocks(
+    pub(crate) fn prepare_tuple_value_blocks<'e>(
         &mut self,
         branches: &mut [(Vec<HirStmt>, HirExpr)],
         mut qualifier: Qualifier,
         span: Span,
+        conditions: impl Iterator<Item = &'e HirExpr>,
     ) -> Option<HirExpr> {
         let mut types: Option<Vec<Option<Type>>> = None;
         for (_, value) in branches.iter() {
@@ -2866,6 +2892,7 @@ impl<'r> Analyzer<'r> {
                 span,
             });
         }
+        self.parameter_tuple_sources(&reads, conditions, branches);
         for (block, value) in branches {
             let HirExprKind::Tuple { elements } = &value.kind else {
                 unreachable!("validated tuple branch")

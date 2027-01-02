@@ -133,17 +133,18 @@ impl<'r> Analyzer<'r> {
                         ok = false;
                     }
                 }
+                let found = self.limited_qualifier(&hir, param.max_qualifier);
                 if param.max_qualifier < Qualifier::Series {
                     self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
                 }
-                if hir.qualifier > param.max_qualifier {
+                if found > param.max_qualifier {
                     self.error(
                         codes::E0206,
                         format!(
                             "`plot` argument `{}` must be {} or weaker, found {}",
                             param.name,
                             param.max_qualifier.describe(),
-                            hir.qualifier.describe()
+                            found.describe()
                         ),
                         arg.span(),
                         format!("expected a {} value", param.max_qualifier.describe()),
@@ -802,14 +803,15 @@ impl<'r> Analyzer<'r> {
             if max_qualifier < Qualifier::Series {
                 self.defer_temporal_fixedness_at(&checked_arg, kind.name(), pname, arg.span());
             }
-            if !checked_arg.ty.is_error() && checked_arg.qualifier > max_qualifier {
+            let found = self.limited_qualifier(&checked_arg, max_qualifier);
+            if !checked_arg.ty.is_error() && found > max_qualifier {
                 self.error(
                     codes::E0206,
                     format!(
                         "`{}` argument `{pname}` must be {} or weaker, found {}",
                         kind.name(),
                         max_qualifier.describe(),
-                        checked_arg.qualifier.describe(),
+                        found.describe(),
                     ),
                     arg.span(),
                     format!("expected a {} value", max_qualifier.describe()),
@@ -1504,6 +1506,7 @@ impl<'r> Analyzer<'r> {
                             "oca_type",
                             a.span(),
                         );
+                        let found = self.limited_qualifier(&h, Qualifier::Input);
                         if !h.ty.is_error() && h.ty != Type::String {
                             self.error(
                                 codes::E0205,
@@ -1514,12 +1517,12 @@ impl<'r> Analyzer<'r> {
                                 a.span(),
                                 "expected a string",
                             );
-                        } else if !h.ty.is_error() && h.qualifier > Qualifier::Input {
+                        } else if !h.ty.is_error() && found > Qualifier::Input {
                             self.error(
                                 codes::E0206,
                                 format!(
                                     "`strategy.{member}` oca_type must be input or weaker, found {}",
-                                    h.qualifier.describe()
+                                    found.describe()
                                 ),
                                 a.span(),
                                 "expected an input string",
@@ -1655,12 +1658,13 @@ impl<'r> Analyzer<'r> {
                     name,
                     bound[index].map_or(operand.span, ast::Expr::span),
                 );
-                if !operand.ty.is_error() && operand.qualifier > Qualifier::Simple {
+                let found = self.limited_qualifier(operand, Qualifier::Simple);
+                if !operand.ty.is_error() && found > Qualifier::Simple {
                     self.error(
                         codes::E0206,
                         format!(
                             "`strategy.{member}` argument `{name}` must be simple or weaker, found {}",
-                            operand.qualifier.describe()
+                            found.describe()
                         ),
                         operand.span,
                         "expected a simple value",
@@ -1970,10 +1974,11 @@ impl<'r> Analyzer<'r> {
                         ok = false;
                     }
                 }
+                let found = self.limited_qualifier(&hir, param.max_qualifier);
                 if param.max_qualifier < Qualifier::Series {
                     self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
                 }
-                if hir.qualifier > param.max_qualifier {
+                if found > param.max_qualifier {
                     self.error(
                         codes::E0206,
                         format!(
@@ -1981,7 +1986,7 @@ impl<'r> Analyzer<'r> {
                             func.name,
                             param.name,
                             param.max_qualifier.describe(),
-                            hir.qualifier.describe()
+                            found.describe()
                         ),
                         arg.span(),
                         format!("expected a {} value", param.max_qualifier.describe()),

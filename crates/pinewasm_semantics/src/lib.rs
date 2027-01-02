@@ -72,6 +72,7 @@ mod arrow_static_colors;
 mod automatic_colors;
 mod ohlc_body_style;
 mod pivots;
+mod qualifier_inference;
 mod rendering_inline_provenance;
 mod temporal_fixedness;
 mod while_condition;
@@ -672,6 +673,8 @@ struct Analyzer<'r> {
     /// The pivot widths that a second analysis of the script may fold; `None`
     /// in the first one.
     kept_widths: Option<HashSet<Site>>,
+    /// The typed parameters that each variable depends on (`qualifier_inference.rs`).
+    inference: std::cell::RefCell<qualifier_inference::Inference>,
     /// The definitions of the functions and methods whose bodies a call
     /// analyzed. A scan that depends on the definition alone runs once for each
     /// of them, and [`Self::check_uncalled_functions`] checks the others.
@@ -1542,6 +1545,7 @@ impl<'r> Analyzer<'r> {
             temporal_fixedness: std::cell::RefCell::default(),
             folded_widths: Vec::new(),
             kept_widths: None,
+            inference: std::cell::RefCell::default(),
             analyzed_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),

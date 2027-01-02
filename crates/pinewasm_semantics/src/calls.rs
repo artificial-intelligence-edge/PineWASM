@@ -2365,7 +2365,7 @@ impl<'r> Analyzer<'r> {
             // Reference parameters retain reference qualification regardless
             // of a written qualifier. Only scalar/color/enum declarations enter
             // this value-type branch.
-            let qualified_value_parameter = param.ty.as_ref().is_some_and(|ty| {
+            let value_parameter = param.ty.as_ref().is_some_and(|ty| {
                 matches!(
                     &ty.kind,
                     ast::FieldTypeKind::Scalar(_) | ast::FieldTypeKind::Color
@@ -2379,7 +2379,7 @@ impl<'r> Analyzer<'r> {
             } else {
                 None
             };
-            if qualified_value_parameter {
+            if value_parameter {
                 if let Some(declared) = param.qualifier {
                     let qualifier = match declared {
                         ast::ParamQualifier::Const => Qualifier::Const,
@@ -2387,6 +2387,7 @@ impl<'r> Analyzer<'r> {
                         ast::ParamQualifier::Simple => Qualifier::Simple,
                         ast::ParamQualifier::Series => Qualifier::Series,
                     };
+                    let found = self.limited_qualifier(&value, qualifier);
                     if qualifier < Qualifier::Series {
                         self.defer_temporal_fixedness_at(
                             &value,
@@ -2395,14 +2396,14 @@ impl<'r> Analyzer<'r> {
                             arg_expr.span(),
                         );
                     }
-                    if value.qualifier > qualifier {
+                    if found > qualifier {
                         self.error(
                             codes::E0206,
                             format!(
                                 "`{name}` argument `{}` must be {} or weaker, found {}",
                                 param.name.name,
                                 qualifier.describe(),
-                                value.qualifier.describe()
+                                found.describe()
                             ),
                             arg_expr.span(),
                             format!("expected a {} value", qualifier.describe()),
@@ -2432,8 +2433,9 @@ impl<'r> Analyzer<'r> {
             self.assignment_declaration_depths
                 .insert(temp_id, self.assignment_controls.len());
             self.arrow_inline_parameters.insert(temp_id);
-            // The temp adopts the argument's qualifier (parameters take the
-            // join of their argument qualifiers).
+            if value_parameter && param.qualifier.is_none() {
+                self.infer_parameter(&value, temp_id);
+            }
             self.symbols[temp_id.0 as usize].qualifier = value.qualifier;
             // An int-literal argument (or one forwarded through another
             // literal-bound parameter) stamps its value on the temp, so
@@ -2530,6 +2532,9 @@ impl<'r> Analyzer<'r> {
             bindings.push((param.name.name.clone(), temp_id));
         }
         if !ok {
+            for (_, id) in bindings {
+                self.inference.get_mut().close(id);
+            }
             return self.error_expr(span);
         }
 
@@ -2604,6 +2609,7 @@ impl<'r> Analyzer<'r> {
         self.call_stack.pop();
         self.leave_definition_scope(caller_scopes);
         for (_, id) in &bindings {
+            self.inference.get_mut().close(*id);
             self.function_parameters.remove(id);
         }
 
@@ -3349,6 +3355,7 @@ impl<'r> Analyzer<'r> {
             let param = &func.params[i.min(func.params.len() - 1)];
             let expected = param.expected_type();
             let hir = self.analyze_expr_expecting(arg, Some(&expected));
+            let found = self.limited_qualifier(&hir, param.max_qualifier);
             if param.max_qualifier < Qualifier::Series {
                 self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
             }
@@ -3432,7 +3439,7 @@ impl<'r> Analyzer<'r> {
                 );
                 ok = false;
             }
-            if hir.qualifier > param.max_qualifier {
+            if found > param.max_qualifier {
                 self.error(
                     codes::E0206,
                     format!(
@@ -3440,7 +3447,7 @@ impl<'r> Analyzer<'r> {
                         func.name,
                         param.name,
                         param.max_qualifier.describe(),
-                        hir.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     format!("expected a {} value", param.max_qualifier.describe()),

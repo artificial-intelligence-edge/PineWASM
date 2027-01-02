@@ -2331,7 +2331,7 @@ impl<'r> Analyzer<'r> {
                 return None;
             }
             self.defer_temporal_fixedness_at(&field, callee, "sort_field", arg.value.span());
-            if field.qualifier != Qualifier::Const {
+            if self.limited_qualifier(&field, Qualifier::Const) != Qualifier::Const {
                 self.error(
                     codes::E0234,
                     format!("`{callee}` argument `sort_field` must be const"),

@@ -4866,35 +4866,40 @@ fn a_request_w0010_says_why_the_length_keeps_its_default() {
 }
 
 #[test]
-fn a_series_helper_parameter_passes_a_calculated_ema_length_on() {
-    // A `series int` parameter is not a `simple int`, but this argument has one
-    // value for the run, which the engine call reads.
-    let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
+fn a_series_helper_parameter_passes_a_calculated_length_on() {
+    // `ta.cci` takes a `series int` length. This argument has one value for the
+    // run, which the engine call reads.
+    let source = "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.cci(close, len)\nplot(f(n + 1))\nplot(f(n + 1))\nplot(f(n * 2))\n";
     let (dump, diagnostics) = check(source);
     assert!(!has_errors(&diagnostics), "{diagnostics:?}");
-    assert!(!dump.contains("TaCallDynamic ta.ema"), "{dump}");
+    assert!(!dump.contains("TaCallDynamic ta.cci"), "{dump}");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
 
-    // A literal or a direct input through the same parameter has one meaning.
-    for call in ["f(6)", "f(n)"] {
+#[test]
+fn a_series_parameter_cannot_supply_a_simple_ema_length() {
+    for arg in ["6", "n", "input.int(4)", "n + 1", "n * 2", "bar_index"] {
         let source = format!(
-            "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot({call})\n"
+            "//@version=6\nindicator(\"Series parameter\")\nn = input.int(10, \"N\")\nf(series int len) => ta.ema(close, len)\nplot(f({arg}))\n"
         );
         let (_, diagnostics) = check(&source);
-        assert!(!has_errors(&diagnostics), "{call}: {diagnostics:?}");
-        assert!(
-            w0010_warnings(&diagnostics).is_empty(),
-            "{call}: {diagnostics:?}"
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0219"],
+            "{source}\n{diagnostics:?}"
         );
+        let error = diagnostic_with_code(&diagnostics, "E0219");
+        assert_eq!(
+            error.message,
+            "invalid `ta.ema` argument `length`: must be a simple int, found series int"
+        );
+        assert_diagnostic_source(&source, error, "len", 4, 36);
+        assert_eq!(
+            error.labels[0].message,
+            "expected a simple, input, or const int"
+        );
+        assert!(w0010_warnings(&diagnostics).is_empty(), "{diagnostics:?}");
     }
-
-    // A parameter that varies by bar still is not a length.
-    let source = "//@version=6\nindicator(\"Series parameter\")\nf(series int len) => ta.ema(close, len)\nplot(f(bar_index))\n";
-    let (_, diagnostics) = check(source);
-    assert!(
-        error_codes(&diagnostics).contains(&"E0219"),
-        "{diagnostics:?}"
-    );
 }
 
 #[test]
@@ -5670,7 +5675,7 @@ fn max_bars_back_in_a_function_raises_the_ceiling() {
         ),
         // Every call counts, and the deepest one wins.
         (
-            "f(x, int n) =>\n    max_bars_back(x, n)\n    x\nplot(f(close, 600) + f(open, 800) + f(low, 10))",
+            "f(x, const int n) =>\n    max_bars_back(x, n)\n    x\nplot(f(close, 600) + f(open, 800) + f(low, 10))",
             800,
         ),
         // A request never lowers the ceiling.

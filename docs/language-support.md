@@ -1805,8 +1805,8 @@ Other rules:
   and the parameter holds 3.5, while `f(7 / 2.0)` and `f(3.5)` are `E0205`
   ([`an_int_quotient_is_an_int_argument_and_keeps_its_fraction`](../crates/pinewasm_compiler/tests/typed_user_parameters.rs),
   [`a_float_is_not_an_int_argument`](../crates/pinewasm_compiler/tests/typed_user_parameters.rs)).
-  Per-call-site inlining derives the effective qualifier from the
-  argument. **Default values** (`p = 1`) let a call omit trailing arguments.
+  Per-call-site inlining derives the effective qualifier of an untyped
+  parameter from the argument. **Default values** (`p = 1`) let a call omit trailing arguments.
   A typed parameter's default must have the declared type too, with the same
   widening. A call that omits the argument evaluates the default and reports
   a mismatch as `E0205` at the default (`` `f` default for parameter `a` must
@@ -1833,10 +1833,28 @@ Other rules:
   has no default: in `f(a = 1.0, b) => a + b`, the call `f(5.0)` has an
   allowed count but binds `a`, so it reports `` `f` is missing required
   argument `b` ``.
-- **Auto-qualifier.** Each parameter takes the join of its argument's
-  qualifier; the return qualifier is the body result's qualifier. Type-checking
-  is per instantiation — a function called with a `float` at one site and an
-  `int` at another produces two independently checked instantiations.
+- **Parameter qualifiers.** An untyped parameter inherits the argument's
+  qualifier. A typed value parameter without a qualifier is `series`, unless a
+  use in the function body requires `simple`
+  ([the Pine manual](https://www.tradingview.com/pine-script-docs/language/user-defined-functions/#qualifier-keywords)
+  describes the rule). A use outside the function cannot narrow a returned
+  value. For example, `pass(int n) => n` returns a series even for a literal,
+  so `ta.ema(close, pass(3))` is `E0219`. Use `pass(simple int n) => n` or
+  `pass(n) => n` to forward an EMA length. A place that requires `const`
+  accepts neither a `series` nor a `simple` value, so a typed parameter needs a
+  written `const` there. These rules also apply to value method receivers.
+  See the [parameter tests](../crates/pinewasm_compiler/tests/inferred_parameter_qualifiers.rs).
+
+  The rule limits where a value may go. It does not change the value or how it
+  is worked out. A length passed through `f(int len) => ta.sma(close, len)`
+  behaves as if it were written in the call: `f(n + 1)` follows the selected
+  input. `f(int len) => ta.rsi(close, len)` does too, because `ta.rsi` makes
+  the parameter `simple`.
+
+  A written `series int` is stricter. It cannot supply a length that must be
+  `simple`, such as that of `ta.ema` or `ta.rsi`, even when a literal or an
+  input is its value (`E0219`). Where a `series int` length is allowed, the
+  call reads a calculated length when it runs.
 - **Recursion is `E0224`.** Direct (`f` calls `f`) or mutual (`a` calls `b`
   calls `a`) recursion cannot be inlined and is rejected, also when
   [no call reaches](#uncalled-functions) the functions. Functions may call
@@ -2838,8 +2856,9 @@ Shared rules:
 
   A length that the call reads when it runs is checked only there. Where a call
   keeps the length of the inputs' defaults, an illegal default is `E0219`, also
-  behind a guard. `ta.ema` needs a `simple int`, so an input held in a variable
-  declared `series int` (`series int l = n`) is `E0219` there, whatever its default is.
+  behind a guard. `ta.ema`, `ta.rsi` and the other functions with a `simple int`
+  length refuse an input held in a variable declared `series int`
+  (`series int l = n`, `E0219`), whatever its default is.
 
   Every other parameter is checked before the first bar. So with
   `len = input.int(20, minval=1)`, a selection above 100000 rejects a run of

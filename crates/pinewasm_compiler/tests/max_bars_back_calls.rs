@@ -160,7 +160,7 @@ fn a_call_in_a_function_reaches_its_parameters_and_locals() {
         // Two calls keep separate histories.
         "f(float x) =>\n    max_bars_back(x, 650)\n    x[n]\nplot(f(close) + f(open) - f(open))",
         // The length comes with the call.
-        "f(float x, int num) =>\n    max_bars_back(x, num)\n    x[n]\nplot(f(close, 650) + 0 * f(open, 700))",
+        "f(float x, const int num) =>\n    max_bars_back(x, num)\n    x[n]\nplot(f(close, 650) + 0 * f(open, 700))",
         // In a loop and under a condition that never holds.
         "f(float x) =>\n    s = 0.0\n    for i = 1 to 2\n        max_bars_back(x, 650)\n        s += x[n]\n    s / 2\nplot(f(close))",
         "f(float x) =>\n    if false\n        max_bars_back(x, 650)\n    x[n]\nplot(f(close))",

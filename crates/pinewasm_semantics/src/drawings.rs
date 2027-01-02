@@ -697,7 +697,9 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                 );
             }
-            if *name == "force_overlay" && hir.qualifier != Qualifier::Const {
+            if *name == "force_overlay"
+                && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
+            {
                 self.error(
                     codes::E0206,
                     format!(
@@ -1683,13 +1685,14 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             }
-            if value.qualifier > Qualifier::Simple {
+            let found = self.limited_qualifier(&value, Qualifier::Simple);
+            if found > Qualifier::Simple {
                 self.error(
                     codes::E0206,
                     format!(
                         "`{CALL}` argument `{name}` must be {} or weaker, found {}",
                         Qualifier::Simple.describe(),
-                        value.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     format!("expected a {} value", Qualifier::Simple.describe()),
@@ -2312,7 +2315,7 @@ impl<'r> Analyzer<'r> {
                     }
                     if is_drawing_object
                         && field_names[i] == "force_overlay"
-                        && hir.qualifier != Qualifier::Const
+                        && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
                     {
                         self.error(
                             codes::E0206,
