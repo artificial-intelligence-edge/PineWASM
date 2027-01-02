@@ -202,6 +202,7 @@ pub struct DocumentAnalysis {
     once_keyword_starts: HashSet<u32>,
     symbols: Vec<LocalSymbol>,
     documentation: annotations::Documentation,
+    library_functions: HashMap<String, Vec<LibraryFunction>>,
     compile: CompileResult,
 }
 
@@ -303,6 +304,13 @@ fn mark_failed_imports(
     diagnostics.splice(0..0, added);
 }
 
+/// A function or method of an imported library.
+#[derive(Debug)]
+pub(crate) struct LibraryFunction {
+    pub(crate) import_path: String,
+    pub(crate) symbol: LocalSymbol,
+}
+
 impl DocumentAnalysis {
     pub fn new(
         file_name: impl Into<String>,
@@ -354,6 +362,7 @@ impl DocumentAnalysis {
         Self {
             source,
             file_name,
+            library_functions: functions_in_place_of_built_ins(&symbols, &libraries),
             libraries,
             line_index,
             tokens,
@@ -638,12 +647,7 @@ impl DocumentAnalysis {
     /// as `time` in both value and function forms.
     pub fn language_item_at(&self, byte_offset: u32) -> Option<(&'static LanguageItem, Span)> {
         let (name, span) = self.dotted_name_at(byte_offset)?;
-        let called = self
-            .source
-            .get(span.end as usize..)?
-            .trim_start()
-            .starts_with('(');
-        let item = if called {
+        let item = if self.is_called(span) {
             // In `ln.get_y1()`, the receiver `ln` is a variable of the script.
             // Only the member is the builtin.
             let on_receiver = language_function(name).is_none()
@@ -657,6 +661,26 @@ impl DocumentAnalysis {
             language_item(name)
         }?;
         Some((item, span))
+    }
+
+    fn is_called(&self, name: Span) -> bool {
+        self.source
+            .get(name.end as usize..)
+            .is_some_and(|rest| rest.trim_start().starts_with('('))
+    }
+
+    /// The overloads that a call of the built-in `name` means in this script, where a
+    /// library is imported under the name of the built-in's namespace and exports the
+    /// function. Empty where the call means the built-in.
+    pub(crate) fn library_functions(&self, name: &str) -> &[LibraryFunction] {
+        self.library_functions.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// [`Self::library_functions`] for the call at a source position.
+    pub(crate) fn library_call_at(&self, byte_offset: u32) -> Option<(&[LibraryFunction], Span)> {
+        let (name, span) = self.dotted_name_at(byte_offset)?;
+        let functions = self.library_functions(name);
+        (!functions.is_empty() && self.is_called(span)).then_some((functions, span))
     }
 
     fn drawing_methods(&self, receiver: &str, start: u32) -> &'static [LanguageItem] {
@@ -1269,6 +1293,56 @@ pub fn symbols_from_source(source: &str) -> Vec<LocalSymbol> {
         return Vec::new();
     }
     collect_symbols(&parse(source).program).symbols
+}
+
+/// The exported functions and methods that calls use in place of a built-in, because
+/// their library is imported under the name of a built-in namespace, by dotted name.
+fn functions_in_place_of_built_ins(
+    symbols: &[LocalSymbol],
+    libraries: &[LibrarySource],
+) -> HashMap<String, Vec<LibraryFunction>> {
+    let mut functions: HashMap<String, Vec<LibraryFunction>> = HashMap::new();
+    let mut aliases = HashSet::new();
+    for module in symbols
+        .iter()
+        .filter(|symbol| symbol.kind == LocalSymbolKind::Module)
+    {
+        let prefix = format!("{}.", module.name);
+        if !language_items().iter().any(|item| item.name.starts_with(&prefix))
+            // The first import of an alias counts. Another one is an error.
+            || !aliases.insert(&module.name)
+        {
+            continue;
+        }
+        let Some(library) = module
+            .detail
+            .strip_prefix("import ")
+            .and_then(|path| libraries.iter().find(|library| library.import_path == path))
+        else {
+            continue;
+        };
+        for symbol in exported_functions(&library.source) {
+            let name = format!("{prefix}{}", symbol.name);
+            if language_function(&name).is_some() {
+                functions.entry(name).or_default().push(LibraryFunction {
+                    import_path: library.import_path.clone(),
+                    symbol,
+                });
+            }
+        }
+    }
+    functions
+}
+
+/// The exported functions and methods of a library, in source order.
+pub(crate) fn exported_functions(source: &str) -> impl Iterator<Item = LocalSymbol> {
+    symbols_from_source(source).into_iter().filter(|symbol| {
+        symbol.detail.starts_with("exported ")
+            && matches!(
+                symbol.kind,
+                LocalSymbolKind::Function | LocalSymbolKind::Method
+            )
+    })
 }
 
 /// Resolve only exported top-level library declarations by their source name.

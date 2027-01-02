@@ -678,6 +678,9 @@ pub enum Expr {
         /// (`array.new<float>`) are rewritten by the parser to their named
         /// registry constructors (`array.new_float`) and carry no type args.
         type_args: Vec<Ident>,
+        /// Whether the source has a list of type arguments, scalar ones too. It
+        /// tells `array.new<float>()` from a written `array.new_float()`.
+        generic: bool,
         span: Span,
     },
     /// `receiver.method(args...)` — a method call whose receiver is an
@@ -1529,6 +1532,7 @@ fn dump_expr(out: &mut String, expr: &Expr, depth: usize) {
             args,
             type_args,
             span,
+            ..
         } => {
             let _ = writeln!(out, "Call `{}` @ {}", callee.name, fmt_span(*span));
             for ta in type_args {

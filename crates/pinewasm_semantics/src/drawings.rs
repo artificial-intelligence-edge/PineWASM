@@ -434,7 +434,8 @@ impl<'r> Analyzer<'r> {
     /// namespace member; otherwise `None`.
     pub(crate) fn split_drawing_callee(&self, name: &str) -> Option<(DrawKind, String)> {
         if let Some(rest) = name.strip_prefix("chart.point.") {
-            if !rest.contains('.') {
+            // A library under the alias `chart` may export a type `point`.
+            if !rest.contains('.') && self.names_built_in_point("chart.point") {
                 return Some((DrawKind::Point, rest.to_string()));
             }
         }

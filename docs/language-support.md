@@ -397,7 +397,26 @@ Notes on the grammar:
   See [libraries](libraries.md) and its [request policy](libraries.md#request-policy).
   An `import Publisher/LibName/Version [as alias]` statement makes another
   library's exports available under `alias` (defaulting to the library name when
-  `as` is omitted): `alias.dbl(21)` calls the exported `dbl`. Imports resolve
+  `as` is omitted): `alias.dbl(21)` calls the exported `dbl`. The alias
+  [may be the name of a built-in namespace](https://www.tradingview.com/pine-script-reference/v6/#op_import),
+  such as `math` or `ta`. A function or method that the library exports then
+  takes the place of the built-in function with that name: after
+  `import me/M/1 as math`, `math.round(x)` calls the library's `round` if it
+  exports one. The built-in is not used even if the call does not fit the
+  library's function, or if an exported method is for another receiver type. The
+  call is then an error (*assumed*). Everything else in the namespace stays the
+  built-in: functions that the library does not export, constants such as
+  `math.pi`, the type `chart.point` unless the library exports a type or enum
+  `point`, and a variable such as `ta.tr` written without parentheses
+  (*assumed*). A generic constructor, such as `array.new<float>()`, is always the
+  built-in. A variable or a type of the script comes before a library with the
+  same name, as with any other alias: if the library exports `max` and `ta` is
+  also an array, `ta.max()` is the method of that array. A method call on a value, such as `a.sum()`, does not
+  depend on the alias; as always, a method that a library exports for the
+  value's type comes before the built-in method. In a script that imports a
+  library as `math`, no `math.*` call is calculated at compile time, so
+  `math.max(1, 2)` is not accepted there where a length must be a literal. An
+  alias counts only in the source that has the `import`. Imports resolve
   **only** against a caller-provided source map (`compile_with_libraries`,
   docs/browser.md) — never the network; an import path absent from the map is
   `E0243`. This also holds for an import inside a library, whether or not anything

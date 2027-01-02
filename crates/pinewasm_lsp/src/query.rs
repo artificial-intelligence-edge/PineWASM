@@ -3,7 +3,7 @@
 
 use crate::analysis::{
     exported_symbol_from_source, is_builtin_series_name, is_reserved_user_function_name,
-    DocumentAnalysis, LibrarySource, LocalSymbol, LocalSymbolKind,
+    DocumentAnalysis, LibraryFunction, LibrarySource, LocalSymbol, LocalSymbolKind,
 };
 use crate::text::LineIndex;
 use pinewasm_span::{SourceId, Span};
@@ -173,6 +173,13 @@ pub fn range(index: &LineIndex, span: Span) -> Range {
 }
 
 pub fn hover(analysis: &DocumentAnalysis, offset: u32) -> Option<Hover> {
+    if let Some((functions, span)) = analysis.library_call_at(offset) {
+        let forms: Vec<_> = functions.iter().map(library_function_markdown).collect();
+        return Some(Hover {
+            markdown: forms.join("\n\n"),
+            span,
+        });
+    }
     if analysis
         .dotted_name_at(offset)
         .is_some_and(|(name, _)| name.contains('.'))
@@ -346,6 +353,18 @@ pub(crate) fn local_markdown(
     }
     markdown
 }
+
+fn library_function_markdown(function: &LibraryFunction) -> String {
+    let symbol = &function.symbol;
+    format!(
+        "**{}** *({})*\n\n```pine\n{}\n```\n\nExported by Pine library `{}`.",
+        symbol.name,
+        symbol.kind.label(),
+        symbol.signature.as_ref().unwrap_or(&symbol.name),
+        function.import_path
+    )
+}
+
 pub(crate) fn builtin_markdown(item: &crate::analysis::LanguageItem) -> String {
     crate::analysis::overloads(item)
         .iter()

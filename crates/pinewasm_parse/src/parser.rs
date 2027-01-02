@@ -3337,6 +3337,7 @@ impl<'s> Parser<'s> {
                         callee,
                         args,
                         type_args: Vec::new(),
+                        generic: false,
                         span,
                     };
                 }
@@ -3634,17 +3635,9 @@ impl<'s> Parser<'s> {
                     if let Some((rewritten, type_args, gen_span)) =
                         self.parse_generic_constructor(&name, span)
                     {
-                        if type_args.is_empty() {
-                            // All-scalar: the rewritten name IS a registry
-                            // constructor; the postfix loop wraps the call.
-                            return Some(Expr::Ident(Ident {
-                                name: rewritten,
-                                span: gen_span,
-                            }));
-                        }
-                        // A UDT element type: build the call here so the type
-                        // arguments live on the node itself (a generic
-                        // constructor is only meaningful when called).
+                        // Build the call here so that the node itself says that
+                        // it has type arguments (a generic constructor is only
+                        // meaningful when called).
                         if self.at(TokenKind::LParen) {
                             self.bump();
                             let args = self.parse_call_args()?;
@@ -3657,8 +3650,15 @@ impl<'s> Parser<'s> {
                                 },
                                 args,
                                 type_args,
+                                generic: true,
                                 span: call_span,
                             });
+                        }
+                        if type_args.is_empty() {
+                            return Some(Expr::Ident(Ident {
+                                name: rewritten,
+                                span: gen_span,
+                            }));
                         }
                         self.generic_type_arg_error(
                             &name,

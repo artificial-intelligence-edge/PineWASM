@@ -1,9 +1,9 @@
 //! Language Server Protocol transport and feature adapters.
 
 use crate::analysis::{
-    call_hint, exported_symbol_from_source, is_keyword, overloads, symbols_from_source,
-    CompletionCandidate, DocumentAnalysis, InspectionStage, LanguageItemKind, LocalSymbol,
-    LocalSymbolKind, SERVER_NAME,
+    call_hint, exported_functions, exported_symbol_from_source, is_keyword, overloads,
+    symbols_from_source, CompletionCandidate, DocumentAnalysis, InspectionStage, LanguageItemKind,
+    LocalSymbol, LocalSymbolKind, SERVER_NAME,
 };
 use crate::query;
 use crate::query::{builtin_markdown, local_markdown, valid_identifier};
@@ -12,6 +12,8 @@ use crate::workspace::{read_bounded_text, Workspace};
 use crate::ToolResult;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::*;
+use pinewasm_hir::TaFunc;
+use pinewasm_semantics::{BuiltinFunctionKind, BuiltinRegistry};
 use pinewasm_span::{Diagnostic as CompilerDiagnostic, Severity, SourceId, Span};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -532,6 +534,17 @@ fn document_position<'a>(
     Ok((analysis, offset))
 }
 
+/// Whether a built-in function is also a variable, such as `ta.tr`.
+fn is_also_a_variable(name: &str) -> bool {
+    let function = BuiltinRegistry::standard_ref().lookup_function(name);
+    function.is_some_and(|function| {
+        matches!(
+            function.kind,
+            BuiltinFunctionKind::Ta(TaFunc::Tr | TaFunc::Vwap)
+        ) || function.ta_engine.as_ref().is_some_and(Vec::is_empty)
+    })
+}
+
 fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
     let (analysis, offset) = document_position(state, &params.text_document_position)?;
     let namespace = analysis.dotted_name_at(offset).and_then(|(name, _)| {
@@ -613,21 +626,17 @@ fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
         {
             if let Some(import_path) = module.detail.strip_prefix("import ") {
                 if let Some((_, library_source)) = state.library_source(import_path) {
-                    let mut seen = items
-                        .iter()
-                        .map(|item| item.label.clone())
-                        .collect::<HashSet<_>>();
-                    for symbol in
-                        symbols_from_source(&library_source)
-                            .into_iter()
-                            .filter(|symbol| {
-                                symbol.detail.starts_with("exported ")
-                                    && matches!(
-                                        symbol.kind,
-                                        LocalSymbolKind::Function | LocalSymbolKind::Method
-                                    )
-                            })
-                    {
+                    // A function of the library takes the place of a built-in function
+                    // of that name. One that is also a variable, such as `ta.tr`,
+                    // stays beside it.
+                    let functions = exported_functions(&library_source).collect::<Vec<_>>();
+                    items.retain(|item| {
+                        item.kind != Some(CompletionItemKind::FUNCTION)
+                            || is_also_a_variable(&format!("{namespace}.{}", item.label))
+                            || functions.iter().all(|symbol| symbol.name != item.label)
+                    });
+                    let mut seen = HashSet::new();
+                    for symbol in functions {
                         if !seen.insert(symbol.name.clone()) {
                             continue;
                         }
@@ -666,6 +675,26 @@ fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestRe
     else {
         return to_value(Option::<SignatureHelp>::None);
     };
+    let library = analysis.library_functions(&call.callee);
+    if !library.is_empty() {
+        let signatures = library
+            .iter()
+            .map(|function| SignatureInformation {
+                label: function.symbol.signature.clone().unwrap_or_default(),
+                documentation: Some(Documentation::String(format!(
+                    "Exported by Pine library `{}`.",
+                    function.import_path
+                ))),
+                parameters: None,
+                active_parameter: Some(call.argument as u32),
+            })
+            .collect();
+        return to_value(Some(SignatureHelp {
+            signatures,
+            active_signature: Some(0),
+            active_parameter: Some(call.argument as u32),
+        }));
+    }
     if let Some(item) = analysis.callable_at(&call.callee, start) {
         let forms = overloads(item);
         let selected = forms
@@ -2196,6 +2225,86 @@ mod tests {
         assert_eq!(related.len(), 1);
         assert_eq!(related[0].message, "first declared here");
         assert_eq!(related[0].location.uri, uri);
+    }
+
+    /// A function that a library exports takes the place of the built-in where the
+    /// import alias is the name of its namespace. The editor shows that function.
+    #[test]
+    fn shows_the_library_function_that_replaces_a_built_in() {
+        let root =
+            std::env::temp_dir().join(format!("pinewasm-lsp-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("me_M_1.pine.local"),
+            "//@version=6\nlibrary(\"M\")\nexport round(float x) => x * 100\nexport round(string x) => 1\nexport tr(float x) => x\nmax(float x) => x\n",
+        )
+        .unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("aliases.pine")).unwrap();
+        // The position after `text`, in a script with this alias and last line.
+        let mut open = |alias: &str, line: &str, text: &str| {
+            let source =
+                format!("//@version=6\nindicator(\"T\")\nimport me/M/1 as {alias}\n{line}");
+            let offset = source.rfind(text).unwrap() + text.len();
+            state.update_document(uri.clone(), 1, source);
+            let index = state.analysis(&uri).unwrap().line_index();
+            let position = TextDocumentPositionParams::new(
+                TextDocumentIdentifier::new(uri.clone()),
+                index.position(offset as u32),
+            );
+            let hover = hover(
+                &state,
+                serde_json::from_value(serde_json::to_value(&position).unwrap()).unwrap(),
+            );
+            let signatures = signature_help(
+                &state,
+                serde_json::from_value(serde_json::to_value(&position).unwrap()).unwrap(),
+            );
+            let completion = completion(
+                &state,
+                serde_json::from_value(serde_json::to_value(&position).unwrap()).unwrap(),
+            );
+            [hover, signatures, completion].map(Result::unwrap)
+        };
+        let library = "Exported by Pine library `me/M/1`.";
+
+        let [hover, signatures, _] = open("math", "x = math.round(", "math.round");
+        assert!(signatures.is_null());
+        let text = hover["contents"]["value"].as_str().unwrap();
+        assert_eq!(text.matches(library).count(), 2, "{text}");
+        assert!(text.contains("round(float x)"), "{text}");
+        let [_, signatures, _] = open("math", "x = math.round(", "math.round(");
+        assert_eq!(signatures["signatures"].as_array().unwrap().len(), 2);
+        assert_eq!(signatures["signatures"][0]["documentation"], library);
+        // A private function replaces nothing, and neither does another alias.
+        for (alias, line, name) in [
+            ("math", "x = math.max(", "math.max"),
+            ("m", "x = math.round(", "math.round"),
+            ("ta", "x = ta.tr + ta.sma(", "ta.tr"),
+        ] {
+            let [hover, _, _] = open(alias, line, name);
+            let text = hover["contents"]["value"].as_str().unwrap();
+            assert!(!text.contains(library), "{text}");
+            let [_, signatures, _] = open(alias, line, "(");
+            assert_ne!(signatures["signatures"][0]["documentation"], library);
+        }
+
+        let labelled = |completion: &Value, label: &str| -> Vec<Value> {
+            let items = completion.as_array().unwrap().iter();
+            items
+                .filter(|item| item["label"] == label)
+                .map(|item| item["documentation"].clone())
+                .collect()
+        };
+        let [_, _, completion] = open("math", "x = math.", "math.");
+        assert_eq!(labelled(&completion, "round"), [library]);
+        assert_eq!(labelled(&completion, "max").len(), 1);
+        assert_eq!(labelled(&completion, "pi").len(), 1);
+        // The variable and the function `ta.tr` are both there.
+        let [_, _, completion] = open("ta", "x = ta.", "ta.");
+        assert_eq!(labelled(&completion, "tr").len(), 2);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

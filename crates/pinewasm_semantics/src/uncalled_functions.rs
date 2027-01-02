@@ -640,11 +640,12 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 callee,
                 args,
                 type_args,
+                generic,
                 span,
             } => {
                 // An element type makes the call a constructor of a collection.
                 if type_args.is_empty() {
-                    self.callee(callee, args, *span);
+                    self.callee(callee, args, *generic, *span);
                 }
                 // The arguments of a misplaced declaration are not read.
                 let called = self.findings.last();
@@ -728,9 +729,28 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
     /// The name of a called function. The order is that of
     /// [`Analyzer::analyze_call_expr`].
-    fn callee(&mut self, callee: &'a ast::Ident, args: &'a [ast::CallArg], span: Span) {
+    fn callee(
+        &mut self,
+        callee: &'a ast::Ident,
+        args: &'a [ast::CallArg],
+        generic: bool,
+        span: Span,
+    ) {
         let analyzer = self.analyzer;
         let name = callee.name.as_str();
+        if let Some((_, alias, function)) = analyzer.library_call(name, generic) {
+            // A variable and a type of that name come before the library.
+            if self.is_variable(alias) {
+                self.own_method_edge(alias, function, span);
+            } else if let Some(type_name) = analyzer.declared_type(alias) {
+                self.findings.push(Finding::UnknownTypeMember {
+                    type_name,
+                    member: function,
+                    span: callee.span,
+                });
+            }
+            return;
+        }
         if DrawKind::from_array_constructor_name(name).is_some() {
             return;
         }
@@ -744,11 +764,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
             }
         }
         if let Some((kind, _)) = analyzer.split_drawing_callee(name) {
-            // A variable or an import can have the name of the namespace.
-            let namespace = head_segment(name);
-            let shadowed = self.is_variable(namespace)
-                || analyzer.resolve_alias(namespace).is_some()
-                || self.is_unresolved(name);
+            // A variable can have the name of the namespace, and so can an import
+            // that is missing. What a known import exports is settled above.
+            let shadowed = self.is_variable(head_segment(name)) || self.is_unresolved(name);
             if !shadowed && pinewasm_hir::drawing::drawing_function_spec(name).is_none() {
                 self.findings
                     .push(Finding::UnknownDrawingMember { kind, callee });

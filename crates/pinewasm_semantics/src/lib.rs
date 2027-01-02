@@ -195,8 +195,6 @@ pub fn analyze_library_declaration(
             "keep only the library declaration",
         );
     }
-    // The library's own flag decides, also for exports the script never uses.
-    analyzer.check_library_request_exports(program);
     (analyzer.library_declaration, analyzer.diagnostics.finish())
 }
 
@@ -983,9 +981,11 @@ pub struct LibUnit {
     /// exported), with a name's overloads in declaration order. A
     /// sibling/private call inside a library body resolves here.
     pub functions: HashMap<String, Vec<ast::FuncDef>>,
-    /// Names carrying the `export` modifier — the only functions callable as
-    /// `alias.name(...)` from an importer. An overload is callable that way
-    /// only when its own definition is exported.
+    /// Names of the functions and methods carrying the `export` modifier — the
+    /// only ones callable as `alias.name(...)` from an importer. An overload is
+    /// callable that way only when its own definition is exported. Under an alias
+    /// that is the name of a built-in namespace, these names take the place of the
+    /// built-ins (`Analyzer::library_call`).
     pub exported: HashSet<String>,
     /// Every top-level `method` definition (private and exported), in source
     /// order. An importer calls an exported one on a value of its receiver
@@ -1390,7 +1390,7 @@ impl<'r> Analyzer<'r> {
                 {
                     return Some(format!("@lib{unit}.{member}"));
                 }
-                return None;
+                return self.names_built_in_point(name).then(|| name.to_string());
             }
         }
         if let Some(frame) = self.lib_ctx.last() {
@@ -1412,6 +1412,19 @@ impl<'r> Analyzer<'r> {
             }
         }
         self.types.contains_key(name).then(|| name.to_string())
+    }
+
+    /// Whether `name` is the built-in type `chart.point`, the only one with a dot. A
+    /// library under the alias `chart` replaces it only with a type or enum of its own.
+    pub(crate) fn names_built_in_point(&self, name: &str) -> bool {
+        let exports_point = |unit: usize| {
+            let unit = &self.libs.units[unit];
+            let point = |exported: bool, name: &ast::Ident| exported && name.name == "point";
+            unit.types.iter().any(|ty| point(ty.exported, &ty.name))
+                || unit.enums.iter().any(|ty| point(ty.exported, &ty.name))
+        };
+        name == DrawKind::Point.type_name()
+            && !self.resolve_alias("chart").is_some_and(exports_point)
     }
 
     /// Resolve enum names with the same namespace and export rules as objects.
@@ -1862,38 +1875,76 @@ impl<'r> Analyzer<'r> {
         self.scopes.len() > 1
     }
 
-    /// The exception for non-exported helper functions does not apply to
-    /// a request in an exported function or method. Even a constant
-    /// condition or global call site cannot lift that restriction.
+    /// Hold this library's own exports to [`Self::library_request_errors`].
     fn check_library_request_exports(&mut self, program: &ast::Program) {
         if self.library.is_none() || self.declared_dynamic_requests != Some(false) {
             return;
         }
         for item in &program.items {
-            let ast::Item::FuncDef(def) = item else {
-                continue;
-            };
-            if !def.exported {
-                continue;
+            if let ast::Item::FuncDef(def) = item {
+                let errors = self.library_request_errors(def);
+                self.diagnostics.extend(errors);
             }
-            def.for_each_named_call(&mut |callee| {
-                // The footprint constructor is dispatched separately.
-                if callee.name == "request.footprint"
-                    || (callee.name.starts_with("request.")
-                        && self.registry.lookup_function(&callee.name).is_some())
-                {
-                    self.error(
+        }
+    }
+
+    /// The requests in an export of a library that sets `dynamic_requests = false`.
+    /// The exception for non-exported helper functions does not apply to
+    /// a request in an exported function or method. Even a constant
+    /// condition or global call site cannot lift that restriction. The library is
+    /// the current namespace: under an alias `request`, its import can replace
+    /// a request.
+    fn library_request_errors(&self, def: &ast::FuncDef) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        if !def.exported {
+            return errors;
+        }
+        def.for_each_named_call(&mut |callee| {
+            let name = callee.name.as_str();
+            // The footprint constructor is dispatched separately.
+            if name.starts_with("request.")
+                && self.library_call(name, false).is_none()
+                && (name == "request.footprint" || self.registry.lookup_function(name).is_some())
+            {
+                errors.push(
+                    Diagnostic::error(
                         codes::E0242,
                         format!(
-                            "library export `{}` cannot call `{}` when the library sets `dynamic_requests = false`",
-                            def.name.name, callee.name
+                            "library export `{}` cannot call `{name}` when the library sets `dynamic_requests = false`",
+                            def.name.name
                         ),
+                    )
+                    .with_label(
                         callee.span,
                         "move the request outside the export or enable dynamic requests in the library",
-                    );
-                }
-            });
+                    ),
+                );
+            }
+        });
+        errors
+    }
+
+    /// An exported definition cannot declare library inputs. Check every
+    /// definition, including methods that never get called. Dependencies through
+    /// other names need the resolved library scope at the call site. The library
+    /// is the current namespace: under an alias `input`, its import can replace
+    /// a built-in input.
+    fn validate_exported_inputs(&self, def: &ast::FuncDef) -> Option<Diagnostic> {
+        if !def.exported {
+            return None;
         }
+        let mut input = None;
+        def.for_each_named_call(&mut |callee| {
+            if input.is_none()
+                && matches!(
+                    self.builtin_function(&callee.name, false).map(|f| f.kind),
+                    Some(BuiltinFunctionKind::Input(_) | BuiltinFunctionKind::InputGeneric)
+                )
+            {
+                input = Some(callee.span);
+            }
+        });
+        input.map(|span| export_input_error(def, span))
     }
 
     /// Whether the script's declaration leaves dynamic requests on: the
@@ -2261,7 +2312,7 @@ impl<'r> Analyzer<'r> {
         }
         self.seed_drawing_types();
         self.seed_footprint_types();
-        self.check_library_export_inputs();
+        self.check_library_exports();
         // The default of a field may be the name of a function, so the functions
         // are there before the types, and again once their signatures are resolved.
         self.collect_library_functions();
@@ -2313,7 +2364,10 @@ impl<'r> Analyzer<'r> {
     }
 
     fn analyze_program(&mut self, program: &ast::Program) -> Vec<HirStmt> {
-        self.persistent_write_plan = persistent_writes::summarize(program, self.registry);
+        self.persistent_write_plan =
+            persistent_writes::summarize(program, self.registry, &|name| {
+                self.library_call(name, false).is_some()
+            });
         self.diagnostics
             .extend(check_version_directive(program, None));
 
@@ -2635,29 +2689,6 @@ pub fn repeated_import_alias(decl: &ast::ImportDecl, first: Span) -> Diagnostic 
     .with_label(decl.span, "reused here")
     .with_label(first, "first bound here")
     .with_note("each import must bind a distinct alias")
-}
-
-/// An exported definition cannot declare library inputs. Check every
-/// definition, including methods that never get called. Dependencies through
-/// other names need the resolved library scope at the call site.
-fn validate_exported_inputs(def: &ast::FuncDef) -> Option<Diagnostic> {
-    if !def.exported {
-        return None;
-    }
-    let mut input = None;
-    def.for_each_named_call(&mut |callee| {
-        if input.is_none()
-            && matches!(
-                BuiltinRegistry::standard_ref()
-                    .lookup_function(&callee.name)
-                    .map(|f| f.kind),
-                Some(BuiltinFunctionKind::Input(_) | BuiltinFunctionKind::InputGeneric)
-            )
-        {
-            input = Some(callee.span);
-        }
-    });
-    input.map(|span| export_input_error(def, span))
 }
 
 fn export_input_error(def: &ast::FuncDef, input: Span) -> Diagnostic {
@@ -3731,13 +3762,14 @@ fn accepts_call_args(def: &ast::FuncDef, args: &[ast::CallArg]) -> bool {
         .all(|(param, filled)| *filled || param.default.is_some())
 }
 
-/// Prefix of an identifier the compiler builds to read a built-in variable
-/// (see [`builtin_ident`]). `@` cannot start a source identifier.
+/// Prefix of an identifier the compiler builds to read a built-in variable or to
+/// call a built-in function (see [`builtin_ident`]). `@` cannot start a source identifier.
 pub(crate) const BUILTIN_IDENT_PREFIX: &str = "@builtin:";
 
 /// An identifier that always reads the built-in variable `name`, even where
 /// the script declares a variable of the same name, and that does not count
-/// as the script using the built-in.
+/// as the script using the built-in. As the name of a call it means the built-in
+/// function, even where a library function takes its place in the script.
 pub(crate) fn builtin_ident(name: &str, span: Span) -> ast::Ident {
     ast::Ident {
         name: format!("{BUILTIN_IDENT_PREFIX}{name}"),

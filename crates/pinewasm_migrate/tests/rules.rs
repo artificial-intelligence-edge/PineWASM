@@ -787,6 +787,41 @@ fn e1_ternary_branch_inside_a_library_method() {
     );
 }
 
+/// A library can take the place of `math.round`, and its function may have effects.
+#[test]
+fn e1_calls_through_an_alias_named_like_a_namespace() {
+    let script = |version: u32, import: &str, body: &str| {
+        format!("//@version={version}\nindicator(\"E1 alias\")\n{import}{body}plotshape(x)\n")
+    };
+    let import = "import me/M/1 as math\n";
+    golden(
+        &script(5, import, "x = close > open and math.round(close) > 5\n"),
+        &script(
+            6,
+            import,
+            "__v6_1 = math.round(close) > 5\nx = close > open and __v6_1\n",
+        ),
+        Compile::No,
+    );
+    golden(
+        &script(
+            5,
+            import,
+            "f() => math.round(close) > 5\nx = close > open and f()\n",
+        ),
+        &script(
+            6,
+            import,
+            "f() => math.round(close) > 5\n__v6_1 = f()\nx = close > open and __v6_1\n",
+        ),
+        Compile::No,
+    );
+    untouched(
+        &script(5, "", "x = close > open and math.round(close) > 5\n"),
+        "E1",
+    );
+}
+
 #[test]
 fn e1_methods_on_a_drawing_list() {
     // `seen` counts its calls, so v6 must still call it on every bar. The
@@ -1350,6 +1385,73 @@ fn review_findings_do_not_fire_on_safe_sites() {
             result.findings
         );
     }
+}
+
+// -- D-14 --------------------------------------------------------------------
+
+/// A library under the name of a namespace can replace its functions, and the
+/// migrator does not see which. The rewrites stay, and each one asks for a review.
+#[test]
+fn rewrites_of_calls_that_a_library_may_answer_need_review() {
+    let script = |head: &str, alias: &str, body: &str| {
+        format!("//@version=5\n{head}\nimport me/M/1 as {alias}\n{body}\n")
+    };
+    let strategy = "strategy(\"t\", margin_long = 0, margin_short = 0)";
+    for (head, alias, body, callee) in [
+        (
+            strategy,
+            "strategy",
+            "strategy.entry(\"a\", 1.0, when = close > open)",
+            "strategy.entry",
+        ),
+        ("indicator(\"t\")", "label", "label.new(1, 2)", "label.new"),
+        (
+            "indicator(\"t\")",
+            "math",
+            "plot(math.max(5, 2) / 2)",
+            "math.max",
+        ),
+    ] {
+        default_finding(
+            &script(head, alias, body),
+            "D-14",
+            callee,
+            RuleClass::Diagnostic,
+            Severity::Warning,
+        );
+        // Under another alias nothing changes, and no review is needed.
+        let other = script(head, "m", &body.replace(&format!("{alias}."), "m."));
+        untouched_text(&other);
+    }
+}
+
+#[test]
+fn calls_that_no_rewrite_touches_need_no_library_review() {
+    let source = "//@version=5\nindicator(\"t\")\nimport me/M/1 as ta\nimport me/N/1 as math\nx = ta.sma(close, 2)\ny = close > open and ta.rsi(close, 14) > 50\nplot(math.max(5, 2) + x)\nplotshape(y)\n";
+    let result = migrate(source, &MigrationOptions::default());
+    assert!(result.output.contains("__v6_1 = ta.rsi(close, 14) > 50"));
+    assert!(
+        result.findings.iter().all(|f| f.rule != "D-14"),
+        "{:?}",
+        result.findings
+    );
+    // A constructor with type arguments is always the built-in.
+    untouched_text("//@version=5\nindicator(\"t\")\nimport me/M/1 as array\ny = close > open and array.new<float>(2).size() > 1\nplotshape(y)\n");
+    // The same rewrite of the built-in, without an import.
+    let plain = "//@version=5\nindicator(\"t\")\nplot(math.max(5, 2) / 2)\n";
+    let result = migrate(plain, &MigrationOptions::default());
+    assert!(result.output.contains("int(math.max(5, 2) / 2)"));
+    assert!(!result.needs_review(), "{:?}", result.findings);
+}
+
+/// The only change is the version directive.
+fn untouched_text(input: &str) {
+    let result = migrate(input, &MigrationOptions::default());
+    assert_eq!(
+        result.output,
+        input.replacen("//@version=5", "//@version=6", 1)
+    );
+    assert!(!result.needs_review(), "{:?}", result.findings);
 }
 
 /// The coverage table in docs/migration.md names tests that exist, and

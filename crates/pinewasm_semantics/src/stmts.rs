@@ -1115,7 +1115,7 @@ impl<'r> Analyzer<'r> {
             self.diagnostics
                 .extend(validate_function_parameter_declarations(def));
             if self.library.is_some() {
-                self.diagnostics.extend(validate_exported_inputs(def));
+                self.diagnostics.extend(self.validate_exported_inputs(def));
             }
             // A `method` definition is collected separately (keyed by receiver
             // type + name) so `obj.f(args)` resolves; it does not occupy the
@@ -2847,8 +2847,17 @@ impl<'r> Analyzer<'r> {
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
+        generic: bool,
         span: Span,
     ) -> Option<TupleRhs> {
+        // A constructor with type arguments is always the built-in.
+        if generic {
+            return None;
+        }
+        if let Some((unit, alias, fname)) = self.library_call(&callee.name, false) {
+            let result = self.expand_lib_call(unit, alias, fname, callee, args, span);
+            return Some(Self::expanded_tuple_rhs(result));
+        }
         if callee.name == "request.security" {
             return Some(self.analyze_security_tuple_call(args, span));
         }
@@ -2895,7 +2904,9 @@ impl<'r> Analyzer<'r> {
         // when the body ends in one. Exported names have no dot, so
         // `line.all.pair()` or `lib.Side.up.pair()` is a method call, which
         // the expression path dispatches.
-        let expanded = if let Some((alias, fname)) = callee.name.split_once('.') {
+        let expanded = if self.names_builtin_call(&callee.name) {
+            None
+        } else if let Some((alias, fname)) = callee.name.split_once('.') {
             self.resolve_alias(alias)
                 .filter(|_| !fname.contains('.'))
                 .map(|unit| self.expand_lib_call(unit, alias, fname, callee, args, span))
@@ -2905,18 +2916,20 @@ impl<'r> Analyzer<'r> {
             // A method called as a function (`[a, b] = m(x)`).
             self.try_method_as_function(callee, args, span)
         };
-        if let Some(result) = expanded {
-            if result.ty.is_error() {
-                return Some(TupleRhs::Error);
-            }
-            return Some(match result.kind {
-                HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
-                // A scalar-returning function: a one-tuple (arity check
-                // reports the mismatch unless the pattern has one target).
-                _ => TupleRhs::Elements(vec![result]),
-            });
+        expanded.map(Self::expanded_tuple_rhs)
+    }
+
+    /// What a destructuring declaration gets from an expanded function.
+    fn expanded_tuple_rhs(result: HirExpr) -> TupleRhs {
+        if result.ty.is_error() {
+            return TupleRhs::Error;
         }
-        None
+        match result.kind {
+            HirExprKind::Tuple { elements } => TupleRhs::Elements(elements),
+            // A scalar-returning function: a one-tuple (arity check
+            // reports the mismatch unless the pattern has one target).
+            _ => TupleRhs::Elements(vec![result]),
+        }
     }
 
     /// Resolve the RHS of a destructuring declaration to a tuple. A call to a
@@ -2932,14 +2945,18 @@ impl<'r> Analyzer<'r> {
         }
 
         if let ast::Expr::Call {
-            callee, args, span, ..
+            callee,
+            args,
+            generic,
+            span,
+            ..
         } = inner
         {
             // The statement analyzer dispatches these calls itself, so give
             // them the argument-order frame (or the inline suppression) the
             // expression path installs for the same call.
             if let Some(rhs) = self.with_call_arg_order(inner, |this| {
-                this.analyze_tuple_call_rhs(callee, args, *span)
+                this.analyze_tuple_call_rhs(callee, args, *generic, *span)
             }) {
                 return rhs;
             }
@@ -3118,7 +3135,7 @@ impl<'r> Analyzer<'r> {
             ..
         } = expr
         {
-            if let Some(func) = self.registry.lookup_function(&callee.name) {
+            if let Some(func) = self.builtin_function(&callee.name, false) {
                 match func.kind {
                     BuiltinFunctionKind::Plot => {
                         if self.in_local_scope() {
@@ -4240,7 +4257,8 @@ impl<'r> Analyzer<'r> {
             span,
         });
 
-        // Helpers to build synthetic AST fragments at `span`.
+        // Helpers to build synthetic AST fragments at `span`. The calls mean the
+        // built-ins, whatever a library under the alias `array` exports.
         let ident = |name: &str| {
             ast::Expr::Ident(ast::Ident {
                 name: name.to_string(),
@@ -4249,10 +4267,7 @@ impl<'r> Analyzer<'r> {
         };
         let int_lit = |value: i64| ast::Expr::Int { value, span };
         let call = |callee: &str, args: Vec<ast::Expr>| ast::Expr::Call {
-            callee: ast::Ident {
-                name: callee.to_string(),
-                span,
-            },
+            callee: builtin_ident(callee, span),
             args: args
                 .into_iter()
                 .map(|value| ast::CallArg {
@@ -4262,6 +4277,7 @@ impl<'r> Analyzer<'r> {
                 })
                 .collect(),
             type_args: Vec::new(),
+            generic: false,
             span,
         };
 
@@ -4576,9 +4592,16 @@ impl<'r> Analyzer<'r> {
                 else_e,
                 ..
             } => any(&[cond.as_ref(), then_e.as_ref(), else_e.as_ref()]),
-            ast::Expr::Call { callee, args, .. } => {
+            ast::Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
                 let name = callee.name.as_str();
-                let opaque_or_writer = if let Some(func) = self.registry.lookup_function(name) {
+                let opaque_or_writer = if self.library_call(name, *generic).is_some() {
+                    true
+                } else if let Some(func) = self.registry.lookup_function(name) {
                     name.strip_prefix("map.")
                         .is_some_and(|member| MAP_WRITERS.contains(&member))
                         || !matches!(
@@ -4683,6 +4706,7 @@ impl<'r> Analyzer<'r> {
                 span,
             }],
             type_args,
+            generic: true,
             span,
         })
     }
@@ -4703,10 +4727,15 @@ impl<'r> Analyzer<'r> {
                     .find_method(&(Self::value_type_key(row_ty), method.to_string()))
                     .is_none()
         };
+        let builtin_member = |name: &str| {
+            name.strip_prefix("array.")
+                .is_some_and(|member| FORIN_ROW_LOCAL_ARRAY_MEMBERS.contains(&member))
+                && self.library_call(name, false).is_none()
+        };
         let mut local = true;
         for stmt in body {
             forin_row_visit_stmt(stmt, &mut |expr: &ast::Expr| {
-                local &= forin_row_expr_is_local(row, &row_method, expr);
+                local &= forin_row_expr_is_local(row, &row_method, &builtin_member, expr);
             });
         }
         local
@@ -4948,11 +4977,17 @@ const FORIN_ROW_LOCAL_ARRAY_MEMBERS: &[&str] = &[
 ];
 
 /// Whether `expr` uses `row` only as the receiver of a builtin array call
-/// that cannot let it escape: the first argument of an `array.*` call whose
-/// member is in [`FORIN_ROW_LOCAL_ARRAY_MEMBERS`], or the receiver of a
-/// method `row_method` accepts.
-fn forin_row_expr_is_local(row: &str, row_method: &dyn Fn(&str) -> bool, expr: &ast::Expr) -> bool {
-    let local = |e: &ast::Expr| forin_row_expr_is_local(row, row_method, e);
+/// that cannot let it escape: the first argument of a call whose name
+/// `builtin_member` accepts (an `array.*` member in
+/// [`FORIN_ROW_LOCAL_ARRAY_MEMBERS`]), or the receiver of a method `row_method`
+/// accepts.
+fn forin_row_expr_is_local(
+    row: &str,
+    row_method: &dyn Fn(&str) -> bool,
+    builtin_member: &dyn Fn(&str) -> bool,
+    expr: &ast::Expr,
+) -> bool {
+    let local = |e: &ast::Expr| forin_row_expr_is_local(row, row_method, builtin_member, e);
     let is_row = |e: &ast::Expr| matches!(e, ast::Expr::Ident(id) if id.name == row);
     let block_local = |stmts: &[ast::Stmt]| {
         let mut ok = true;
@@ -4993,10 +5028,7 @@ fn forin_row_expr_is_local(row: &str, row_method: &dyn Fn(&str) -> bool, expr: &
                 Some(method) => !method.contains('.') && row_method(method),
                 None => true,
             };
-            let builtin_receiver = callee
-                .name
-                .strip_prefix("array.")
-                .is_some_and(|member| FORIN_ROW_LOCAL_ARRAY_MEMBERS.contains(&member));
+            let builtin_receiver = builtin_member(&callee.name);
             receiver_ok
                 && args.iter().enumerate().all(|(index, arg)| {
                     let receiver_slot =

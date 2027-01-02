@@ -193,6 +193,19 @@ behavior:
 | D-11 | A known-negative literal or an array index from a search, which can be `-1` (a negative index reads from the end in v6; `--strict-indices` adds a guard). |
 | D-12 | Colors built from input colors, which hide the input's picker. |
 | D-13 | `na` for a strategy direction or a script's `scale`, which have no default constant. |
+| D-14 | A rewritten call such as `math.max()` in a script that imports a library as `math`. See below. |
+
+An import alias can be the name of a built-in namespace. A function that the
+library exports then takes the place of the built-in with that name. The
+converter does not read the library, so it converts such a call as if it were the
+built-in, and reports D-14 when the rewritten text contains the call. If the
+library exports the function, check that rewrite by hand. Rule E1 treats the call
+like any other call through an import alias: it must run on every bar.
+
+There is no D-14 where the result goes through a variable or a function first.
+After `x = math.max(5, 2)`, the converter takes `x` for an integer and writes
+`x / 2` as `int(x / 2)`. If the library exports `max` and returns another type,
+also check the rewrites of code that uses `x`.
 
 A nested request through a nullary wrapper can change which symbol's values
 are requested after conversion. Calling that wrapper from a direct global
@@ -297,7 +310,7 @@ rules together; each script's `.findings` file lists which.
 | D6 | `golden::reassigned_length_uses_first_bar_value`, `rules::d6_first_bar_value_inside_a_function` | `golden::non_persistent_global_length_keeps_weak_qualifier`, `rules::d6_lengths_that_are_never_reassigned_are_untouched` |
 | D8 | `golden::linewidth_below_one_is_clamped`, `rules::d8_width_in_a_ternary_and_an_hline` | `rules::d8_widths_known_to_be_at_least_one_are_untouched` |
 | D9 | `golden::final_assignments_in_function_value_branches_get_explicit_reads`, `golden::implicit_loop_step_is_made_explicit`, `rules::e4_bounds_in_functions_nested_loops_and_conditional_mutations` | `golden::side_effect_if_assignments_do_not_get_extra_reads` |
-| E1 | `golden::stateful_and_operand_is_evaluated_first`, `golden::stateful_or_operand_inside_ternary_branch`, `golden::stateful_operand_in_else_if`, `golden::stateful_operand_in_while_condition`, `golden::stateful_operand_in_request_expression`, `golden::stateful_operand_in_switch_label`, `rules::e1_operands_in_functions_methods_and_loop_bodies`, `rules::e1_ternary_branch_inside_a_library_method`, `rules::e1_methods_on_a_drawing_list`, `behavior::stateful_methods_on_built_in_values_run_on_every_bar`, `behavior::a_running_total_read_through_a_pure_method_runs_on_every_bar` | `golden::pure_operands_are_left_alone`, `rules::e1_history_references_and_pure_calls_are_untouched` |
+| E1 | `golden::stateful_and_operand_is_evaluated_first`, `golden::stateful_or_operand_inside_ternary_branch`, `golden::stateful_operand_in_else_if`, `golden::stateful_operand_in_while_condition`, `golden::stateful_operand_in_request_expression`, `golden::stateful_operand_in_switch_label`, `rules::e1_operands_in_functions_methods_and_loop_bodies`, `rules::e1_ternary_branch_inside_a_library_method`, `rules::e1_calls_through_an_alias_named_like_a_namespace`, `rules::e1_methods_on_a_drawing_list`, `behavior::stateful_methods_on_built_in_values_run_on_every_bar`, `behavior::a_running_total_read_through_a_pure_method_runs_on_every_bar` | `golden::pure_operands_are_left_alone`, `rules::e1_history_references_and_pure_calls_are_untouched` |
 | E2 | `golden::implicit_loop_step_is_made_explicit`, `rules::e2_descending_loop_with_a_changing_start_bound` | `golden::negative_loop_step_retains_v5_runtime_error`, `golden::negative_input_loop_step_is_not_silently_made_positive`, `rules::e2_explicit_steps_and_for_in_loops_are_untouched` |
 | E3 | `golden::compound_assignments_expand_without_changing_rhs_grouping`, `golden::compound_assignment_with_switch_rhs_keeps_the_block_expression_unwrapped`, `rules::e3_fields_methods_and_for_in_bodies` | `rules::e3_plain_reassignments_are_untouched` |
 | E4 | `golden::loop_end_that_changes_is_fixed_at_entry`, `golden::reassigned_arithmetic_loop_bound_is_saved_once`, `golden::loop_result_expression_end_that_changes_is_fixed_at_entry`, `rules::e4_bounds_in_functions_nested_loops_and_conditional_mutations`, `behavior::loop_end_is_fixed_at_entry_when_the_body_changes_it` | `golden::loop_end_that_cannot_change_is_left_alone`, `golden::immutable_arithmetic_loop_bound_migrates_exactly`, `rules::e4_bounds_the_body_cannot_change_stay_inline`, `behavior::loop_end_the_body_cannot_change_stays_inline` |
@@ -321,3 +334,4 @@ rules together; each script's `.findings` file lists which.
 | D-11 | `findings::index_from_a_search_is_reported_and_guarded_on_request`, `findings::negative_literal_index_is_reported_and_guarded_on_request`, `findings::reordered_named_array_index_is_reported_and_guarded`, `rules::review_findings_point_at_their_sites` | `rules::review_findings_do_not_fire_on_safe_sites` |
 | D-12 | `rules::review_findings_point_at_their_sites` | `rules::review_findings_do_not_fire_on_safe_sites` |
 | D-13 | `findings::na_strategy_direction_needs_review`, `rules::review_findings_point_at_their_sites` | `rules::review_findings_do_not_fire_on_safe_sites` |
+| D-14 | `rules::rewrites_of_calls_that_a_library_may_answer_need_review` | `rules::calls_that_no_rewrite_touches_need_no_library_review` |

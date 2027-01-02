@@ -79,7 +79,13 @@ impl<'r> Analyzer<'r> {
         // identifier through expansion so its normal read checks still run.
         let head = prefix.split('.').next()?;
         let binding = self.lookup_variable(head);
-        if binding.is_none() && self.resolve_alias(head).is_none() {
+        // Under an alias `math`, `math.pi.f()` still has the built-in as its receiver,
+        // unless the library exports an enum with that member.
+        let receiver_in_library = || match prefix.rsplit_once('.') {
+            Some((owner, _)) => self.enum_type_name(owner).is_some(),
+            None => true,
+        };
+        if binding.is_none() && !(self.resolve_alias(head).is_some() && receiver_in_library()) {
             if let Some(ty) = self.builtin_receiver_type(prefix) {
                 if self.builtin_receiver_type(&callee.name).is_some() {
                     return None;
@@ -337,9 +343,16 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         args: &[ast::CallArg],
         type_args: &[ast::Ident],
+        generic: bool,
         span: Span,
         allow_tuple: bool,
     ) -> HirExpr {
+        if let Some(name) = callee.name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return self.analyze_compiler_built_call(name, callee.span, args, span, allow_tuple);
+        }
+        if self.library_call(&callee.name, generic).is_some() {
+            return self.analyze_library_call(callee, args, span);
+        }
         if matches!(
             self.registry.lookup_function(&callee.name).map(|f| f.kind),
             Some(BuiltinFunctionKind::Ta(_))
@@ -434,13 +447,7 @@ impl<'r> Analyzer<'r> {
                 match method {
                     "new" => return self.analyze_object_new(type_name, args, span),
                     "copy" => return self.analyze_object_copy(type_name, args, span),
-                    _ => {
-                        self.report_unknown_type_member(type_name, method, callee.span);
-                        for arg in args {
-                            let _ = self.analyze_expr(&arg.value);
-                        }
-                        return self.error_expr(span);
-                    }
+                    _ => return self.unknown_type_function(type_name, method, args, callee, span),
                 }
             }
         }
@@ -551,8 +558,8 @@ impl<'r> Analyzer<'r> {
                 // variable). It desugars to the namespace form with the
                 // receiver as the first argument (`a.push(x)` ≡
                 // `array.push(a, x)`). Detected here (after the registry miss)
-                // so the namespace form always wins for a dotted name that is
-                // itself a registered builtin.
+                // so the namespace form wins for a dotted name that is itself a
+                // registered builtin.
                 if let Some(result) = self.try_method_call(callee, args, span) {
                     return result;
                 }
@@ -870,6 +877,156 @@ impl<'r> Analyzer<'r> {
         }
     }
 
+    /// The library function or method that the call `name(...)` means although
+    /// `name` is also a built-in: an import alias may be the name of a built-in
+    /// namespace (`import me/M/1 as math`), and what the library exports then takes
+    /// the place of the built-in with that name. Gives the library's unit, the alias
+    /// and the name in the library.
+    ///
+    /// `None` for any other name, which the usual order resolves: a built-in that the
+    /// library does not replace, and a library function that is no built-in too. Code
+    /// that asks the registry about a call in a script must ask this first, or use
+    /// [`Self::builtin_function`].
+    ///
+    /// `generic` tells that the call has type arguments: `array.new<float>()` is no
+    /// call of `new_float`, although the parser gives it that name.
+    pub(crate) fn library_call<'n>(
+        &self,
+        name: &'n str,
+        generic: bool,
+    ) -> Option<(usize, &'n str, &'n str)> {
+        let (alias, function) = name.split_once('.').filter(|_| !generic)?;
+        let unit = self.resolve_alias(alias)?;
+        (self.libs.units[unit].exported.contains(function)
+            && self.names_builtin_call(name)
+            // As with any alias, `new` and `copy` of a type with that name come first.
+            && !(matches!(function, "new" | "copy") && self.declared_type(alias).is_some()))
+        .then_some((unit, alias, function))
+    }
+
+    /// Analyze a call of the built-in `name` that the compiler built, under the name
+    /// that messages show. Like [`Self::analyze_library_call`], this is not part of
+    /// `analyze_call_expr`, whose frame is on the stack once per nested call.
+    #[inline(never)]
+    fn analyze_compiler_built_call(
+        &mut self,
+        name: &str,
+        name_span: Span,
+        args: &[ast::CallArg],
+        span: Span,
+        allow_tuple: bool,
+    ) -> HirExpr {
+        let callee = ast::Ident {
+            name: name.to_string(),
+            span: name_span,
+        };
+        // As for a call with type arguments, no library function takes its place.
+        self.analyze_call_expr(&callee, args, &[], true, span, allow_tuple)
+    }
+
+    /// Analyze a call that [`Self::library_call`] accepts.
+    #[inline(never)]
+    fn analyze_library_call(
+        &mut self,
+        callee: &ast::Ident,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
+        // As with any alias, a value of that name comes first.
+        if let Some(result) = self.try_method_call(callee, args, span) {
+            return result;
+        }
+        match self.library_call(&callee.name, false) {
+            // As with any alias, a type of that name has no other function here.
+            Some((_, alias, fname)) if self.declared_type(alias).is_some() => {
+                self.unknown_type_function(alias, fname, args, callee, span)
+            }
+            Some((unit, alias, fname)) => {
+                self.expand_lib_call(unit, alias, fname, callee, args, span)
+            }
+            None => self.error_expr(span),
+        }
+    }
+
+    /// Report the call `Type.function(...)` of a function that types do not have.
+    /// Like [`Self::analyze_library_call`], this is not part of `analyze_call_expr`.
+    #[inline(never)]
+    fn unknown_type_function(
+        &mut self,
+        type_name: &str,
+        function: &str,
+        args: &[ast::CallArg],
+        callee: &ast::Ident,
+        span: Span,
+    ) -> HirExpr {
+        self.report_unknown_type_member(type_name, function, callee.span);
+        for arg in args {
+            let _ = self.analyze_expr(&arg.value);
+        }
+        self.error_expr(span)
+    }
+
+    /// The object type `name` that the current source declares.
+    pub(crate) fn declared_type(&self, name: &str) -> Option<String> {
+        self.object_type_name(name).filter(|name| {
+            let info = self.types.get(name);
+            info.is_some_and(|info| info.name_span != Span::dummy())
+        })
+    }
+
+    /// Whether the call `value.method(...)` with this name is a method call on a
+    /// variable. The variable then hides an import alias with its name.
+    pub(crate) fn names_method_receiver(&self, name: &str) -> bool {
+        let Some((receiver, method)) = name.split_once('.') else {
+            return false;
+        };
+        let Some(id) = self.lookup_variable(receiver) else {
+            return false;
+        };
+        let ty = &self.symbols[id.0 as usize].ty;
+        matches!(
+            ty,
+            Type::Array(_) | Type::Matrix(_) | Type::Map(..) | Type::Object(_)
+        ) || self
+            .find_method(&(Self::value_type_key(ty), method.to_string()))
+            .is_some()
+    }
+
+    /// Whether a call of `name` is taken for a built-in, or for a wrong use of a
+    /// built-in namespace, before import aliases are looked at.
+    pub(crate) fn names_builtin_call(&self, name: &str) -> bool {
+        const NAMESPACES: [&str; 4] = ["request.", "input.", "footprint.", "volume_row."];
+        self.registry.lookup_function(name).is_some()
+            || self.split_drawing_callee(name).is_some()
+            || DrawKind::from_array_constructor_name(name).is_some()
+            || NAMESPACES.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    /// The registered built-in that the call `name(...)` means here: none where a
+    /// library function takes its place ([`Self::library_call`]). A name that the
+    /// compiler built (`builtin_ident`) always means the built-in.
+    pub(crate) fn builtin_function(
+        &self,
+        name: &str,
+        generic: bool,
+    ) -> Option<&'r BuiltinFunction> {
+        if let Some(name) = name.strip_prefix(BUILTIN_IDENT_PREFIX) {
+            return self.registry.lookup_function(name);
+        }
+        if self.library_call(name, generic).is_some() {
+            return None;
+        }
+        self.registry.lookup_function(name)
+    }
+
+    /// What the writes in `body`, code of the *current* namespace, tell about its
+    /// variables.
+    fn scan_body_writes(&self, body: &[ast::Stmt]) -> persistent_writes::BodyScan {
+        persistent_writes::scan_body(body, self.registry, &|name| {
+            self.library_call(name, false).is_some()
+        })
+    }
+
     /// Expand an imported `alias.fn(...)` call. The exported function's
     /// body is inlined with the callee library's namespace active — its own
     /// function table, its own imports, and its own global scope — so free names
@@ -1012,9 +1169,10 @@ impl<'r> Analyzer<'r> {
         let globals = self.libs.units[unit].globals.clone();
         // A library initializes its own persistent bindings before the
         // script. Their earlier reads can still observe a later bar's write.
-        self.persistent_write_plan.potential_carried_reads.extend(
-            persistent_writes::function_potential_reads(&globals, self.registry),
-        );
+        self.lib_ctx.push(LibFrame { unit });
+        let scan = self.scan_body_writes(&globals);
+        self.lib_ctx.pop();
+        self.persistent_write_plan.include(scan);
         // Analyze the globals with the library namespace active and its scope as
         // the sole (global) scope, so names resolve library-locally.
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
@@ -1592,7 +1750,7 @@ impl<'r> Analyzer<'r> {
                 if let Some(ty) = cast_result_type(&callee.name) {
                     return Some(ty);
                 }
-                let function = self.registry.lookup_function(&callee.name)?;
+                let function = self.builtin_function(&callee.name, false)?;
                 match function.pure_result? {
                     PureResult::Float => Some(Type::Float),
                     PureResult::Bool => Some(Type::Bool),
@@ -1642,12 +1800,17 @@ impl<'r> Analyzer<'r> {
         self.lib_functions = tables.collect();
     }
 
-    /// Report each library export that calls an input directly, once, whether
-    /// or not the script uses the export. This runs during analysis so that a
-    /// bad input default still receives its own diagnostic.
-    pub(crate) fn check_library_export_inputs(&mut self) {
+    /// Report each library export that calls an input directly, or a request
+    /// although the library turns dynamic requests off, once, whether or not
+    /// the script uses the export. This runs during analysis, where the imports of
+    /// the library are known, and so that a bad input default still receives its
+    /// own diagnostic.
+    pub(crate) fn check_library_exports(&mut self) {
         // Function tables have no source order.
-        for unit in &self.libs.units {
+        let mut errors = Vec::new();
+        for index in 0..self.libs.units.len() {
+            self.lib_ctx.push(LibFrame { unit: index });
+            let unit = &self.libs.units[index];
             let mut exports: Vec<_> = unit
                 .functions
                 .values()
@@ -1656,9 +1819,17 @@ impl<'r> Analyzer<'r> {
                 .filter(|def| def.exported)
                 .collect();
             exports.sort_unstable_by_key(|def| def.span.start);
-            self.diagnostics
-                .extend(exports.into_iter().filter_map(validate_exported_inputs));
+            let declaration = unit.declaration.as_ref();
+            let no_requests = declaration.is_some_and(|library| !library.dynamic_requests);
+            for def in exports {
+                errors.extend(self.validate_exported_inputs(def));
+                if no_requests {
+                    errors.extend(self.library_request_errors(def));
+                }
+            }
+            self.lib_ctx.pop();
         }
+        self.diagnostics.extend(errors);
     }
 
     /// Build [`Self::lib_methods`] from every library unit's methods, keyed by
@@ -2615,9 +2786,8 @@ impl<'r> Analyzer<'r> {
         }
         self.call_stack.push(frame);
         if self.analyzed_functions.insert(def.span) {
-            self.persistent_write_plan.potential_carried_reads.extend(
-                persistent_writes::function_potential_reads(&def.body, self.registry),
-            );
+            let scan = self.scan_body_writes(&def.body);
+            self.persistent_write_plan.include(scan);
         }
         let (held, noted) = (self.held_requests.len(), self.earlier_changes.len());
         // A function body's trailing statement may be a tuple expression
@@ -2803,11 +2973,12 @@ impl<'r> Analyzer<'r> {
                 ..
             }) => true,
             Some(ast::Stmt::Expr {
-                expr: ast::Expr::Call { callee, .. },
+                expr: ast::Expr::Call {
+                    callee, generic, ..
+                },
                 ..
             }) => self
-                .registry
-                .lookup_function(&callee.name)
+                .builtin_function(&callee.name, *generic)
                 .is_none_or(|func| {
                     matches!(
                         func.kind,

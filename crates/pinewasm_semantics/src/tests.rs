@@ -11427,7 +11427,7 @@ fn structured_generic_guard_nodes_do_not_borrow_plain_helper_facts() {
     let mut parsed = parse(source);
     assert!(parsed.diagnostics.iter().all(|d| !d.is_error()));
     let registry = crate::BuiltinRegistry::standard_ref();
-    let ordinary = crate::persistent_writes::summarize(&parsed.program, registry);
+    let ordinary = crate::persistent_writes::summarize(&parsed.program, registry, &|_| false);
     assert_eq!(ordinary.known_carried_reads.len(), 1);
     assert_eq!(
         ordinary
@@ -11460,7 +11460,7 @@ fn structured_generic_guard_nodes_do_not_borrow_plain_helper_facts() {
         name: "GuardType".to_string(),
         span: callee.span,
     });
-    let generic = crate::persistent_writes::summarize(&parsed.program, registry);
+    let generic = crate::persistent_writes::summarize(&parsed.program, registry, &|_| false);
     assert!(generic.known_carried_reads.is_empty());
     assert_eq!(generic.floors.len(), 1);
     assert!(generic
@@ -11501,6 +11501,7 @@ fn helper_body_proofs_share_the_existing_nesting_bound() {
     let summary = crate::persistent_writes::summarize(
         &parsed.program,
         crate::BuiltinRegistry::standard_ref(),
+        &|_| false,
     );
     assert!(summary.known_carried_reads.is_empty());
     assert_eq!(summary.floors.len(), 1);
