@@ -2,7 +2,7 @@
 //! general collection handler, so its error ordering and string metering remain
 //! authoritative.
 
-use pinewasm_mir::heap::{Heap, HeapObj};
+use pinewasm_mir::heap::Heap;
 use pinewasm_mir::Value;
 
 /// Check before narrowing to the target's pointer width. In particular, a
@@ -14,6 +14,13 @@ pub(crate) fn checked_index(index: i64, len: usize) -> Option<usize> {
     } else {
         Some(index as usize)
     }
+}
+
+/// Validate the full-width bounds before converting them to array offsets.
+pub(crate) fn checked_range(from: i64, to: i64, len: usize) -> Option<(usize, usize)> {
+    let from = usize::try_from(from).ok()?;
+    let to = usize::try_from(to).ok()?;
+    (from <= to && to <= len).then_some((from, to))
 }
 
 /// The element an `array.get`, `array.set` or `array.remove` index names. A
@@ -33,6 +40,17 @@ pub(crate) fn resolved_index(index: i64, len: usize) -> Option<usize> {
     }
 }
 
+/// Resolve before growing the array. Negative positions name an existing
+/// element. A nonnegative position may also name the append boundary.
+#[inline]
+pub(crate) fn insertion_index(index: i64, len: usize) -> Option<usize> {
+    if index < 0 {
+        resolved_index(index, len)
+    } else {
+        usize::try_from(index).ok().filter(|&i| i <= len)
+    }
+}
+
 /// An eligible successful read, with no heap mutation or string allocation.
 /// `None` delegates to the general handler; it is not Pine's `na` value.
 #[inline]
@@ -40,9 +58,7 @@ pub(crate) fn evaluate(heap: &Heap, args: &[Value]) -> Option<Value> {
     let [Value::Ref(handle), Value::Int(index)] = args else {
         return None;
     };
-    let HeapObj::Array { items, .. } = heap.get(*handle)? else {
-        return None;
-    };
+    let (_, items) = heap.array(*handle)?;
     let index = resolved_index(*index, items.len())?;
     let value = &items[index];
     // The general handler charges cloned scalar strings. References alias
@@ -58,6 +74,32 @@ mod tests {
     use super::{checked_index, evaluate, resolved_index};
     use pinewasm_mir::heap::{ElemType, Heap, HeapObj};
     use pinewasm_mir::Value;
+
+    #[test]
+    fn insertion_counts_from_the_old_end_and_permits_append() {
+        for len in 0..=32 {
+            for index in -34..=34 {
+                let position = if index < 0 { len + index } else { index };
+                let expected = (0..=len)
+                    .contains(&position)
+                    .then(|| usize::try_from(position).unwrap());
+                assert_eq!(
+                    super::insertion_index(index, usize::try_from(len).unwrap()),
+                    expected,
+                    "index {index}, length {len}"
+                );
+            }
+        }
+        for index in [
+            i64::MIN,
+            -(1_i64 << 32) - 1,
+            1_i64 << 32,
+            (1_i64 << 32) + 1,
+            i64::MAX,
+        ] {
+            assert_eq!(super::insertion_index(index, 3), None);
+        }
+    }
 
     #[test]
     fn index_boundaries_do_not_depend_on_pointer_width() {

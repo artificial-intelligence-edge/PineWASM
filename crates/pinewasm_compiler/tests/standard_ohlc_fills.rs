@@ -485,6 +485,7 @@ fn tick(bar_index: usize, chart: [f64; 4], actual: Option<[f64; 4]>, is_bar_clos
             close,
         }),
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
@@ -568,6 +569,33 @@ fn live_ticks_fill_at_their_actual_price() {
     let samples = sampled.advance_samples(&ticks).unwrap();
     assert_eq!(number(&samples[1].values[0]), 112.0);
     assert_eq!(number(&samples[1].values[1]), 1.0);
+}
+
+/// `calc_bars_count` starts the script at chart bar 1 here, and its orders fill
+/// at the actual prices of the same chart bars.
+#[test]
+fn a_calculation_window_keeps_the_actual_prices_of_its_bars() {
+    let setting = format!("{ON}, calc_bars_count=3");
+    let windowed = program(&script(&setting, ENTRY));
+    let result = run_program(&windowed, &market(), &RunOptions::default());
+    assert!(result.runtime_errors.is_empty());
+    let section = result.strategy.as_ref().unwrap();
+    assert_eq!(section.position.avg_price, 111.0);
+    assert_eq!(section.equity, [10_000.0, 10_000.0, 10_002.0, 10_004.0]);
+
+    let setting = format!("{ON}, calc_bars_count=1");
+    let windowed = program(&script(&setting, ENTRY));
+    let options = RunOptions {
+        realtime: Some(RealtimeSim {
+            ticks: live_ticks().to_vec(),
+        }),
+        ..RunOptions::default()
+    };
+    let result = run_program(&windowed, &first_bars(market(), 2), &options);
+    assert!(result.runtime_errors.is_empty());
+    let section = result.strategy.as_ref().unwrap();
+    assert_eq!(section.position.avg_price, 112.0);
+    assert_eq!(section.equity, [10_000.0, 10_000.0, 10_001.0]);
 }
 
 #[test]

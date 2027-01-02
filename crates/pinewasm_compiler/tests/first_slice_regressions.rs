@@ -404,6 +404,7 @@ fn ticks() -> Vec<Tick> {
         volume,
         time: START + i64::try_from(bar_index).unwrap() * QUARTER_HOUR,
         trading_day: None,
+        time_now: None,
         is_bar_close,
         standard_ohlc: None,
     })

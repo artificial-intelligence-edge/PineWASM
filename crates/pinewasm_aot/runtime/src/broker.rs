@@ -1240,8 +1240,8 @@ fn ledger_integer(out: &mut standalone_wasm::Out, value: u32) -> Result<(), ()> 
 }
 
 /// One finite ledger number, shortest round-trip, with negative zero written
-/// as `0.0`: a flat position's size and open profit are the empty sum `-0.0`,
-/// and a JSON reader is not required to keep a zero's sign.
+/// as `0.0`: a price just below zero can round to `-0.0`, and a JSON reader is
+/// not required to keep a zero's sign.
 fn ledger_number(out: &mut standalone_wasm::Out, value: f64) -> Result<(), ()> {
     out.number(if value == 0.0 { 0.0 } else { value })
 }

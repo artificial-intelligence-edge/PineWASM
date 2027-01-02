@@ -33,6 +33,7 @@ fn kept_request_programs_never_push_a_session_past_its_memory_limit() {
         volume: 1.0,
         time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
         standard_ohlc: None,
     };
@@ -83,6 +84,7 @@ fn kept_request_programs_share_the_elements_of_the_script() {
                 volume: 1.0,
                 time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: false,
                 standard_ohlc: None,
             }]);
@@ -214,14 +216,23 @@ fn a_program_that_starts_again_for_want_of_memory_is_charged_for_both_runs() {
 /// The instructions of each of `ticks` ticks on the first live bar after `bars` bars of
 /// history, whose close goes above and below the open in turn.
 fn costs_of_ticks(source: &str, bars: usize, ticks: usize, elements: usize) -> Vec<u64> {
-    let program = compile(source);
+    costs_of_ticks_of(&compile(source), source, bars, ticks, elements)
+}
+
+fn costs_of_ticks_of(
+    program: &pinewasm_csil::CsilProgram,
+    source: &str,
+    bars: usize,
+    ticks: usize,
+    elements: usize,
+) -> Vec<u64> {
     let closes: Vec<f64> = (0..bars).map(|bar| (bar % 17) as f64).collect();
     let data = data_from_close(&closes);
     let options = RunOptions {
         max_collection_elements: elements,
         ..RunOptions::default()
     };
-    let mut session = IncrementalSession::new(&program, &data, &options).expect("a session");
+    let mut session = IncrementalSession::new(program, &data, &options).expect("a session");
     let costs = (0..ticks).map(|at| {
         let before = session.vm.instructions_remaining;
         let close = [5.0, 0.5][at % 2];
@@ -290,6 +301,64 @@ fn the_garbage_of_kept_engines_is_freed_before_an_engine_is_given_up() {
     }
 }
 
+/// The next tick on the bar starts from what `varip` fields and objects hold. That is not
+/// always reachable once the bar has run, so making room has to leave it alone.
+#[test]
+fn making_room_keeps_what_the_rollback_of_a_kept_engine_reads() {
+    const REQUESTS: usize = 5;
+    const GARBAGE: &str = "    float s = 0\n    for i = 1 to 100\n        g = array.new_float(100, x)\n        s += g.size()\n";
+    let requests: String = (0..REQUESTS)
+        .map(|at| format!("plot(request.security(syminfo.tickerid, \"1D\", f(close, {at})))\n"))
+        .collect();
+    let new = "array.new_float(100, x)";
+    for (types, body) in [
+        // The object of the bar's start is replaced on each tick.
+        (
+            "type Box\n    array<float> v\n",
+            format!("    var Box b = Box.new({new})\n    b := Box.new({new})\n{GARBAGE}    b.v.max() + k\n"),
+        ),
+        (
+            "type Box\n    array<float> v\n",
+            format!("    var bs = array.from(Box.new({new}))\n    bs.set(0, Box.new({new}))\n{GARBAGE}    b = bs.get(0)\n    b.v.max() + k\n"),
+        ),
+        // An object made on the tick goes back to the array it was made with.
+        (
+            "type Inner\n    array<float> v\ntype Box\n    Inner inner\n",
+            format!("    var Box b = Box.new(na)\n    b.inner := Inner.new({new})\n    b.inner.v := {new}\n{GARBAGE}    b.inner.v.max() + k\n"),
+        ),
+        // Only the first value of `leaf` leads to the first value of its `v`.
+        (
+            "type Leaf\n    array<float> v\ntype Inner\n    Leaf leaf\ntype Box\n    Inner inner\n",
+            format!("    var Box b = Box.new(na)\n    b.inner := Inner.new(Leaf.new({new}))\n    b.inner.leaf.v := {new}\n    b.inner.leaf := Leaf.new({new})\n{GARBAGE}    b.inner.leaf.v.max() + k\n"),
+        ),
+    ] {
+        let source = format!("//@version=6\nindicator(\"Kept\")\n{types}f(float x, int k) =>\n{body}{requests}");
+        let mut program = compile(&source);
+        costs_of_ticks_of(&program, &source, 700, 4, 20_000);
+        mark_the_field_of_box(&mut program);
+        let roomy = costs_of_ticks_of(&program, &source, 700, 4, 4_000_000);
+        let tight = costs_of_ticks_of(&program, &source, 700, 4, 20_000);
+        assert_eq!(tight, roomy, "{source}");
+    }
+}
+
+/// Mark the one field of `Box` as `varip` in the programs of the requests. The compiler
+/// refuses such an object in a requested expression, but a stored program can have one.
+fn mark_the_field_of_box(program: &mut pinewasm_csil::CsilProgram) {
+    let mut marked = 0;
+    for request in &mut program.request_programs {
+        for ty in &mut request.program.object_types {
+            if ty.name == "Box" {
+                ty.varip_fields = vec![true];
+                request.program.header.runtime_abi_version =
+                    pinewasm_csil::VARIP_FIELDS_ABI_VERSION;
+                marked += 1;
+            }
+        }
+    }
+    assert!(marked > 0);
+}
+
 /// A tick at `close` on bar `bar` of daily bars.
 fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
     Tick {
@@ -301,6 +370,7 @@ fn tick(data: &MarketData, bar: usize, close: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: data.time_at(0) + bar as i64 * crate::MS_PER_DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close,
         standard_ohlc: None,
     }
@@ -559,6 +629,7 @@ fn a_tick_without_a_trade_runs_only_a_program_that_reads_the_clock() {
                 volume: 0.0,
                 time: data.time_at(39) + (bar as i64 - 39) * crate::MS_PER_DAY,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: true,
                 standard_ohlc: None,
             }]);
@@ -600,6 +671,7 @@ fn a_kept_run_goes_on_only_while_the_bars_before_its_last_are_the_same() {
             volume: 1.0,
             time: data.time_at(closes.len() - 1) + crate::MS_PER_DAY,
             trading_day: None,
+            time_now: None,
             is_bar_close: false,
             standard_ohlc: None,
         }]);

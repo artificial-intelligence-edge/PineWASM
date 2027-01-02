@@ -1,4 +1,4 @@
-use super::{chart_request_json, MarketData, RunOptions, StandardOhlc};
+use super::{chart_request_json, MarketData, RunOptions, StandardOhlc, Tick};
 use serde_json::{json, Value};
 
 fn feed() -> MarketData {
@@ -78,6 +78,103 @@ fn chart_primary_samples_do_not_relax_auxiliary_lane_decoding() {
         let mut data = serde_json::to_value(feed()).unwrap();
         data["bid"] = json!([invalid]);
         assert!(serde_json::from_value::<MarketData>(data).is_err());
+    }
+}
+
+#[test]
+fn random_seed_round_trips_in_the_chart_request() {
+    let sent = |options: &RunOptions| -> Value {
+        let request: Value =
+            serde_json::from_str(&chart_request_json(&feed(), options, 1)).unwrap();
+        request["runOptions"].clone()
+    };
+    // Without a seed the options have the JSON form they always had.
+    let default = RunOptions::default();
+    let mut options = sent(&default);
+    assert!(options.get("randomSeed").is_none(), "{options}");
+    let read = |options: &Value| serde_json::from_value::<RunOptions>(options.clone());
+    assert_eq!(read(&options).unwrap(), default);
+    options["randomSeed"] = Value::Null;
+    assert_eq!(read(&options).unwrap(), default);
+
+    for seed in [i64::MIN, -1, 0, 9_007_199_254_740_993, i64::MAX] {
+        let chosen = RunOptions {
+            random_seed: Some(seed),
+            ..RunOptions::default()
+        };
+        let options = sent(&chosen);
+        assert_eq!(options["randomSeed"], json!(seed));
+        assert_eq!(read(&options).unwrap(), chosen);
+    }
+    for invalid in [
+        json!(1.5),
+        json!(9_223_372_036_854_775_808_u64),
+        json!("7"),
+        json!(true),
+        json!([7]),
+        json!({}),
+    ] {
+        options["randomSeed"] = invalid.clone();
+        assert!(read(&options).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn time_now_round_trips_in_json() {
+    let sent = |options: &RunOptions| -> Value {
+        let request: Value =
+            serde_json::from_str(&chart_request_json(&feed(), options, 1)).unwrap();
+        request["runOptions"].clone()
+    };
+    let read_options = |options: &Value| serde_json::from_value::<RunOptions>(options.clone());
+    let read_tick = |tick: &Value| serde_json::from_value::<Tick>(tick.clone());
+    // A tick as an app stored it before ticks could carry a clock.
+    let stored = json!({
+        "barIndex": 1, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0,
+        "time": 1_577_923_200_000_i64, "tradingDay": null, "isBarClose": false,
+    });
+    let default = RunOptions::default();
+    let mut options = sent(&default);
+    let mut tick = stored.clone();
+    let plain = read_tick(&stored).unwrap();
+    assert_eq!(plain.time_now, None);
+    // Without a clock both keep the JSON form they always had.
+    assert!(options.get("timeNow").is_none(), "{options}");
+    assert_eq!(serde_json::to_value(&plain).unwrap(), stored);
+    options["timeNow"] = Value::Null;
+    tick["timeNow"] = Value::Null;
+    assert_eq!(read_options(&options).unwrap(), default);
+    assert_eq!(read_tick(&tick).unwrap(), plain);
+
+    for clock in [i64::MIN, -1, 0, 9_007_199_254_740_993, i64::MAX] {
+        let time_now = Some(clock);
+        let chosen = RunOptions {
+            time_now,
+            ..RunOptions::default()
+        };
+        let options = sent(&chosen);
+        assert_eq!(options["timeNow"], json!(clock));
+        assert_eq!(read_options(&options).unwrap(), chosen);
+        let clocked = Tick {
+            time_now,
+            ..plain.clone()
+        };
+        let tick = serde_json::to_value(&clocked).unwrap();
+        assert_eq!(tick["timeNow"], json!(clock));
+        assert_eq!(read_tick(&tick).unwrap(), clocked);
+    }
+    for invalid in [
+        json!(1.5),
+        json!(9_223_372_036_854_775_808_u64),
+        json!("7"),
+        json!(true),
+        json!([7]),
+        json!({}),
+    ] {
+        options["timeNow"] = invalid.clone();
+        tick["timeNow"] = invalid.clone();
+        assert!(read_options(&options).is_err(), "{invalid}");
+        assert!(read_tick(&tick).is_err(), "{invalid}");
     }
 }
 

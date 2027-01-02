@@ -75,7 +75,7 @@ launch one server process per root.
 
 | Capability | Behavior |
 | --- | --- |
-| Diagnostics | Parser, compiler, type/qualifier, and lint diagnostics; stable codes, severity, notes, labels, and raw structured data. A `//@version=5` document also reports the constructs the PineWASM v6 migration does not rewrite (source `pinewasm migrate`) |
+| Diagnostics | Parser, compiler, type/qualifier, and lint diagnostics; stable codes, severity, notes, labels, and raw structured data. An error in an imported library also marks the import line. A `//@version=5` document also reports the constructs the PineWASM v6 migration does not rewrite (source `pinewasm migrate`) |
 | Completion | Compiler-registry keywords, series, constants, functions, namespaces, scoped document symbols, enum/type members, and mapped library exports |
 | Hover | Compiler signatures/types plus local declaration metadata |
 | Signature help | Compiler-registry parameters, types, qualifiers, optional/default arguments, and local callables |
@@ -87,6 +87,43 @@ launch one server process per root.
 | Semantic tokens | Namespace, type, function, variable, parameter, property, enum-member, and keyword classifications |
 | Folding | Function, method, and user-type regions |
 | Execute command | AST, HIR, MIR, CSIL, full-pipeline, and profiling inspection |
+
+A user function may have the name of a built-in variable. In `high() => high`, the
+name before `(` is then the function and any other `high` the built-in, in
+completion, hover, definition, references, rename and semantic tokens.
+
+Completion, hover and signature help use the compiler's drawing and
+footprint tables. For example, `line.new` shows both coordinate and
+`chart.point` overloads. A named argument such as `first_point` can select
+the corresponding signature. Drawing variables with an explicit type or a
+direct drawing-call initializer also offer methods with an implicit receiver.
+In hover and signature help, a method that the script declares for the same
+receiver type takes precedence over the builtin of that name.
+Use namespace calls for `footprint` and `volume_row` accessors. The browser
+language query exposes the same hover information.
+
+A library can be imported under the name of a built-in namespace, such as
+`import me/M/1 as math`. Completion, hover and signature help then show the
+library's exported function in place of the built-in function with that name.
+The browser language query exposes the same hover information. The outline does
+not read libraries, so it still lists a call such as `strategy.entry()` or
+`input.int()` under such an alias as an order or an input.
+
+Both editors show [Pine documentation annotations](https://www.tradingview.com/pine-script-docs/language/script-structure/#compiler-annotations)
+on hover. Put a comment block directly above its declaration. Use
+`//@description` for the local `library` keyword, `//@function`, `//@param name`
+and `//@returns` for functions and methods, `//@type` or `//@enum` with
+`//@field name` for types and their members, and `//@variable` for variables.
+A blank source line ends the association. `//@variable` applies to a
+statement that declares one variable, so it has no effect above a tuple
+declaration or a loop. When a block repeats a tag, the editor shows the first
+`//@param` for each name and the last of every other tag. The editor skips a tag
+that it does not know and still shows the rest of the block. Code spans that close
+on their own line appear as written. The editor shows links, images, HTML,
+tables and fenced code blocks as plain text. Native completion and signature
+help also show attached descriptions. The editor omits member descriptions
+when it cannot identify the receiver and omits ambiguous overload descriptions
+at call sites. Imported source documentation stays in its own document.
 
 Standard commands exposed through `workspace/executeCommand` are:
 
@@ -159,6 +196,19 @@ Each notification replaces the whole client-supplied set. A supplied library
 replaces a cataloged one with the same import path, so the editor sees the same
 sources the client compiles. The same limits apply, and invalid entries are
 skipped with a stderr diagnostic.
+
+An error inside a library is located in that library. So that the script also shows
+why it does not compile, its import line gets one `E0243` error, such as
+``error in library `acme/Signals/6`: unknown function `nosuch` ``. It names the
+library and the first error in it. If the library has a file, the place of that
+error is related information. The library need not be at fault: the script may pass
+an argument that the library cannot use. The marked line is the script's own
+import of the library. If the script does not import it, the line is the import
+with the shortest chain to it, and the first of equal ones. A line that already
+has an error gets no second one. For a missing import inside a library, the
+marked line can differ from the script import that the `unresolved import` error
+names, because that error names the import that led there first. `pinewasm check`
+and the browser's language query add the same error.
 
 ## Pipeline introspection and profiling
 

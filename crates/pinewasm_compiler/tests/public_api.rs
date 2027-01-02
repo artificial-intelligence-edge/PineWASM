@@ -262,6 +262,7 @@ fn advance_samples_answers_with_the_forming_bar_rather_than_the_history() {
             volume: 10.0,
             time: 1_700_000_000_000 + bars as i64 * 60_000,
             trading_day: None,
+            time_now: None,
             is_bar_close: false,
             standard_ohlc: None,
         };
@@ -338,6 +339,7 @@ fn advance_samples_shares_the_session_terminal_failure_contract() {
             volume: 30.0,
             time: 0,
             trading_day: None,
+            time_now: None,
             is_bar_close: false,
             standard_ohlc: None,
         }])
@@ -356,6 +358,7 @@ fn advance_samples_shares_the_session_terminal_failure_contract() {
                 volume: 30.0,
                 time: 1_700_000_120_000,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: false,
                 standard_ohlc: None,
             }])
@@ -396,6 +399,7 @@ fn overflowing_market_timestamps_are_structured_failures() {
         volume: 1.0,
         time,
         trading_day: None,
+        time_now: None,
         is_bar_close,
         standard_ohlc: None,
     };
