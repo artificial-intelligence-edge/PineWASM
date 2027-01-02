@@ -59,6 +59,24 @@ fn stop_exit(broker: &mut Broker, id: &str, from: Option<&str>, percent: Option<
     );
 }
 
+/// An exit whose trail is active at once and never stops here.
+fn trail_exit(broker: &mut Broker, id: &str) {
+    broker.place_exit(
+        id.into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(90.0),
+        None,
+        Some(5000.0),
+        ExitMetadata::default(),
+    );
+}
+
 /// Open one lot at 100 with a market order.
 fn open_lot(broker: &mut Broker, bar: usize, id: &str) {
     broker.place_order(id.into(), 1.0, None, None, None, OrderMetadata::default());
@@ -225,14 +243,82 @@ fn a_closed_trade_counts_its_row_sample_texts_and_alert() {
     assert_eq!(now(&broker), 1536 + 128 + 256 + "LX".len() + "hit".len());
 }
 
+/// An active trail that a call changes leaves its best price behind until the
+/// next script run, and it counts once, however often the call is repeated.
+/// The same holds for the reached stop of a stop-limit order.
+#[test]
+fn a_changed_trail_and_a_reached_stop_count_until_the_next_script_run() {
+    let mut broker = default_broker();
+    open_lot(&mut broker, 0, "L");
+    trail_exit(&mut broker, "XX");
+    let steady = (2048 + 1 + 2) + (2560 + 2 + 1 + 2) + (1536 + 2);
+    let call = |broker: &Broker| broker.order_memory_bytes(exit_growth("XX", None), 2, 2);
+    assert_eq!((now(&broker), call(&broker)), (steady, steady));
+    broker.process_fills(1, 100.0, 100.0, 100.0, 100.0, false);
+    assert_eq!(broker.pending[0].trail_best, Some(100.0));
+    for _ in 0..3 {
+        broker.begin_script_execution();
+        assert_eq!(now(&broker), steady);
+        for _ in 0..3 {
+            assert_eq!(call(&broker), steady + 96 + 2);
+            trail_exit(&mut broker, "XX");
+            assert_eq!(broker.pending[0].trail_best, Some(100.0));
+            assert_eq!(now(&broker), steady + 96 + 2);
+        }
+    }
+    broker.cancel("XX");
+    assert_eq!(now(&broker), 2048 + 1 + 1);
+
+    let mut broker = default_broker();
+    let stop_limit = |broker: &mut Broker| {
+        let metadata = OrderMetadata::default();
+        broker.place_order("A".into(), 1.0, None, Some(1.0), Some(50.0), metadata);
+    };
+    stop_limit(&mut broker);
+    broker.process_fills(0, 100.0, 100.0, 100.0, 100.0, false);
+    assert!(broker.pending[0].stop_limit_activated);
+    for _ in 0..3 {
+        broker.begin_script_execution();
+        for _ in 0..3 {
+            stop_limit(&mut broker);
+            assert!(broker.pending[0].stop_limit_activated);
+            assert_eq!(now(&broker), 2560 + 1 + 1 + 32);
+        }
+    }
+}
+
+/// A rule that trips without a price keeps its message for the close that
+/// waits. The open trade counted that message before, and still does when a
+/// call then gives the rule a shorter one.
+#[test]
+fn a_waiting_risk_close_keeps_its_message_counted() {
+    let mut broker = default_broker();
+    let message = "m".repeat(1000);
+    broker.begin_session(0, 0, 100.0);
+    open_lot(&mut broker, 0, "L");
+    broker.set_max_cons_loss_days_at_site(1, 1.0, Some(message.clone()));
+    let held = (2048 + 1 + 1 + 1000) + (1536 + 1000);
+    assert_eq!(now(&broker), held);
+    broker.finish_bar(0, 90.0).unwrap();
+    broker.begin_session(1, 1, f64::NAN);
+    assert!(broker.unpriced_close.is_some());
+    assert_eq!(now(&broker), held);
+    broker.set_max_cons_loss_days_at_site(1, 1.0, Some("s".into()));
+    assert_eq!(now(&broker), held - 999);
+    broker.process_fills(1, 80.0, 80.0, 80.0, 80.0, false);
+    assert_eq!(broker.order_fill_alerts[0].message, message);
+    assert_eq!((broker.trades.len(), broker.lots.len()), (1, 0));
+    assert!(now(&broker) <= held - 999);
+}
+
 /// A `strategy.exit` over many open trades, and a `strategy.cancel` while an
 /// exit names many waiting entries, go through the order book a fixed number of
 /// times, not once for each trade or entry. A book 16 times as large takes
 /// about 16 times as long. It would take 256 times as long with one pass for
 /// each part, so the bound leaves much room for a busy machine.
 /// It needs a clock, so it runs only with the `std` feature.
-#[cfg(feature = "std")]
 #[test]
+#[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "measures time")]
 fn an_order_call_goes_through_a_large_book_only_a_few_times() {
     let book = |parts: u64| {
@@ -269,11 +355,23 @@ fn an_order_call_goes_through_a_large_book_only_a_few_times() {
             .unwrap()
     };
     let every: &dyn Fn(&mut Broker) = &|broker| stop_exit(broker, "X", None, None);
+    // The trails become active, and later calls continue them.
+    let trail: &dyn Fn(&mut Broker) = &|broker| {
+        trail_exit(broker, "T");
+        for order in &mut broker.pending {
+            order.trail_best = order.target_lot.map(|_| 100.0);
+        }
+    };
     let cancel: &dyn Fn(&mut Broker) = &|broker| broker.cancel("none");
     let size: &dyn Fn(&mut Broker) = &|broker| {
         core::hint::black_box(now(broker));
     };
-    for (what, call) in [("exit", every), ("cancel", cancel), ("size", size)] {
+    for (what, call) in [
+        ("exit", every),
+        ("trail", trail),
+        ("cancel", cancel),
+        ("size", size),
+    ] {
         let (small, large) = (time(500, call), time(8_000, call));
         assert!(
             large < small * 80,
@@ -325,6 +423,82 @@ fn eviction_and_a_restored_bar_start_change_the_size_exactly() {
     assert_eq!(now(&broker), size(bars));
 }
 
+/// The size comes from running totals. It is the one that a scan of every part
+/// gives, whatever a call adds, replaces or cancels in a large book.
+#[test]
+fn the_running_totals_of_a_large_book_match_a_scan() {
+    let check = |broker: &Broker| {
+        for growth in [
+            OrderGrowth::None,
+            OrderGrowth::Opening,
+            OrderGrowth::Closing,
+            OrderGrowth::Risk,
+            exit_growth("new", None),
+            exit_growth("new", Some("E7")),
+            exit_growth("X7", Some("E7")),
+            exit_growth("X7", Some("E8")),
+            exit_growth("X7", None),
+            exit_growth("Y", None),
+            exit_growth("Z", Some("L")),
+            OrderGrowth::Cancel("E7"),
+            OrderGrowth::Cancel("X7"),
+            OrderGrowth::Cancel("Y"),
+        ] {
+            assert_eq!(
+                broker.order_memory_bytes(growth, 9, 4),
+                broker.scan_order_memory(growth, 9, 4),
+                "{growth:?}"
+            );
+        }
+    };
+    let entries = if cfg!(miri) { 10 } else { 100 };
+    let mut broker = default_broker();
+    open_lot(&mut broker, 0, "L");
+    open_lot(&mut broker, 0, "a longer entry id");
+    stop_exit(&mut broker, "Z", Some("L"), None);
+    for n in 0..entries {
+        wait(&mut broker, &format!("E{n}"));
+        let percent = (n % 3 == 0).then_some(40.0);
+        stop_exit(
+            &mut broker,
+            &format!("X{n}"),
+            Some(&format!("E{n}")),
+            percent,
+        );
+        stop_exit(&mut broker, &format!("W{n}"), Some(&format!("E{n}")), None);
+    }
+    check(&broker);
+    // Replace an exit, name another entry, turn an entry around, and cancel.
+    stop_exit(&mut broker, "X7", Some("E7"), Some(30.0));
+    stop_exit(&mut broker, "X6", Some("E5"), Some(30.0));
+    check(&broker);
+    broker.place_entry(
+        "E4".into(),
+        -1.0,
+        None,
+        Some(900.0),
+        None,
+        OrderMetadata::default(),
+    );
+    broker.cancel("W3");
+    broker.cancel("E2");
+    check(&broker);
+    // An exit for every entry too, and then without the named ones.
+    stop_exit(&mut broker, "Y", None, Some(20.0));
+    check(&broker);
+    for n in 0..entries {
+        broker.cancel(&format!("X{n}"));
+        broker.cancel(&format!("W{n}"));
+    }
+    assert!(broker.deferred_named_exits.is_empty());
+    check(&broker);
+    // The entries fill, and each trade gets the exit for every entry.
+    broker.process_fills(1, 1.0, 1.0, 1.0, 1.0, false);
+    check(&broker);
+    broker.cancel_all();
+    check(&broker);
+}
+
 struct Rng(Cell<u64>);
 
 impl Rng {
@@ -368,6 +542,8 @@ struct Seen {
     partial_closes: usize,
     halts_with_an_alert: usize,
     halts_after_an_immediate_close: usize,
+    halts_without_a_price: usize,
+    changed_trails: usize,
 }
 
 /// Place one random order, and check that its reservation covers the result.
@@ -437,7 +613,7 @@ fn random_call(broker: &mut Broker, rng: &Rng, price: f64, bar: usize, seen: &mu
                 rng.some(level(rng)),
                 rng.some(level(rng)),
                 rng.some(rng.below(200) as f64),
-                rng.some(rng.below(100) as f64),
+                rng.some(rng.below(1000) as f64),
                 metadata,
             );
         }
@@ -482,21 +658,22 @@ fn random_call(broker: &mut Broker, rng: &Rng, price: f64, bar: usize, seen: &mu
                 ),
                 3 => broker.set_max_intraday_loss_at_site(6, 8.0, RiskUnit::Cash, message),
                 4 => broker.set_max_drawdown_at_site(7, 200.0, RiskUnit::Cash, message),
-                _ => broker.set_max_cons_loss_days_at_site(8, 6.0, message),
+                _ => broker.set_max_cons_loss_days_at_site(8, 1.0 + rng.below(3) as f64, message),
             }
         }
     }
     let after = now(broker);
     assert!(after <= reserved, "bar {bar}: {after} > {reserved}");
+    seen.changed_trails += usize::from(!broker.replaced_trails.is_empty());
     seen.halts_after_an_immediate_close += usize::from(!blocked && broker.trading_blocked());
 }
 
 /// Every order call reserves enough for the state it leaves, and no fill,
-/// session change or risk halt that follows needs more. Margin calls are off:
-/// they place an order of their own.
+/// session change or risk halt that follows needs more, also when prices are
+/// missing. Margin calls are off: they place an order of their own.
 #[test]
 fn order_memory_never_grows_without_an_order_call() {
-    let (runs, bars) = if cfg!(miri) { (4, 15) } else { (400, 100) };
+    let (runs, bars) = if cfg!(miri) { (4, 15) } else { (1000, 100) };
     let mut seen = Seen::default();
     for run in 0..runs {
         let rng = Rng(Cell::new(0x9e37_79b9_7f4a_7c15 ^ (run + 1)));
@@ -520,9 +697,20 @@ fn order_memory_never_grows_without_an_order_call() {
                 );
                 size = after;
             };
-            let vertices = [0; 4].map(|_| close + rng.below(11) as f64 - 5.0);
+            // Some bars have no price, and some miss one of them.
+            let gap = rng.one_in(4);
+            let vertices = [0; 4].map(|_| {
+                let price = close + rng.below(11) as f64 - 5.0;
+                if gap || rng.one_in(10) {
+                    f64::NAN
+                } else {
+                    price
+                }
+            });
+            let waited = broker.unpriced_close.is_some();
             broker.begin_session(bar as i64 / 5, bar, vertices[0]);
             check(&broker, "session");
+            seen.halts_without_a_price += usize::from(!waited && broker.unpriced_close.is_some());
             let mut previous = vertices[0];
             for price in vertices {
                 let (lots, trades, orders, sign, alerts, blocked) = (
@@ -555,16 +743,20 @@ fn order_memory_never_grows_without_an_order_call() {
                 );
                 broker.observe_market(bar, price, price, price, price);
                 check(&broker, "mark");
-                previous = price;
+                if price.is_finite() {
+                    previous = price;
+                }
             }
-            close = previous;
+            if previous.is_finite() {
+                close = previous;
+            }
             broker.capture_script_snapshot(bar);
             broker.begin_script_execution();
             for _ in 0..rng.below(5) {
                 random_call(&mut broker, &rng, close, bar, &mut seen);
             }
             size = now(&broker);
-            broker.finish_bar(bar, close).expect("no caps");
+            broker.finish_bar(bar, vertices[3]).expect("no caps");
             let after = now(&broker);
             assert!(after <= size, "run {run}, bar {bar}, close pass");
         }
@@ -577,6 +769,8 @@ fn order_memory_never_grows_without_an_order_call() {
             seen.partial_closes,
             seen.halts_with_an_alert,
             seen.halts_after_an_immediate_close,
+            seen.halts_without_a_price,
+            seen.changed_trails,
         ]
         .into();
         assert!(counts.iter().all(|count| *count >= 20), "{seen:?}");

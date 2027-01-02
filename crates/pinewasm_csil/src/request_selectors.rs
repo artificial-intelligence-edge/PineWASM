@@ -2,7 +2,45 @@
 
 use pinewasm_hir::request_tree::{is_worked_out, RUN_TREE_PREFIX};
 
+use pinewasm_hir::{is_request_currency_code, CurrencySelector, NO_CURRENCY};
+
 use crate::{CsilInstr, CsilProgram, InputKind, RequestFunc};
+
+/// Whether `program` has a request that only runtimes from
+/// [`crate::DYNAMIC_REQUEST_ABI_VERSION`] on can read: one with operands, or one whose
+/// selector names a currency, which an older runtime takes for the name of a series.
+pub(crate) fn needs_dynamic_request_abi(program: &CsilProgram) -> bool {
+    let mut code = program.functions.iter().flat_map(|function| &function.code);
+    code.any(|instr| match instr {
+        CsilInstr::ReadDynamicRequest { .. } => true,
+        CsilInstr::ReadRequest { selector, .. } => CurrencySelector::parse(selector).is_some(),
+        _ => false,
+    })
+}
+
+/// Why the currency in the fixed `selector` of a request of `func` is malformed, if it
+/// is. A symbol that is written out has no slash, nor have the identifiers after it, so
+/// that the runtime finds the symbol.
+pub(crate) fn currency_problem(func: RequestFunc, selector: &str) -> Option<&'static str> {
+    let currency = CurrencySelector::parse(selector)?;
+    if !func.takes_currency() {
+        return Some("takes no currency");
+    }
+    let known = |code| code != NO_CURRENCY && is_request_currency_code(code);
+    if !currency.code.is_none_or(known) {
+        return Some("names a malformed currency");
+    }
+    let parts = currency.plain.matches('/').count();
+    let head = currency.plain.split('/').next().unwrap_or_default();
+    let identifiers = func.identifiers().len();
+    let well_formed = match head.strip_prefix(func.member()) {
+        Some("") => parts == identifiers,
+        // The chart's symbol is in the head.
+        Some("_chart_ticker" | "_chart_tickerid") => parts + 1 >= identifiers,
+        _ => false,
+    };
+    (!well_formed).then_some("names a currency without the data")
+}
 
 /// Whether `program` has a request that only runtimes from
 /// [`crate::REQUEST_SELECTOR_ABI_VERSION`] on give the right values: one whose
@@ -78,6 +116,9 @@ pub(crate) fn symbol_problem(program: &CsilProgram, instr: &CsilInstr) -> Option
         } => (selector, symbol_input, !expr.result_is_bool()),
         _ => return None,
     };
+    if (selector.as_deref()).is_some_and(|text| CurrencySelector::parse(text).is_some()) {
+        return Some("takes no currency");
+    }
     if selector.is_some() && !numeric {
         return Some("reads a value that a host's series cannot hold");
     }

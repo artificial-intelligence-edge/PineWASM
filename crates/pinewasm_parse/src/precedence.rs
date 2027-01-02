@@ -9,7 +9,7 @@
 //!
 //! Binding powers, loosest to tightest:
 //! `or`(1) < `and`(3) < `==`/`!=`(5) < `<`/`<=`/`>`/`>=`(7) < `+`/`-`(9)
-//! < `*`/`/`/`%`(11) < prefix `-`/`+`(13). Every binary operator is
+//! < `*`/`/`/`%`(11) < prefix `-`/`+`/`not`(13). Every binary operator is
 //! left-associative: its right binding power is its left one plus one. The
 //! ternary `?:` sits below all of them and is handled by the parser directly
 //! (right-associative).
@@ -20,9 +20,8 @@ use pinewasm_syntax::{BinaryOp, TokenKind, UnaryOp};
 /// every binary operator.
 pub(crate) const PREFIX_ARITH_BP: u8 = 13;
 
-/// The binding power prefix `not` parses its operand at: the level of
-/// `==`/`!=`, so `not` binds looser than comparison.
-pub(crate) const PREFIX_NOT_BP: u8 = 5;
+/// Logical negation has the same precedence as the two arithmetic prefixes.
+pub(crate) const PREFIX_NOT_BP: u8 = PREFIX_ARITH_BP;
 
 /// The infix binary operator `kind` denotes, with its left and right binding
 /// powers `(op, l_bp, r_bp)`, or `None` when `kind` is not a binary operator
@@ -53,7 +52,7 @@ pub(crate) fn infix_binding_power(kind: TokenKind) -> Option<(BinaryOp, u8, u8)>
 /// Unary `+` is identity on a numeric operand and binds at the
 /// same tight prefix level as unary `-`.
 ///
-/// `not` binds looser than comparison: `not a > b` is `not (a > b)`.
+/// `not a == b` compares `(not a)` with `b`. Use `not (a == b)` to negate the comparison.
 pub(crate) fn prefix_binding_power(kind: TokenKind) -> Option<(UnaryOp, u8)> {
     match kind {
         TokenKind::Minus => Some((UnaryOp::Neg, PREFIX_ARITH_BP)),
