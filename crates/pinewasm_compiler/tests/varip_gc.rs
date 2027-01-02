@@ -47,6 +47,7 @@ fn check(p: &Program, history: usize, cap: usize, now: [f64; 3], previous: f64) 
             volume: 1.,
             is_bar_close: i == 2,
             trading_day: None,
+            time_now: None,
         })
         .collect();
     let result = run_program(
@@ -144,6 +145,7 @@ plot(earlier)",
             volume: 1.,
             is_bar_close: i % 3 == 2,
             trading_day: None,
+            time_now: None,
         })
         .collect();
     let result = run_program(

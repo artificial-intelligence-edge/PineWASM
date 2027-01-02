@@ -310,6 +310,24 @@ pub fn lower_mir_with_pass_record(mir: &MirBody) -> Result<LoweredWithPassRecord
             stage += 1;
         }
     })?;
+    // An overlong string constant keeps the unoptimized code. Its
+    // coalescing certificate is the identity at that same boundary.
+    if coalescing.is_none()
+        && program
+            .constants
+            .iter()
+            .any(|s| pinewasm_hir::exceeds_string_limit(s))
+    {
+        let source = PassSnapshot {
+            code: program.main().code.clone(),
+            source_map: program.main().source_map.clone(),
+        };
+        coalescing = Some(CoalescingCapture {
+            keep_mask: vec![true; source.code.len()],
+            target: source.clone(),
+            source,
+        });
+    }
     Ok(LoweredWithPassRecord {
         program,
         coalescing: coalescing.expect("capture is constructed when enabled"),
@@ -353,9 +371,11 @@ fn lower_mir_with_outcome(
             program: lower_mir(&request.program)?,
             inputs: request.inputs.clone(),
             outputs: request.outputs.clone(),
+            intrabars: request.intrabars.clone(),
         });
     }
     crate::fraction::mark_requested_fractions(&mut ctx.code, &request_programs);
+    crate::request_limits::number_expressions(&mut ctx.code, &request_programs);
 
     // An int that may hold a fraction (Pine Script® `int / int`) reaches an
     // integer-only consumer as its whole part; see `fraction.rs`. This runs
@@ -377,11 +397,23 @@ fn lower_mir_with_outcome(
         max_stack: ctx.max_stack,
     };
 
-    optimize(
-        &mut ctx.code,
-        &mut ctx.source_map,
-        &mir.metadata.series_slots,
-    );
+    // Pushing an oversized string faults even when its destination is
+    // never read. The slot-only pass and its budget-reference replay have
+    // no constant pool to distinguish such pushes. Keep the pre-pass
+    // program in this exceptional case, so the branch that executes the
+    // push determines whether and where it faults.
+    if !ctx
+        .constants
+        .strings
+        .iter()
+        .any(|s| pinewasm_hir::exceeds_string_limit(s))
+    {
+        optimize(
+            &mut ctx.code,
+            &mut ctx.source_map,
+            &mir.metadata.series_slots,
+        );
+    }
 
     let mut program = assemble_program(mir, ctx);
     program.request_programs = request_programs;
@@ -901,8 +933,10 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 8 for a TA parameter
-/// read on each call, 7 for per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 13 for per-field
+/// rollback, 10 for a scalar request whose identifiers are read per
+/// execution or that names a currency, 9 for a TA length read when the call runs,
+/// 8 for another TA parameter read on each call, 7 for per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -910,12 +944,25 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
 /// indexed distance scan, 1 for TA input bindings, otherwise 0. Each level
 /// includes everything the lower ones allow.
 pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
+    if crate::rolls_back_fields(program) {
+        return crate::VARIP_FIELDS_ABI_VERSION;
+    }
     let code = || {
         program
             .functions
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if crate::request_selectors::needs_dynamic_request_abi(program) {
+        return crate::DYNAMIC_REQUEST_ABI_VERSION;
+    }
+    if program
+        .ta_states
+        .iter()
+        .any(pinewasm_hir::TaStateDecl::reads_length_on_call)
+    {
+        return crate::TA_RUNTIME_LENGTH_ABI_VERSION;
+    }
     if program
         .ta_states
         .iter()
@@ -1407,7 +1454,7 @@ fn rename_entry_aliases(code: &mut Vec<CsilInstr>, aliases: &Vec<u32>) {
 /// Written in the subset Aeneas extracts (index `while` loops, one match arm
 /// per jump opcode, fresh vectors instead of `Vec::retain` closures) so that the
 /// extracted code is exactly this code.
-fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
+pub(crate) fn retain_instructions(code: &mut Vec<CsilInstr>, spans: &mut Vec<Span>, keep: &[bool]) {
     let mut all_kept = true;
     let mut index = 0;
     while all_kept && index < keep.len() {
@@ -1534,7 +1581,9 @@ fn const_instr(
             t: (*t).into(),
         },
         // Heap handles and displaced-table provenance are runtime-only.
-        Value::Ref(_) | Value::DisplacedTable(_) => return Err(LowerError::NonConstValue(span)),
+        Value::Ref(_) | Value::HistoricalRef(_) | Value::DisplacedTable(_) => {
+            return Err(LowerError::NonConstValue(span))
+        }
     })
 }
 
@@ -1718,11 +1767,15 @@ impl LowerCtx {
             | MirInstr::ReadRequest { dst, .. }
             | MirInstr::BuildFootprint { dst, .. }
             | MirInstr::ReadSecurityLowerTf { dst, .. }
+            | MirInstr::ReadLowerTfProgram { dst, .. }
             | MirInstr::ReadPivotLevels { dst, .. }
             | MirInstr::ReadTimeTf { dst, .. }
             | MirInstr::ReadDrawingsAll { dst, .. }
             | MirInstr::WindowMean { dst, .. } => self.check_fresh(0, *dst, span),
             MirInstr::ReadDynamicSecurity { dst, .. } => self.check_fresh(2, *dst, span),
+            MirInstr::ReadDynamicRequest { dst, args, .. } => {
+                self.check_fresh(args.len(), *dst, span)
+            }
             MirInstr::CallPivotPointLevels { dst, args, .. } => {
                 check_count(args.len(), span)?;
                 self.check_fresh(args.len(), *dst, span)
@@ -1771,6 +1824,7 @@ impl LowerCtx {
             | MirInstr::Alert { .. }
             | MirInstr::AlertCondition { .. }
             | MirInstr::Order { .. }
+            | MirInstr::LimitRequest { .. }
             | MirInstr::Discard { .. } => Ok(()),
         }
     }
@@ -1950,6 +2004,21 @@ impl LowerCtx {
                 self.emit(CsilInstr::ReadDynamicSecurity { spec: *spec }, span);
                 self.push_value(*dst);
             }
+            MirInstr::ReadDynamicRequest {
+                dst,
+                func,
+                currency,
+                args,
+                ..
+            } => {
+                self.pop_values_rev(args, span)?;
+                let read = CsilInstr::ReadDynamicRequest {
+                    func: *func,
+                    currency: *currency,
+                };
+                self.emit(read, span);
+                self.push_value(*dst);
+            }
             MirInstr::ReadSecurity {
                 dst,
                 selector,
@@ -2076,6 +2145,26 @@ impl LowerCtx {
                     span,
                 );
                 self.push_value(*dst);
+            }
+            MirInstr::ReadLowerTfProgram {
+                dst,
+                program,
+                output,
+                ..
+            } => {
+                self.emit(
+                    CsilInstr::ReadLowerTfProgram {
+                        program: *program,
+                        output: *output,
+                    },
+                    span,
+                );
+                self.push_value(*dst);
+            }
+            MirInstr::LimitRequest { bars, .. } => {
+                self.pop_value(*bars, span)?;
+                // Set once the programs are lowered.
+                self.emit(CsilInstr::LimitRequest { expression: 0 }, span);
             }
             MirInstr::ReadPivotLevels {
                 dst,
@@ -2699,6 +2788,7 @@ mod dead_constant_tests {
             name: "unused".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         elide_dead_constant_stores(&mut code, &mut spans, &slots);
@@ -2721,6 +2811,7 @@ mod dead_constant_tests {
             name: "unused".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }];
         elide_dead_constant_stores(&mut code, &mut spans, &slots);
@@ -2737,6 +2828,7 @@ mod coalescing_tests {
             name: "value".into(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         }
     }
@@ -2774,6 +2866,37 @@ mod coalescing_tests {
                 CsilInstr::Return
             ]
         );
+    }
+
+    #[test]
+    fn oversized_dead_string_stores_keep_an_identity_capture() {
+        for extra in [0, 1] {
+            let text = "🌲".repeat(pinewasm_hir::MAX_STRING_CHARS + extra);
+            let source =
+                format!("//@version=6\nindicator(\"Length\")\nunused = \"{text}\"\nplot(close)\n");
+            let parsed = pinewasm_parse::parse(&source);
+            let analysis = pinewasm_semantics::analyze(&parsed.program);
+            let mir = pinewasm_mir::lower(&analysis.hir);
+            let ordinary = lower_mir(&mir).unwrap();
+            let capture = lower_mir_with_pass_record(&mir).unwrap();
+            assert_eq!(capture.program, ordinary);
+            assert_eq!(lower_mir_validated(&mir).unwrap(), ordinary);
+            crate::validate(&ordinary).unwrap();
+            assert_eq!(
+                ordinary
+                    .main()
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, CsilInstr::PushStr(_))),
+                extra == 1
+            );
+            if extra == 1 {
+                assert!(ordinary.main().budget_reference.is_none());
+                assert_eq!(capture.coalescing.source, capture.coalescing.target);
+                assert!(capture.coalescing.keep_mask.iter().all(|&keep| keep));
+                assert_eq!(capture.coalescing.source.code, ordinary.main().code);
+            }
+        }
     }
 
     #[test]
@@ -3070,6 +3193,7 @@ mod alias_tests {
                 name: format!("v{i}"),
                 persistent: false,
                 varip: false,
+                user_objects: false,
                 lane: None,
             })
             .collect();
@@ -3241,6 +3365,7 @@ mod pair_erasure_tests {
                 name: format!("s{index}"),
                 persistent,
                 varip,
+                user_objects: false,
                 lane: None,
             })
             .collect()
@@ -4503,6 +4628,7 @@ mod stackify_tests {
             name: "stackifier-test".to_string(),
             persistent: false,
             varip: false,
+            user_objects: false,
             lane: None,
         });
         mir.blocks = blocks;

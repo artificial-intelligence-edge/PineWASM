@@ -619,10 +619,10 @@ lang_core_checks := lang_core_checks + lang_core_chk(na(close[lang_core_naOff]))
 lang_core_checks := lang_core_checks + lang_core_chk(bar_index < 3 ? na(close[math.min(bar_index + 1, 3)]) : true)
 
 // `(expr)[n]` history on a compound expression: history composes, so
-// `close[1][2]` equals `close[3]`.
+// `(close[1])[2]` equals `close[3]`.
 lang_core_comp = (high + low)[1]
 lang_core_checks := lang_core_checks + lang_core_chk(lang_core_near(nz(lang_core_comp), nz(high[1] + low[1])))
-lang_core_checks := lang_core_checks + lang_core_chk(lang_core_near(nz(close[1][2]), nz(lang_core_h3)))
+lang_core_checks := lang_core_checks + lang_core_chk(lang_core_near(nz((close[1])[2]), nz(lang_core_h3)))
 lang_core_checks := lang_core_checks + lang_core_chk(lang_core_near(nz(lang_core_h1), nz(close[1])))
 
 // `barstate.*`: all seven predicates as series bool.
@@ -858,7 +858,7 @@ if barstate.islast
     market_core_draw := market_core_draw + (na(table(market_core_tb)) ? 0.0 : 1.0) + (na(linefill(market_core_lf)) ? 0.0 : 1.0)
 
 // ---------------------------------------------------------------------------
-// max_bars_back(): top-level effect-only form, const int length 1..=5000.
+// max_bars_back(): effect-only form, const int num 1..=5000.
 // ---------------------------------------------------------------------------
 max_bars_back(close, 1500)
 market_core_acc := market_core_acc + nz(close[300], 0.0) * 0.0

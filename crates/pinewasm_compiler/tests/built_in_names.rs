@@ -403,27 +403,6 @@ fn a_variable_with_the_name_of_its_type_has_its_methods() {
              plot(foo.a * 100 + other.a * 10 + more.a)",
             json!([157.0, 157.0, 157.0]),
         ),
-        // Without an argument, `copy` is the method of the variable.
-        (
-            "type foo\n    float a = 1\nfoo = foo.new()\nother = foo.copy()\nother.a := 5\n\
-             plot(foo.a * 10 + other.a)",
-            json!([15.0, 15.0, 15.0]),
-        ),
-        (
-            "type foo\n    float a = 1\nfoo = array.new<foo>(2, foo.new(1))\n\
-             other = foo.copy()\nother.push(foo.new(3))\nplot(foo.size() * 10 + other.size())",
-            json!([23.0, 23.0, 23.0]),
-        ),
-        (
-            "type foo\n    float a = 1\nfoo = map.new<string, foo>()\nfoo.put(\"k\", foo.new(4))\n\
-             other = foo.copy()\nfoo.clear()\nplot(foo.size() * 10 + other.size())",
-            json!([1.0, 1.0, 1.0]),
-        ),
-        (
-            "type foo\n    float a = 1\nmethod copy(foo self) => self.a + 6\n\
-             foo = foo.new()\nplot(foo.copy())",
-            json!([7.0, 7.0, 7.0]),
-        ),
         // A method that changes the object.
         (
             "type foo\n    float a = 0\nmethod add(foo self, float x = 1) =>\n    \
@@ -457,13 +436,6 @@ fn such_a_call_evaluates_its_operands_from_left_to_right() {
              {name} = foo.new()\nlog = array.new<int>()\nplot(log.size() * 10 + {name}.m(log))"
         );
         assert_eq!(plots(&body), [json!([1.0, 1.0, 1.0])], "{body}");
-        // The same for a user method named `copy`.
-        let body = format!(
-            "type foo\n    array<int> log\nmethod copy(foo self) =>\n    self.log.push(1)\n    \
-             self.log.size()\nlog = array.new<int>()\n{name} = foo.new(log)\n\
-             plot(log.size() * 10 + {name}.copy())"
-        );
-        assert_eq!(plots(&body), [json!([1.0, 1.0, 1.0])], "{body}");
         // The index is read before `g` pushes: element 0 is replaced.
         let body = format!(
             "type foo\n    float a = 1\nlog = array.new<int>()\n{name} = array.new<foo>()\n\
@@ -488,8 +460,14 @@ fn methods_that_the_variable_does_not_have_are_errors() {
     ));
     assert_eq!(codes(&result), ["E0237"], "{result:?}");
     assert_eq!(result.diagnostics[0].notes, ["did you mean `run`?"]);
-    // Without such an object, `copy` is the function of the type, which takes one.
-    for variable in ["", "foo = 1\n"] {
+    // `copy` is always the function of the type, which takes an object.
+    for variable in [
+        "",
+        "foo = 1\n",
+        "foo = foo.new()\n",
+        "foo = array.new<foo>()\n",
+        "method copy(foo self) => self\nfoo = foo.new()\n",
+    ] {
         let result = library(&source(&format!(
             "type foo\n    float a = 1\n{variable}bar = foo.copy()"
         )));
