@@ -3525,7 +3525,7 @@ Signatures (nuances not pinned by tests are marked *assumed*):
 | `nz(source)` | source's type | `na` replaced by the default of the type: `0`, `0.0`, or fully transparent black for a color. `source` must be int, float, or color (`E0205`). |
 | `nz(source, replacement)` | source's type | `na` replaced by `replacement`, which must match the source's type — mixed int/float widens both to float; any other mix is `E0221`. |
 | `math.abs(x)` | int → int, float → float | Checked: `math.abs` of the most negative int is `na`. |
-| `math.sign(x)` | int → int, float → float | −1, 0, or 1 with the argument's numeric type (*assumed*: the type of the int case is not pinned by tests). |
+| `math.sign(x)` | int or float → float | −1.0, 0.0 or 1.0. Use `int(math.sign(x))` for an integer result. Previously compiled calls keep their original type. |
 | `math.sqrt(x)` | float | `x < 0` → `na`. |
 | `math.pow(base, exponent)` | float | Overflow → `na`. |
 | `math.exp(x)` | float | |

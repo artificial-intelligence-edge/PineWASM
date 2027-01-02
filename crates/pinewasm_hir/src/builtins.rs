@@ -1510,7 +1510,7 @@ pub enum PureFunc {
     Nz,
     /// `math.abs(x)` — int → int (checked; `abs(i64::MIN)` is na), float → float.
     MathAbs,
-    /// `math.sign(x)` — -1/0/1 preserving the numeric type.
+    /// `math.sign(x)` — -1.0, 0.0 or 1.0. New calls widen integer arguments.
     MathSign,
     MathSqrt,
     MathPow,

@@ -602,7 +602,7 @@ pub enum PureResult {
     /// Always int, numeric argument kept as given (`math.floor`,
     /// `math.ceil` — identity on int input).
     Int,
-    /// Same numeric type as the argument (`math.abs`, `math.sign`).
+    /// Same numeric type as the argument (`math.abs`).
     Preserve,
     /// Int when every argument is int, else float with ints coerced
     /// (`math.min`, `math.max`).
@@ -2739,7 +2739,7 @@ fn float_unary(name: &'static str, param: &'static str, func: PureFunc) -> Built
 }
 
 /// One-numeric-argument pure function with a non-`Float` result rule
-/// (`math.abs`/`math.sign` preserve, `math.floor`/`math.ceil` return int).
+/// (`math.abs` preserves the type, `math.floor` and `math.ceil` return int).
 fn numeric_unary(
     name: &'static str,
     param: &'static str,
@@ -2830,12 +2830,7 @@ fn pure_functions() -> Vec<BuiltinFunction> {
             PureFunc::MathAbs,
             PureResult::Preserve,
         ),
-        numeric_unary(
-            "math.sign",
-            "number",
-            PureFunc::MathSign,
-            PureResult::Preserve,
-        ),
+        float_unary("math.sign", "number", PureFunc::MathSign),
         numeric_unary("math.floor", "number", PureFunc::MathFloor, PureResult::Int),
         numeric_unary("math.ceil", "number", PureFunc::MathCeil, PureResult::Int),
         BuiltinFunction {

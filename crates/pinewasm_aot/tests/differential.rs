@@ -8318,7 +8318,7 @@ fn native_heap_gate_demotes_string_arrays() {
 // An object field read has no type of its own while the heap is host-side,
 // and neither has a slot that only holds such a value or na: the consumer
 // states the type. `math.min`/`math.max` are int exactly when every argument
-// is int, `math.abs`/`math.sign` keep their operand's type, and a comparison,
+// is int, `math.abs` keeps its operand's type, `math.sign` returns float, and a comparison,
 // a rounding, a cast or `bool()` takes more than one type, so none of them
 // can state it. The checker does, right after: `INT_TO_F64`, an int operator,
 // an int slot. Guessing at the polymorphic consumer made each of those a type
@@ -8411,7 +8411,7 @@ const MATRIX_CONSUMERS: [(&str, &str, bool); 15] = [
     ("math.min(v, 3)", "math.min({}, 3)", true),
     ("math.max(v, 3)", "math.max({}, 3)", true),
     ("math.abs(v)", "math.abs({})", true),
-    ("math.sign(v)", "math.sign({})", true),
+    ("math.sign(v)", "math.sign({})", false),
     ("math.round(v)", "math.round({})", true),
     ("math.floor(v)", "math.floor({})", true),
     ("math.ceil(v)", "math.ceil({})", true),
@@ -8680,7 +8680,7 @@ fn an_int_read_polymorphically_before_its_int_use_stays_int() {
         ("int()", "r = int(k)"),
         ("float()", "r = float(k)"),
         ("math.abs", "int r = math.abs(k)"),
-        ("math.sign", "int r = math.sign(k)"),
+        ("math.sign", "float r = math.sign(k)"),
         ("math.min", "int r = math.min(k, 3)"),
         ("math.max", "int r = math.max(k, 3)"),
     ] {
@@ -8707,7 +8707,7 @@ fn untyped_int_fields_match_the_vm_on_the_host_heap() {
                   st.m := bar_index % 3 == 0 ? 2 : 9\n\
                   int lo = math.min(st.n, 3)\nint hi = math.max(st.n, 3)\n\
                   int both = math.min(st.n, st.m)\n\
-                  int a = math.abs(st.n)\nint g = math.sign(st.n)\n\
+                  int a = math.abs(st.n)\nfloat g = math.sign(st.n)\n\
                   int k = st.m\nup = k > 4 ? 1 : 0\n\
                   unused = math.max(st.n, st.m)\n\
                   plot(close / lo, \"Min\")\nplot(close / hi, \"Max\")\nplot(close / both, \"Both\")\n\
@@ -8743,7 +8743,7 @@ fn untyped_int_fields_match_the_vm_on_the_host_heap() {
             (P::MathMax, VTy::I64),
             (P::MathMin, VTy::I64),
             (P::MathAbs, VTy::I64),
-            (P::MathSign, VTy::I64),
+            (P::MathSign, VTy::F64),
             // Storage-side evidence keeps both integer field operands
             // exact even when the result is discarded.
             (P::MathMax, VTy::I64),

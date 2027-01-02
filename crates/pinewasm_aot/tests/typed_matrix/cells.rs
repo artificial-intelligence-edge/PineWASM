@@ -290,6 +290,16 @@ impl Consumer {
         })
     }
 
+    // Keep every formerly valid integer binding in the grid. When a sign
+    // call changes the result to float, those scripts must now fail E0226.
+    fn previous_result(&self, argument: Ty) -> Option<Ty> {
+        if self.id == "math.sign(v)" {
+            self.domain.admits(argument).then_some(argument)
+        } else {
+            self.result(argument)
+        }
+    }
+
     pub fn apply(&self, value: &str) -> String {
         self.template.replace("{}", value)
     }
@@ -321,7 +331,13 @@ pub const CONSUMERS: &[Consumer] = &[
     consumer("identity", "{}", Domain::Any, Returns::Same),
     // ---- numeric math.* -------------------------------------------------
     numeric("math.abs(v)", "math.abs({})", Returns::Same),
-    numeric("math.sign(v)", "math.sign({})", Returns::Same),
+    numeric("math.sign(v)", "math.sign({})", Returns::Float),
+    consumer(
+        "int(math.sign(v))",
+        "int(math.sign({}))",
+        Domain::Int,
+        Returns::Int,
+    ),
     numeric("math.floor(v)", "math.floor({})", Returns::Int),
     numeric("math.ceil(v)", "math.ceil({})", Returns::Int),
     numeric("math.round(v)", "math.round({})", Returns::Int),
@@ -650,7 +666,13 @@ pub fn cells() -> Vec<Cell> {
             let Some(result) = consumer.result(source.ty) else {
                 continue;
             };
-            for &context in Context::for_result(result) {
+            let previous = consumer.previous_result(source.ty);
+            let contexts = if previous == Some(Ty::Int) {
+                Context::for_result(Ty::Int)
+            } else {
+                Context::for_result(result)
+            };
+            for &context in contexts {
                 out.push(Cell {
                     id: format!("{}|{}|{}", source.id, consumer.id, context.id()),
                     program: program(
@@ -672,16 +694,23 @@ pub fn cells() -> Vec<Cell> {
                 let Some(result) = outer.result(between) else {
                     continue;
                 };
-                let context = Context::for_result(result)[0];
-                out.push(Cell {
-                    id: format!("{}|{}=>{}|{}", source.id, inner.id, outer.id, context.id()),
-                    program: program(
-                        source.declarations,
-                        &outer.apply(&inner.apply(source.value)),
-                        result,
-                        context,
-                    ),
-                });
+                let previous = inner
+                    .previous_result(source.ty)
+                    .and_then(|ty| outer.previous_result(ty));
+                let current = Context::for_result(result)[0];
+                let old_binding =
+                    (previous == Some(Ty::Int) && result == Ty::Float).then_some(Context::Widen);
+                for context in std::iter::once(current).chain(old_binding) {
+                    out.push(Cell {
+                        id: format!("{}|{}=>{}|{}", source.id, inner.id, outer.id, context.id()),
+                        program: program(
+                            source.declarations,
+                            &outer.apply(&inner.apply(source.value)),
+                            result,
+                            context,
+                        ),
+                    });
+                }
             }
         }
     }

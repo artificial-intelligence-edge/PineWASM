@@ -416,7 +416,7 @@ fn a_loop_that_may_never_end_still_reaches_the_limit() {
         &format!("{large}\nvar int b = a / 2\nfor i = b to b + 1000\n    x = i"),
         &format!("{large}\nint b = a / 2\nint c = b[0 * bar_index]\nfor i = c to c + 1000\n    x = i"),
         &format!("{large}\nint b = nz((a / 2)[1], a / 2)\nfor i = b to b + 1000\n    x = i"),
-        &format!("{large}\nint b = math.sign(a / 2)\nfor i = b to 6e17\n    x = i"),
+        &format!("{large}\nint b = math.abs(a / 2)\nfor i = b to 6e17\n    x = i"),
     ] {
         let result = run_with(&format!("{body}\nplot(close)"), &limited(100_000));
         let kinds: Vec<_> = result.runtime_errors.iter().map(|error| error.kind).collect();
@@ -463,7 +463,7 @@ fn a_loop_that_starts_at_a_size_a_position_or_a_time_is_removed() {
         "n = timestamp(\"UTC\", 2020, 1, 1)",
         "text = close > 0 ? \"2020-01-01\" : \"2021-01-01\"\nn = timestamp(text)",
         "n = timeframe.in_seconds(\"D\")",
-        "n = math.sign(bar_index - 2)",
+        "n = int(math.sign(bar_index - 2))",
         "n = bar_index[bar_index]",
         "k = bar_index + 1\nn = nz(k[bar_index]) + nz((k * 2)[1])",
     ] {

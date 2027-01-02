@@ -1668,18 +1668,16 @@ impl<'r> Analyzer<'r> {
                 ActiveScalar::Float(value) => Some(ActiveScalar::Float(value.abs())),
                 _ => None,
             },
-            "math.sign" => match args.first()? {
-                ActiveScalar::Int(value) => Some(ActiveScalar::Int(value.signum())),
-                ActiveScalar::Float(value) => Some(ActiveScalar::Float(if *value > 0.0 {
+            "math.sign" => unary_number(|value| {
+                if value > 0.0 {
                     1.0
-                } else if *value < 0.0 {
+                } else if value < 0.0 {
                     -1.0
                 } else {
-                    // PineWASM returns 0.0 for either signed zero.
+                    // Both signed zeros have sign zero.
                     0.0
-                })),
-                _ => None,
-            },
+                }
+            }),
             "math.sqrt" => unary_number(f64::sqrt),
             "math.exp" => unary_number(f64::exp),
             "math.log" => unary_number(f64::ln),
