@@ -3,7 +3,9 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::exprs::{declared_below_note, head_segment};
 use crate::loop_value::LoopValue;
+use crate::outputs::repeatable;
 use crate::while_condition::{ConditionStatements, LoopTest};
 use crate::*;
 
@@ -36,6 +38,24 @@ impl ConstArgType {
             ConstArgType::String => "string",
         }
     }
+}
+
+/// Why a `:=` target cannot be assigned.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Unassignable {
+    /// A built-in series that no variable shadows.
+    BuiltIn(BuiltinSeries),
+    /// No variable of that name can be seen here. `declared_below` tells that a
+    /// global of that name is declared below the function.
+    Unknown { declared_below: bool },
+    /// A global, inside a function.
+    Global,
+    /// A parameter of the function.
+    Parameter,
+    /// The counter of an enclosing `for`.
+    Counter,
+    /// A variable declared `const`.
+    Const,
 }
 
 impl<'r> Analyzer<'r> {
@@ -127,6 +147,7 @@ impl<'r> Analyzer<'r> {
             if expr.ty.is_error() {
                 continue;
             }
+            let found = self.limited_qualifier(&expr, Qualifier::Const);
             if !matches!(expr.ty, Type::Bool) {
                 self.error(
                     codes::E0205,
@@ -137,13 +158,10 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     "expected `true` or `false`",
                 );
-            } else if expr.qualifier != Qualifier::Const {
+            } else if found != Qualifier::Const {
                 self.error(
                     codes::E0206,
-                    format!(
-                        "`library` {name} must be const, found {}",
-                        expr.qualifier.describe()
-                    ),
+                    format!("`library` {name} must be const, found {}", found.describe()),
                     arg.span(),
                     "expected a const value",
                 );
@@ -375,6 +393,7 @@ impl<'r> Analyzer<'r> {
             if hir.ty.is_error() {
                 continue;
             }
+            let found = self.limited_qualifier(&hir, Qualifier::Const);
             if hir.ty != *pty {
                 self.error(
                     codes::E0205,
@@ -386,16 +405,22 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                     format!("expected {}", pty.describe()),
                 );
-            } else if hir.qualifier != Qualifier::Const {
+            } else if found != Qualifier::Const {
                 self.error(
                     codes::E0206,
                     format!(
                         "`indicator` argument `{pname}` must be const or weaker, found {}",
-                        hir.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     "expected a const value",
                 );
+            } else if pname == "shorttitle"
+                && self.fold_const(&hir) == Err(Unfolded::Other)
+                && !self.is_known_missing(&hir)
+            {
+                // A text that is too long is reported where the value is read below.
+                self.report_unknown_title("indicator", "shorttitle", arg.span());
             }
         }
         if let Some(limit) = max_bars_back {
@@ -1062,9 +1087,8 @@ impl<'r> Analyzer<'r> {
     /// with the same name and the same signature (parameter count and
     /// declared types) is `E0224`, and a duplicate parameter name within one
     /// definition is `E0224`. Definitions whose signatures differ are
-    /// overloads of one name. `plot`/`indicator` inside a body is checked at
-    /// expansion time (an inlined body runs in statement context, so the
-    /// effect-call rules apply there).
+    /// overloads of one name. A body is checked where a call expands it, and
+    /// by [`Self::check_uncalled_functions`] when no call does.
     pub(crate) fn collect_functions(&mut self, program: &ast::Program) {
         for item in &program.items {
             let ast::Item::FuncDef(def) = item else {
@@ -1250,8 +1274,8 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Collect every top-level `EnumDef`, validating each. A duplicate enum
-    /// name is `E0239`; a duplicate member within one enum is `E0239`. A
+    /// Collect every top-level `EnumDef`. Duplicate enum names and
+    /// collisions between different members' names or titles are `E0239`. A
     /// well-formed enum registers its members (position = variant index) so
     /// `Name.member` references and enum-typed `na` annotations resolve. A
     /// duplicate member is dropped from the registered list so its index does
@@ -1295,6 +1319,9 @@ impl<'r> Analyzer<'r> {
             // Members: reject duplicates within this enum; keep the first.
             let mut variants: Vec<EnumVariantInfo> = Vec::new();
             let mut seen: HashMap<&str, Span> = HashMap::new();
+            // A title may repeat its own name. Keep names and titles
+            // separate so a title error never hides a member from later uses.
+            let mut titles = HashMap::<&str, Span>::new();
             for variant in &decl.variants {
                 if let Some(first) = seen.get(variant.name.name.as_str()) {
                     self.diagnostics.push(
@@ -1308,13 +1335,32 @@ impl<'r> Analyzer<'r> {
                         .with_label(variant.name.span, "declared again here")
                         .with_label(*first, "first declared here"),
                     );
-                } else {
-                    seen.insert(variant.name.name.as_str(), variant.name.span);
-                    variants.push(EnumVariantInfo {
-                        name: variant.name.name.as_str().into(),
-                        title: variant.title.as_deref().map(Text::from),
-                    });
+                    continue;
                 }
+                let name = variant.name.name.as_str();
+                // Check both before inserting either, so name == title is
+                // valid for a single member. Compare decoded string values.
+                let title = variant.title.as_deref().filter(|&title| title != name);
+                for spelling in std::iter::once(name).chain(title) {
+                    if let Some(&first) = seen.get(spelling).or_else(|| titles.get(spelling)) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::E0239,
+                                format!("the name or title of `{}.{name}` matches another member in this enum", decl.name.name),
+                            )
+                            .with_label(variant.name.span, "conflicting member")
+                            .with_label(first, "first used here"),
+                        );
+                    }
+                }
+                seen.insert(name, variant.name.span);
+                if let Some(title) = title {
+                    titles.entry(title).or_insert(variant.name.span);
+                }
+                variants.push(EnumVariantInfo {
+                    name: name.into(),
+                    title: variant.title.as_deref().map(Text::from),
+                });
             }
             self.enums
                 .insert(enum_name, EnumInfo::new(variants, decl.name.span));
@@ -1383,10 +1429,12 @@ impl<'r> Analyzer<'r> {
                 let Some(field_ty) = self.resolve_field_type(&field.ty, &decl.name.name) else {
                     continue;
                 };
-                // Analyze and coerce the optional default. Defaults are const
-                // expressions evaluated at construction; analyze in the global
-                // scope. A UDT/collection-typed default may only be `na` (there
-                // is no literal for those at declaration time).
+                // Analyze and coerce the optional default in the global scope. It
+                // is a literal, a constant, an enum member or a built-in variable
+                // (`Self::is_field_default_shape`). Each construction reads it; a
+                // `ta.*` variable is stored ahead of the script for that. A field
+                // of a user-defined type can only default to `na`, and so can a
+                // collection, except for a list of drawings such as `box.all`.
                 let default = field
                     .default
                     .as_ref()
@@ -1504,7 +1552,7 @@ impl<'r> Analyzer<'r> {
             return None;
         }
         if value.ty == *field_ty {
-            return Some(value);
+            return Some(self.store_field_default(value));
         }
         if *field_ty == Type::Float && value.ty == Type::Int {
             return Some(Self::coerce_int_to_float(value));
@@ -1525,6 +1573,45 @@ impl<'r> Analyzer<'r> {
             .with_label(expr.span(), format!("default is {}", value.ty.describe())),
         );
         None
+    }
+
+    /// A `ta.*` variable keeps state that has to advance once on every bar, but
+    /// `Name.new()` can run several times on a bar, in a loop or on no bar at
+    /// all. Work such a default out ahead of the script on every bar, and let
+    /// each construction read the stored value. Any other default has no state.
+    fn store_field_default(&mut self, value: HirExpr) -> HirExpr {
+        if !matches!(value.kind, HirExprKind::CallTaState { .. }) {
+            return value;
+        }
+        let (ty, span) = (value.ty.clone(), value.span);
+        let symbol = SymbolId(self.allocate_synthetic_slot(ty.clone(), span).0);
+        self.library_variables.push(symbol.0..symbol.0 + 1);
+        self.lib_global_stmts.push(HirStmt::Assign {
+            symbol,
+            value,
+            init: true,
+            span,
+        });
+        HirExpr {
+            kind: HirExprKind::ReadVar { symbol, offset: 0 },
+            ty,
+            qualifier: Qualifier::Series,
+            span,
+        }
+    }
+
+    /// The `strategy.*` variable that the field default `value` reads, if no
+    /// `strategy(...)` declaration was analyzed so far.
+    pub(crate) fn undeclared_strategy_read(&self, value: &HirExpr) -> Option<&'static str> {
+        match &value.kind {
+            HirExprKind::IntToFloat(inner) => self.undeclared_strategy_read(inner),
+            HirExprKind::ReadBuiltin { series, .. }
+                if series.is_strategy() && self.strategy.is_none() =>
+            {
+                Some(series.name())
+            }
+            _ => None,
+        }
     }
 
     /// Whether `expr` has a shape allowed as a UDT field default: a literal
@@ -1548,6 +1635,10 @@ impl<'r> Analyzer<'r> {
             ast::Expr::Ident(ident) => {
                 self.registry.lookup_series(&ident.name).is_some()
                     || self.registry.lookup_constant(&ident.name).is_some()
+                    || self.registry.is_ta_variable(&ident.name)
+                    || ident.name.strip_suffix(".all").is_some_and(|name| {
+                        DrawKind::from_tag(name).is_some_and(DrawKind::is_registered)
+                    })
                     || ident.name.rsplit_once('.').is_some_and(|(name, member)| {
                         self.enum_type_name(name)
                             .is_some_and(|name| self.enums[&name].variant_index(member).is_some())
@@ -1953,14 +2044,15 @@ impl<'r> Analyzer<'r> {
             // all expressions using the reference remain series-qualified.
             let const_reference = qualifier == Qualifier::Const
                 && (declared_ty.is_collection() || matches!(declared_ty, Type::Object(_)));
-            if !const_reference && !value_hir.ty.is_error() && value_hir.qualifier > qualifier {
+            let found = self.limited_qualifier(&value_hir, qualifier);
+            if !const_reference && !value_hir.ty.is_error() && found > qualifier {
                 self.error(
                     codes::E0226,
                     format!(
                         "cannot initialize `{}` declared as {} with a {} value",
                         name.name,
                         qualifier.describe(),
-                        value_hir.qualifier.describe()
+                        found.describe()
                     ),
                     value.span(),
                     "the initializer has a stronger qualifier than the declaration",
@@ -1994,6 +2086,8 @@ impl<'r> Analyzer<'r> {
                             | Type::String
                             | Type::Color
                             | Type::Enum(_)
+                            | Type::PlotStyle
+                            | Type::HlineStyle
                     )
             });
         // An explicit ceiling constrains initialization and writes; it does
@@ -2005,7 +2099,14 @@ impl<'r> Analyzer<'r> {
                 .contains(&name.span)
             && matches!(
                 declared_ty,
-                Type::Int | Type::Float | Type::Bool | Type::String | Type::Color | Type::Enum(_)
+                Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::String
+                    | Type::Color
+                    | Type::Enum(_)
+                    | Type::PlotStyle
+                    | Type::HlineStyle
             );
         let symbol_qualifier = value_hir
             .qualifier
@@ -2161,7 +2262,7 @@ impl<'r> Analyzer<'r> {
             self.check_scope_variable_limit(&name.name, name.span);
         }
         self.assignment_declaration_depths
-            .insert(id, self.assignment_controls.len());
+            .insert(id, (self.assignment_controls.len(), self.branch_depth));
         if let Some(qualifier) = declared_qualifier {
             self.declared_qualifiers
                 .insert(id, (qualifier, self.branch_depth));
@@ -2186,6 +2287,9 @@ impl<'r> Analyzer<'r> {
         }
         if !plot_handle_roots.is_empty() {
             self.plot_handle_roots.insert(id, plot_handle_roots);
+        }
+        if self.reads_text_call(&value_hir) {
+            self.values_from_text_calls.insert(id);
         }
         self.keep_folded(id, const_value);
         if let Some(mask) = default_display_mask {
@@ -2328,62 +2432,14 @@ impl<'r> Analyzer<'r> {
             .lookup_series(&name.name)
             .filter(|_| self.lookup_variable(&name.name).is_none())
         {
-            self.error(
-                codes::E0217,
-                format!("cannot reassign built-in series `{}`", series.name()),
-                name.span,
-                "built-in series are read-only",
-            );
+            self.report_unassignable(name, Unassignable::BuiltIn(series));
             return None;
         }
         let Some(symbol_id) = self.lookup_variable(&name.name) else {
-            if self.registry.lookup_function(&name.name).is_some() {
-                self.error(
-                    codes::E0217,
-                    format!(
-                        "cannot reassign `{}`: it is a built-in function, not a variable",
-                        name.name
-                    ),
-                    name.span,
-                    "function names are not assignable",
-                );
-            } else if name.name == DISCARD_NAME {
-                self.error(
-                    codes::E0217,
-                    "cannot reassign `_`: a variable named `_` is unused by definition",
-                    name.span,
-                    "give the variable a name to change its value",
-                );
-            } else if let Some(head) = name
-                .name
-                .split('.')
-                .next()
-                .filter(|head| self.global_declared_below_function(head).is_some())
-            {
-                // Declared later or not, a global may not be rebound inside a
-                // function; report that rather than "undeclared".
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0217,
-                        format!("cannot reassign global variable `{head}` inside a function"),
-                    )
-                    .with_label(
-                        name.span,
-                        "this binding belongs to a scope outside the current function",
-                    )
-                    .with_note(crate::exprs::declared_below_note(head)),
-                );
-            } else {
-                self.error(
-                    codes::E0217,
-                    format!(
-                        "cannot reassign undeclared variable `{}`; declare it first with `=`",
-                        name.name
-                    ),
-                    name.span,
-                    "not declared in any enclosing scope",
-                );
-            }
+            let declared_below = self
+                .global_declared_below_function(head_segment(&name.name))
+                .is_some();
+            self.report_unassignable(name, Unassignable::Unknown { declared_below });
             return None;
         };
 
@@ -2396,56 +2452,47 @@ impl<'r> Analyzer<'r> {
                 .skip(scope_base)
                 .any(|scope| scope.get(&name.name).is_some_and(|id| *id == symbol_id));
             if !owned_binding {
-                self.error(
-                    codes::E0217,
-                    format!(
-                        "cannot reassign global variable `{}` inside a function",
-                        name.name
-                    ),
-                    name.span,
-                    "this binding belongs to a scope outside the current function",
-                );
+                self.report_unassignable(name, Unassignable::Global);
                 return None;
             }
             if self.function_parameters.contains(&symbol_id) {
-                self.error(
-                    codes::E0217,
-                    format!("cannot reassign function parameter `{}`", name.name),
-                    name.span,
-                    "a function may not reassign its parameters; assign a local copy",
-                );
+                self.report_unassignable(name, Unassignable::Parameter);
                 return None;
             }
         }
 
-        let control_depth = self
+        let (control_depth, declared_branch_depth) = self
             .assignment_declaration_depths
             .get(&symbol_id)
             .copied()
-            .unwrap_or(0);
+            .unwrap_or_default();
         let control_qualifier = self
             .assignment_controls
             .iter()
             .skip(control_depth)
             .copied()
             .fold(Qualifier::Const, Qualifier::join);
+        let series_parameter = self.parameter_controlled_write(
+            symbol_id,
+            control_depth,
+            matches!(
+                self.declared_qualifiers.get(&symbol_id),
+                Some((Qualifier::Simple, _))
+            ),
+        );
         if let Some((qualifier, declared_depth)) = self.declared_qualifiers.get(&symbol_id).copied()
         {
             if qualifier == Qualifier::Const {
-                self.error(
-                    codes::E0217,
-                    format!("cannot reassign const variable `{}`", name.name),
-                    name.span,
-                    "const declarations cannot be rebound",
-                );
+                self.report_unassignable(name, Unassignable::Const);
                 return None;
             }
             // A write in a block nested below the declaration makes the
             // variable series, so check the qualifier it would end with.
-            let written = if self.branch_depth > declared_depth {
-                value_hir.qualifier.join(Qualifier::Series)
+            let found = self.limited_qualifier(&value_hir, qualifier);
+            let written = if self.branch_depth > declared_depth || series_parameter {
+                found.join(Qualifier::Series)
             } else {
-                value_hir.qualifier
+                found
             }
             .join(control_qualifier);
             if written > qualifier {
@@ -2467,12 +2514,7 @@ impl<'r> Analyzer<'r> {
         // The loop counter is immutable inside its own body: a `:=` that
         // resolves to a loop counter is `E0217`.
         if self.loop_counters.contains(&symbol_id) {
-            self.error(
-                codes::E0217,
-                format!("cannot reassign the loop counter `{}`", name.name),
-                name.span,
-                "the loop controls this variable",
-            );
+            self.report_unassignable(name, Unassignable::Counter);
             return None;
         }
 
@@ -2513,7 +2555,19 @@ impl<'r> Analyzer<'r> {
         // Series-controlled writes remain time-dependent. Persistent slots
         // use their measured lexical floor: a stable write-only prefix can be
         // simple, while carried/unknown flows retain the Series safeguard.
-        let in_branch_scope = self.in_conditional_branch();
+        // A series branch around the declaration does not count: the variable
+        // starts again whenever that branch runs. A persistent variable does
+        // not start again, and in a loop that changes a variable from before
+        // it, a condition can still differ between two passes.
+        let starts_again = {
+            let symbol = &self.symbols[symbol_id.0 as usize];
+            !symbol.persistent && !symbol.varip && !self.in_a_loop_with_changes()
+        };
+        let in_branch_scope = if starts_again {
+            self.branch_depth > declared_branch_depth
+        } else {
+            self.in_conditional_branch()
+        };
         let persistence_floor = {
             let symbol = &self.symbols[symbol_id.0 as usize];
             (symbol.persistent || symbol.varip).then(|| {
@@ -2531,6 +2585,8 @@ impl<'r> Analyzer<'r> {
                                     | Type::String
                                     | Type::Color
                                     | Type::Enum(_)
+                                    | Type::PlotStyle
+                                    | Type::HlineStyle
                             )
                     })
                     .unwrap_or(Qualifier::Series)
@@ -2587,6 +2643,65 @@ impl<'r> Analyzer<'r> {
             init: false,
             span,
         })
+    }
+
+    /// Report a `:=` target that cannot be assigned (`E0217`).
+    pub(crate) fn report_unassignable(&mut self, target: &ast::Ident, why: Unassignable) {
+        let name = &target.name;
+        let mut note = None;
+        let (message, label) = match why {
+            Unassignable::BuiltIn(series) => (
+                format!("cannot reassign built-in series `{}`", series.name()),
+                "built-in series are read-only",
+            ),
+            Unassignable::Unknown { .. } if self.registry.lookup_function(name).is_some() => (
+                format!("cannot reassign `{name}`: it is a built-in function, not a variable"),
+                "function names are not assignable",
+            ),
+            Unassignable::Unknown { .. } if name == DISCARD_NAME => (
+                "cannot reassign `_`: a variable named `_` is unused by definition".to_string(),
+                "give the variable a name to change its value",
+            ),
+            // Declared later or not, a global may not be rebound inside a
+            // function; report that rather than "undeclared".
+            Unassignable::Unknown {
+                declared_below: true,
+            } => {
+                let head = head_segment(name);
+                note = Some(declared_below_note(head));
+                (
+                    format!("cannot reassign global variable `{head}` inside a function"),
+                    "this binding belongs to a scope outside the current function",
+                )
+            }
+            Unassignable::Unknown {
+                declared_below: false,
+            } => (
+                format!("cannot reassign undeclared variable `{name}`; declare it first with `=`"),
+                "not declared in any enclosing scope",
+            ),
+            Unassignable::Global => (
+                format!("cannot reassign global variable `{name}` inside a function"),
+                "this binding belongs to a scope outside the current function",
+            ),
+            Unassignable::Parameter => (
+                format!("cannot reassign function parameter `{name}`"),
+                "a function may not reassign its parameters; assign a local copy",
+            ),
+            Unassignable::Const => (
+                format!("cannot reassign const variable `{name}`"),
+                "const declarations cannot be rebound",
+            ),
+            Unassignable::Counter => (
+                format!("cannot reassign the loop counter `{name}`"),
+                "the loop controls this variable",
+            ),
+        };
+        let mut diag = Diagnostic::error(codes::E0217, message).with_label(target.span, label);
+        if let Some(note) = note {
+            diag = diag.with_note(note);
+        }
+        self.diagnostics.push(diag);
     }
 
     /// `[a, b, c] = expr` — a destructuring declaration. The RHS must be a
@@ -2663,6 +2778,7 @@ impl<'r> Analyzer<'r> {
                 // declaration store per target. The pending block (the expanded
                 // function body) already ran before this statement.
                 for (id, element) in target_ids.into_iter().zip(elements) {
+                    self.parameter_source(id, &element);
                     self.pending_stmts.push(HirStmt::Assign {
                         symbol: id,
                         value: element,
@@ -2945,7 +3061,7 @@ impl<'r> Analyzer<'r> {
             self.check_scope_variable_limit(&name.name, name.span);
         }
         self.assignment_declaration_depths
-            .insert(id, self.assignment_controls.len());
+            .insert(id, (self.assignment_controls.len(), self.branch_depth));
         self.note_sources(id, names);
         id
     }
@@ -2968,12 +3084,7 @@ impl<'r> Analyzer<'r> {
                 match func.kind {
                     BuiltinFunctionKind::Plot => {
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "plot-family calls are only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }
@@ -2984,12 +3095,7 @@ impl<'r> Analyzer<'r> {
                         });
                     }
                     BuiltinFunctionKind::Indicator => {
-                        self.error(
-                            codes::E0214,
-                            "`indicator(...)` must appear at the top level of the script",
-                            *call_span,
-                            "not allowed inside blocks",
-                        );
+                        self.report_local_indicator_call(*call_span);
                         return None;
                     }
                     BuiltinFunctionKind::MaxBarsBack => {
@@ -3009,12 +3115,7 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::AlertCondition => {
                         // Global-only like the plot family.
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "alertcondition() is only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }
@@ -3026,12 +3127,7 @@ impl<'r> Analyzer<'r> {
                     }
                     BuiltinFunctionKind::Display(kind) => {
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "plot-family calls are only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }
@@ -3171,33 +3267,31 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// Analyze a top-level `max_bars_back(series, length)` call. It produces no
-    /// executable statement: its job is to (a) analyze the `series` argument
+    /// Report an `indicator(...)` call outside the global scope (`E0214`).
+    pub(crate) fn report_local_indicator_call(&mut self, span: Span) {
+        self.error(
+            codes::E0214,
+            "`indicator(...)` must appear at the top level of the script",
+            span,
+            "not allowed inside blocks",
+        );
+    }
+
+    /// Analyze a `max_bars_back(var, num)` statement. It normally produces no
+    /// executable statement: its job is to (a) analyze the `var` argument
     /// so its own errors surface and (b) raise the program-wide history depth
-    /// to its const-int `length`, when that is deeper: the length is the least
+    /// to its const-int `num`, when that is deeper: the length is the least
     /// the series needs, so it never lowers the depth. The ceiling is settled
     /// once the whole program is analyzed (`check_max_bars_back_offsets`), and
     /// both execution tiers use the resulting metadata to size bounded
-    /// user-slot history rings. Not allowed inside a function body (it is a
-    /// script-global setting), mirroring `plot`.
+    /// user-slot history rings. In a function body it does the same at every
+    /// call of the function, and the deepest request counts.
     pub(crate) fn analyze_max_bars_back_call(
         &mut self,
         callee: &ast::Ident,
         args: &[ast::CallArg],
         span: Span,
     ) {
-        if !self.call_stack.is_empty() {
-            self.error(
-                codes::E0214,
-                "`max_bars_back(...)` is not allowed inside a function body",
-                span,
-                "call `max_bars_back` at the top level of the script",
-            );
-            for arg in args {
-                let _ = self.analyze_expr(&arg.value);
-            }
-            return;
-        }
         let func = self
             .registry
             .lookup_function(&callee.name)
@@ -3206,9 +3300,9 @@ impl<'r> Analyzer<'r> {
         let Some(bound) = self.bind_positional(func.name, &param_names, args, callee.span) else {
             return;
         };
-        // Type-check both arguments (surfaces a bad `series` argument, arity
-        // errors, etc.) before reading the length.
-        let Some(_checked) = self.check_call_args(func, &bound, callee.span, span) else {
+        // Type-check both arguments (surfaces a bad `var` argument, arity
+        // errors, etc.) before reading `num`.
+        let Some(checked) = self.check_call_args(func, &bound, callee.span, span) else {
             return;
         };
         if let Some(length_arg) = bound.get(1) {
@@ -3222,6 +3316,19 @@ impl<'r> Analyzer<'r> {
                 self.raise_max_bars_back(length as u32);
             }
         }
+        // A `repeatable` `var`, such as a variable or `close > open`, has no
+        // effect and is dropped. Another one, such as `label.new(...)`, still
+        // runs. A number outside a function is dropped whatever it is, which
+        // keeps the code of the scripts that wrote one. The body statements of a
+        // function called in `var` are already pending here and always run.
+        let dropped = |var: &HirExpr| var.ty == Type::Float && self.call_stack.is_empty();
+        self.pending_stmts.extend(
+            checked
+                .into_iter()
+                .take(1)
+                .filter(|var| !dropped(var) && !repeatable(var))
+                .map(|expr| HirStmt::Eval { expr, span }),
+        );
     }
 }
 
@@ -3339,6 +3446,8 @@ impl<'r> Analyzer<'r> {
         // stateful calls do not have the intermittent gaps W0004 describes.
         let control_qualifier = cond.qualifier;
         let request_control = self.unresolved_request_control(&cond);
+        self.begin_parameter_control();
+        self.parameter_control(&cond);
         let then_branch =
             self.analyze_block(&if_stmt.then_branch, control_qualifier, request_control);
         let else_branch = match &if_stmt.else_branch {
@@ -3352,6 +3461,7 @@ impl<'r> Analyzer<'r> {
             }
             None => Vec::new(),
         };
+        self.end_parameter_control();
         self.rendering_inline.attach(
             rendering_inline_provenance::Anchor::Condition(if_stmt.span),
             &cond,
@@ -3616,6 +3726,7 @@ impl<'r> Analyzer<'r> {
         );
         let mut request_control = false;
         let mut links = 0;
+        self.begin_parameter_control();
         for (index, arm) in switch.arms.iter().enumerate() {
             if !self.enter_switch_link(index, arm, &mut links) {
                 ok = false;
@@ -3630,6 +3741,7 @@ impl<'r> Analyzer<'r> {
                 request_control,
             );
             if let Some(condition) = &cond {
+                self.parameter_control(condition);
                 control_qualifier = control_qualifier.join(condition.qualifier);
                 request_control |= self.unresolved_request_control(condition);
             }
@@ -3649,6 +3761,7 @@ impl<'r> Analyzer<'r> {
                 None => ok = false,
             }
         }
+        self.end_parameter_control();
         self.leave_nesting(links);
         if !ok {
             return None;

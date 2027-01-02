@@ -691,6 +691,11 @@ impl TradingDay {
         local.rem_euclid(DAY_MS) == i64::from(self.open_minute) * 60_000
     }
 
+    /// Whether it opens on the date before the one on which it ends.
+    fn opens_the_evening_before(self) -> bool {
+        self.open_minute >= self.close_minute
+    }
+
     /// The weekday on which its week starts, 0 for Sunday: the first one after
     /// the longest run of closed days. `None` when it trades every day.
     fn first_weekday(self) -> Option<i64> {
@@ -752,7 +757,7 @@ impl TradingDay {
     /// When the trading day `day` opens, in epoch milliseconds. `None` when
     /// that is outside the range of i64.
     pub fn opens_on(self, zone: &TimeZone<'_>, day: i64) -> Option<i64> {
-        let evening_before = i64::from(self.open_minute >= self.close_minute);
+        let evening_before = i64::from(self.opens_the_evening_before());
         local_minute_ms(zone, day.checked_sub(evening_before)?, self.open_minute)
     }
 
@@ -787,6 +792,9 @@ struct DatedOpen {
     open: i64,
     /// The stamp is 00:00 UTC, which names the date and not an instant.
     utc: bool,
+    /// The stamp is an instant after the end of its own local date's trading, so
+    /// it counts as the next date.
+    evening: bool,
 }
 
 impl DatedOpen {
@@ -843,6 +851,7 @@ impl SessionShape {
             stamped,
             open,
             utc,
+            evening: !utc && stamped != local.div_euclid(DAY_MS),
         }
     }
 
@@ -889,8 +898,19 @@ impl SessionShape {
             .map_or(end.saturating_sub(1), |hours| hours.after(end, -1))
     }
 
+    /// The trading day of a daily bar. When the evening before opens the trading
+    /// day, the evening of a closed day opens the next one. Any other bar has its
+    /// own date, because an exchange can trade on a day that its session leaves out.
+    fn day_of(self, dated: DatedOpen) -> i64 {
+        match self.trading_day() {
+            Some(hours) if dated.evening && hours.opens_the_evening_before() => dated.day,
+            _ => dated.stamped,
+        }
+    }
+
     /// A chart bar's close in the absence of a supplied close. `calendar` is the
     /// period of a chart of weeks or months, `None` for a chart of fixed bars.
+    /// A daily bar ends with its session, and a longer fixed bar lasts its width.
     /// `None` means that the timestamp would be outside the range of i64.
     pub fn chart_close(
         self,
@@ -899,9 +919,27 @@ impl SessionShape {
         width_ms: i64,
         calendar: Option<CalendarPeriod>,
     ) -> Option<i64> {
+        self.chart_close_before(zone, open, None, width_ms, calendar)
+    }
+
+    /// [`Self::chart_close`] of a bar in a feed whose next bar opens at `next`. The
+    /// end of a daily bar's session does not pass that open, because a feed can have a
+    /// bar for a day that the session leaves out.
+    pub fn chart_close_before(
+        self,
+        zone: &TimeZone<'_>,
+        open: i64,
+        next: Option<i64>,
+        width_ms: i64,
+        calendar: Option<CalendarPeriod>,
+    ) -> Option<i64> {
         let nominal = open.checked_add(width_ms)?;
         let Some(period) = calendar else {
-            return Some(self.within_session(zone, open, nominal));
+            return Some(if width_ms == DAY_MS {
+                self.day_close(zone, open, next).unwrap_or(nominal)
+            } else {
+                self.within_session(zone, open, nominal)
+            });
         };
         // A bar ends with the last session of its period or, without trading
         // hours, where the next one opens.
@@ -913,6 +951,42 @@ impl SessionShape {
         };
         // A stamp of 00:00 UTC can come after the only session of its date.
         Some(if close > open { close } else { nominal })
+    }
+
+    /// The end of the trading day of a daily bar that opens at `open`, before the
+    /// open `next` of the bar after it. `None` when the session does not name it, or
+    /// it is not after the open.
+    fn day_close(self, zone: &TimeZone<'_>, open: i64, next: Option<i64>) -> Option<i64> {
+        let hours = match self {
+            Self::Absent | Self::Continuous(_) => return None,
+            _ => self.trading_day()?,
+        };
+        let dated = self.dated(zone, open);
+        let mut close = local_minute_ms(zone, self.day_of(dated), hours.close_minute)?;
+        // A clock that skips the time of the close can move it past the next open, and
+        // so can a bar for a day that the session leaves out. The next stamp of 00:00
+        // UTC names a date and not an open.
+        if !dated.utc {
+            let usual = self.next_open(zone, open, None)?;
+            close = close.min(next.map_or(usual, |next| next.min(usual)));
+        }
+        (close > open).then_some(close)
+    }
+
+    /// How far a chart bar without a supplied close reaches when bars are grouped:
+    /// to its [close](Self::chart_close), except that a daily bar keeps its 24 hours.
+    /// Nothing trades between the end of its session and the next one.
+    pub fn span_end(
+        self,
+        zone: &TimeZone<'_>,
+        open: i64,
+        width_ms: i64,
+        calendar: Option<CalendarPeriod>,
+    ) -> Option<i64> {
+        if calendar.is_none() && width_ms == DAY_MS {
+            return open.checked_add(width_ms);
+        }
+        self.chart_close(zone, open, width_ms, calendar)
     }
 
     /// The end of an intraday bar from `open` to `nominal`, which cannot extend
@@ -936,12 +1010,9 @@ impl SessionShape {
         calendar: Option<CalendarPeriod>,
     ) -> Option<i64> {
         let dated = self.dated(zone, open);
-        let end = match (calendar, self) {
-            (Some(period), _) => self.period_end(dated.day, period),
-            // The evening of a closed day opens the next trading day.
-            (None, Self::Overnight(_)) => dated.day.checked_add(1)?,
-            // An exchange can trade on a day that its session leaves out.
-            (None, _) => dated.stamped.checked_add(1)?,
+        let end = match calendar {
+            Some(period) => self.period_end(dated.day, period),
+            None => self.day_of(dated).checked_add(1)?,
         };
         let next = self
             .trading_day()

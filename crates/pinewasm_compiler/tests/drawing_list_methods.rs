@@ -156,13 +156,19 @@ plot(false ? line.all.pack(add(), add()) : line.all.size())
 
 #[test]
 fn a_variable_or_an_import_with_the_name_of_the_namespace() {
-    // A field of the user's own object wins.
-    let field = "type Rows\n    array<float> all\nline = Rows.new(array.from(4., 5.))\n\
-                 plot(line.all.size())\nplot(line.all.last())\n";
-    assert_eq!(plots(field, &[]), [[2.; 4], [5.; 4]]);
+    // A field of the user's own object wins. Only a parameter can hold such an
+    // object under this name.
+    let field = "type Rows\n    array<float> all\n\
+                 f(Rows line) => line.all.size() * 10 + line.all.last()\n\
+                 plot(f(Rows.new(array.from(4., 5.))))\n";
+    assert_eq!(plots(field, &[]), [[25.; 4]]);
     // Its missing field is an error, not the list.
-    let missing = "type Rows\n    float x\nbox = Rows.new(1)\nplot(box.all.size())\n";
+    let missing = "type Rows\n    float x\nf(Rows box) => box.all.size()\n\
+                   plot(f(Rows.new(1)))\n";
     assert_eq!(errors(missing, &[]), ["E0237"]);
+    // A variable that holds a drawing has no such field either.
+    let drawing = "line = line.new(0, 1, 1, 2)\nplot(line.all.size())\n";
+    assert_eq!(errors(drawing, &[]), ["E0237"]);
     // A number has no fields, so `line.all` stays the list.
     let number = "line = 5\nline.new(0, 1, 1, 2)\nplot(line.all.size() + line)\n";
     assert_eq!(plots(number, &[]), [[6., 7., 8., 9.]]);

@@ -1646,6 +1646,18 @@ impl<'r> Analyzer<'r> {
                 );
                 ok = false;
             }
+            if hir.ty.is_output_style() {
+                self.error(
+                    codes::E0234,
+                    format!(
+                        "array elements cannot have built-in {} type",
+                        hir.ty.describe()
+                    ),
+                    arg.value.span(),
+                    "style constants are not string or numeric array elements",
+                );
+                ok = false;
+            }
             if hir.ty.is_error() {
                 ok = false;
             } else if hir.ty.is_collection() {
@@ -2319,7 +2331,7 @@ impl<'r> Analyzer<'r> {
                 return None;
             }
             self.defer_temporal_fixedness_at(&field, callee, "sort_field", arg.value.span());
-            if field.qualifier != Qualifier::Const {
+            if self.limited_qualifier(&field, Qualifier::Const) != Qualifier::Const {
                 self.error(
                     codes::E0234,
                     format!("`{callee}` argument `sort_field` must be const"),

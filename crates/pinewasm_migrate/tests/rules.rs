@@ -533,8 +533,8 @@ fn d4a_explicit_constants_are_untouched() {
 #[test]
 fn d4b_na_branch_in_a_function_ternary() {
     golden(
-        "//@version=5\nindicator(\"D4b nest\")\nf(bool dots) =>\n    dots ? plot.style_circles : na\nplot(close, style = f(input.bool(true)))\n",
-        "//@version=6\nindicator(\"D4b nest\")\nf(bool dots) =>\n    dots ? plot.style_circles : plot.style_line\nplot(close, style = f(input.bool(true)))\n",
+        "//@version=5\nindicator(\"D4b nest\")\nf(dots) =>\n    dots ? plot.style_circles : na\nplot(close, style = f(input.bool(true)))\n",
+        "//@version=6\nindicator(\"D4b nest\")\nf(dots) =>\n    dots ? plot.style_circles : plot.style_line\nplot(close, style = f(input.bool(true)))\n",
         Compile::Yes,
     );
 }
@@ -568,7 +568,7 @@ fn d4c_function_ending_in_a_statement_switch_or_if() {
         concat!(
             "//@version=5\nindicator(\"D4c tail\")\n",
             "st(x) =>\n    switch x\n        1 => hline.style_dashed\n        2 => hline.style_dotted\n",
-            "pl(bool c) =>\n    if c\n        plot.style_histogram\n",
+            "pl(c) =>\n    if c\n        plot.style_histogram\n",
             "g = input.int(1)\n",
             "hline(1, linestyle = st(g))\n",
             "plot(close, style = pl(input.bool(true)))\n",
@@ -576,7 +576,7 @@ fn d4c_function_ending_in_a_statement_switch_or_if() {
         concat!(
             "//@version=6\nindicator(\"D4c tail\")\n",
             "st(x) =>\n    switch x\n        1 => hline.style_dashed\n        2 => hline.style_dotted\n        => hline.style_solid\n",
-            "pl(bool c) =>\n    if c\n        plot.style_histogram\n    else\n        plot.style_line\n",
+            "pl(c) =>\n    if c\n        plot.style_histogram\n    else\n        plot.style_line\n",
             "g = input.int(1)\n",
             "hline(1, linestyle = st(g))\n",
             "plot(close, style = pl(input.bool(true)))\n",
@@ -587,7 +587,7 @@ fn d4c_function_ending_in_a_statement_switch_or_if() {
 
 #[test]
 fn d4c_statement_tail_findings_carry_their_class() {
-    let input = "//@version=5\nindicator(\"D4c classes\")\nst(x) =>\n    switch x\n        1 => hline.style_dashed\npl(bool c) =>\n    if c\n        plot.style_histogram\nhline(1, linestyle = st(input.int(1)))\nplot(close, style = pl(input.bool(true)))\n";
+    let input = "//@version=5\nindicator(\"D4c classes\")\nst(x) =>\n    switch x\n        1 => hline.style_dashed\npl(c) =>\n    if c\n        plot.style_histogram\nhline(1, linestyle = st(input.int(1)))\nplot(close, style = pl(input.bool(true)))\n";
     default_finding(
         input,
         "D4c",

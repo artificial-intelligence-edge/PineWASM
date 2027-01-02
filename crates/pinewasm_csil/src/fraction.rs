@@ -67,7 +67,7 @@ pub enum Use {
     /// a fraction: comparisons, the float conversion, the rounding casts,
     /// `na()`, `bool()`.
     Numeric,
-    /// A history offset: a fractional operand truncates toward zero.
+    /// A history offset: a fractional operand rounds down.
     Offset,
     /// Formats the value as text, fraction included.
     Render,
@@ -201,7 +201,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::CmpNe
         | CsilInstr::IntToF64
         | CsilInstr::Log { .. } => false,
-        // A history offset: the interpreter truncates it toward zero itself.
+        // A history offset: the interpreter rounds it down itself.
         CsilInstr::ReadBuiltinDynamic { .. } | CsilInstr::ReadUserSlotDynamic { .. } => false,
         // Truncating integer division: never emitted from source, and its
         // operands are whole numbers. Left alone.

@@ -342,6 +342,7 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 && program.header.runtime_abi_version != crate::REQUEST_SELECTOR_ABI_VERSION
                 && program.header.runtime_abi_version != crate::DYNAMIC_SECURITY_ABI_VERSION
                 && program.header.runtime_abi_version != crate::TA_RUNTIME_PARAMETER_ABI_VERSION
+                && program.header.runtime_abi_version != crate::TA_RUNTIME_LENGTH_ABI_VERSION
             {
                 issues.push(StructureIssue::InternalScanAbi);
             }
