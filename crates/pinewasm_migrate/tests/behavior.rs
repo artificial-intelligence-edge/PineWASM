@@ -78,6 +78,50 @@ fn expanded_compound_assignments_preserve_rhs_evaluation() {
 }
 
 #[test]
+fn stateful_methods_on_built_in_values_run_on_every_bar() {
+    // v5 runs both operands of `and`, so `seen` counts every bar. The sum is
+    // above 3 from the fourth bar on, and the plot shows it on even bars only.
+    for value in [
+        "strategy.position_size",
+        "strategy.equity",
+        "syminfo.mintick",
+        "syminfo.pointvalue",
+        "math.pi",
+        "ta.obv",
+        "close",
+    ] {
+        let source = format!(
+            "//@version=5\nstrategy(\"Seen\", overlay = true)\n\
+             method seen(float x) =>\n    var n = 0\n    n := n + 1\n    n\n\
+             f() => bar_index % 2 == 0 and {value}.seen() > 3\n\
+             plot(bar_index % 2 == 0 and {value}.seen() > 3 ? 1 : 0)\n\
+             plot(bar_index > 2 and f() ? 1 : 0)\n"
+        );
+        let expected = [0., 0., 0., 0., 1., 0., 1.].map(Some).to_vec();
+        assert_eq!(
+            values(&source, &[1.0; 7]),
+            [expected.clone(), expected],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_running_total_read_through_a_pure_method_runs_on_every_bar() {
+    // `twice` keeps no state, but `ta.obv` does: it adds the volume of 100 on
+    // every bar after the first.
+    let source = "//@version=5\nindicator(\"Obv\")\nmethod twice(float x) => x * 2\n\
+                  f() => bar_index % 2 == 0 and ta.obv.twice() > 500\n\
+                  plot(bar_index % 2 == 0 and ta.obv.twice() > 500 ? 1 : 0)\n\
+                  plot(bar_index % 2 == 0 and f() ? 1 : 0)\n";
+    let expected = [0., 0., 0., 0., 1., 0., 1.].map(Some).to_vec();
+    assert_eq!(
+        values(source, &[1., 2., 3., 4., 5., 6., 7.]),
+        [expected.clone(), expected]
+    );
+}
+
+#[test]
 fn literal_history_offset_past_the_default_buffer_needs_no_declaration() {
     // A constant offset sizes its own buffer, so the script
     // migrates without a `max_bars_back` and reads the same bars: nothing for

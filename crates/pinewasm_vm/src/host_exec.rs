@@ -220,7 +220,7 @@ impl Vm {
             }
             CsilInstr::ReadBuiltin { source, offset } => {
                 let value = self.read_builtin(*source, *offset);
-                self.push(value, pc)
+                self.push_unlimited_text(value, pc)
             }
             CsilInstr::ReadBuiltinDynamic { source } => self.exec_read_builtin_dynamic(*source, pc),
             // A strategy chart module's orders: the host's broker is the
@@ -1434,28 +1434,26 @@ impl Vm {
                 Ok(None) => Value::Na,
                 Ok(Some((l, r))) => {
                     let combined = l.len().saturating_add(r.len());
-                    // Hard cap (like `str_repeat`): refuse to build a
-                    // string past MAX_STRING_LEN, so a doubling loop
-                    // (`s := s + s`) yields `na` instead of allocating
-                    // gigabytes.
+                    // Two strings of the script stay below this cap, and `push`
+                    // checks their characters. Long host texts can pass it:
+                    // refuse those before the result is allocated.
                     if combined > MAX_STRING_LEN {
-                        Value::Na
-                    } else {
-                        // Honest metering (like `WindowMean`): `+`
-                        // allocates `combined` bytes, so charge budget
-                        // proportional to that length. Without this a
-                        // loop of large-but-capped concatenations could
-                        // do unbounded work for a flat 1-unit cost.
-                        let extra = (combined as u64).saturating_sub(1);
-                        self.charge_extra_work(budget, extra, pc)?;
-                        self.reserve_string_bytes(combined, pc)?;
-                        // The charge already established the exact UTF-8
-                        // length. Build the result in one allocation.
-                        let mut text = String::with_capacity(combined);
-                        text.push_str(l);
-                        text.push_str(r);
-                        Value::String(text)
+                        return Err(self.string_length_error(pc));
                     }
+                    // Honest metering (like `WindowMean`): `+`
+                    // allocates `combined` bytes, so charge budget
+                    // proportional to that length. Without this a
+                    // loop of large-but-capped concatenations could
+                    // do unbounded work for a flat 1-unit cost.
+                    let extra = (combined as u64).saturating_sub(1);
+                    self.charge_extra_work(budget, extra, pc)?;
+                    self.reserve_string_bytes(combined, pc)?;
+                    // The charge already established the exact UTF-8
+                    // length. Build the result in one allocation.
+                    let mut text = String::with_capacity(combined);
+                    text.push_str(l);
+                    text.push_str(r);
+                    Value::String(text)
                 }
                 Err(crate::vm_ops::OpMismatch) => {
                     return Err(self.fail(

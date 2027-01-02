@@ -3276,11 +3276,15 @@ impl Broker {
         } else {
             [open, low, high, close]
         };
-        if order.trail_best.is_none()
-            && ((long_exit && open >= activation) || (!long_exit && open <= activation))
-        {
-            order.trail_best = Some(open);
-        }
+        // A gap can reach the open without a segment that leads to it, so the
+        // open itself starts or improves the trail.
+        order.trail_best = match order.trail_best {
+            Some(best) if long_exit => Some(best.max(open)),
+            Some(best) => Some(best.min(open)),
+            None if long_exit && open >= activation => Some(open),
+            None if !long_exit && open <= activation => Some(open),
+            None => None,
+        };
 
         for segment in path.windows(2) {
             let from = segment[0];

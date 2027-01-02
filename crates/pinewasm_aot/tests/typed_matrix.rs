@@ -555,7 +555,7 @@ fn front_end(source: &str) -> pinewasm_csil::CsilProgram {
 fn an_internal_refusal_is_a_defect_and_not_a_pinned_refusal() {
     use pinewasm_csil::{CsilInstr, F64Bits};
     let mut program = front_end(
-        "//@version=6\nindicator(\"control\")\nvar int n = 0\nn := 5\nplot(close > open ? 1 : 0, \"Backtest Signal\")\n",
+        "//@version=6\nindicator(\"control\")\nvar int n = 0\nn := 5\nplot(close > open and n > 0 ? 1 : 0, \"Backtest Signal\")\n",
     );
     assert!(build(&program).is_ok(), "the unmodified self-test builds");
     let function = &mut program.functions[0];

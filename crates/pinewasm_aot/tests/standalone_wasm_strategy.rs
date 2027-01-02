@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "e264fbf69d31e4369147873dd6aaf05f47af84bf5d6449453dacf0f3312bba98",
+        "abfb4c191280e4e2c9f67557ec9926c5c9e085c20e1ff60765cb8ce19759a92c",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "ee840fa386948210488691af5557e48403b47766e41efcbe81f6ec51d4073fc6",
+        "3fef4849fa2b795f766a39251e950212731c02ea960dbdb349ebc822ef19a372",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "3df7449a3ca2a0f2e6d92942aaadd7f30f1e68805401b5554a48ceb3e7d64f9f",
+        "09d2b19b37b2c80794d52724799107a979288b00a895351b493422b5b86e7e2c",
     ),
 ];
 
@@ -763,6 +763,90 @@ if c[1] != a
         let signals = posture_signals(&out, bars, bars.len());
         assert_eq!(posture_lane(&signals, bars), expected);
     }
+}
+
+/// Bar 2 opens at 105, above the best price of 102, and falls at once. Its
+/// open moves the trailing stop to 103, so the position closes on that bar. A
+/// stop still at 100 would leave it open.
+#[test]
+fn a_favorable_gap_moves_a_trailing_stop_in_a_standalone_module() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 102.0, 100.0, 102.0),
+        (105.0, 105.0, 102.5, 102.5),
+        (102.5, 102.5, 102.5, 102.5),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let source = "//@version=6\nstrategy(\"S\")\nif bar_index == 0\n    \
+        strategy.entry(\"L\", strategy.long)\n    \
+        strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=200)\nplot(close)\n";
+    let out = StandaloneWasm::new(&compile_strategy_sliced(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluates");
+    let signals = posture_signals(&out, &bars, bars.len());
+    assert_eq!(posture_lane(&signals, &bars), [0, 1, 0, 0]);
+    assert_eq!(
+        interpreter_posture(source, &market_data(&bars)),
+        [0, 1, 0, 0]
+    );
+}
+
+/// A request carries no lower bars, so a module fills on the default price path,
+/// as the interpreter does without them. The path of bar 1 reaches the limit
+/// before the stop.
+#[test]
+fn a_standalone_strategy_with_the_bar_magnifier_fills_on_the_default_path() {
+    let bars: Vec<Bar> = [
+        (100.0, 101.0, 99.0, 100.0),
+        (100.0, 110.0, 89.0, 100.0),
+        (100.0, 101.0, 99.0, 100.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(open, high, low, close))| Bar {
+        time: BAR0_TIME + i as i64 * MS_PER_DAY,
+        open,
+        high,
+        low,
+        close,
+        volume: 1.0,
+    })
+    .collect();
+    let mut results = Vec::new();
+    for setting in ["true", "false"] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", use_bar_magnifier = {setting})\nif bar_index == 0\n    \
+             strategy.entry(\"L\", strategy.long)\n    \
+             strategy.exit(\"X\", \"L\", limit=108, stop=92)\nplot(strategy.netprofit)\n"
+        );
+        let interpreted = run(
+            &compile_csil(&source),
+            &market_data(&bars),
+            &RunOptions::default(),
+        );
+        assert_eq!(
+            interpreted.plots[0].values,
+            [0.0, 8.0, 8.0].map(Value::Float)
+        );
+        let request = request(&bars, "\"include_results\":true,");
+        let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(&source))
+            .evaluate(&request)
+            .expect("evaluates");
+        let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+        assert_eq!(out["plots"][0], serde_json::json!([0.0, 8.0, 8.0]));
+        results.push(out);
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 /// A strategy's standalone artifact links the broker runtime, which carries

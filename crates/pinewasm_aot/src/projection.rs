@@ -320,14 +320,25 @@ pub(crate) enum ChartSite {
     },
 }
 
+/// The result of a served `timeframe.in_seconds` call for one string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeframeLength {
+    /// The string's own length ([`string_timeframe_seconds`]).
+    Seconds(i64),
+    /// The string trims to nothing: the length of the request's chart
+    /// timeframe, as [`ChartSite::PeriodSeconds`] reads it.
+    Chart,
+    /// The string is malformed: the call stops the run.
+    Malformed,
+}
+
 /// What a served `timeframe.in_seconds` call returns for one string its
 /// operand can hold, and what the interpreter charges for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimeframeSeconds {
     /// The string's canonical constant-pool handle.
     pub handle: u32,
-    /// The call's result, or None for a malformed string ([`string_timeframe_seconds`]).
-    pub seconds: Option<i64>,
+    pub length: TimeframeLength,
     /// What the call costs the interpreter beyond its dispatch unit: a unit
     /// per byte of the string after the first (`charge_pure_string_work`).
     pub extra: u64,
@@ -611,7 +622,8 @@ pub(crate) const PINE_MONTH_SECONDS: i64 = 2_628_003;
 /// `D` days, `W` weeks, `M` months of `PINE_MONTH_SECONDS` and any other
 /// letter one day;
 /// a count that does not parse is one, and a count below one is one. Text
-/// that trims to nothing is one day.
+/// that trims to nothing is one day here, but the call reads the chart's
+/// timeframe for it ([`TimeframeLength::Chart`]).
 pub(crate) fn string_timeframe_seconds(timeframe: &str) -> i64 {
     let bytes = timeframe.trim().as_bytes();
     let Some((&last, head)) = bytes.split_last() else {
@@ -1308,14 +1320,18 @@ impl StandaloneWasmProjection {
     pub fn requires_timeframe(&self) -> bool {
         // A served `time(timeframe)` compares its timeframe with the chart's.
         self.time_open_site.values().any(|seconds| *seconds > 0)
-            || self.chart_site.values().any(|site| match site {
+            || self.chart_site.iter().any(|(pc, site)| match site {
                 ChartSite::Builtin(source) => *source != BuiltinSeries::TimeframeIsticks,
                 ChartSite::PeriodArgument | ChartSite::PeriodSeconds | ChartSite::PeriodHandle => {
                     true
                 }
-                ChartSite::StringSeconds
-                | ChartSite::Calendar { .. }
-                | ChartSite::Timestamp { .. } => false,
+                ChartSite::StringSeconds => self
+                    .timeframe_seconds
+                    .get(pc)
+                    .into_iter()
+                    .flatten()
+                    .any(|result| result.length == TimeframeLength::Chart),
+                ChartSite::Calendar { .. } | ChartSite::Timestamp { .. } => false,
             })
     }
 
@@ -1697,9 +1713,13 @@ impl StandaloneWasmProjection {
                             handle,
                             // Keep the handle so only a call that actually reads
                             // this option fails. Never lower a bad unit as daily.
-                            seconds: pinewasm_hir::check_script_timeframe(text)
-                                .ok()
-                                .map(|()| string_timeframe_seconds(text)),
+                            length: if text.trim().is_empty() {
+                                TimeframeLength::Chart
+                            } else if pinewasm_hir::check_script_timeframe(text).is_ok() {
+                                TimeframeLength::Seconds(string_timeframe_seconds(text))
+                            } else {
+                                TimeframeLength::Malformed
+                            },
                             extra: text.len().saturating_sub(1) as u64,
                         })
                     })
