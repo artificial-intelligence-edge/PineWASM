@@ -3,6 +3,9 @@
 //! pure-builtin / `timestamp` call families.
 
 use crate::*;
+use pinewasm_hir::footprint::{
+    FpField, FOOTPRINT_FIELDS, FOOTPRINT_TYPE, VOLUME_ROW_FIELDS, VOLUME_ROW_TYPE,
+};
 use pinewasm_hir::TickerFunc;
 
 /// Resolve the fast path for a user-function call with exactly one collected
@@ -22,6 +25,27 @@ enum BuiltinOverload {
     /// A built-in method has the name, and no user's method fits. This is
     /// the analyzed built-in call.
     Builtin(HirExpr),
+}
+
+/// Whether the built-in object type `name` has the functions of its namespace
+/// as methods (`fp.poc()`).
+fn is_footprint_type(name: &str) -> bool {
+    matches!(name, FOOTPRINT_TYPE | VOLUME_ROW_TYPE)
+}
+
+/// The accessors of a footprint object type: those that read a field, and the
+/// one that looks for a row.
+fn footprint_accessors(type_name: &str) -> (&'static [FpField], Option<&'static str>) {
+    match type_name {
+        FOOTPRINT_TYPE => (FOOTPRINT_FIELDS, Some("get_row_by_price")),
+        VOLUME_ROW_TYPE => (VOLUME_ROW_FIELDS, None),
+        _ => (&[], None),
+    }
+}
+
+fn is_footprint_accessor(type_name: &str, method: &str) -> bool {
+    let (fields, row_scan) = footprint_accessors(type_name);
+    row_scan == Some(method) || fields.iter().any(|field| field.name == method)
 }
 
 impl<'r> Analyzer<'r> {
@@ -216,7 +240,9 @@ impl<'r> Analyzer<'r> {
     }
 
     /// A method on an object receiver with no user-defined method of that
-    /// name. `obj.copy()` is the method form of `Type.copy(obj)`; any
+    /// name. `obj.copy()` is the method form of `Type.copy(obj)`, and a
+    /// `footprint` or `volume_row` accessor called on its object is the method
+    /// form of the namespace call (`fp.poc()` is `footprint.poc(fp)`). Any
     /// other name is an unknown method.
     fn object_method_fallback(
         &mut self,
@@ -227,23 +253,36 @@ impl<'r> Analyzer<'r> {
         callee: &ast::Ident,
         span: Span,
     ) -> HirExpr {
+        let receiver = ast::CallArg {
+            name: None,
+            value: ast::Expr::Ident(ast::Ident {
+                name: receiver.to_string(),
+                span: callee.span,
+            }),
+            span: callee.span,
+        };
         if method == "copy" && args.is_empty() {
-            let receiver = ast::CallArg {
-                name: None,
-                value: ast::Expr::Ident(ast::Ident {
-                    name: receiver.to_string(),
-                    span: callee.span,
-                }),
+            return self.analyze_object_copy(type_name, &[receiver], span);
+        }
+        if is_footprint_type(type_name) {
+            let accessor = ast::Ident {
+                name: format!("{type_name}.{method}"),
                 span: callee.span,
             };
-            return self.analyze_object_copy(type_name, &[receiver], span);
+            let mut full_args = Vec::with_capacity(args.len() + 1);
+            full_args.push(receiver);
+            full_args.extend_from_slice(args);
+            if let Some(result) = self.analyze_footprint_call(&accessor, &full_args, span) {
+                return result;
+            }
         }
         self.unknown_object_method(type_name, method, args, callee, span)
     }
 
     /// Report an unknown method on an object receiver (`E0237`), analyzing the
     /// argument expressions for their own errors and offering a did-you-mean
-    /// over the methods declared for this receiver type.
+    /// over the methods declared for this receiver type and, for a footprint
+    /// object, its built-in accessors.
     pub(crate) fn unknown_object_method(
         &mut self,
         type_name: &str,
@@ -258,10 +297,13 @@ impl<'r> Analyzer<'r> {
         )
         .with_label(callee.span, "unknown method on this object type");
         let methods = &self.methods;
+        let (accessors, row_scan) = footprint_accessors(type_name);
         if let Some(suggestion) = self.suggestions.among(method, || {
             methods
                 .keys()
                 .map(|(ty, name)| (ty == type_name).then_some(name.as_str()))
+                .chain(accessors.iter().map(|accessor| Some(accessor.name)))
+                .chain(row_scan.map(Some))
         }) {
             diag = diag.with_note(format!("did you mean `{suggestion}`?"));
         }
@@ -1102,7 +1144,16 @@ impl<'r> Analyzer<'r> {
         // normally sequence argument effects. Restore the builtin frame.
         let result = self.with_ordered_call_args(args, |this| match collection {
             Some(func) => Some(this.analyze_collection_call(func, args, span)),
-            None => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+            None => match &ty {
+                Type::Object(name) if is_footprint_type(name) => {
+                    let accessor = ast::Ident {
+                        name: format!("{name}.{}", key.1),
+                        span,
+                    };
+                    this.analyze_footprint_call(&accessor, args, span)
+                }
+                _ => this.try_drawing_method_call(recv, span, &ty, &key.1, &args[1..], span),
+            },
         });
         result.map_or(BuiltinOverload::User(first), BuiltinOverload::Builtin)
     }
@@ -1143,8 +1194,8 @@ impl<'r> Analyzer<'r> {
     }
 
     /// The type of the receiver `recv` when it has a built-in method called
-    /// `method`, with the collection function behind it. A drawing's method
-    /// has none.
+    /// `method`, with the collection function behind it. A method of a drawing
+    /// or a footprint object has none.
     fn builtin_method(&self, recv: &str, method: &str) -> Option<(Type, Option<CollectionFunc>)> {
         let id = self.lookup_variable(recv)?;
         let ty = self.symbols[id.0 as usize].ty.clone();
@@ -1156,6 +1207,9 @@ impl<'r> Analyzer<'r> {
             _ => return None,
         };
         let name = format!("{namespace}.{method}");
+        if is_footprint_type(namespace) {
+            return is_footprint_accessor(namespace, method).then_some((ty, None));
+        }
         if matches!(ty, Type::Object(_)) {
             pinewasm_hir::drawing::drawing_function_spec(&name)?;
             return Some((ty, None));
