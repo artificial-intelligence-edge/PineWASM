@@ -1274,8 +1274,8 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Collect every top-level `EnumDef`, validating each. A duplicate enum
-    /// name is `E0239`; a duplicate member within one enum is `E0239`. A
+    /// Collect every top-level `EnumDef`. Duplicate enum names and
+    /// collisions between different members' names or titles are `E0239`. A
     /// well-formed enum registers its members (position = variant index) so
     /// `Name.member` references and enum-typed `na` annotations resolve. A
     /// duplicate member is dropped from the registered list so its index does
@@ -1319,6 +1319,9 @@ impl<'r> Analyzer<'r> {
             // Members: reject duplicates within this enum; keep the first.
             let mut variants: Vec<EnumVariantInfo> = Vec::new();
             let mut seen: HashMap<&str, Span> = HashMap::new();
+            // A title may repeat its own name. Keep names and titles
+            // separate so a title error never hides a member from later uses.
+            let mut titles = HashMap::<&str, Span>::new();
             for variant in &decl.variants {
                 if let Some(first) = seen.get(variant.name.name.as_str()) {
                     self.diagnostics.push(
@@ -1332,13 +1335,32 @@ impl<'r> Analyzer<'r> {
                         .with_label(variant.name.span, "declared again here")
                         .with_label(*first, "first declared here"),
                     );
-                } else {
-                    seen.insert(variant.name.name.as_str(), variant.name.span);
-                    variants.push(EnumVariantInfo {
-                        name: variant.name.name.as_str().into(),
-                        title: variant.title.as_deref().map(Text::from),
-                    });
+                    continue;
                 }
+                let name = variant.name.name.as_str();
+                // Check both before inserting either, so name == title is
+                // valid for a single member. Compare decoded string values.
+                let title = variant.title.as_deref().filter(|&title| title != name);
+                for spelling in std::iter::once(name).chain(title) {
+                    if let Some(&first) = seen.get(spelling).or_else(|| titles.get(spelling)) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                codes::E0239,
+                                format!("the name or title of `{}.{name}` matches another member in this enum", decl.name.name),
+                            )
+                            .with_label(variant.name.span, "conflicting member")
+                            .with_label(first, "first used here"),
+                        );
+                    }
+                }
+                seen.insert(name, variant.name.span);
+                if let Some(title) = title {
+                    titles.entry(title).or_insert(variant.name.span);
+                }
+                variants.push(EnumVariantInfo {
+                    name: name.into(),
+                    title: variant.title.as_deref().map(Text::from),
+                });
             }
             self.enums
                 .insert(enum_name, EnumInfo::new(variants, decl.name.span));
