@@ -758,7 +758,7 @@ impl<'r> Analyzer<'r> {
     /// qualifier join on `:=` and for `W0004`: a series-materializing
     /// construct (a hidden history slot or a `ta.*` call site) in such a
     /// branch only stores on bars where the branch executes, so its history
-    /// reads gaps as `na` for skipped bars. Input/simple-controlled branches
+    /// can differ from a site run on every bar. Input/simple-controlled branches
     /// are run-stable and do not increment the depth.
     pub(crate) fn in_conditional_branch(&self) -> bool {
         self.branch_depth > 0

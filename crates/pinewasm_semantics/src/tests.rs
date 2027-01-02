@@ -1291,9 +1291,9 @@ fn ta_call_in_var_initializer_warns_w0004() {
         .collect();
     assert_eq!(w0004.len(), 1, "diagnostics: {diagnostics:?}");
     assert!(
-        w0004[0].message.contains(
-            "executes only once; the series it records will be permanently `na` after the first bar"
-        ),
+        w0004[0]
+            .message
+            .contains("executes only once and cannot build a history across bars"),
         "diagnostics: {diagnostics:?}"
     );
 }

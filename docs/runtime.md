@@ -142,29 +142,18 @@ slots like any other. See [`language-support.md`](language-support.md#functions-
   `var_plot_handle_with_hoisting_helper_keeps_per_bar_arguments`,
   `var_initializer_containing_a_plot_handle_stays_unguarded`,
   `var_initializer_that_continues_runs_again_until_it_completes`).
-- **Hidden (synthetic) slots.** Every history-on-expression site
-  (`(close - open)[1]`, `(close[1])[2]`, ...) owns one hidden, non-persistent
-  series slot, named `%h0`, `%h1`, ... by the compiler. At runtime it is an
-  ordinary user slot: when the site executes, the program stores the
-  expression's current value into the slot's current-bar cell and reads the
-  slot back at the offset (`STORE_USER_SLOT_CURRENT` + `READ_USER_SLOT` —
-  no dedicated opcodes). Because the store only happens on bars where the
-  site executes, a site inside an `if` branch leaves `na` **gaps** in its
-  hidden slot for bars where the branch did not run, and offset reads
-  across a gap yield `na`; the compiler warns with `W0004` at such sites.
-  A site inside a `var` initializer is the limiting case: initialize-once
-  means it executes exactly once, so its hidden slot records a single bar
-  and offset reads over it are permanently `na` — `W0004` fires there too,
-  with run-once wording (**verified by test**
-  `compound_history_in_var_initializer_warns_w0004`,
-  `crates/pinewasm_semantics/src/tests.rs`).
-  The gap rule is a design choice (**assumed**) —
-  **verified by tests** `compound_history_matches_variable_history`,
-  `compound_history_is_na_on_bar_zero`,
-  `history_of_history_composes_like_a_deeper_offset` (composition:
-  `(close[1])[2]` equals `close[3]`), `nested_compound_history_hand_computed`,
-  and `compound_history_in_a_branch_reads_gaps_as_na`
-  (`crates/pinewasm_vm/src/tests.rs`).
+- **History of a local expression.** A computed expression such as
+  `(close - open)[1]` uses a hidden slot. Its current value is stored on
+  each execution. If a call or branch skips a bar, a later history read
+  sees the latest value committed as of the requested bar. If a parameter
+  was last set three bars ago, offsets 1, 2 and 3 can all return that value.
+  A stored `na` is a value and supersedes earlier observations. Offsets
+  before the first value retain the usual warm-up result.
+  The carry policy leaves initialization and ordinary assignment unchanged.
+  A `var` initializer still executes only once. The compiler warns with
+  `W0004` when evaluation is conditional or occurs in a persistent initializer.
+  See `compound_history_in_a_branch_carries_its_last_commit` in
+  [the interpreter tests](../crates/pinewasm_vm/src/tests.rs).
 - **Input-backed TA parameters are resolved before each run.** The VM
   resolves `RunOptions.inputs`, validates each integer against the builtin's
   range, and checks the selected history and TA sizes against its memory

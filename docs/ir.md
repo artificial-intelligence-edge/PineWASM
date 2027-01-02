@@ -859,9 +859,11 @@ An `CsilProgram` contains:
 - `constants` — string constant pool (`PUSH_STR` indexes into it;
   strings are interned during lowering).
 - `series_slots` — user series slot definitions, indexed by slot number:
-  `SlotDef { name, persistent }`. Persistent (`var`) slots carry the
+  `SlotDef { name, persistent }`. Persistent slots carry the
   previous bar's final value forward at the start of each bar and are
-  rendered as `SERIES_SLOT i "name" var` in the text dump.
+  rendered as `SERIES_SLOT i "name" var` in the text dump. This storage
+  bit can also preserve local history across skipped bars. Only the
+  initialize-once guard causes a declaration to skip repeated assignment.
 - `plots` — plot slot declarations (`CsilPlot { title }`), indexed by plot
   number.
 - `visuals` — color-only `bgcolor`/`barcolor` declarations, indexed by visual
