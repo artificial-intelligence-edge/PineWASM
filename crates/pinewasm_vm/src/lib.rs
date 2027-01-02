@@ -4298,7 +4298,7 @@ pub(crate) mod vm_heap_ops {
             Value::Float(f) => ValueView::Float(f.to_bits()),
             Value::String(s) => ValueView::Str(s.len()),
             Value::Color { .. } => ValueView::Color,
-            Value::Ref(h) => ValueView::Ref(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => ValueView::Ref(*h),
         }
     }
 
@@ -5261,7 +5261,7 @@ fn elem_type_of_value(value: &Value) -> Option<ElemType> {
         Value::Bool(_) => Some(ElemType::Bool),
         Value::String(_) => Some(ElemType::String),
         Value::Color { .. } => Some(ElemType::Color),
-        Value::Na | Value::DisplacedTable(_) | Value::Ref(_) => None,
+        Value::Na | Value::DisplacedTable(_) | Value::Ref(_) | Value::HistoricalRef(_) => None,
     }
 }
 
@@ -5745,7 +5745,7 @@ fn render_join_element(value: &Value) -> String {
         Value::Float(f) => Value::from_f64(*f).render(),
         Value::String(s) => s.clone(),
         Value::Color { r, g, b, t, .. } => Value::color_hex(*r, *g, *b, *t),
-        Value::Ref(_) => value.render(),
+        Value::Ref(_) | Value::HistoricalRef(_) => value.render(),
     }
 }
 
@@ -6834,7 +6834,7 @@ impl Vm {
                 let depth = self.gc_history_depths[slot] as usize;
                 if depth < mask && bar > depth {
                     let expired = vm_layout::ring_cell(bar - depth - 1, row.len());
-                    if matches!(row[expired], Value::Ref(_)) {
+                    if row[expired].as_ref().is_some() {
                         row[expired] = Value::Na;
                     }
                 }
@@ -10528,7 +10528,7 @@ impl Vm {
         pc: usize,
     ) -> Result<HandleId, RuntimeError> {
         match value {
-            Value::Ref(h) => Ok(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Ok(*h),
             Value::Na | Value::DisplacedTable(_) => Err(self.fail_with(
                 RuntimeErrorKind::NaMethodReceiver,
                 || {
@@ -10560,7 +10560,7 @@ impl Vm {
     #[inline]
     fn object_handle(&self, value: &Value, pc: usize) -> Result<HandleId, RuntimeError> {
         match value {
-            Value::Ref(h) => Ok(*h),
+            Value::Ref(h) | Value::HistoricalRef(h) => Ok(*h),
             Value::Na | Value::DisplacedTable(_) => Err(self.fail_with(
                 RuntimeErrorKind::NaFieldAccess,
                 || {
@@ -10918,7 +10918,7 @@ impl Vm {
     /// rebased cell holds one only if a store put one in its slot.
     #[inline(always)]
     fn store_slot(&mut self, slot: usize, value: Value) -> bool {
-        if matches!(value, Value::Ref(_)) {
+        if value.as_ref().is_some() {
             if let Some(holds_refs) = self.holds_refs.get_mut(slot) {
                 *holds_refs = true;
             }
@@ -11060,6 +11060,24 @@ impl Vm {
         }
     }
 
+    // Mark the reference on a positive history read, including reads whose
+    // offset came from an input. The backing object may still have writable
+    // aliases. Object history (including drawings) keeps its own semantics.
+    fn collection_history(&self, value: Value, historical: bool) -> Value {
+        match value {
+            Value::Ref(id)
+                if historical
+                    && matches!(
+                        self.heap.get(id),
+                        Some(HeapObj::Array { .. } | HeapObj::Matrix { .. } | HeapObj::Map { .. })
+                    ) =>
+            {
+                Value::HistoricalRef(id)
+            }
+            other => other,
+        }
+    }
+
     #[cfg(test)]
     fn call_collection(
         &mut self,
@@ -11076,6 +11094,29 @@ impl Vm {
     /// heap object. Every void mutator returns `Value::Na` (the placeholder the
     /// stack discipline expects).
     fn call_collection_with_budget(
+        &mut self,
+        func: CollectionFunc,
+        args: &[Value],
+        pc: usize,
+        budget: &mut u64,
+    ) -> Result<Value, RuntimeError> {
+        use CollectionFunc as F;
+        let historical = matches!(args.first(), Some(Value::HistoricalRef(_)));
+        if historical && func.writes_receiver() {
+            return Err(self.fail(
+                RuntimeErrorKind::Unsupported,
+                format!(
+                    "{} cannot modify a collection through a previous-bar ID",
+                    func.name()
+                ),
+                pc,
+            ));
+        }
+        let result = self.dispatch_collection(func, args, pc, budget)?;
+        Ok(self.collection_history(result, historical && matches!(func, F::ArraySlice)))
+    }
+
+    fn dispatch_collection(
         &mut self,
         func: CollectionFunc,
         args: &[Value],
@@ -12409,7 +12450,7 @@ impl Vm {
                 } else {
                     1.0
                 };
-                let out: Vec<f64> = if let Value::Ref(h2) = &args[1] {
+                let out: Vec<f64> = if let Value::Ref(h2) | Value::HistoricalRef(h2) = &args[1] {
                     let (r2, c2, b) = self
                         .matrix_floats(*h2)
                         .ok_or_else(|| self.dim_err(func, "second operand is not a matrix", pc))?;
@@ -12537,7 +12578,7 @@ impl Vm {
             // ---- mult (matrix product or scalar) ------------------------
             F::MatrixMult => {
                 let (_, _, a) = self.matrix_floats(h).unwrap_or((0, 0, Vec::new()));
-                if let Value::Ref(h2) = &args[1] {
+                if let Value::Ref(h2) | Value::HistoricalRef(h2) = &args[1] {
                     let (r2, c2, b) = self
                         .matrix_floats(*h2)
                         .ok_or_else(|| self.dim_err(func, "second operand is not a matrix", pc))?;
@@ -13976,7 +14017,7 @@ impl Vm {
                 // the id is stable and human-readable.
                 Value::Float(f) => Some(format!("{f}")),
                 Value::Bool(b) => Some(b.to_string()),
-                Value::Color { .. } | Value::Ref(_) => None,
+                Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => None,
             }
         }
         let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
@@ -14002,7 +14043,7 @@ impl Vm {
             | Value::Float(_)
             | Value::Bool(_)
             | Value::Color { .. } => 128,
-            Value::Ref(_) => 0,
+            Value::Ref(_) | Value::HistoricalRef(_) => 0,
         }
     }
 
@@ -14029,7 +14070,7 @@ impl Vm {
             }
             PureFunc::StrTostring => Some(match args.first() {
                 Some(Value::String(s)) => s.len(),
-                Some(Value::Ref(handle)) => {
+                Some(Value::Ref(handle) | Value::HistoricalRef(handle)) => {
                     return self.collection_string_bytes(*handle, args.get(1));
                 }
                 Some(value) => Self::rendered_value_bytes(value).saturating_add(string_len(1)),
@@ -14042,7 +14083,7 @@ impl Vm {
                 // A numeric pattern is applied separately to each referenced
                 // array element. Charge that work and the actual output in
                 // format_message, then reserve the resulting string once.
-                if args[1..].iter().any(|v| matches!(v, Value::Ref(_))) {
+                if args[1..].iter().any(|v| v.as_ref().is_some()) {
                     return None;
                 }
                 // Each opening brace can introduce at most one substitution.
@@ -14175,7 +14216,9 @@ impl Vm {
                 // `str.tostring` reads an array or matrix element by element
                 // and formats each element with the whole `format` pattern,
                 // whose parsing and fraction digits cost its length.
-                Value::Ref(handle) if func == PureFunc::StrTostring => {
+                Value::Ref(handle) | Value::HistoricalRef(handle)
+                    if func == PureFunc::StrTostring =>
+                {
                     let per_element = match args.get(1) {
                         Some(Value::String(format)) => format.len().saturating_add(1),
                         _ => 1,
@@ -14465,7 +14508,10 @@ impl Vm {
             // A formatted collection's length is known only once it is
             // written: charge the bytes written, whether or not they fit.
             PureFunc::StrTostring => match (&args[0], args.get(1)) {
-                (Value::Ref(handle), Some(Value::String(format))) => {
+                (
+                    Value::Ref(handle) | Value::HistoricalRef(handle),
+                    Some(Value::String(format)),
+                ) => {
                     let (text, written) = self.collection_string(*handle, Some(format), pc)?;
                     self.charge_extra_work(budget, written as u64, pc)?;
                     text.map(Value::String)
@@ -15141,7 +15187,7 @@ impl Vm {
                 ))
             }
         };
-        if let Value::Ref(handle) = value {
+        if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
             return self
                 .collection_string(*handle, fmt, pc)
                 .and_then(|(text, _)| {
@@ -15231,7 +15277,7 @@ impl Vm {
                 Value::Int(i) => i.to_string().len(),
                 Value::Float(f) => default_num_string(*f).len(),
                 Value::Na | Value::DisplacedTable(_) => 3,
-                Value::Color { .. } | Value::Ref(_) => return None,
+                Value::Color { .. } | Value::Ref(_) | Value::HistoricalRef(_) => return None,
             })
         };
         let line = |items: &[Value]| -> Option<usize> {
@@ -15321,7 +15367,7 @@ impl Vm {
         pc: usize,
         budget: &mut u64,
     ) -> Result<String, RuntimeError> {
-        if !subs.iter().any(|v| matches!(v, Value::Ref(_))) {
+        if !subs.iter().any(|v| v.as_ref().is_some()) {
             return format::message(fmt, subs, self.data.mintick)
                 .ok_or_else(|| self.string_length_error(pc));
         }
@@ -15329,7 +15375,7 @@ impl Vm {
             // Bound the temporary output even when one array or scalar is
             // repeated many times. Count Unicode scalars once on completion.
             const MAX_BYTES: usize = format::MAX_STRING_CHARS * 4;
-            let written = if let Value::Ref(handle) = value {
+            let written = if let Value::Ref(handle) | Value::HistoricalRef(handle) = value {
                 // Date and time fields take one timestamp, never an array.
                 let style = match pattern {
                     None => "",
@@ -15343,7 +15389,10 @@ impl Vm {
                 for (index, item) in self.format_array(*handle, pc)?.iter().enumerate() {
                     if matches!(
                         item,
-                        Value::Ref(_) | Value::DisplacedTable(_) | Value::Color { .. }
+                        Value::Ref(_)
+                            | Value::HistoricalRef(_)
+                            | Value::DisplacedTable(_)
+                            | Value::Color { .. }
                     ) {
                         return Err(self.fail(
                             RuntimeErrorKind::TypeMismatch,
@@ -16318,6 +16367,7 @@ impl Vm {
                     *slot as usize,
                 )
                 .unwrap_or(Value::Na);
+                let value = self.collection_history(value, *offset != 0);
                 match &value {
                     Value::Ref(_) => {
                         if let Some(flow) = self.exec_slot_pair(program, &value, pc, budget) {
@@ -16357,7 +16407,9 @@ impl Vm {
                     Ok(cell) => cell.unwrap_or(Value::Na),
                     Err(offset) => return Err(self.history_buffer_overrun(offset, pc)),
                 };
-                self.push_unlimited_text(value, pc)?;
+                let historical = matches!(value, Value::Ref(_))
+                    && Self::runtime_history_offset(offset).is_some_and(|n| n != 0);
+                self.push_unlimited_text(self.collection_history(value, historical), pc)?;
             }
             CsilInstr::ReadInput { input } => {
                 let value = self.resolve_input(*input, pc)?;
@@ -17264,7 +17316,7 @@ impl Vm {
     /// or malformed handle contributes no vertex (defense in depth; a validated
     /// program never produces one).
     fn serialize_polyline_points(&self, points: &Value) -> Vec<PolyPointDto> {
-        let Value::Ref(handle) = points else {
+        let (Value::Ref(handle) | Value::HistoricalRef(handle)) = points else {
             return Vec::new();
         };
         let Some(HeapObj::Array { items, .. }) = self.heap.get(*handle) else {

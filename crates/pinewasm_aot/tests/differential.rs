@@ -40,6 +40,96 @@ fn compile_csil(source: &str) -> pinewasm_csil::CsilProgram {
 }
 
 #[test]
+fn historical_collection_writes_preserve_the_runtime_guard() {
+    for body in [
+        "a[d].push(7)",
+        "b = bar_index > 1 ? a[1] : a\n    b.push(7)",
+        "b = a\n    if bar_index > 1\n        b := a[1]\n    b.set(0, 7)",
+        "b = a[d].slice(0, 1)\n    b.set(0, 7)",
+        "grow(a[d])",
+        "b = a[d]\n    c = b\n    for i = 0 to 1\n        c.push(i)",
+        "b = switch\n        bar_index % 2 == 0 => a\n        => a[d]\n    b.clear()",
+    ] {
+        let source = format!("//@version=6\nindicator(\"History\")\ngrow(array<int> x) =>\n    x.push(7)\nvar a = array.from(0)\nd = input.int(1)\nif bar_index > 0\n    {body}\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let expected = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(expected.errors.len(), 1, "{body}: {:?}", expected.errors);
+        assert!(
+            expected.errors[0].message.contains("previous-bar ID"),
+            "{body}"
+        );
+        assert_eq!(
+            compile_program(&program).unwrap_err(),
+            AotError::UnsupportedOpcode("historical collection mutation".into()),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_reads_allow_independent_writes() {
+    for body in [
+        "    a.push(bar_index)\n    n := a[1].size()",
+        "    b = a[1].copy()\n    b.push(9)\n    n := b.size()",
+        "    b = a[1]\n    a.push(bar_index)\n    for i = 0 to b.size() - 1\n        n += b.get(i)",
+        "    b = bar_index % 2 == 0 ? a[1] : a\n    a.push(bar_index)\n    n := b.size() + b.last()",
+        "    b = a[3]\n    a.push(bar_index)\n    n := na(b) ? -1 : b.size()",
+        "    b = a[1]\n    a.push(bar_index)\n    n := str.length(str.tostring(b))",
+        "    b = a[1]\n    a.push(bar_index)\n    if bar_index % 4 == 0\n        log.info(\"{0}\", str.tostring(b))\n    n := na(b) ? 0 : 1",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Read\")\nvar a = array.from(0)\nint n = 0\nif bar_index > 0\n{body}\nplot(n)\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).expect("a read alone does not freeze the array");
+        let data = synthetic_data(17);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK);
+        assert_outcomes_match(&expected, &actual, 17, &source);
+    }
+}
+
+#[test]
+fn drawing_history_beside_collection_writes_stays_native() {
+    for body in [
+        "l = line.new(bar_index, high, bar_index + 1, low)\nline.delete(l[1])\n",
+        "l = label.new(bar_index, high, \"a\")\nif bar_index > 0\n    label.set_y(l[1], low)\n",
+        "b = box.new(bar_index, high, bar_index + 1, low)\nold = b[2]\nbox.delete(old)\n",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Drawings\", overlay = true)\nvar prices = array.new_float()\nprices.push(close)\n{body}plot(prices.size())\n");
+        let program = compile_csil(&source);
+        let module = compile_program(&program).unwrap_or_else(|error| panic!("{body}: {error}"));
+        let data = synthetic_data(17);
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        let actual = run_aot(&module, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{body}");
+        assert_outcomes_match(&expected, &actual, 17, &source);
+        assert_eq!(Some(expected.drawings), actual.vm_drawings, "{body}");
+    }
+}
+
+#[test]
+fn an_array_from_the_host_is_still_a_restricted_history() {
+    for value in [
+        "request.security_lower_tf(syminfo.tickerid, \"1\", close)",
+        "ta.pivot_point_levels(\"Traditional\", bar_index == 0)",
+    ] {
+        let source = format!("//@version=6\nindicator(\"Host array\")\na = {value}\nd = input.int(1)\nif bar_index > 0\n    a[d].push(7)\nplot(a.size())\n");
+        let program = compile_csil(&source);
+        let expected = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(expected.errors.len(), 1, "{value}: {:?}", expected.errors);
+        let refused = compile_program(&program).unwrap_err();
+        assert!(
+            matches!(refused, AotError::UnsupportedOpcode(_)),
+            "{value}: {refused}"
+        );
+    }
+}
+
+#[test]
 fn native_text_format_value_lanes_preserve_dynamic_union_and_drawings() {
     for body in [
         "var d=label.new(0,10,\"Format\",text_formatting=text.format_none)\nlabel.set_text_formatting(d,f)\n",
@@ -13691,6 +13781,8 @@ fn series_footprint_accessors_and_ticker_overloads_match_interpreter() {
         "var held = request.footprint(\"XYZ\")\nif bar_index % 3 == 0\n    held := fp\nplot(na(footprint.val(held)) ? 1 : 0)\nplot(footprint.delta(held))\n",
         "plot(fp.delta()[1])\nplot(fp.poc().total_volume() - fp.val().buy_volume()[1])\nplot(fp.get_row_by_price(price = close).delta())\nplot(close, color = r.has_sell_imbalance() ? color.green : color.gray)\n",
         "total = 0.0\nfor row in fp.rows()\n    total += row.buy_volume() + row.up_price()\nplot(total)\nplot(fp.rows().size())\nplot(na(fp[1]) ? na : (fp[1]).vah().down_price())\n",
+        // A footprint of an earlier bar is no collection, so the write is independent.
+        "var kept = array.new_float()\nkept.push(footprint.delta(fp))\nprevious = fp[1]\nplot(na(previous) ? 0 : footprint.delta(previous))\nplot(kept.size())\n",
         "s = close > open ? \"AAA\" : \"BBB\"\nplot(str.length(ticker.new(\"X\", s)))\nplot(ticker.heikinashi(s) == \"heikinashi:AAA\" ? 1 : 0)\nplot(str.length(ticker.renko(s, \"ATR\", bar_index % 5 + 1)))\n",
     ] {
         let source = format!("{header}{body}");

@@ -1826,6 +1826,12 @@ fn analyze_mode(
         (typed_phase_c, None)
     };
 
+    if history_may_reach_write(program, &blocks, &term, &typed, &elem_facts.gc_cells) {
+        return Err(AotError::UnsupportedOpcode(
+            "historical collection mutation".into(),
+        ));
+    }
+
     let mut field_ranges =
         integer_fields::proven_field_ranges(program, &blocks, &typed, heap.as_ref(), inputs);
     field_ranges.extend(float_integer_ranges::proven_ranges(
@@ -2051,6 +2057,149 @@ impl Elem {
                 | Elem::Mixed
         )
     }
+}
+
+/// Whether an instruction other than a collection call pushes an array that
+/// lives on the host. The element analysis cannot tell it from a drawing.
+fn produces_host_array(instr: &CsilInstr) -> bool {
+    matches!(
+        instr,
+        CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadPivotLevels { .. }
+            | CsilInstr::CallPivotPointLevels { .. }
+            | CsilInstr::ReadDrawingsAll { .. }
+    )
+}
+
+/// Passes over the program before the search for a restricted write gives up.
+/// Each pass can only mark more slots or stack cells, and real programs settle
+/// in a few.
+const HISTORY_PASSES: usize = 32;
+
+/// Native slots store just a heap index. A write must never bypass the VM's
+/// read-only check, so follow each collection read from an earlier bar through
+/// the stack, across branches and through the slots that receive it. Reads and
+/// copies of it are native. Leave the program to the interpreter when such a
+/// value can be the receiver of a write, or when it goes where this analysis
+/// does not follow it, such as into a field or another collection.
+/// The history of a drawing or a user-defined object is not restricted.
+fn history_may_reach_write(
+    program: &CsilProgram,
+    blocks: &[Block],
+    term: &[Term],
+    typed: &TypedOut,
+    cells: &GcCells,
+) -> bool {
+    use pinewasm_csil::CollectionFunc as F;
+    let code = &program.main().code;
+    let host_arrays = code.iter().any(produces_host_array);
+    let history_read = |instr: &CsilInstr| {
+        let slot = match instr {
+            CsilInstr::ReadUserSlot { slot, offset: 1.. }
+            | CsilInstr::ReadUserSlotDynamic { slot } => *slot as usize,
+            _ => return false,
+        };
+        typed.slot_ty.get(slot) == Some(&VTy::Ref)
+            && match cells.slot_elems.get(slot) {
+                Some(Elem::Obj(_) | Elem::Footprint) => false,
+                // A drawing, unless the host also hands out arrays.
+                Some(Elem::Opaque) => host_arrays,
+                _ => true,
+            }
+    };
+    if !code.iter().any(history_read)
+        || !code.iter().any(|instr| {
+            matches!(instr, CsilInstr::CallCollection { func, .. }
+            if func.writes_receiver() || matches!(func, F::InternalDistanceScan))
+        })
+    {
+        return false;
+    }
+    let mut slots = vec![false; typed.slot_ty.len()];
+    let mut entry: Vec<Option<Vec<bool>>> = vec![None; blocks.len()];
+    let Some(first) = entry.first_mut() else {
+        return false;
+    };
+    *first = Some(Vec::new());
+    for _ in 0..HISTORY_PASSES {
+        let mut changed = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let Some(mut stack) = entry[index].clone() else {
+                continue;
+            };
+            for instr in &code[block.start..block.end] {
+                let Ok(effect) = instr.resolve_stack_effect(&program.ta_states) else {
+                    return true;
+                };
+                let pops = effect.pops as usize;
+                let Some(base) = stack.len().checked_sub(pops) else {
+                    return true;
+                };
+                let mut read_only = match instr {
+                    CsilInstr::ReadUserSlot { slot, .. }
+                    | CsilInstr::ReadUserSlotDynamic { slot } => {
+                        history_read(instr) || slots.get(*slot as usize) == Some(&true)
+                    }
+                    _ => false,
+                };
+                if stack[base..].contains(&true) {
+                    match instr {
+                        CsilInstr::Pop => {}
+                        CsilInstr::Dup | CsilInstr::Select => read_only = true,
+                        CsilInstr::StoreUserSlotCurrent { slot } => {
+                            let Some(cell) = slots.get_mut(*slot as usize) else {
+                                return true;
+                            };
+                            changed |= !*cell;
+                            *cell = true;
+                        }
+                        // A read-only argument anywhere but the receiver could
+                        // be stored inside another object or used as a scan
+                        // output.
+                        CsilInstr::CallCollection { func, .. }
+                            if !func.writes_receiver()
+                                && !matches!(func, F::InternalDistanceScan)
+                                && !stack[base + 1..].contains(&true) =>
+                        {
+                            read_only = matches!(func, F::ArraySlice);
+                        }
+                        // A pure function such as `na` or `str.tostring` only
+                        // reads its arguments. `nz` can give one back.
+                        CsilInstr::CallPure { func, .. } => {
+                            read_only = matches!(func, PureFunc::Nz);
+                        }
+                        _ => return true,
+                    }
+                }
+                stack.truncate(base);
+                stack.extend(std::iter::repeat_n(read_only, effect.pushes as usize));
+            }
+            let (next, other) = match term[index] {
+                Term::Fall(next) | Term::Jump(next) => (Some(next), None),
+                Term::Branch { taken, fall } => (Some(taken), Some(fall)),
+                Term::Return => (None, None),
+            };
+            for next in next.into_iter().chain(other) {
+                match &mut entry[next] {
+                    cell @ None => {
+                        *cell = Some(stack.clone());
+                        changed = true;
+                    }
+                    Some(known) if known.len() == stack.len() => {
+                        for (cell, &value) in known.iter_mut().zip(&stack) {
+                            changed |= value && !*cell;
+                            *cell |= value;
+                        }
+                    }
+                    Some(_) => return true,
+                }
+            }
+        }
+        if !changed {
+            return false;
+        }
+    }
+    true
 }
 
 /// The scalar lane a `map.new` type tag names (`pinewasm_mir::ElemType`

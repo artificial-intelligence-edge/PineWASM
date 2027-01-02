@@ -46,7 +46,7 @@ fn tag_of(vm: &Vm, value: &Value) -> Tag {
         Value::Float(_) => Tag::Is(Lane::F64),
         Value::String(_) => Tag::Is(Lane::Str),
         Value::Color { .. } => Tag::Is(Lane::Color),
-        Value::Ref(handle) => match vm.heap.get(*handle) {
+        Value::Ref(handle) | Value::HistoricalRef(handle) => match vm.heap.get(*handle) {
             Some(HeapObj::Object { type_id, .. }) => Tag::Is(Lane::Obj(*type_id)),
             _ => Tag::Is(Lane::Ref),
         },
@@ -63,7 +63,7 @@ fn fits(vm: &Vm, value: &Value, tag: Tag) -> bool {
         (Value::Float(_), Tag::Is(lane)) => lane == Lane::F64,
         (Value::String(_), Tag::Is(lane)) => lane == Lane::Str,
         (Value::Color { .. }, Tag::Is(lane)) => lane == Lane::Color,
-        (Value::Ref(handle), Tag::Is(lane)) => match lane {
+        (Value::Ref(handle) | Value::HistoricalRef(handle), Tag::Is(lane)) => match lane {
             Lane::Ref => true,
             Lane::Obj(declared) => matches!(
                 vm.heap.get(*handle),
@@ -82,7 +82,7 @@ fn kind(value: &Value) -> &'static str {
         Value::Float(_) => "float",
         Value::String(_) => "string",
         Value::Color { .. } => "color",
-        Value::Ref(_) => "ref",
+        Value::Ref(_) | Value::HistoricalRef(_) => "ref",
     }
 }
 

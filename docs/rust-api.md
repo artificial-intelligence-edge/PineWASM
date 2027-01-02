@@ -701,6 +701,7 @@ field Value::Color.r
 field Value::Color.t
 field Value::DisplacedTable.0
 field Value::Float.0
+field Value::HistoricalRef.0
 field Value::Int.0
 field Value::Ref.0
 field Value::String.0
@@ -1130,6 +1131,7 @@ variant Value::Bool
 variant Value::Color
 variant Value::DisplacedTable
 variant Value::Float
+variant Value::HistoricalRef
 variant Value::Int
 variant Value::Na
 variant Value::Ref

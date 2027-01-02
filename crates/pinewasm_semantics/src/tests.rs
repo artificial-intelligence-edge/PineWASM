@@ -6150,6 +6150,132 @@ fn str_split_non_string_arg_is_e0234() {
 }
 
 #[test]
+fn historical_collection_mutators_reject_the_receiver() {
+    let setup = "indicator(\"History\")\na=array.from(1)\nm=map.new<string,int>()\nz=matrix.new<int>(1,1,0)\n";
+    for call in [
+        "array.push(a[1], 9)",
+        "array.pop(a[1])",
+        "array.set(a[1], 0, 9)",
+        "array.clear(a[1])",
+        "array.shift(a[1])",
+        "array.unshift(a[1], 9)",
+        "array.insert(a[1], 0, 9)",
+        "array.remove(a[1], 0)",
+        "array.reverse(a[1])",
+        "array.concat(a[1], a)",
+        "array.fill(a[1], 9)",
+        "array.sort(a[1])",
+        "map.put(m[1], \"x\", 1)",
+        "map.remove(m[1], \"x\")",
+        "map.clear(m[1])",
+        "map.put_all(m[1], m)",
+        "matrix.set(z[1], 0, 0, 9)",
+        "matrix.fill(z[1], 9)",
+        "matrix.add_row(z[1])",
+        "matrix.add_col(z[1])",
+        "matrix.remove_row(z[1], 0)",
+        "matrix.remove_col(z[1], 0)",
+        "matrix.swap_rows(z[1], 0, 0)",
+        "matrix.swap_columns(z[1], 0, 0)",
+        "matrix.reverse(z[1])",
+        "matrix.reshape(z[1], 1, 1)",
+        "matrix.concat(z[1], z)",
+        "matrix.sort(z[1])",
+    ] {
+        let source = format!("{setup}if bar_index > 0\n    {call}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0235"],
+            "{call}: {diagnostics:?}"
+        );
+        let error = diagnostic_with_code(&diagnostics, "E0235");
+        assert!(
+            error.message.contains("previous-bar ID"),
+            "{call}: {error:?}"
+        );
+        let span = error.labels[0].span;
+        let receiver = &source[span.start as usize..span.end as usize];
+        assert!(
+            matches!(receiver, "a[1]" | "m[1]" | "z[1]"),
+            "{call}: {receiver}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_aliases_follow_the_access_path() {
+    for operation in [
+        "(a[1]).push(9)",
+        "array.push(value=1, id=a[1])",
+        "b=a[1]\nc=b\nc.push(9)",
+        "b=a[1]\nb[0].push(9)",
+        "b=a\nb:=a[1]\nb.push(9)",
+        "b=a\nif bar_index>0\n    b:=a[1]\n    b.push(9)",
+        "b=a\nif close>0\n    b:=a[1]\nelse\n    b:=a[2]\nb.push(9)",
+        "b=close>0?a[1]:a[2]\nb.push(9)",
+        "b=true?a[1]:a\nb.push(9)",
+        "b=a\nif true\n    b:=a[1]\nb.push(9)",
+        "b=a[1]\nn=input.int(0)\nb[n].push(9)",
+        "array.push(a[close>0?1:2],9)",
+        "plot(bar_index==1?a[a[1].pop()].size():0)",
+        "while a[1].pop()==1\n    break",
+        "for i=0 to a[1].pop()\n    a.push(i)",
+        "for i=0 to 1\n    b=a[1]\n    b.push(7)",
+        "b=array.slice(a[1],0,1)\nb.set(0,9)",
+        "const int n=1\narray.push(a[n],9)",
+        "array.push(array.copy(a)[1],9)",
+        "array.push((bar_index>0?a:a)[1],9)",
+        "mut(a[1])",
+        "array.push(id(a[1]),9)",
+        "plot(bar_index==1?(a[1]).pop():0)",
+        "(m[1]).put(\"x\",2)",
+        "(z[1]).set(0,0,8)",
+    ] {
+        let source = format!("indicator(\"History\")\nmut(array<int> q) => q.push(8)\nid(array<int> q) => q\nvar a=array.from(0)\nm=map.new<string,int>()\nz=matrix.new<int>(1,1,0)\n{operation}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert_eq!(
+            error_codes(&diagnostics),
+            ["E0235"],
+            "{operation}: {diagnostics:?}"
+        );
+        assert!(
+            diagnostic_with_code(&diagnostics, "E0235")
+                .message
+                .contains("previous-bar ID"),
+            "{operation}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn historical_collection_reads_copies_and_current_ids_stay_usable() {
+    for operation in [
+        "plot(bar_index==0?na:(a[1]).get(0))",
+        "plot((m[1]).get(\"x\"))\nplot((z[1]).get(0,0))",
+        "b=a[1]\na.push(9)\nplot(b.size())",
+        "b=a\nb.push(9)\na[0].push(4)",
+        "b=a[1]\nb:=a\nb.push(9)",
+        "b=false?a[1]:a\nb.push(9)",
+        "b=a[1]\nif true\n    b:=a\nb.push(9)",
+        "b=a[1]\nif close>0\n    b=a\n    b.push(9)",
+        "b=a[1]\nif close>0\n    b:=a\nif close>0\n    b.push(9)",
+        "b=a[1]\nfor i=0 to 1\n    b:=a\n    b.push(9)\nb.push(3)",
+        "b=array.copy(a[1])\nb.push(9)",
+        "b=array.slice(a[1],0,1).copy()\nb.set(0,9)",
+        "b=map.copy(m[1])\nb.put(\"x\",3)",
+        "b=matrix.copy(z[1])\nb.set(0,0,9)",
+        "array.concat(a,a[1])\nmap.put_all(m,m[1])\nmatrix.concat(z,z[1])",
+        "n=input.int(0)\narray.push(a[n],9)",
+        "l=line.new(bar_index,high,bar_index+1,low)\nline.delete(l[1])",
+    ] {
+        let source = format!("indicator(\"History\")\nvar a=array.from(0)\nm=map.new<string,int>()\nz=matrix.new<int>(1,1,0)\n{operation}\nplot(close)\n");
+        let (_, diagnostics) = check(&source);
+        assert!(!has_errors(&diagnostics), "{operation}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn array_join_rejects_bool_array() {
     let (_, diagnostics) =
         check("indicator(\"C\")\na = array.new_bool(0)\nx = array.join(a, \",\")\nplot(close)\n");

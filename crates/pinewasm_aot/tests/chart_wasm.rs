@@ -543,6 +543,31 @@ plot(a.sum() + 9223372036854775807)
 }
 
 #[test]
+fn linked_charts_preserve_historical_collection_restrictions() {
+    for (init, write) in [
+        ("array.from(0)", "b.set(0, 7)"),
+        ("map.new<int, int>()", "b.put(0, 7)"),
+        ("matrix.new<int>(1, 1, 0)", "b.set(0, 0, 7)"),
+    ] {
+        let source = format!("//@version=6\nindicator(\"History\")\nvar a = {init}\nb = bar_index > 1 ? a[1] : a\n{write}\nplot(close)\n");
+        let program = compile_csil(&source);
+        let reference = run(&program, &synthetic_data(4), &RunOptions::default());
+        assert_eq!(reference.errors.len(), 1, "{source}");
+        assert!(reference.errors[0].message.contains("previous-bar ID"));
+        assert_eq!(
+            compile_chart_wasm_program(&program).unwrap_err(),
+            AotError::UnsupportedOpcode("historical collection mutation".into()),
+            "{source}"
+        );
+    }
+    assert_source_matches(
+        "indicator(\"Read\")\nvar a = array.from(0)\na.push(9)\nplot(bar_index > 0 ? a[1].size() : 0)\n",
+        &RunOptions::default(),
+        &[1, 9],
+    );
+}
+
+#[test]
 fn calendar_offsets_in_linked_charts_match_the_interpreter() {
     const DAY: i64 = 86_400_000;
     const MINUTE: i64 = 60_000;

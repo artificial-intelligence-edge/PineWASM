@@ -2607,6 +2607,42 @@ pub enum CollectionFunc {
 }
 
 impl CollectionFunc {
+    /// Whether the first operand is a collection modified by this call.
+    pub fn writes_receiver(self) -> bool {
+        use CollectionFunc as F;
+        matches!(
+            self,
+            F::ArrayPush
+                | F::ArrayPop
+                | F::ArraySet
+                | F::ArrayClear
+                | F::ArrayShift
+                | F::ArrayUnshift
+                | F::ArrayInsert
+                | F::ArrayRemove
+                | F::ArrayReverse
+                | F::ArrayConcat
+                | F::ArrayFill
+                | F::ArraySort
+                | F::MapPut
+                | F::MapRemove
+                | F::MapClear
+                | F::MapPutAll
+                | F::MatrixSet
+                | F::MatrixFill
+                | F::MatrixAddRow
+                | F::MatrixAddCol
+                | F::MatrixRemoveRow
+                | F::MatrixRemoveCol
+                | F::MatrixSwapRows
+                | F::MatrixSwapColumns
+                | F::MatrixReverse
+                | F::MatrixReshape
+                | F::MatrixConcat
+                | F::MatrixSort
+        )
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             CollectionFunc::InternalDistanceScanEligible => "internal.distance_scan_eligible",
