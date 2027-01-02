@@ -354,17 +354,16 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         if self.in_local_scope() || self.ternary_operand_depth > 0 {
-            let place = if self.in_local_scope() {
-                "local scope"
+            if self.in_local_scope() {
+                self.report_global_only_call(&callee.name, span);
             } else {
-                "a ternary operand"
-            };
-            self.error(
-                codes::E0254,
-                format!("Cannot use \"{}\" in {place}", callee.name),
-                span,
-                "plot-family calls are only allowed in global scope",
-            );
+                self.error(
+                    codes::E0254,
+                    format!("Cannot use \"{}\" in a ternary operand", callee.name),
+                    span,
+                    "plot-family calls are only allowed in global scope",
+                );
+            }
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }

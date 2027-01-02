@@ -33,6 +33,7 @@ mod stmts;
 mod suggestions;
 mod ta;
 mod ta_input_rows;
+mod uncalled_functions;
 
 pub use registry::{
     generic_input_source_params, BuiltinConstant, BuiltinFunction, BuiltinFunctionKind,
@@ -663,8 +664,10 @@ struct Analyzer<'r> {
     /// The pivot widths that a second analysis of the script may fold; `None`
     /// in the first one.
     kept_widths: Option<HashSet<Site>>,
-    /// Definition-only lexical scans are independent of call-site arguments.
-    temporal_summarized_functions: HashSet<Span>,
+    /// The definitions of the functions and methods whose bodies a call
+    /// analyzed. A scan that depends on the definition alone runs once for each
+    /// of them, and [`Self::check_uncalled_functions`] checks the others.
+    analyzed_functions: HashSet<Span>,
     /// Built-in variables the script declares a variable over, by name, at
     /// the first declaration (shadowing).
     shadowed_builtins: HashMap<String, Span>,
@@ -864,6 +867,9 @@ pub struct LibUnit {
     /// The library's own `import`s, mapping each local alias to the arena index
     /// of the imported unit. A body's `alias.fn(...)` resolves through this map.
     pub imports: HashMap<String, usize>,
+    /// The aliases of the library's `import`s whose path was not in the source
+    /// map. They are not in [`Self::imports`].
+    pub unresolved_imports: HashSet<String>,
 }
 
 /// The full set of libraries linked into one compile, as a flat arena.
@@ -1526,7 +1532,7 @@ impl<'r> Analyzer<'r> {
             temporal_fixedness: std::cell::RefCell::default(),
             folded_widths: Vec::new(),
             kept_widths: None,
-            temporal_summarized_functions: HashSet::new(),
+            analyzed_functions: HashSet::new(),
             shadowed_builtins: HashMap::new(),
             builtin_reads: HashMap::new(),
             ternary_branch_depth: 0,
@@ -2057,6 +2063,7 @@ impl<'r> Analyzer<'r> {
         let mut body = self.analyze_program(program);
         debug_assert!(self.arg_order_hoisting.is_empty());
         self.check_unevaluated_defaults();
+        self.check_uncalled_functions(program);
         // Prepend every used library's global-init statements so a
         // library-scoped global's slot is initialized before any call site — in
         // the main body or in another library — reads it.

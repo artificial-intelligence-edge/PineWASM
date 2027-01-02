@@ -3,6 +3,7 @@
 //! variable declarations and (re)assignment, tuple destructuring, expression
 //! statements, and the `if`/`switch`/`for`/`while` statement forms.
 
+use crate::exprs::{declared_below_note, head_segment};
 use crate::loop_value::LoopValue;
 use crate::outputs::repeatable;
 use crate::while_condition::{ConditionStatements, LoopTest};
@@ -37,6 +38,24 @@ impl ConstArgType {
             ConstArgType::String => "string",
         }
     }
+}
+
+/// Why a `:=` target cannot be assigned.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Unassignable {
+    /// A built-in series that no variable shadows.
+    BuiltIn(BuiltinSeries),
+    /// No variable of that name can be seen here. `declared_below` tells that a
+    /// global of that name is declared below the function.
+    Unknown { declared_below: bool },
+    /// A global, inside a function.
+    Global,
+    /// A parameter of the function.
+    Parameter,
+    /// The counter of an enclosing `for`.
+    Counter,
+    /// A variable declared `const`.
+    Const,
 }
 
 impl<'r> Analyzer<'r> {
@@ -1063,9 +1082,8 @@ impl<'r> Analyzer<'r> {
     /// with the same name and the same signature (parameter count and
     /// declared types) is `E0224`, and a duplicate parameter name within one
     /// definition is `E0224`. Definitions whose signatures differ are
-    /// overloads of one name. `plot`/`indicator` inside a body is checked at
-    /// expansion time (an inlined body runs in statement context, so the
-    /// effect-call rules apply there).
+    /// overloads of one name. A body is checked where a call expands it, and
+    /// by [`Self::check_uncalled_functions`] when no call does.
     pub(crate) fn collect_functions(&mut self, program: &ast::Program) {
         for item in &program.items {
             let ast::Item::FuncDef(def) = item else {
@@ -2374,62 +2392,14 @@ impl<'r> Analyzer<'r> {
             .lookup_series(&name.name)
             .filter(|_| self.lookup_variable(&name.name).is_none())
         {
-            self.error(
-                codes::E0217,
-                format!("cannot reassign built-in series `{}`", series.name()),
-                name.span,
-                "built-in series are read-only",
-            );
+            self.report_unassignable(name, Unassignable::BuiltIn(series));
             return None;
         }
         let Some(symbol_id) = self.lookup_variable(&name.name) else {
-            if self.registry.lookup_function(&name.name).is_some() {
-                self.error(
-                    codes::E0217,
-                    format!(
-                        "cannot reassign `{}`: it is a built-in function, not a variable",
-                        name.name
-                    ),
-                    name.span,
-                    "function names are not assignable",
-                );
-            } else if name.name == DISCARD_NAME {
-                self.error(
-                    codes::E0217,
-                    "cannot reassign `_`: a variable named `_` is unused by definition",
-                    name.span,
-                    "give the variable a name to change its value",
-                );
-            } else if let Some(head) = name
-                .name
-                .split('.')
-                .next()
-                .filter(|head| self.global_declared_below_function(head).is_some())
-            {
-                // Declared later or not, a global may not be rebound inside a
-                // function; report that rather than "undeclared".
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        codes::E0217,
-                        format!("cannot reassign global variable `{head}` inside a function"),
-                    )
-                    .with_label(
-                        name.span,
-                        "this binding belongs to a scope outside the current function",
-                    )
-                    .with_note(crate::exprs::declared_below_note(head)),
-                );
-            } else {
-                self.error(
-                    codes::E0217,
-                    format!(
-                        "cannot reassign undeclared variable `{}`; declare it first with `=`",
-                        name.name
-                    ),
-                    name.span,
-                    "not declared in any enclosing scope",
-                );
-            }
+            let declared_below = self
+                .global_declared_below_function(head_segment(&name.name))
+                .is_some();
+            self.report_unassignable(name, Unassignable::Unknown { declared_below });
             return None;
         };
 
@@ -2442,24 +2412,11 @@ impl<'r> Analyzer<'r> {
                 .skip(scope_base)
                 .any(|scope| scope.get(&name.name).is_some_and(|id| *id == symbol_id));
             if !owned_binding {
-                self.error(
-                    codes::E0217,
-                    format!(
-                        "cannot reassign global variable `{}` inside a function",
-                        name.name
-                    ),
-                    name.span,
-                    "this binding belongs to a scope outside the current function",
-                );
+                self.report_unassignable(name, Unassignable::Global);
                 return None;
             }
             if self.function_parameters.contains(&symbol_id) {
-                self.error(
-                    codes::E0217,
-                    format!("cannot reassign function parameter `{}`", name.name),
-                    name.span,
-                    "a function may not reassign its parameters; assign a local copy",
-                );
+                self.report_unassignable(name, Unassignable::Parameter);
                 return None;
             }
         }
@@ -2478,12 +2435,7 @@ impl<'r> Analyzer<'r> {
         if let Some((qualifier, declared_depth)) = self.declared_qualifiers.get(&symbol_id).copied()
         {
             if qualifier == Qualifier::Const {
-                self.error(
-                    codes::E0217,
-                    format!("cannot reassign const variable `{}`", name.name),
-                    name.span,
-                    "const declarations cannot be rebound",
-                );
+                self.report_unassignable(name, Unassignable::Const);
                 return None;
             }
             // A write in a block nested below the declaration makes the
@@ -2513,12 +2465,7 @@ impl<'r> Analyzer<'r> {
         // The loop counter is immutable inside its own body: a `:=` that
         // resolves to a loop counter is `E0217`.
         if self.loop_counters.contains(&symbol_id) {
-            self.error(
-                codes::E0217,
-                format!("cannot reassign the loop counter `{}`", name.name),
-                name.span,
-                "the loop controls this variable",
-            );
+            self.report_unassignable(name, Unassignable::Counter);
             return None;
         }
 
@@ -2633,6 +2580,65 @@ impl<'r> Analyzer<'r> {
             init: false,
             span,
         })
+    }
+
+    /// Report a `:=` target that cannot be assigned (`E0217`).
+    pub(crate) fn report_unassignable(&mut self, target: &ast::Ident, why: Unassignable) {
+        let name = &target.name;
+        let mut note = None;
+        let (message, label) = match why {
+            Unassignable::BuiltIn(series) => (
+                format!("cannot reassign built-in series `{}`", series.name()),
+                "built-in series are read-only",
+            ),
+            Unassignable::Unknown { .. } if self.registry.lookup_function(name).is_some() => (
+                format!("cannot reassign `{name}`: it is a built-in function, not a variable"),
+                "function names are not assignable",
+            ),
+            Unassignable::Unknown { .. } if name == DISCARD_NAME => (
+                "cannot reassign `_`: a variable named `_` is unused by definition".to_string(),
+                "give the variable a name to change its value",
+            ),
+            // Declared later or not, a global may not be rebound inside a
+            // function; report that rather than "undeclared".
+            Unassignable::Unknown {
+                declared_below: true,
+            } => {
+                let head = head_segment(name);
+                note = Some(declared_below_note(head));
+                (
+                    format!("cannot reassign global variable `{head}` inside a function"),
+                    "this binding belongs to a scope outside the current function",
+                )
+            }
+            Unassignable::Unknown {
+                declared_below: false,
+            } => (
+                format!("cannot reassign undeclared variable `{name}`; declare it first with `=`"),
+                "not declared in any enclosing scope",
+            ),
+            Unassignable::Global => (
+                format!("cannot reassign global variable `{name}` inside a function"),
+                "this binding belongs to a scope outside the current function",
+            ),
+            Unassignable::Parameter => (
+                format!("cannot reassign function parameter `{name}`"),
+                "a function may not reassign its parameters; assign a local copy",
+            ),
+            Unassignable::Const => (
+                format!("cannot reassign const variable `{name}`"),
+                "const declarations cannot be rebound",
+            ),
+            Unassignable::Counter => (
+                format!("cannot reassign the loop counter `{name}`"),
+                "the loop controls this variable",
+            ),
+        };
+        let mut diag = Diagnostic::error(codes::E0217, message).with_label(target.span, label);
+        if let Some(note) = note {
+            diag = diag.with_note(note);
+        }
+        self.diagnostics.push(diag);
     }
 
     /// `[a, b, c] = expr` — a destructuring declaration. The RHS must be a
@@ -3011,12 +3017,7 @@ impl<'r> Analyzer<'r> {
                 match func.kind {
                     BuiltinFunctionKind::Plot => {
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "plot-family calls are only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }
@@ -3027,12 +3028,7 @@ impl<'r> Analyzer<'r> {
                         });
                     }
                     BuiltinFunctionKind::Indicator => {
-                        self.error(
-                            codes::E0214,
-                            "`indicator(...)` must appear at the top level of the script",
-                            *call_span,
-                            "not allowed inside blocks",
-                        );
+                        self.report_local_indicator_call(*call_span);
                         return None;
                     }
                     BuiltinFunctionKind::MaxBarsBack => {
@@ -3052,12 +3048,7 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::AlertCondition => {
                         // Global-only like the plot family.
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "alertcondition() is only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }
@@ -3069,12 +3060,7 @@ impl<'r> Analyzer<'r> {
                     }
                     BuiltinFunctionKind::Display(kind) => {
                         if self.in_local_scope() {
-                            self.error(
-                                codes::E0254,
-                                format!("Cannot use \"{}\" in local scope", func.name),
-                                *call_span,
-                                "plot-family calls are only allowed in global scope",
-                            );
+                            self.report_global_only_call(func.name, *call_span);
                             for arg in args {
                                 let _ = self.analyze_expr(&arg.value);
                             }
@@ -3212,6 +3198,16 @@ impl<'r> Analyzer<'r> {
             expr: expr_hir,
             span,
         })
+    }
+
+    /// Report an `indicator(...)` call outside the global scope (`E0214`).
+    pub(crate) fn report_local_indicator_call(&mut self, span: Span) {
+        self.error(
+            codes::E0214,
+            "`indicator(...)` must appear at the top level of the script",
+            span,
+            "not allowed inside blocks",
+        );
     }
 
     /// Analyze a `max_bars_back(var, num)` statement. It normally produces no

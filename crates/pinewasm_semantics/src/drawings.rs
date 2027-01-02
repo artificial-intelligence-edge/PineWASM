@@ -305,12 +305,7 @@ impl<'r> Analyzer<'r> {
         // two dots; the rest have one.
         let (kind, member) = self.split_drawing_callee(&callee.name)?;
         if pinewasm_hir::drawing::drawing_function_spec(&callee.name).is_none() {
-            self.error(
-                codes::E0238,
-                format!("`{}` has no member `{member}`", kind.namespace()),
-                callee.span,
-                "unknown drawing-object member",
-            );
+            self.report_unknown_drawing_member(kind, &member, callee.span);
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -408,6 +403,21 @@ impl<'r> Analyzer<'r> {
             let _ = self.analyze_expr(&arg.value);
         }
         Some(self.error_expr(span))
+    }
+
+    /// Report a member that a drawing namespace does not have (`E0238`).
+    pub(crate) fn report_unknown_drawing_member(
+        &mut self,
+        kind: DrawKind,
+        member: &str,
+        span: Span,
+    ) {
+        self.error(
+            codes::E0238,
+            format!("`{}` has no member `{member}`", kind.namespace()),
+            span,
+            "unknown drawing-object member",
+        );
     }
 
     /// Resolve a dotted callee to `(DrawKind, member)` if it names a drawing

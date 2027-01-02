@@ -382,12 +382,7 @@ impl<'r> Analyzer<'r> {
                 // `Name` is an enum but has no such member: a targeted E0239
                 // (a bare `Name.typo`, not a chained `Name.member.x`).
                 if !member.contains('.') {
-                    self.error(
-                        codes::E0239,
-                        format!("enum `{enum_name}` has no member `{member}`"),
-                        ident.span,
-                        format!("`{enum_name}` has no member named `{member}`"),
-                    );
+                    self.report_unknown_enum_member(&enum_name, member, ident.span);
                     return self.error_expr(ident.span);
                 }
             }
@@ -619,29 +614,49 @@ impl<'r> Analyzer<'r> {
                 ident.span,
                 format!("write `{}(...)`", ident.name),
             );
-        } else if ident.name == DISCARD_NAME {
+        } else {
+            let declared_below = self
+                .global_declared_below_function(head_segment(&ident.name))
+                .is_some();
+            self.report_unknown_identifier(ident, declared_below);
+        }
+        self.error_expr(ident.span)
+    }
+
+    /// Report a member that the enum does not have (`E0239`).
+    pub(crate) fn report_unknown_enum_member(&mut self, enum_name: &str, member: &str, span: Span) {
+        self.error(
+            codes::E0239,
+            format!("enum `{enum_name}` has no member `{member}`"),
+            span,
+            format!("`{enum_name}` has no member named `{member}`"),
+        );
+    }
+
+    /// Report a value name that means nothing here (`E0201`). `declared_below`
+    /// tells that a global of that name is declared below the function.
+    pub(crate) fn report_unknown_identifier(&mut self, ident: &ast::Ident, declared_below: bool) {
+        if ident.name == DISCARD_NAME {
             self.error(
                 codes::E0201,
                 "a variable named `_` cannot be read",
                 ident.span,
                 "`_` marks an unused value; give the variable a name to use it",
             );
-        } else {
-            let mut diag =
-                Diagnostic::error(codes::E0201, format!("unknown identifier `{}`", ident.name))
-                    .with_label(ident.span, "not found in this scope");
-            if let Some(suggestion) = self.suggestions.builtin(self.registry, &ident.name) {
-                diag = diag.with_note(format!("did you mean `{suggestion}`?"));
-            }
-            let head = ident.name.split('.').next().unwrap_or(&ident.name);
-            if self.global_declared_below_function(head).is_some() {
-                diag = diag.with_note(declared_below_note(head));
-            } else if ident.name.contains('.') {
-                diag = diag.with_note(NAMESPACE_NOTE);
-            }
-            self.diagnostics.push(diag);
+            return;
         }
-        self.error_expr(ident.span)
+        let mut diag =
+            Diagnostic::error(codes::E0201, format!("unknown identifier `{}`", ident.name))
+                .with_label(ident.span, "not found in this scope");
+        if let Some(suggestion) = self.suggestions.builtin(self.registry, &ident.name) {
+            diag = diag.with_note(format!("did you mean `{suggestion}`?"));
+        }
+        if declared_below {
+            diag = diag.with_note(declared_below_note(head_segment(&ident.name)));
+        } else if ident.name.contains('.') {
+            diag = diag.with_note(NAMESPACE_NOTE);
+        }
+        self.diagnostics.push(diag);
     }
 
     /// The variable `name` refers to here, searching scopes innermost first.
@@ -3308,8 +3323,13 @@ impl<'r> Analyzer<'r> {
 /// definition at `definition`. Both are spans in one source: a script's
 /// functions see its globals and a library's functions see the library's.
 /// A declaration in another source is never treated as above.
-fn declared_above(declaration: Span, definition: Span) -> bool {
+pub(crate) fn declared_above(declaration: Span, definition: Span) -> bool {
     declaration.source == definition.source && declaration.end <= definition.start
+}
+
+/// The part of a dotted name before its first dot, or the whole name.
+pub(crate) fn head_segment(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
 }
 
 /// The note on a diagnostic for a global that a function cannot see because

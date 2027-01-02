@@ -3040,9 +3040,15 @@ plot(l.set_xy(tag(),tag()))
 
 #[test]
 fn computed_method_arguments_never_retry_an_error_or_the_selected_body() {
+    // A call with a refused argument does not reach the body, whose own names are
+    // then checked once, like those of a method that nothing calls.
     for (signature, first, missing) in [
-        ("string x, string y", "absent()", "absent"),
-        ("int x, int y", "zero()", "badBody"),
+        (
+            "string x, string y",
+            "absent()",
+            &["unknown function `absent`", "unknown function `badBody`"][..],
+        ),
+        ("int x, int y", "zero()", &["unknown function `badBody`"]),
     ] {
         let source=format!("//@version=6\nindicator(\"No retry\")\nmethod set(array<int> self, {signature}) => badBody()\na = array.from(0)\nzero() => 0\na.set({first}, zero())\nplot(close)");
         let result = compile(&source, CompileOptions::default());
@@ -3053,8 +3059,7 @@ fn computed_method_arguments_never_retry_an_error_or_the_selected_body() {
             .filter(|d| d.is_error())
             .map(|d| d.message.as_str())
             .collect();
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert!(messages[0].contains(missing), "{messages:?}");
+        assert_eq!(messages, missing);
     }
 }
 
