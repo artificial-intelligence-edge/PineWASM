@@ -515,7 +515,15 @@ impl<'s> Parser<'s> {
     // -- grammar ------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
-        let mut directives = std::mem::take(&mut self.directives).into_iter().peekable();
+        let mut directives = std::mem::take(&mut self.directives);
+        // With an exact version line in the script, the other spellings are
+        // comments. They can state the release number of the script itself.
+        if directives.iter().any(|d| self.is_exact_version_line(*d)) {
+            directives.retain(|d| {
+                d.kind != TokenKind::VersionDirective || self.is_exact_version_line(*d)
+            });
+        }
+        let mut directives = directives.into_iter().peekable();
         let first = self.peek().span;
         let start_span = directives
             .peek()
@@ -566,7 +574,9 @@ impl<'s> Parser<'s> {
             }
         }
 
-        if version.as_ref().is_some_and(|v| v.version < 6) {
+        // A version line in another spelling is no reason to refuse the block
+        // here: the number can be the release of the script or library itself.
+        if version.as_ref().is_some_and(|v| v.exact && v.version < 6) {
             if let Some(span) = self.once_keyword_spans.first().copied() {
                 self.error(span, "`once` blocks require version 6");
             }
@@ -580,6 +590,10 @@ impl<'s> Parser<'s> {
         }
     }
 
+    fn is_exact_version_line(&self, directive: Token) -> bool {
+        self.text(directive).starts_with("//@version=")
+    }
+
     /// Take the version or the alert message from a directive line. The first
     /// version applies, with warning W0005 on a repeated one, and the last
     /// alert message.
@@ -591,7 +605,10 @@ impl<'s> Parser<'s> {
     ) {
         if directive.kind == TokenKind::AlertMessageDirective {
             let text = self.text(directive);
-            if let Some(message) = text.strip_prefix("//@strategy_alert_message=") {
+            if let Some(message) = text
+                .strip_prefix("//@strategy_alert_message")
+                .and_then(|rest| rest.strip_prefix([' ', '\t', '=']))
+            {
                 *strategy_alert_message = Some(message.trim().to_string());
             }
         } else if version.is_some() {
@@ -606,7 +623,7 @@ impl<'s> Parser<'s> {
 
     fn parse_version_directive(&mut self, token: Token) -> Option<VersionDirective> {
         let text = self.text(token);
-        let value = text.strip_prefix("//@version=").and_then(|rest| {
+        let value = text.split_once('=').and_then(|(_, rest)| {
             let digits: String = rest
                 .trim()
                 .chars()
@@ -621,6 +638,7 @@ impl<'s> Parser<'s> {
         match value {
             Some(version) => Some(VersionDirective {
                 version,
+                exact: self.is_exact_version_line(token),
                 span: token.span,
             }),
             None => {
@@ -1503,7 +1521,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = name_token.span.to(close.span);
-        self.expect_end_of_line();
+        self.expect_separator_or_end_of_line();
         Some(IndicatorDecl { args, span })
     }
 
@@ -1525,7 +1543,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = name_token.span.to(close.span);
-        self.expect_end_of_line();
+        self.expect_separator_or_end_of_line();
         Some(StrategyDecl { args, span })
     }
 
@@ -1548,7 +1566,7 @@ impl<'s> Parser<'s> {
             }
         };
         let span = name_token.span.to(close.span);
-        self.expect_end_of_line();
+        self.expect_separator_or_end_of_line();
         Some(LibraryDecl { args, span })
     }
 
@@ -2373,9 +2391,15 @@ impl<'s> Parser<'s> {
             self.expect_line_end_after_bracket();
             return;
         }
-        // Several one-line statements may share a line, separated by a
-        // comma (`a = 1, b = 2`). The parser also accepts a trailing comma
-        // before the line end; it simply ends the statement (`x := 1,`).
+        self.expect_separator_or_end_of_line();
+    }
+
+    /// End a one-line statement, or the `indicator`, `strategy` or `library`
+    /// declaration, at a `,` or at the line end. Several of them may share a
+    /// line, separated by a comma (`a = 1, b = 2`). A trailing comma before
+    /// the line end is accepted too; it simply ends the statement
+    /// (`x := 1,`).
+    fn expect_separator_or_end_of_line(&mut self) {
         if self.eat(TokenKind::Comma).is_some()
             && !matches!(
                 self.peek_kind(),
@@ -2416,8 +2440,9 @@ impl<'s> Parser<'s> {
     }
 
     /// Consume the Newline that ends a line-oriented construct (a statement,
-    /// a declaration, a type field, an enum member), diagnosing trailing
-    /// garbage. Unlike [`Self::expect_end_of_stmt`], a `,` is not accepted.
+    /// an import, a type field, an enum member), diagnosing trailing garbage.
+    /// Unlike [`Self::expect_separator_or_end_of_line`], a `,` is not
+    /// accepted.
     fn expect_end_of_line(&mut self) {
         match self.peek_kind() {
             TokenKind::Newline => {
@@ -3241,6 +3266,9 @@ impl<'s> Parser<'s> {
 
     fn parse_postfix_chain(&mut self, outer_reach: u32) -> Option<Expr> {
         let mut expr = self.parse_primary()?;
+        // Keep parsing the chain so its normal depth guard and error recovery
+        // still apply. Report only the first repeated history operator.
+        let mut repeated_history = None;
         // Postfix chaining is a loop, not recursion, so it never grows the
         // parser stack — but each `[...]`, `(...)`, `.method(...)` and
         // `.field` wraps `expr` in another AST node, and a long chain like
@@ -3264,7 +3292,11 @@ impl<'s> Parser<'s> {
             }
             match self.peek_kind() {
                 TokenKind::LBracket => {
-                    self.bump();
+                    let open = self.bump();
+                    // A group, field or method produces a new target.
+                    if matches!(expr, Expr::History { .. }) && repeated_history.is_none() {
+                        repeated_history = Some(open.span);
+                    }
                     let offset = self.parse_expr()?;
                     // An offset that ends in a block with no `]` after it is
                     // reported at the offset, and the history ends there:
@@ -3358,6 +3390,12 @@ impl<'s> Parser<'s> {
                 self.report_too_deep();
                 return None;
             }
+        }
+        if let Some(span) = repeated_history {
+            self.error(
+                span,
+                "history operators cannot be chained directly. Group the first read, e.g. `(close[1])[2]`",
+            );
         }
         self.spine_end(outer_reach, height);
         Some(expr)
@@ -4741,10 +4779,10 @@ mod contextual_method_extraction_controls {
     fn tokens(kinds: &[TokenKind]) -> Vec<Token> {
         kinds
             .iter()
-            .enumerate()
-            .map(|(i, &kind)| Token {
+            .zip(0_u32..)
+            .map(|(&kind, i)| Token {
                 kind,
-                span: Span::new(SourceId(17 + i as u32), (i * 7) as u32, (i * 7 + 3) as u32),
+                span: Span::new(SourceId(17 + i), i * 7, i * 7 + 3),
             })
             .collect()
     }

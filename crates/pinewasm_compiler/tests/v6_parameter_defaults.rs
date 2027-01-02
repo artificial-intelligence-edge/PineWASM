@@ -70,7 +70,7 @@ fn bool_arrays_and_matrices_start_false() {
 fn str_trim_of_na_is_an_empty_string() {
     // `na()` is also true for an empty string, so the result is checked by
     // value and length: an `na` result fails both comparisons.
-    run("string missing = na\n\
+    run("string missing = false ? \"\" : na\n\
          trimmed = str.trim(missing)\n\
          if not (trimmed == \"\" and str.length(trimmed) == 0)\n\
          \x20   runtime.error(\"str.trim(na) is not empty\")\n\

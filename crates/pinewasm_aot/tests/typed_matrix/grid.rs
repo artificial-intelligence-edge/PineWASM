@@ -5,8 +5,7 @@
 pub const PINNED: &str = r"# Cell lines: <source>|<consumer>|<context><TAB><outcome>. Total lines: @total<TAB><outcome><TAB><count>.
 @total	UnsupportedOpcode	312
 @total	frontend:E0219	26
-@total	frontend:E0226	20
-@total	ok	7853
+@total	ok	7873
 @total	ok:runtime-error	16
 int.literal|identity|widen	ok
 int.literal|identity|float	ok
@@ -136,7 +135,7 @@ int.literal|ta.sma(v,3)|float	ok
 int.literal|ta.sma(v,3)|direct	ok
 int.literal|ta.ema(v,3)|float	ok
 int.literal|ta.ema(v,3)|direct	ok
-int.literal|ta.change(v)|widen	frontend:E0226
+int.literal|ta.change(v)|widen	ok
 int.literal|ta.change(v)|float	ok
 int.literal|ta.change(v)|direct	ok
 int.literal|ta.highest(v,3)|float	ok
@@ -331,7 +330,7 @@ int.input|ta.sma(v,3)|float	ok
 int.input|ta.sma(v,3)|direct	ok
 int.input|ta.ema(v,3)|float	ok
 int.input|ta.ema(v,3)|direct	ok
-int.input|ta.change(v)|widen	frontend:E0226
+int.input|ta.change(v)|widen	ok
 int.input|ta.change(v)|float	ok
 int.input|ta.change(v)|direct	ok
 int.input|ta.highest(v,3)|float	ok
@@ -526,7 +525,7 @@ int.input.bounded|ta.sma(v,3)|float	ok
 int.input.bounded|ta.sma(v,3)|direct	ok
 int.input.bounded|ta.ema(v,3)|float	ok
 int.input.bounded|ta.ema(v,3)|direct	ok
-int.input.bounded|ta.change(v)|widen	frontend:E0226
+int.input.bounded|ta.change(v)|widen	ok
 int.input.bounded|ta.change(v)|float	ok
 int.input.bounded|ta.change(v)|direct	ok
 int.input.bounded|ta.highest(v,3)|float	ok
@@ -721,7 +720,7 @@ int.series.bar_index|ta.sma(v,3)|float	ok
 int.series.bar_index|ta.sma(v,3)|direct	ok
 int.series.bar_index|ta.ema(v,3)|float	ok
 int.series.bar_index|ta.ema(v,3)|direct	ok
-int.series.bar_index|ta.change(v)|widen	frontend:E0226
+int.series.bar_index|ta.change(v)|widen	ok
 int.series.bar_index|ta.change(v)|float	ok
 int.series.bar_index|ta.change(v)|direct	ok
 int.series.bar_index|ta.highest(v,3)|float	ok
@@ -916,7 +915,7 @@ int.var.plain|ta.sma(v,3)|float	ok
 int.var.plain|ta.sma(v,3)|direct	ok
 int.var.plain|ta.ema(v,3)|float	ok
 int.var.plain|ta.ema(v,3)|direct	ok
-int.var.plain|ta.change(v)|widen	frontend:E0226
+int.var.plain|ta.change(v)|widen	ok
 int.var.plain|ta.change(v)|float	ok
 int.var.plain|ta.change(v)|direct	ok
 int.var.plain|ta.highest(v,3)|float	ok
@@ -1111,7 +1110,7 @@ int.var.persistent|ta.sma(v,3)|float	ok
 int.var.persistent|ta.sma(v,3)|direct	ok
 int.var.persistent|ta.ema(v,3)|float	ok
 int.var.persistent|ta.ema(v,3)|direct	ok
-int.var.persistent|ta.change(v)|widen	frontend:E0226
+int.var.persistent|ta.change(v)|widen	ok
 int.var.persistent|ta.change(v)|float	ok
 int.var.persistent|ta.change(v)|direct	ok
 int.var.persistent|ta.highest(v,3)|float	ok
@@ -1306,7 +1305,7 @@ int.var.later|ta.sma(v,3)|float	ok
 int.var.later|ta.sma(v,3)|direct	ok
 int.var.later|ta.ema(v,3)|float	ok
 int.var.later|ta.ema(v,3)|direct	ok
-int.var.later|ta.change(v)|widen	frontend:E0226
+int.var.later|ta.change(v)|widen	ok
 int.var.later|ta.change(v)|float	ok
 int.var.later|ta.change(v)|direct	ok
 int.var.later|ta.highest(v,3)|float	ok
@@ -1501,7 +1500,7 @@ int.field|ta.sma(v,3)|float	ok
 int.field|ta.sma(v,3)|direct	ok
 int.field|ta.ema(v,3)|float	ok
 int.field|ta.ema(v,3)|direct	ok
-int.field|ta.change(v)|widen	frontend:E0226
+int.field|ta.change(v)|widen	ok
 int.field|ta.change(v)|float	ok
 int.field|ta.change(v)|direct	ok
 int.field|ta.highest(v,3)|float	ok
@@ -1696,7 +1695,7 @@ int.field.var|ta.sma(v,3)|float	ok
 int.field.var|ta.sma(v,3)|direct	ok
 int.field.var|ta.ema(v,3)|float	ok
 int.field.var|ta.ema(v,3)|direct	ok
-int.field.var|ta.change(v)|widen	frontend:E0226
+int.field.var|ta.change(v)|widen	ok
 int.field.var|ta.change(v)|float	ok
 int.field.var|ta.change(v)|direct	ok
 int.field.var|ta.highest(v,3)|float	ok
@@ -1891,7 +1890,7 @@ int.field.bounded|ta.sma(v,3)|float	ok
 int.field.bounded|ta.sma(v,3)|direct	ok
 int.field.bounded|ta.ema(v,3)|float	ok
 int.field.bounded|ta.ema(v,3)|direct	ok
-int.field.bounded|ta.change(v)|widen	frontend:E0226
+int.field.bounded|ta.change(v)|widen	ok
 int.field.bounded|ta.change(v)|float	ok
 int.field.bounded|ta.change(v)|direct	ok
 int.field.bounded|ta.highest(v,3)|float	ok
@@ -2086,7 +2085,7 @@ int.array|ta.sma(v,3)|float	ok
 int.array|ta.sma(v,3)|direct	ok
 int.array|ta.ema(v,3)|float	ok
 int.array|ta.ema(v,3)|direct	ok
-int.array|ta.change(v)|widen	frontend:E0226
+int.array|ta.change(v)|widen	ok
 int.array|ta.change(v)|float	ok
 int.array|ta.change(v)|direct	ok
 int.array|ta.highest(v,3)|float	ok
@@ -2281,7 +2280,7 @@ int.function|ta.sma(v,3)|float	ok
 int.function|ta.sma(v,3)|direct	ok
 int.function|ta.ema(v,3)|float	ok
 int.function|ta.ema(v,3)|direct	ok
-int.function|ta.change(v)|widen	frontend:E0226
+int.function|ta.change(v)|widen	ok
 int.function|ta.change(v)|float	ok
 int.function|ta.change(v)|direct	ok
 int.function|ta.highest(v,3)|float	ok
@@ -2476,7 +2475,7 @@ int.tuple|ta.sma(v,3)|float	ok
 int.tuple|ta.sma(v,3)|direct	ok
 int.tuple|ta.ema(v,3)|float	ok
 int.tuple|ta.ema(v,3)|direct	ok
-int.tuple|ta.change(v)|widen	frontend:E0226
+int.tuple|ta.change(v)|widen	ok
 int.tuple|ta.change(v)|float	ok
 int.tuple|ta.change(v)|direct	ok
 int.tuple|ta.highest(v,3)|float	ok
@@ -2671,7 +2670,7 @@ int.history|ta.sma(v,3)|float	ok
 int.history|ta.sma(v,3)|direct	ok
 int.history|ta.ema(v,3)|float	ok
 int.history|ta.ema(v,3)|direct	ok
-int.history|ta.change(v)|widen	frontend:E0226
+int.history|ta.change(v)|widen	ok
 int.history|ta.change(v)|float	ok
 int.history|ta.change(v)|direct	ok
 int.history|ta.highest(v,3)|float	ok
@@ -2866,7 +2865,7 @@ int.ternary|ta.sma(v,3)|float	ok
 int.ternary|ta.sma(v,3)|direct	ok
 int.ternary|ta.ema(v,3)|float	ok
 int.ternary|ta.ema(v,3)|direct	ok
-int.ternary|ta.change(v)|widen	frontend:E0226
+int.ternary|ta.change(v)|widen	ok
 int.ternary|ta.change(v)|float	ok
 int.ternary|ta.change(v)|direct	ok
 int.ternary|ta.highest(v,3)|float	ok
@@ -3061,7 +3060,7 @@ int.loop|ta.sma(v,3)|float	ok
 int.loop|ta.sma(v,3)|direct	ok
 int.loop|ta.ema(v,3)|float	ok
 int.loop|ta.ema(v,3)|direct	ok
-int.loop|ta.change(v)|widen	frontend:E0226
+int.loop|ta.change(v)|widen	ok
 int.loop|ta.change(v)|float	ok
 int.loop|ta.change(v)|direct	ok
 int.loop|ta.highest(v,3)|float	ok
@@ -3256,7 +3255,7 @@ int.switch|ta.sma(v,3)|float	ok
 int.switch|ta.sma(v,3)|direct	ok
 int.switch|ta.ema(v,3)|float	ok
 int.switch|ta.ema(v,3)|direct	ok
-int.switch|ta.change(v)|widen	frontend:E0226
+int.switch|ta.change(v)|widen	ok
 int.switch|ta.change(v)|float	ok
 int.switch|ta.change(v)|direct	ok
 int.switch|ta.highest(v,3)|float	ok
@@ -3451,7 +3450,7 @@ int.na|ta.sma(v,3)|float	ok
 int.na|ta.sma(v,3)|direct	ok
 int.na|ta.ema(v,3)|float	ok
 int.na|ta.ema(v,3)|direct	ok
-int.na|ta.change(v)|widen	frontend:E0226
+int.na|ta.change(v)|widen	ok
 int.na|ta.change(v)|float	ok
 int.na|ta.change(v)|direct	ok
 int.na|ta.highest(v,3)|float	ok
@@ -3646,7 +3645,7 @@ int.quotient|ta.sma(v,3)|float	ok
 int.quotient|ta.sma(v,3)|direct	ok
 int.quotient|ta.ema(v,3)|float	ok
 int.quotient|ta.ema(v,3)|direct	ok
-int.quotient|ta.change(v)|widen	frontend:E0226
+int.quotient|ta.change(v)|widen	ok
 int.quotient|ta.change(v)|float	ok
 int.quotient|ta.change(v)|direct	ok
 int.quotient|ta.highest(v,3)|float	ok
@@ -3841,7 +3840,7 @@ int.quotient.var|ta.sma(v,3)|float	ok
 int.quotient.var|ta.sma(v,3)|direct	ok
 int.quotient.var|ta.ema(v,3)|float	ok
 int.quotient.var|ta.ema(v,3)|direct	ok
-int.quotient.var|ta.change(v)|widen	frontend:E0226
+int.quotient.var|ta.change(v)|widen	ok
 int.quotient.var|ta.change(v)|float	ok
 int.quotient.var|ta.change(v)|direct	ok
 int.quotient.var|ta.highest(v,3)|float	ok
