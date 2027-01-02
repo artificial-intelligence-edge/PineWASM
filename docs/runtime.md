@@ -3839,9 +3839,9 @@ The symbol and the timeframe of `request.security` may be strings that are fixed
 for the run, but not known when the script compiles:
 
 ```pine
-request.security(syminfo.tickerid, timeframe.from_seconds(timeframe.in_seconds() * 4), close)
-request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
-request.security(input.symbol(""), timeframe.isintraday ? "1D" : "1W", close)
+slower = request.security(syminfo.tickerid, timeframe.from_seconds(timeframe.in_seconds() * 4), close)
+tether = request.security("BINANCE:" + syminfo.basecurrency + "USDT", timeframe.period, close)
+chosen = request.security(input.symbol(""), timeframe.isintraday ? "1D" : "1W", close)
 ```
 
 **What they are built from.** Both arguments, and every part of them, take the

@@ -422,7 +422,7 @@ fn each_code_is_accepted_and_nothing_else() {
         for value in [format!("currency.{code}"), format!("'{code}'")] {
             writeln!(
                 body,
-                "request.financial('X:Y', 'REV', 'FQ', currency = {value})"
+                "_ = request.financial('X:Y', 'REV', 'FQ', currency = {value})"
             )
             .unwrap();
         }

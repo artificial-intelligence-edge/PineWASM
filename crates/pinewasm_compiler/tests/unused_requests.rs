@@ -1,5 +1,7 @@
-//! A statement whose value is the result of a `request.*` call that nothing reads is
-//! `W0017`. The call still runs, and the statement has no `W0002` beside it.
+//! A statement that is a `request.*` call, in parentheses or not, is `E0242`, unless it is
+//! the last one of its block. Another statement whose value is the result of a request
+//! that nothing reads is `W0017`. Its call still runs, and the statement has no `W0002`
+//! beside it.
 
 use pinewasm_compiler::{
     compile, compile_and_run, compile_with_libraries, CompileOptions, Diagnostic, MarketData,
@@ -48,21 +50,53 @@ fn codes(body: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_request_statement_is_one_warning() {
+fn a_request_statement_is_an_error() {
     for call in REQUESTS {
-        assert!(codes(&format!("v = {call}")).is_empty(), "{call}");
+        let name = call.split('(').next().unwrap();
         for body in [
             call.to_owned(),
             format!("({call})"),
-            format!("if close > open\n    {call}"),
+            format!("(({call}))"),
+            format!("{call}, x = 1"),
             format!("if close > open\n    {call}\n    label.new(bar_index, high)"),
+            format!("v = if close > open\n    {call}\n    close\nplot(v)"),
+            format!("switch\n    close > open =>\n        {call}\n        x = 1"),
+            format!("for i = 1 to 2\n    {call}\n    x = i"),
+            format!("i = 0\nwhile i < 2\n    {call}\n    i += 1"),
+            format!("once\n    {call}\n    x = 1"),
+            // Each call of `f` has a copy of its body.
+            format!("f() =>\n    {call}\n    close\nplot(f() + f())\nplot(f())"),
+            format!("f() =>\n    {call}\n    close"),
+            format!("f() =>\n    ({call})\n    close"),
+            format!("f() =>\n    ({call})\n    close\nplot(f())"),
+            format!("f() =>\n    if close > open\n        {call}\n        x = 1\n    close"),
+            format!("method m(float x) =>\n    {call}\n    x\nplot(close.m())"),
+        ] {
+            let found = diagnostics(&body);
+            assert_eq!(found.len(), 1, "{body}\n{found:?}");
+            assert_eq!(found[0].code.as_deref(), Some("E0242"), "{body}");
+            assert_eq!(
+                found[0].message,
+                format!("the result of `{name}()` must be used")
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unused_request_at_the_end_of_a_block_is_one_warning() {
+    for call in REQUESTS {
+        assert!(codes(&format!("v = {call}")).is_empty(), "{call}");
+        for body in [
+            format!("if close > open\n    {call}"),
+            format!("if close > open\n    ({call})"),
             format!("if close > open\n    label.new(bar_index, high)\nelse\n    {call}"),
             format!("switch\n    close > open => {call}"),
             format!("for i = 1 to 2\n    {call}"),
             format!("for v in array.from(1, 2)\n    {call}"),
             format!("i = 0\nwhile i < 2\n    i += 1\n    {call}"),
             format!("once\n    {call}"),
-            format!("f() =>\n    {call}\n    close\nplot(f())"),
+            format!("f() =>\n    if close > open\n        {call}\n    close\nplot(f())"),
         ] {
             assert_eq!(codes(&body), ["W0017"], "{body}");
         }
@@ -83,7 +117,7 @@ fn a_value_that_comes_from_a_request_is_one_warning() {
         format!("f() => {DAILY}\nif close > open\n    f()"),
         format!("f() =>\n    if close > open\n        {DAILY}\n    else\n        close\nf()"),
         // Each call of `f` has a copy of its body.
-        format!("f() =>\n    {DAILY}\n    close\nplot(f() + f())\nplot(f())"),
+        format!("f() =>\n    {DAILY} + 1\n    close\nplot(f() + f())\nplot(f())"),
         "f() => request.security(syminfo.tickerid, \"D\", [open, close])\nf()".to_owned(),
     ] {
         assert_eq!(codes(&body), ["W0017"], "{body}");
@@ -138,7 +172,6 @@ fn a_library_function_that_ends_in_a_request_is_found() {
         )];
         let source = format!("//@version=6\nindicator(\"T\")\n{script}\nplot(close)\n");
         let result = compile_with_libraries(&source, &libraries, CompileOptions::default());
-        assert!(result.success, "{:?}", result.diagnostics);
         let codes = result.diagnostics.into_iter().filter_map(|d| d.code);
         codes.collect::<Vec<_>>()
     };
@@ -151,6 +184,9 @@ fn a_library_function_that_ends_in_a_request_is_found() {
     let other = "export security(string s) => str.length(s)\n";
     let script = "import me/Data/1 as request\nrequest.security(\"A\")";
     assert_eq!(compiled(other, script), ["W0002"]);
+    let bare = format!("export daily() =>\n    {DAILY}\n    close\n");
+    let script = "import me/Data/1 as d\nplot(d.daily())";
+    assert_eq!(compiled(&bare, script), ["E0242"]);
 }
 
 /// A tuple in the statement itself stays the error that it is without a request.
@@ -161,6 +197,20 @@ fn a_request_of_a_tuple_needs_names_for_its_values() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].code.as_deref(), Some("E0225"));
     assert!(codes(&format!("[_, _] = {request}")).is_empty());
+}
+
+/// The object hides the namespace, so the call is no request.
+#[test]
+fn a_call_through_an_object_named_request_is_no_unused_request() {
+    let object = "type R\n    float value\nR request = R.new(1.0)";
+    for call in [DAILY.to_owned(), format!("f() =>\n    {DAILY}\n    1")] {
+        let found = diagnostics(&format!("{object}\n{call}"));
+        let codes: Vec<_> = found.iter().filter_map(|d| d.code.as_deref()).collect();
+        assert_eq!(codes[0], "E0211", "{call}");
+        assert!(!codes[1..]
+            .iter()
+            .any(|code| ["E0242", "W0017"].contains(code)));
+    }
 }
 
 /// The warning leaves the run as it is: the host still learns what the call asks for.
