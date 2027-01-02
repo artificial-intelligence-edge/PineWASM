@@ -79,6 +79,7 @@ fn original(code: &Vec<CsilInstr>) -> Option<usize> {
             }
             CsilInstr::ReadRequest { selector, .. }
             | CsilInstr::BuildFootprint { selector }
+            | CsilInstr::BuildFootprintRows { selector }
             | CsilInstr::ReadSecurityLowerTf { selector } => selector.capacity(),
             CsilInstr::SetCell { attrs } => attrs
                 .capacity()

@@ -459,7 +459,7 @@ fn the_request_properties_are_the_ones_fixed_for_the_run() {
 // Timeframes
 // ---------------------------------------------------------------------------
 
-/// The rows are the ones that were compared on `TradingView`, and their like.
+/// Timeframes that the run works out, each next to a literal with the same value.
 #[test]
 fn a_worked_out_timeframe_reads_what_the_literal_reads() {
     let (minutes, daily, monthly) = (five_minutes(21, 36), days(40), months());
@@ -585,8 +585,8 @@ fn a_worked_out_timeframe_reads_what_the_literal_reads() {
     }
 }
 
-/// A timeframe that uses a property of the chart and names the chart's own reads
-/// the chart's bars. A literal, and one worked out from inputs, still group.
+/// A timeframe that names the chart's own reads the chart's bars, whether it uses
+/// a property of the chart, is a literal, or is worked out from inputs.
 #[test]
 fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
     // Two chart bars in the same month distinguish grouping from reading
@@ -597,21 +597,22 @@ fn a_worked_out_timeframe_that_names_the_charts_own_reads_its_bars() {
     let request = |timeframe: &str| {
         plot(
             &format!(
-                "u = input.bool(false)\nplot(request.security(syminfo.tickerid, {timeframe}, close))"
+                "u = input.bool(false)\nblank = input.timeframe(\"\")\nmonth = input.timeframe(\"1M\")\nplot(request.security(syminfo.tickerid, {timeframe}, close))"
             ),
             &monthly,
         )
     };
-    let grouped = request("\"1M\"");
-    assert_ne!(grouped, own, "the feed must tell the two apart");
-    assert_eq!(request("u ? \"12M\" : \"1M\""), grouped);
-    assert_eq!(
-        request("timeframe.from_seconds(timeframe.in_seconds(\"1M\"))"),
-        grouped
-    );
     for timeframe in [
+        "\"1M\"",
+        "u ? \"12M\" : \"1M\"",
+        "timeframe.from_seconds(timeframe.in_seconds(\"1M\"))",
+        "timeframe.from_seconds(timeframe.in_seconds(month))",
         "u ? \"12M\" : timeframe.period",
         "timeframe.from_seconds(timeframe.in_seconds())",
+        "timeframe.from_seconds(timeframe.in_seconds(\"\"))",
+        "timeframe.from_seconds(timeframe.in_seconds(blank))",
+        "timeframe.from_seconds(timeframe.in_seconds(u ? \"1D\" : blank))",
+        "timeframe.from_seconds(math.max(timeframe.in_seconds(blank), 60) * 1)",
         "timeframe.main_period",
         "timeframe.ismonthly ? \"M\" : \"1D\"",
         "timeframe.ismonthly ? \"\" : \"1D\"",
@@ -809,16 +810,103 @@ fn a_string_that_cannot_be_worked_out_stops_the_run() {
         };
         assert_eq!(request(source), request(&format!("\"{timeframe}\"")));
     }
-    // A string that is too long.
+    // A selector expression over the independent byte limit, but still
+    // below the Pine character limit.
     let long = "\"x\"".to_owned() + &" + s".repeat(20);
     let source =
         format!("{HEAD}s = input.string(\"y\")\nplot(request.security({long}, \"1D\", close))\n");
-    let options = with_inputs(&[(0, text(&"z".repeat(4000)))]);
+    let options = with_inputs(&[(0, text(&"🌲".repeat(1000)))]);
     let outcome = run(&compile(&source), &data, &options);
     assert_eq!(
         outcome.errors[0].message,
         "`request.security` symbol cannot be worked out: its text is longer than 65536 bytes"
     );
+}
+
+#[test]
+fn scalar_request_string_limits_precede_flattening_and_currency_folding() {
+    let mut data = days(3);
+    let part = "x".repeat(pinewasm_hir::MAX_STRING_CHARS / 2);
+    // These two calls would have the very same key. Only the first splits
+    // the text into individually valid strings.
+    data.request_data
+        .insert(format!("financial/{part}/{part}/EPS/FY"), vec![7.0; 3]);
+    assert_eq!(
+        plot(
+            &format!(r#"plot(request.financial("{part}", "{part}/EPS", "FY"))"#),
+            &data
+        ),
+        vec![Some(7.0); 3]
+    );
+    let long = format!("{part}/{part}");
+    data.syminfo.tickerid = long.clone();
+    data.syminfo.ticker = long.clone();
+    // Trailing feed controls are type-checked only.
+    let controls =
+        format!(r#"plot(request.financial("{part}", "{part}/EPS", "FY", currency="{long}"))"#);
+    assert_eq!(plot(&controls, &data), vec![Some(7.0); 3]);
+    for request in [
+        format!(r#"request.financial("{long}", "EPS", "FY")"#),
+        format!(r#"request.financial("X", "{long}", "FY")"#),
+        r#"request.financial(syminfo.ticker, "EPS", "FY")"#.into(),
+        "request.dividends(syminfo.tickerid, dividends.gross)".into(),
+        format!(r#"request.currency_rate("{long}", "{long}")"#),
+    ] {
+        let source = format!("{HEAD}plot(bar_index == 2 ? {request} : 0.0)\n");
+        let program = compile(&source);
+        let options = RunOptions::default();
+        assert!(run(&program, &days(2), &options).errors.is_empty());
+        let outcome = run(&program, &data, &options);
+        let [error] = &outcome.errors[..] else {
+            panic!("expected a string limit error, got {:?}", outcome.errors);
+        };
+        assert_eq!(error.kind, RuntimeErrorKind::StringLimitExceeded);
+        assert_eq!(error.bar_index, Some(2));
+    }
+}
+
+#[test]
+fn request_string_limits_apply_to_the_evaluated_arguments_only() {
+    let data = days(3);
+    let limit = pinewasm_hir::MAX_STRING_CHARS;
+    let full = "x".repeat(limit);
+    for request in [
+        format!(r#"request.security("{full}x", "D", close)"#),
+        format!(r#"request.security("{full}/x", "D", close - open)"#),
+        format!(r#"request.financial("{full}x", "EPS", "FY")"#),
+        format!(r#"request.dividends("{full}x", dividends.gross)"#),
+        r#"request.security(s + s, "D", close)"#.into(),
+        r#"request.security("X", s + s, close)"#.into(),
+        r#"request.security(s + s == "X" ? "A" : "B", "D", close)"#.into(),
+    ] {
+        let source =
+            format!("{HEAD}s = input.string(\"x\")\nplot(bar_index == 1 ? {request} : 0.0)\n");
+        let program = compile(&source);
+        let options = with_inputs(&[(0, text(&"x".repeat(limit / 2 + 1)))]);
+        let outcome = run(&program, &data, &options);
+        let [error] = &outcome.errors[..] else {
+            panic!(
+                "expected a single string limit error, got {:?}",
+                outcome.errors
+            );
+        };
+        assert_eq!(error.kind, RuntimeErrorKind::StringLimitExceeded);
+        assert_eq!(error.bar_index, Some(1));
+    }
+
+    // Both the serialized expression and the transport key may be longer
+    // than any of the individual strings in the script.
+    let source = format!(
+        r#"{HEAD}s = input.string("x")
+plot(request.security("{full}", "D", close))
+plot(request.financial("{full}", "EPS", "FY"))
+plot(request.security(s == "x" ? s + s : "X", "D", close))
+plot(request.security(s == "x" ? s : "{full}", "D", close))
+"#
+    );
+    let options = with_inputs(&[(0, text(&full))]);
+    let outcome = run(&compile(&source), &data, &options);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +1310,47 @@ fn only_the_charts_exact_names_read_the_chart() {
             &bare,
         );
         assert_eq!(request, weekly, "{symbol}");
+    }
+}
+
+/// The length of an empty timeframe is the chart's, so a symbol chosen by it is no
+/// constant, also when the compiler does not fold the empty string.
+#[test]
+fn a_symbol_chosen_by_the_length_of_an_empty_timeframe_is_worked_out() {
+    let mut data = days(20);
+    // Not a daily chart, whose length an empty string once had by chance.
+    data.timeframe = "60".into();
+    for (bar, time) in data.time.iter_mut().enumerate() {
+        *time = 1_700_006_400_000 + bar as i64 * 3_600_000;
+    }
+    let read = |symbol: &str, expression: &str| {
+        plot(
+            &format!(
+                "blank = input.timeframe(\"\")\nsimple string held = \"\"\nsimple string hour = \"60\"\nk = 1\nchosen = switch k\n    1 => \"\"\n    => \"D\"\nspaces = switch k\n    1 => \"  \"\n    => \"D\"\nwritten = switch k\n    1 => \"60\"\n    => \"D\"\nplot(request.security({symbol}, \"240\", {expression}))"
+            ),
+            &data,
+        )
+    };
+    for expression in ["close", "close + 0"] {
+        let charts = read("syminfo.tickerid", expression);
+        assert!(charts.iter().any(Option::is_some));
+        for argument in ["", "\"\"", "blank", "held", "chosen", "spaces"] {
+            let choice = format!("timeframe.in_seconds({argument}) == 3600");
+            for symbol in [
+                format!("{choice} ? \"NASDAQ:AAPL\" : \"X:Y\""),
+                format!("{choice} ? \"AAPL\" : \"X:Y\""),
+            ] {
+                assert_eq!(read(&symbol, expression), charts, "{symbol} {expression}");
+            }
+            let other = format!("{choice} ? \"X:Y\" : \"NASDAQ:AAPL\"");
+            assert_eq!(read(&other, expression), vec![None; 20], "{other}");
+        }
+        // The length of a written timeframe is a constant, and so is the symbol.
+        for argument in ["\"60\"", "hour", "written"] {
+            let symbol =
+                format!("timeframe.in_seconds({argument}) == 3600 ? \"NASDAQ:AAPL\" : \"X:Y\"");
+            assert_eq!(read(&symbol, expression), vec![None; 20], "{symbol}");
+        }
     }
 }
 

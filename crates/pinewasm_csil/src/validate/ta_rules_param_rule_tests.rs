@@ -17,6 +17,7 @@ fn owned_param_rule_matches_the_engine_slice_for_every_function_and_index() {
         let state = TaStateDecl {
             func,
             params: Vec::new(),
+            runtime_params: 0,
         };
         let slice = func.engine_param_rules();
         for param in (0..=7u32).chain([u32::MAX - 1, u32::MAX]) {
@@ -28,6 +29,7 @@ fn owned_param_rule_matches_the_engine_slice_for_every_function_and_index() {
         let filled = TaStateDecl {
             func,
             params: vec![i64::MIN; slice.len()],
+            runtime_params: 0,
         };
         for param in 0..=4u32 {
             assert_eq!(filled.param_rule(param), state.param_rule(param));
@@ -39,6 +41,7 @@ fn owned_param_rule_matches_the_engine_slice_for_every_function_and_index() {
         TaStateDecl {
             func: TaFunc::Linreg,
             params: Vec::new(),
+            runtime_params: 0
         }
         .param_rule(1),
         Some(TaParamRule::IntRange {

@@ -338,10 +338,10 @@ mod tests {
             model_shape(&[K::Ident, K::Plus, K::Ident, K::Star, K::Ident]),
             Some(vec![Atom, Atom, Atom, Binary(Mul), Binary(Add)])
         );
-        // not a > a  ==  not (a > a)
+        // not a > a  ==  (not a) > a
         assert_eq!(
             model_shape(&[K::KwNot, K::Ident, K::Gt, K::Ident]),
-            Some(vec![Atom, Atom, Binary(Gt), Unary(UnaryOp::Not)])
+            Some(vec![Atom, Unary(UnaryOp::Not), Atom, Binary(Gt)])
         );
         // -a * a  ==  (-a) * a
         assert_eq!(
@@ -389,39 +389,46 @@ mod tests {
         }
     }
 
-    /// Pins the parse of a prefix `not` after a binary operator: prefix
-    /// `not` parses its operand at binding power 5, so after a binary
-    /// operator it captures every following operator whose left binding
-    /// power is at least 5 (`==` `!=` comparisons `+` `-` `*` `/` `%`), but
-    /// not `and`/`or`. Checked on both the shape model and the real parser.
+    /// Check prefix binding after a binary operator in both the shape model
+    /// and the real parser. Grouping still permits a comparison as operand.
     #[test]
-    fn not_captures_tail_at_equality_level() {
+    fn not_binds_before_binary_operators() {
         use BinaryOp::*;
         use ShapeNode::{Atom, Binary, Unary};
         use TokenKind as K;
         let cases: &[(&[TokenKind], Vec<ShapeNode>)] = &[
-            // a * not b + c  ==  a * not (b + c)
+            // a * not b + c  ==  (a * (not b)) + c
             (
                 &[K::Ident, K::Star, K::KwNot, K::Ident, K::Plus, K::Ident],
                 vec![
                     Atom,
                     Atom,
-                    Atom,
-                    Binary(Add),
                     Unary(UnaryOp::Not),
                     Binary(Mul),
+                    Atom,
+                    Binary(Add),
                 ],
             ),
-            // a == not b != c  ==  a == not (b != c)
+            // a == not b != c  ==  (a == (not b)) != c
             (
                 &[K::Ident, K::EqEq, K::KwNot, K::Ident, K::BangEq, K::Ident],
                 vec![
                     Atom,
                     Atom,
-                    Atom,
-                    Binary(Ne),
                     Unary(UnaryOp::Not),
                     Binary(Eq),
+                    Atom,
+                    Binary(Ne),
+                ],
+            ),
+            (
+                &[K::KwNot, K::LParen, K::Ident, K::Gt, K::Ident, K::RParen],
+                vec![
+                    Atom,
+                    Atom,
+                    Binary(Gt),
+                    ShapeNode::Group,
+                    Unary(UnaryOp::Not),
                 ],
             ),
             // not a and b  ==  (not a) and b
