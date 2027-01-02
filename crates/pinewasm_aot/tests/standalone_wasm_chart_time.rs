@@ -2493,6 +2493,134 @@ fn chart_close_and_timenow_follow_the_exchange_week_or_month_in_both_module_type
     }
 }
 
+/// A daily bar ends with the session of its trading day, in both module types and
+/// for each spelling of the timeframe and form of the request. Another
+/// implementation of the IANA rules gave the instants.
+#[test]
+fn a_daily_bar_closes_with_its_session_in_both_module_types() {
+    const SOURCE: &str = "strategy(\"Daily closes\")\nplot(time_close)\nplot(timenow)\n";
+    const SPLIT: &str = "0900-1130,1230-1500:23456";
+    const EVENING: &str = "2100-2300,0900-1500:23456";
+    const NEEDS_ZONE: &str = "time_close needs a fixed offset";
+    let (new_york, tokyo) = ("America/New_York", "Asia/Tokyo");
+    let friday: i64 = 1_709_908_200_000; // 2024-03-08, 09:30 in New York
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(SOURCE, kind).expect("chart closes");
+        for (tf, zone, hours, open, close) in [
+            ("1D", new_york, STOCK, friday, 1_709_931_600_000),
+            ("D", new_york, STOCK, friday, 1_709_931_600_000),
+            ("1440", new_york, STOCK, friday, 1_709_931_600_000),
+            // At local midnight and at 00:00 UTC.
+            ("1D", new_york, STOCK, 1_709_874_000_000, 1_709_931_600_000),
+            ("1D", new_york, STOCK, 1_709_856_000_000, 1_709_931_600_000),
+            ("1D", "UTC-5", STOCK, friday, 1_709_931_600_000),
+            ("1D", tokyo, SPLIT, 1_709_510_400_000, 1_709_532_000_000),
+            (
+                "1D",
+                "America/Chicago",
+                "1700-1600:23456",
+                1_709_506_800_000,
+                1_709_589_600_000,
+            ),
+            // Friday evening opens Monday's trading day.
+            (
+                "1D",
+                "Asia/Shanghai",
+                EVENING,
+                1_704_459_600_000,
+                1_704_697_200_000,
+            ),
+            ("1D", new_york, "24x7", friday, friday + DAY),
+            ("1D", new_york, "", friday, friday + DAY),
+            ("2D", new_york, STOCK, friday, friday + 2 * DAY),
+            // A bar of ticks has the nominal length of a day, but is not one.
+            ("1T", new_york, STOCK, friday, friday + DAY),
+        ] {
+            let label = format!("{tf}, {zone}, {hours}, {open}");
+            let bars = walk(1, open, DAY);
+            let fields = format!(
+                "\"timeframe\":\"{tf}\",\"timezone\":\"{zone}\",\"session_hours\":\"{hours}\",\"include_results\":true"
+            );
+            let metadata = format!("{{\"version\":1,\"params\":{{}},{fields}}}");
+            for input in [
+                request(&bars, &format!("{fields},")).into_bytes(),
+                binary_packet(&bars, metadata.as_bytes()),
+            ] {
+                let out = evaluate(&wasm, &input).expect("a daily bar");
+                let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                for plot in 0..2 {
+                    let read = result["plots"][plot][0].as_f64();
+                    assert_eq!(read, Some(close as f64), "{label}");
+                }
+            }
+            assert_matches_interpreter_on(SOURCE, &wasm, &bars, tf, zone, hours);
+        }
+        // Bars of their own for days that the session leaves out, from 17:00 and from
+        // midnight in New York on 6 June 2024 on.
+        for open in [1_717_707_600_000, 1_717_646_400_000] {
+            let (bars, hours) = (walk(6, open, DAY), "1700-1700:23456");
+            assert_matches_interpreter_on(SOURCE, &wasm, &bars, "1D", new_york, hours);
+        }
+        // Only a bar that follows a session needs the clock of the exchange.
+        let bars = walk(1, friday, DAY);
+        for hours in [STOCK, SPLIT, EVENING, "1700-1600:23456"] {
+            let error = module_error(&wasm, &bars, "1D", "Missing/Zone", hours);
+            assert!(error.contains(NEEDS_ZONE), "{hours}: {error}");
+        }
+        for (tf, hours) in [
+            ("1D", "24x7"),
+            ("1D", "0000-0000:23456"),
+            ("1D", ""),
+            // The list does not tell on which date the day ends.
+            ("1D", "0900-1500,2100-0230"),
+            ("2D", STOCK),
+            ("1T", STOCK),
+            ("60", SPLIT),
+        ] {
+            let fields = format!(
+                "\"timeframe\":\"{tf}\",\"timezone\":\"Missing/Zone\",\"session_hours\":\"{hours}\","
+            );
+            let out = evaluate(&wasm, request(&bars, &fields).as_bytes());
+            assert!(out.is_ok(), "{tf}, {hours}: {out:?}");
+        }
+    }
+}
+
+/// The close of a daily bar does not date it: a Sunday that trades from 10:00 stays
+/// in the week of the Monday after it, as in the interpreter.
+#[test]
+fn a_daily_close_does_not_regroup_the_weeks() {
+    const SOURCE: &str = concat!(
+        "strategy(\"Weeks\")\n",
+        "plot(request.security(syminfo.tickerid, \"W\", open, lookahead = barmerge.lookahead_on))\n",
+        "plot(request.security(syminfo.tickerid, \"M\", close))\n",
+        "plot(time_close)\n",
+    );
+    let wasm = build(SOURCE).expect("weeks");
+    // 10:00 in Riyadh, from Sunday 7 January 2024, five days a week.
+    let sunday = 1_704_610_800_000;
+    let mut bars = walk(15, sunday, DAY);
+    for (bar, day) in bars.iter_mut().zip((0..21).filter(|day| day % 7 < 5)) {
+        bar.time = sunday + day * DAY;
+    }
+    let (zone, hours) = ("Asia/Riyadh", "1000-1500:12345");
+    assert_matches_interpreter_on(SOURCE, &wasm, &bars, "1D", zone, hours);
+    let fields = format!(
+        "\"timeframe\":\"1D\",\"timezone\":\"{zone}\",\"session_hours\":\"{hours}\",\"include_results\":true,"
+    );
+    let out = evaluate(&wasm, request(&bars, &fields).as_bytes()).expect("weeks");
+    let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    for (bar, own) in bars.iter().enumerate() {
+        let sunday = bars[bar / 5 * 5].open;
+        assert_eq!(result["plots"][0][bar].as_f64(), Some(sunday), "bar {bar}");
+        let close = Some((own.time + 5 * HOUR) as f64);
+        assert_eq!(result["plots"][2][bar].as_f64(), close, "bar {bar}");
+    }
+}
+
 /// Monthly bars stamped at 00:00 UTC, which is 09:00 in Tokyo and 01:00 in
 /// London's summer. The module groups them by the month that they are of.
 #[test]

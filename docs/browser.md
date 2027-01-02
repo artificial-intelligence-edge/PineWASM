@@ -176,13 +176,17 @@ session declared (see [exchange time zones and sessions](runtime.md#exchange-tim
 The optional `syminfo.session` string names the active session. Omission
 selects `"regular"`. A supplied string, including a named subsession or
 an empty string, is preserved exactly and does not set trading hours.
-`timeClose` supplies authoritative chart closing instants. `requestTimeClose`
+`timeClose` supplies authoritative chart closing instants. Without it, a `1D` bar ends
+with its session when `syminfo.session_hours` names one, and 24 hours after its open
+otherwise (see [Daily chart closes](runtime.md#exchange-time-zones-and-sessions)).
+Send it for days that close early; `tradingDay` does not move a close. `requestTimeClose`
 maps time-based Pine timeframe keys to bar-aligned requested closing instants
 for the chart symbol and requires a complete `timeClose` lane. These clocks
 carry timestamps only; the VM derives requested values from OHLCV.
 `requestBars` maps timeframe keys to complete OHLCV/time feeds for same-symbol
 requested bars, preserving higher-timeframe history omitted by sparse chart
 bars. These feeds require aligned, ordered arrays spanning the chart history.
+`time_close(timeframe)` does not read the closes in either table.
 A chart-relative request (`""`, `timeframe.period`, a timeframe input that
 selects `""`, or a
 [worked-out timeframe](runtime.md#symbols-and-timeframes-that-are-worked-out-in-the-run)
@@ -395,6 +399,12 @@ Each entry gives `{ symbol, timeframe, supplied }`. Supply missing pairs in
 levels accept a plain object or a `Map`. Each value is a `RequestTimeframeBars`
 with `time`, `timeClose` and five OHLCV arrays. A matching `requestData`
 price series takes precedence over the bars for that price alone.
+
+`timeClose` must be the time at which each bar really closes, such as 16:00 for a stock
+market. A chart bar reads the newest bar that has closed by its own close. On a `1D`
+chart with session hours, that is the end of the session. A feed bar that closes 24 hours
+after its open is then read one chart bar later. The example below has no session hours,
+so its bars last 24 hours.
 
 This example uses two daily bars and a local list of allowed symbols. The
 first run asks for `X:FALLBACK`. Once `a` has data the next run asks for

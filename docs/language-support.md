@@ -2267,7 +2267,7 @@ shadow one (see Declarations).
 | `ohlc4`     | `(open + high + low + close) / 4` (`float`)        |
 | `hlcc4`     | `(high + low + close + close) / 4` (`float`)       |
 | `time`      | Bar open time, epoch ms (`int`)                    |
-| `time_close`| Bar close time, epoch ms (`int`). Within a same-symbol request this reads the [requested closing time](runtime.md#requested-expressions-that-run-as-programs) when the clock is known.                   |
+| `time_close`| Bar close time, epoch ms (`int`). Without a supplied close, a `1D` bar [ends with its session](runtime.md#exchange-time-zones-and-sessions). Within a same-symbol request this reads the [requested closing time](runtime.md#requested-expressions-that-run-as-programs) when the clock is known.                   |
 | `timenow`   | The app's [clock](runtime.md#the-clock-that-timenow-reads), or else the last bar's close time (`int`) |
 | `last_bar_index` | `bar_index` of the run's last bar (`int`)     |
 | `last_bar_time`  | `time` of the run's last bar (`int`)          |
@@ -2334,7 +2334,7 @@ from bar to bar, because they follow the trading day and its sessions.
   `"12M"`, and `na` gives `"0D"` (see [`runtime.md`](runtime.md)).
   Request comparisons use a 30-day month. The interpreter and standalone
   WebAssembly modules use the exchange calendar to find the closing time
-  of a weekly or monthly chart bar.
+  of a weekly or monthly chart bar, and the session to find that of a `1D` bar.
 - `syminfo.basecurrency`/`.currency`/`.description`/`.country`/`.industry`/
   `.sector`/`.type`/`.root`/`.prefix`/`.session`/`.timezone`/`.volumetype`/
   `.main_tickerid` (`string`) and `.mintick`/`.pointvalue`/`.mincontract`

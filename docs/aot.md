@@ -94,8 +94,8 @@ The reviewed runtime checksums for this source revision are:
 | Runtime artifact | SHA-256 |
 | ---------------- | ------- |
 | `pinewasm_aot_runtime.wasm` | `fe523cf5726bc5f235b425c72e23949ef31c6cc131c00d9b5c285091037216e8` |
-| `pinewasm_aot_runtime_standalone_wasm.wasm` | `155638698a13967300cd14674f9dedaa400993e7f6ed8f7c01c48c7281c5a344` |
-| `pinewasm_aot_runtime_broker.wasm` | `ee32609a545f5bf6e2fe07a1e812f2dc86bc4823cff066def6091a414c4ae1e3` |
+| `pinewasm_aot_runtime_standalone_wasm.wasm` | `7acc5192d6b51bccbb19b524b2f1850390e6f70d5476e2d88d3c8ee45e2414f4` |
+| `pinewasm_aot_runtime_broker.wasm` | `bb7cffa9720b09477da91e269b9c6a45bd8bd3374674fd8d1b00547d81364791` |
 | `pinewasm_aot_runtime_ta.wasm` | `dd707367641b2e971bd8bef9d82f4f0767cecba0c6a9fcf8552dca3c481f6e48` |
 
 Run `cargo xtask aot-runtime-all` to regenerate all four. Both `cargo xtask ci` and the
@@ -722,7 +722,9 @@ alike. The module then answers these reads itself:
 - `time_close`, computed on the exchange clock, and `timenow`, the last
   bar's `time_close`. Weekly and monthly bars end with their period's last
   session, or where the next bar opens around the clock and without a session.
-  Fixed widths such as `30D` keep their elapsed length. An intraday bar in
+  A `1D` bar ends with the session of its trading day
+  ([Daily chart closes](runtime.md#exchange-time-zones-and-sessions)).
+  Longer fixed widths such as `30D` keep their elapsed length. An intraday bar in
   a single daytime session ends no later than that session. Only a VM-backed
   chart accepts a host's explicit `timeClose` lane. A standalone request
   carries no clock for `timenow`. A module that has a VM, linked or hosted,
@@ -818,7 +820,8 @@ specification.
 
 A module that reads `time_close` or `timenow` without grouping bars still
 accepts a timeframe alone. When omitted, `timezone` defaults to UTC and
-`session_hours` to no declared hours. For a weekly or monthly chart, or an
+`session_hours` to no declared hours. For a weekly or monthly chart, a `1D`
+chart with a session that tells when the day ends, or an
 intraday chart with a single day session, the module needs a fixed offset
 or a zone it carries to find the closing instant. It rejects an unknown
 zone in those cases.
@@ -883,7 +886,7 @@ A same-symbol request for `W`, `nW`, `M` or `nM` groups bars by calendar
 date. A request carries neither `timeClose` nor `tradingDay`. A bar of a weekly or
 monthly chart has the date of its last session. Any other bar is dated by its
 calculated close minus one millisecond on the exchange clock, using the same
-calendar as the interpreter. In months, a daily bar is dated by the day
+calendar as the interpreter. A `1D` bar counts as 24 hours long here. In months, a daily bar is dated by the day
 that it covers instead, when the session lies within one local day (see
 [Exchange time zones and sessions](runtime.md#exchange-time-zones-and-sessions)).
 A week starts on Monday; `n` weeks are

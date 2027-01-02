@@ -1106,6 +1106,22 @@ fn validate_request_bars(label: &str, feed: &RequestTimeframeBars) -> Result<(),
     Ok(())
 }
 
+/// Where a bar ends that has no supplied close, such as
+/// [`pinewasm_tz::SessionShape::chart_close_before`]: from its open, the open of the
+/// next bar and its width.
+type BarEnd = fn(
+    pinewasm_tz::SessionShape,
+    &pinewasm_tz::TimeZone<'_>,
+    i64,
+    Option<i64>,
+    i64,
+    Option<pinewasm_tz::CalendarPeriod>,
+) -> Option<i64>;
+
+/// [`pinewasm_tz::SessionShape::span_end`], which does not depend on the next bar.
+const SPAN_END: BarEnd =
+    |shape, zone, open, _, width, period| shape.span_end(zone, open, width, period);
+
 impl MarketData {
     /// Number of chart bars, defined by the close-price lane.
     pub fn bars(&self) -> usize {
@@ -1383,7 +1399,8 @@ impl MarketData {
     }
 
     /// The close time (epoch ms) of bar `index`, from `timeClose` when
-    /// supplied. Without it weeks and months follow the exchange calendar.
+    /// supplied. Without it weeks and months follow the exchange calendar, and a
+    /// `1D` bar ends with the session of its trading day when the hours name it.
     /// A single daytime session can shorten its final intraday bar.
     /// Execution rejects an unrepresentable close before evaluating a script.
     ///
@@ -1392,6 +1409,39 @@ impl MarketData {
     /// Panics when a supplied `time` or `timeClose` lane is indexed outside
     /// its bounds. Execution validates these lengths before reading them.
     pub fn time_close_at(&self, index: usize) -> i64 {
+        self.end_at(index, self.open_after(index), self.close_rule())
+    }
+
+    /// When the bar after `index` opens, if the feed has one.
+    fn open_after(&self, index: usize) -> Option<i64> {
+        let next = index + 1;
+        if self.time.is_empty() {
+            (next < self.bars()).then(|| self.time_at(next))
+        } else {
+            self.time.get(next).copied()
+        }
+    }
+
+    /// How a bar without a supplied close ends. A tick chart has the nominal
+    /// length of a day, but its bars do not cover sessions.
+    fn close_rule(&self) -> BarEnd {
+        if session::tick_timeframe(&self.timeframe) {
+            SPAN_END
+        } else {
+            pinewasm_tz::SessionShape::chart_close_before
+        }
+    }
+
+    /// How far bar `index` reaches when bars are dated or completed: to its
+    /// [close](Self::time_close_at), except that a daily bar without a supplied
+    /// close keeps its 24 hours ([`pinewasm_tz::SessionShape::span_end`]).
+    pub(crate) fn span_end_at(&self, index: usize) -> i64 {
+        self.end_at(index, None, SPAN_END)
+    }
+
+    /// The supplied close of bar `index`, or else the one that `end` works out for a
+    /// bar before one that opens at `next`.
+    fn end_at(&self, index: usize, next: Option<i64>, end: BarEnd) -> i64 {
         if let Some(close) = vm_ops::time_close_lane(&self.time_close, index) {
             return close;
         }
@@ -1400,12 +1450,13 @@ impl MarketData {
         let Some(width) = seconds.checked_mul(1000) else {
             return vm_ops::time_close_fallback(open, seconds);
         };
-        self.chart_close(open, width).unwrap_or(i64::MAX)
+        let (zone, period) = (self.exchange_zone(), self.calendar_period());
+        end(self.session_shape(), &zone, open, next, width, period).unwrap_or(i64::MAX)
     }
 
     fn chart_close(&self, open: i64, width: i64) -> Option<i64> {
-        self.session_shape()
-            .chart_close(&self.exchange_zone(), open, width, self.calendar_period())
+        let (zone, period) = (self.exchange_zone(), self.calendar_period());
+        self.close_rule()(self.session_shape(), &zone, open, None, width, period)
     }
 
     /// The weeks or months of the chart, `None` for bars of a fixed width.
