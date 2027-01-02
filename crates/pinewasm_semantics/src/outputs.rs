@@ -133,17 +133,18 @@ impl<'r> Analyzer<'r> {
                         ok = false;
                     }
                 }
+                let found = self.limited_qualifier(&hir, param.max_qualifier);
                 if param.max_qualifier < Qualifier::Series {
                     self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
                 }
-                if hir.qualifier > param.max_qualifier {
+                if found > param.max_qualifier {
                     self.error(
                         codes::E0206,
                         format!(
                             "`plot` argument `{}` must be {} or weaker, found {}",
                             param.name,
                             param.max_qualifier.describe(),
-                            hir.qualifier.describe()
+                            found.describe()
                         ),
                         arg.span(),
                         format!("expected a {} value", param.max_qualifier.describe()),
@@ -354,17 +355,16 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         if self.in_local_scope() || self.ternary_operand_depth > 0 {
-            let place = if self.in_local_scope() {
-                "local scope"
+            if self.in_local_scope() {
+                self.report_global_only_call(&callee.name, span);
             } else {
-                "a ternary operand"
-            };
-            self.error(
-                codes::E0254,
-                format!("Cannot use \"{}\" in {place}", callee.name),
-                span,
-                "plot-family calls are only allowed in global scope",
-            );
+                self.error(
+                    codes::E0254,
+                    format!("Cannot use \"{}\" in a ternary operand", callee.name),
+                    span,
+                    "plot-family calls are only allowed in global scope",
+                );
+            }
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -487,9 +487,48 @@ impl<'r> Analyzer<'r> {
         })
     }
 
-    /// `alert(message, freq?)`. `message` is a `string`; `freq` is one of
-    /// the `alert.freq_*` const-string tokens (defaulting to
-    /// `alert.freq_once_per_bar`). Produces a [`HirStmt::Alert`].
+    /// Report the value of an argument that can change more often than its
+    /// parameter allows. Returns whether the value is allowed.
+    pub(crate) fn check_argument_qualifier(
+        &mut self,
+        callee: &str,
+        param: &str,
+        max_qualifier: Qualifier,
+        value: &HirExpr,
+        span: Span,
+    ) -> bool {
+        // The qualifier does not know yet what a later statement of a loop
+        // assigns. The next pass reads that value, as after a series write.
+        let found = if self.loop_changes_value(value) {
+            Qualifier::Series
+        } else {
+            self.limited_qualifier(value, max_qualifier)
+        };
+        if found <= max_qualifier {
+            self.defer_temporal_fixedness_at(value, callee, param, span);
+            return true;
+        }
+        let article = if max_qualifier == Qualifier::Input {
+            "an"
+        } else {
+            "a"
+        };
+        self.error(
+            codes::E0206,
+            format!(
+                "`{callee}` argument `{param}` must be {} or weaker, found {}",
+                max_qualifier.describe(),
+                found.describe()
+            ),
+            span,
+            format!("expected {article} {} value", max_qualifier.describe()),
+        );
+        false
+    }
+
+    /// `alert(message, freq?)`. `message` is a `string`; `freq` is an
+    /// `input string` that holds one of the `alert.freq_*` tokens (defaulting
+    /// to `alert.freq_once_per_bar`). Produces a [`HirStmt::Alert`].
     pub(crate) fn analyze_alert_call(
         &mut self,
         args: &[ast::CallArg],
@@ -540,6 +579,14 @@ impl<'r> Analyzer<'r> {
                         arg.span(),
                         "expected one of alert.freq_all/once_per_bar/once_per_bar_close",
                     );
+                } else if !f.ty.is_error() {
+                    self.check_argument_qualifier(
+                        "alert",
+                        "freq",
+                        Qualifier::Input,
+                        &f,
+                        arg.span(),
+                    );
                 }
                 f
             }
@@ -552,7 +599,7 @@ impl<'r> Analyzer<'r> {
     }
 
     /// `alertcondition(condition, title?, message?)`. `condition` is a
-    /// `bool` series; `title`/`message` are strings. Produces a
+    /// `bool` series; `title`/`message` are const strings. Produces a
     /// [`HirStmt::AlertCondition`] that fires only on bars where the condition
     /// is true.
     pub(crate) fn analyze_alertcondition_call(
@@ -588,10 +635,10 @@ impl<'r> Analyzer<'r> {
                 "expected a bool condition",
             );
         }
-        let str_or_default = |this: &mut Self, arg: Option<&ast::Expr>, default: &str| -> HirExpr {
+        let text = |this: &mut Self, param: &str, arg: Option<&ast::Expr>| -> HirExpr {
             match arg {
                 None => HirExpr {
-                    kind: HirExprKind::ConstString(default.into()),
+                    kind: HirExprKind::ConstString("".into()),
                     ty: Type::String,
                     qualifier: Qualifier::Const,
                     span,
@@ -608,13 +655,21 @@ impl<'r> Analyzer<'r> {
                             a.span(),
                             "expected a string",
                         );
+                    } else if !h.ty.is_error() {
+                        this.check_argument_qualifier(
+                            "alertcondition",
+                            param,
+                            Qualifier::Const,
+                            &h,
+                            a.span(),
+                        );
                     }
                     h
                 }
             }
         };
-        let title = str_or_default(self, bound[1], "");
-        let message = str_or_default(self, bound[2], "");
+        let title = text(self, "title", bound[1]);
+        let message = text(self, "message", bound[2]);
         self.add_plot_counts(1, span);
         Some(HirStmt::AlertCondition {
             condition,
@@ -803,14 +858,15 @@ impl<'r> Analyzer<'r> {
             if max_qualifier < Qualifier::Series {
                 self.defer_temporal_fixedness_at(&checked_arg, kind.name(), pname, arg.span());
             }
-            if !checked_arg.ty.is_error() && checked_arg.qualifier > max_qualifier {
+            let found = self.limited_qualifier(&checked_arg, max_qualifier);
+            if !checked_arg.ty.is_error() && found > max_qualifier {
                 self.error(
                     codes::E0206,
                     format!(
                         "`{}` argument `{pname}` must be {} or weaker, found {}",
                         kind.name(),
                         max_qualifier.describe(),
-                        checked_arg.qualifier.describe(),
+                        found.describe(),
                     ),
                     arg.span(),
                     format!("expected a {} value", max_qualifier.describe()),
@@ -826,7 +882,12 @@ impl<'r> Analyzer<'r> {
                 title = match self.const_input_value_from_hir(&checked_arg) {
                     Some(InputValue::String(value)) => Some(value),
                     _ => {
-                        self.report_long_const_string(&checked_arg, arg.span());
+                        let reported = self.report_long_const_string(&checked_arg, arg.span())
+                            || checked_arg.ty != Type::String
+                            || found != Qualifier::Const;
+                        if !reported && !self.is_known_missing(&checked_arg) {
+                            self.report_unknown_title(kind.name(), pname, arg.span());
+                        }
                         None
                     }
                 };
@@ -1265,9 +1326,11 @@ impl<'r> Analyzer<'r> {
         let expected: Option<Type> = match pname {
             "color" | "colorup" | "colordown" | "textcolor" | "wickcolor" | "bordercolor"
             | "top_color" | "bottom_color" => Some(Type::Color),
-            "title" | "text" | "style" | "char" | "location" | "size" | "format" | "linestyle" => {
+            "title" | "text" | "style" | "char" | "location" | "size" | "format" => {
                 Some(Type::String)
             }
+            // Only `hline` has this parameter here.
+            "linestyle" => Some(Type::HlineStyle),
             "display" => Some(crate::registry::display_destination_type(kind)),
             "editable" | "force_overlay" | "fillgaps" => Some(Type::Bool),
             // `show_last` is a *count* of trailing bars, not a flag.
@@ -1503,6 +1566,7 @@ impl<'r> Analyzer<'r> {
                             "oca_type",
                             a.span(),
                         );
+                        let found = self.limited_qualifier(&h, Qualifier::Input);
                         if !h.ty.is_error() && h.ty != Type::String {
                             self.error(
                                 codes::E0205,
@@ -1513,12 +1577,12 @@ impl<'r> Analyzer<'r> {
                                 a.span(),
                                 "expected a string",
                             );
-                        } else if !h.ty.is_error() && h.qualifier > Qualifier::Input {
+                        } else if !h.ty.is_error() && found > Qualifier::Input {
                             self.error(
                                 codes::E0206,
                                 format!(
                                     "`strategy.{member}` oca_type must be input or weaker, found {}",
-                                    h.qualifier.describe()
+                                    found.describe()
                                 ),
                                 a.span(),
                                 "expected an input string",
@@ -1654,12 +1718,13 @@ impl<'r> Analyzer<'r> {
                     name,
                     bound[index].map_or(operand.span, ast::Expr::span),
                 );
-                if !operand.ty.is_error() && operand.qualifier > Qualifier::Simple {
+                let found = self.limited_qualifier(operand, Qualifier::Simple);
+                if !operand.ty.is_error() && found > Qualifier::Simple {
                     self.error(
                         codes::E0206,
                         format!(
                             "`strategy.{member}` argument `{name}` must be simple or weaker, found {}",
-                            operand.qualifier.describe()
+                            found.describe()
                         ),
                         operand.span,
                         "expected a simple value",
@@ -1935,31 +2000,45 @@ impl<'r> Analyzer<'r> {
             if hir.ty.is_error() {
                 ok = false;
             } else {
+                let any_value = param.type_rule == ParamTypeRule::AnyValue;
                 if hir.ty != param.ty {
                     // Float parameters accept int arguments through an
                     // explicit coercion (e.g. `plot(1)`).
                     if param.ty == Type::Float && hir.ty == Type::Int {
                         hir = Self::coerce_int_to_float(hir);
+                    } else if any_value && hir.ty != Type::Void {
+                        // The `var` of `max_bars_back`: whatever `[]` reads.
+                        let mut target = *arg;
+                        while let ast::Expr::Group { inner, .. } = target {
+                            target = inner;
+                        }
+                        ok &= !self.reject_history_target(target, &hir, arg.span());
                     } else {
+                        let wanted = if any_value {
+                            "a value with history".to_owned()
+                        } else {
+                            param.ty.describe()
+                        };
                         self.error(
                             codes::E0205,
                             format!(
                                 "`{}` argument `{}` must be {}, found {}",
                                 func.name,
                                 param.name,
-                                param.ty.describe(),
+                                wanted,
                                 hir.ty.describe()
                             ),
                             arg.span(),
-                            format!("expected {}", param.ty.describe()),
+                            format!("expected {wanted}"),
                         );
                         ok = false;
                     }
                 }
+                let found = self.limited_qualifier(&hir, param.max_qualifier);
                 if param.max_qualifier < Qualifier::Series {
                     self.defer_temporal_fixedness_at(&hir, func.name, param.name, arg.span());
                 }
-                if hir.qualifier > param.max_qualifier {
+                if found > param.max_qualifier {
                     self.error(
                         codes::E0206,
                         format!(
@@ -1967,7 +2046,7 @@ impl<'r> Analyzer<'r> {
                             func.name,
                             param.name,
                             param.max_qualifier.describe(),
-                            hir.qualifier.describe()
+                            found.describe()
                         ),
                         arg.span(),
                         format!("expected a {} value", param.max_qualifier.describe()),
@@ -2002,7 +2081,7 @@ impl<'r> Analyzer<'r> {
 /// before an earlier argument with a side effect; `arg_order.rs` captures such
 /// an argument first, for every call, so the arguments reaching this check
 /// already run in parameter order.)
-fn repeatable(expr: &HirExpr) -> bool {
+pub(crate) fn repeatable(expr: &HirExpr) -> bool {
     match &expr.kind {
         HirExprKind::ConstInt(_)
         | HirExprKind::ConstFloat(_)

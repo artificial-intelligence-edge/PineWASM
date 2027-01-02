@@ -13,10 +13,19 @@ what some unchanged-looking code computes:
 - `color.red`, `color.teal`, and `color.yellow` have different shades.
 
 Compiling v5 source as v6 would therefore change results with no error.
+An imported library that declares version 5 is rejected in the same way, so
+migrate its source too.
 `pinewasm migrate` rewrites a v5 script as v6 source that compiles. Wherever
 v6 can express the original behavior, each rewrite carries a class (exact,
 exactWithHoisting, approximate or diagnostic) that states how closely it keeps
 the v5 behavior.
+
+`// @version=5`, `//@version = 5` and `//@Version=5` declare version 5 too.
+The compiler, the language server and `pinewasm migrate` read them alike. A
+script with no version line compiles as v6 with warning `W0013`, and is not
+migrated. State its version first. If a line such as `// @version = 2` is the
+release number of the script itself, do not migrate the script: add
+`//@version=6` on a line of its own.
 
 ## Using it
 
@@ -66,6 +75,11 @@ Every rewrite belongs to one of four classes, reported with each finding:
 The rewrite splices edits into the original text instead of reprinting the
 script, so comments, blank lines, and formatting outside the rewritten
 expressions are preserved byte for byte.
+
+A rewrite may need lines of its own, for an `if` block, a temporary or a helper
+function. A statement that shares its line with others (`a = 1, b = 2`) then
+moves to its own line first: line breaks replace the commas around it. The
+rewrite never moves the other statements into the `if` block.
 
 ## Rules
 
@@ -204,8 +218,7 @@ unusual or where the v5 code almost certainly meant the v6 behavior:
 
 - The migrator reads source through PineWASM's parser. Scripts using syntax
   the parser does not accept yet are reported as `parseError` and left
-  unchanged; the largest remaining gap is several statements on one line
-  separated by commas. The parser's input limits apply as well: a script over
+  unchanged. The parser's input limits apply as well: a script over
   1 MiB is `parseError`, and so is one whose v6 text would pass that limit,
   because the migrator returns a whole migration or none.
 - Built-in type words such as `int`, `float`, `bool`, `string`, and `type` are
@@ -268,10 +281,10 @@ rules together; each script's `.findings` file lists which.
 | A1 | `golden::version_directive_becomes_6` | `findings::statuses_for_inputs_that_are_not_migrated` |
 | B2 | `golden::duplicate_argument_keeps_the_first`, `rules::b2_repeat_inside_a_function_keeps_the_first`, `rules::b2_positional_then_named_title_keeps_the_positional` | `rules::b2_distinct_arguments_are_untouched` |
 | B3 | `golden::input_source_confirm_is_named`, `golden::time_bars_back_is_named`, `rules::b3_time_bars_back_in_ternary_branches_on_the_chart_timeframe` | `rules::b3_short_positional_lists_and_named_arguments_are_untouched` |
-| C1 | `golden::when_moves_into_if_and_evaluates_stateful_arguments_first`, `golden::positional_when_on_strategy_close`, `golden::when_true_is_dropped`, `golden::when_in_single_line_function_body`, `rules::c1_when_inside_if_loop_and_function_bodies`, `rules::c1_positional_when_on_cancel_and_close_all` | `rules::c1_orders_without_when_are_untouched` |
+| C1 | `golden::when_moves_into_if_and_evaluates_stateful_arguments_first`, `golden::positional_when_on_strategy_close`, `golden::when_true_is_dropped`, `golden::when_in_single_line_function_body`, `rules::c1_when_inside_if_loop_and_function_bodies`, `rules::c1_positional_when_on_cancel_and_close_all`, `composition::rewrites_that_need_a_line_split_a_shared_line` | `rules::c1_orders_without_when_are_untouched` |
 | C2 | `golden::exit_pair_keeps_v5_precedence`, `golden::trailing_exit_pairs_keep_v5_absolute_precedence`, `golden::exit_pair_with_constant_absolute_drops_relative`, `golden::exit_pair_hoists_stateful_arguments_in_source_order`, `rules::c2_pairs_inside_an_if_block_and_a_function`, `rules::c2_explicit_na_absolute_is_dropped` | `rules::c2_unpaired_levels_are_untouched` |
 | C3 | `golden::strategy_margins_default_to_zero`, `rules::c3_only_the_missing_margin_is_added` | `rules::c3_explicit_margins_and_indicators_are_untouched` |
-| D1 | `golden::numeric_condition_is_cast_to_bool`, `golden::numeric_operand_of_boolean_equality_is_cast_to_bool`, `golden::numeric_branch_of_boolean_conditional_is_cast`, `rules::d1_numbers_used_as_conditions_in_functions_loops_and_switches` | `rules::d1_boolean_conditions_are_untouched` |
+| D1 | `golden::numeric_condition_is_cast_to_bool`, `golden::numeric_operand_of_boolean_equality_is_cast_to_bool`, `golden::numeric_branch_of_boolean_conditional_is_cast`, `rules::d1_numbers_used_as_conditions_in_functions_loops_and_switches`, `rules::d1_methods_on_built_in_values`, `rules::d1_methods_on_values_in_a_namespace_of_functions`, `rules::d1_an_import_or_an_enum_with_the_name_of_the_namespace` | `rules::d1_boolean_conditions_are_untouched` |
 | D2 | `golden::bool_na_becomes_false`, `rules::d2_bool_na_in_locals_methods_switches_and_arrays` | `rules::d2_na_of_other_types_is_untouched` |
 | D2g | `golden::nz_of_bool_is_removed`, `rules::d2g_fixnan_of_a_bool_inside_a_function` | `rules::d2g_nz_and_fixnan_of_numbers_are_untouched` |
 | D2h | `golden::na_of_comparison_tests_operands`, `rules::d2h_comparison_test_inside_a_ternary_branch` | `rules::d2h_na_of_a_number_is_untouched` |
@@ -284,7 +297,7 @@ rules together; each script's `.findings` file lists which.
 | D6 | `golden::reassigned_length_uses_first_bar_value`, `rules::d6_first_bar_value_inside_a_function` | `golden::non_persistent_global_length_keeps_weak_qualifier`, `rules::d6_lengths_that_are_never_reassigned_are_untouched` |
 | D8 | `golden::linewidth_below_one_is_clamped`, `rules::d8_width_in_a_ternary_and_an_hline` | `rules::d8_widths_known_to_be_at_least_one_are_untouched` |
 | D9 | `golden::final_assignments_in_function_value_branches_get_explicit_reads`, `golden::implicit_loop_step_is_made_explicit`, `rules::e4_bounds_in_functions_nested_loops_and_conditional_mutations` | `golden::side_effect_if_assignments_do_not_get_extra_reads` |
-| E1 | `golden::stateful_and_operand_is_evaluated_first`, `golden::stateful_or_operand_inside_ternary_branch`, `golden::stateful_operand_in_else_if`, `golden::stateful_operand_in_while_condition`, `golden::stateful_operand_in_request_expression`, `golden::stateful_operand_in_switch_label`, `rules::e1_operands_in_functions_methods_and_loop_bodies`, `rules::e1_ternary_branch_inside_a_library_method` | `golden::pure_operands_are_left_alone`, `rules::e1_history_references_and_pure_calls_are_untouched` |
+| E1 | `golden::stateful_and_operand_is_evaluated_first`, `golden::stateful_or_operand_inside_ternary_branch`, `golden::stateful_operand_in_else_if`, `golden::stateful_operand_in_while_condition`, `golden::stateful_operand_in_request_expression`, `golden::stateful_operand_in_switch_label`, `rules::e1_operands_in_functions_methods_and_loop_bodies`, `rules::e1_ternary_branch_inside_a_library_method`, `rules::e1_methods_on_a_drawing_list`, `behavior::stateful_methods_on_built_in_values_run_on_every_bar`, `behavior::a_running_total_read_through_a_pure_method_runs_on_every_bar` | `golden::pure_operands_are_left_alone`, `rules::e1_history_references_and_pure_calls_are_untouched` |
 | E2 | `golden::implicit_loop_step_is_made_explicit`, `rules::e2_descending_loop_with_a_changing_start_bound` | `golden::negative_loop_step_retains_v5_runtime_error`, `golden::negative_input_loop_step_is_not_silently_made_positive`, `rules::e2_explicit_steps_and_for_in_loops_are_untouched` |
 | E3 | `golden::compound_assignments_expand_without_changing_rhs_grouping`, `golden::compound_assignment_with_switch_rhs_keeps_the_block_expression_unwrapped`, `rules::e3_fields_methods_and_for_in_bodies` | `rules::e3_plain_reassignments_are_untouched` |
 | E4 | `golden::loop_end_that_changes_is_fixed_at_entry`, `golden::reassigned_arithmetic_loop_bound_is_saved_once`, `golden::loop_result_expression_end_that_changes_is_fixed_at_entry`, `rules::e4_bounds_in_functions_nested_loops_and_conditional_mutations`, `behavior::loop_end_is_fixed_at_entry_when_the_body_changes_it` | `golden::loop_end_that_cannot_change_is_left_alone`, `golden::immutable_arithmetic_loop_bound_migrates_exactly`, `rules::e4_bounds_the_body_cannot_change_stay_inline`, `behavior::loop_end_the_body_cannot_change_stays_inline` |
