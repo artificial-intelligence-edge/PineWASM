@@ -517,6 +517,7 @@ fn expr_is_fixed(expr: &HirExpr, changing: &HashSet<SymbolId>, fields_fixed: boo
         | HirExprKind::ReadSecurity { .. }
         | HirExprKind::ReadSecurityExpr { .. }
         | HirExprKind::ReadRequestProgram { .. }
+        | HirExprKind::LimitRequest { .. }
         | HirExprKind::ReadRequest { .. }
         | HirExprKind::ReadTimeTf { .. }
         | HirExprKind::Unary { .. }

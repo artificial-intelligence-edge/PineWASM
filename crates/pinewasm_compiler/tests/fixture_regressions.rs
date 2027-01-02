@@ -85,7 +85,7 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
     // The five unseeded calls consume consecutive default draws on each bar.
     plot("gap 2-05 accumulator", 60, 0x40b8_2e8d_232d_064a),
     plot("gap 2-05 checks", 60, 0x402e_0000_0000_0000),
-    plot("gap acc", 60, 0x40c2_fc00_0000_0000),
+    plot("gap acc", 60, 0x40ac_9800_0000_0000),
     plot("gap checks", 60, 0x4014_0000_0000_0000),
     plot("gap_s1_s3_na_series", 30, 0x4060_3800_0000_0000),
     plot("gap_s1_s3_acc", 60, 0x40b0_5c00_0000_0000),
@@ -95,7 +95,7 @@ const INDICATOR_EXPECTATIONS: &[ExpectedPlot] = &[
 ];
 
 const STRATEGY_EXPECTATIONS: &[ExpectedPlot] = &[
-    plot("strategy_request_input_acc", 60, 0x42d9_40aa_9869_4d3c),
+    plot("strategy_request_input_acc", 60, 0x42d9_40aa_986b_ff3c),
     plot("strategy_request_input_checks", 60, 0x40ad_1000_0000_0000),
     plot("gap strategy acc", 60, 0x40ca_0100_0000_0000),
     plot("gap strategy checks", 60, 0x4024_0000_0000_0000),

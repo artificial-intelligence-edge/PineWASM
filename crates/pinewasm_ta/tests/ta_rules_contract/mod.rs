@@ -7,6 +7,7 @@
 //! engine shipped before the owned-rule refactor; both production paths must
 //! agree with it at every index, and every index past the end is `None`.
 
+mod feed_lanes;
 mod layout_bounds;
 
 use pinewasm_ta::{TaFunc, TaParamRule, MAX_PARAMS};
@@ -89,7 +90,7 @@ pub(crate) fn expected_engine_param_rules(function: TaFunc) -> &'static [TaParam
         TaFunc::Linreg => &[
             LEN,
             TaParamRule::IntRange {
-                min: 0,
+                min: -100_000,
                 max: 100_000,
             },
         ],

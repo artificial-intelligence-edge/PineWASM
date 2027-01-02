@@ -120,6 +120,14 @@ pub enum MirInstr {
         args: Vec<ValueId>,
         span: Span,
     },
+    /// A scalar `request.*` read whose identifiers are operands.
+    ReadDynamicRequest {
+        dst: ValueId,
+        func: pinewasm_hir::RequestFunc,
+        currency: pinewasm_hir::CurrencyOperand,
+        args: Vec<ValueId>,
+        span: Span,
+    },
     /// `request.security(sym, tf, expr)` over a plain builtin `source` series.
     /// `selector=None` reads `source` from the chart feed resampled to
     /// `htf_seconds`, back-mapped per chart bar under `gaps_on`/`lookahead_on`;
@@ -213,6 +221,18 @@ pub enum MirInstr {
         selector: String,
         span: Span,
     },
+    /// Build the array of an output of a request program that runs on
+    /// lower-timeframe bars. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::ReadLowerTfProgram`.
+    ReadLowerTfProgram {
+        dst: ValueId,
+        program: u32,
+        output: u32,
+        span: Span,
+    },
+    /// Let the read of a request program that follows see only the last `bars` requested
+    /// bars of the history. Lowers 1:1 to `pinewasm_csil::CsilInstr::LimitRequest`.
+    LimitRequest { bars: ValueId, span: Span },
     /// Build the current bar's `array<float>` of pivot levels for the pivot
     /// `system` from the prior completed `anchor_seconds`-period HLC
     /// (`ta.pivot_point_levels`). Lowers 1:1 to
@@ -416,7 +436,8 @@ pub enum MirInstr {
     },
     /// `Name.copy(obj)` — shallow-copy an object: consumes the source handle
     /// and produces a NEW handle whose field values are copied. An `na` source
-    /// is a structured runtime error.
+    /// gives `na` for a drawing type and is a structured runtime error for any
+    /// other type.
     CopyObject {
         dst: ValueId,
         type_id: u32,
@@ -459,7 +480,7 @@ pub enum MirInstr {
     /// `<ns>.delete(id)` — remove `id` from the kind's live registry. A void
     /// effect; to keep the stack discipline uniform it produces a placeholder
     /// `na` in `dst` (a `Discard` pops it), mirroring the void collection
-    /// mutators. An `na` receiver is a structured runtime error.
+    /// mutators. An `na` receiver is a no-op.
     DeleteDrawing {
         dst: ValueId,
         kind: DrawKind,
@@ -469,8 +490,9 @@ pub enum MirInstr {
     /// `table.cell(...)` / `table.cell_set_<attr>(...)`: write the
     /// attributes in `attrs` (one `ValueId` per attribute, positionally aligned)
     /// of the cell at (`column`, `row`) of table `obj`. A void effect; produces a
-    /// placeholder `na` in `dst`. An `na` receiver or an out-of-range coordinate
-    /// is a structured runtime error. See `docs/ir.md` (table cells).
+    /// placeholder `na` in `dst`. An out-of-range coordinate is a structured
+    /// runtime error, and so is an `na` receiver of `table.cell`. See
+    /// `docs/ir.md` (table cells).
     SetCell {
         dst: ValueId,
         obj: ValueId,
@@ -482,7 +504,8 @@ pub enum MirInstr {
     },
     /// `table.clear(...)`: clear every cell in the inclusive
     /// (`start_column`,`start_row`)..=(`end_column`,`end_row`) range of `obj`.
-    /// Void; placeholder `na` in `dst`. `na` receiver / out-of-range = error.
+    /// Void; placeholder `na` in `dst`. Out-of-range = error; an `na` receiver
+    /// is a no-op.
     ClearCells {
         dst: ValueId,
         obj: ValueId,
@@ -493,7 +516,8 @@ pub enum MirInstr {
         span: Span,
     },
     /// `table.merge_cells(...)`: mark the rectangular span merged.
-    /// Void; placeholder `na` in `dst`. `na` receiver / out-of-range = error.
+    /// Void; placeholder `na` in `dst`. Out-of-range = error; an `na` receiver
+    /// is a no-op.
     MergeCells {
         dst: ValueId,
         obj: ValueId,
@@ -574,6 +598,7 @@ impl MirInstr {
             | MirInstr::ReadUserSeriesDynamic { span, .. }
             | MirInstr::ReadInput { span, .. }
             | MirInstr::ReadDynamicSecurity { span, .. }
+            | MirInstr::ReadDynamicRequest { span, .. }
             | MirInstr::ReadSecurity { span, .. }
             | MirInstr::ReadSecurityExpr { span, .. }
             | MirInstr::ReadRequestProgram { span, .. }
@@ -581,6 +606,8 @@ impl MirInstr {
             | MirInstr::BuildFootprint { span, .. }
             | MirInstr::BuildFootprintRequest { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
+            | MirInstr::ReadLowerTfProgram { span, .. }
+            | MirInstr::LimitRequest { span, .. }
             | MirInstr::ReadPivotLevels { span, .. }
             | MirInstr::CallPivotPointLevels { span, .. }
             | MirInstr::ReadTimeTf { span, .. }
@@ -659,7 +686,7 @@ pub struct MirBlock {
 }
 
 /// One user series slot: its source name plus its persistence mode.
-/// Persistent slots (`var` declarations) carry the previous bar's final
+/// Persistent slots (`var` and history that can skip bars) carry the previous bar's final
 /// value forward at the start of each bar; non-persistent slots start each
 /// bar as `na`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,6 +699,12 @@ pub struct SlotDef {
     /// the field existed deserialize as plain `var`/non-persistent slots.
     #[serde(default)]
     pub varip: bool,
+    /// True only for a `varip` slot whose type can hold a user-defined object,
+    /// directly or in a collection. The rollback of such an object follows its
+    /// fields. Omitted from the serialized form when false, so other programs
+    /// serialize exactly as they did before the field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_objects: bool,
     /// Declared lane: every value stored here is na or has this runtime tag.
     /// `None` means no claim; the slot is dynamically typed. Omitted from the
     /// serialized form when `None`, so a program without declarations
@@ -702,8 +735,7 @@ pub struct MirMetadata {
     /// eviction limits. Defaults to all-`None`.
     #[serde(default)]
     pub drawing_caps: DrawingCaps,
-    /// Effective historical-buffer ceiling used by dynamic history-offset
-    /// runtime checks.
+    /// The history buffer that slots read at a dynamic offset start with.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// Definition of each user series slot, indexed by slot.
@@ -733,7 +765,7 @@ pub struct MirMetadata {
     /// fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by
-    /// `ReadRequestProgram`'s `program` operand.
+    /// the `program` operand of `ReadRequestProgram` and `ReadLowerTfProgram`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<MirBody>>,
 }
@@ -894,6 +926,24 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                         dst.0
                     );
                 }
+                MirInstr::ReadDynamicRequest {
+                    dst,
+                    func,
+                    currency,
+                    args,
+                    ..
+                } => {
+                    let named = match currency {
+                        pinewasm_hir::CurrencyOperand::Absent => String::new(),
+                        named => format!("{named:?} "),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_dynamic_request {} {named}{args:?}",
+                        dst.0,
+                        func.member()
+                    );
+                }
                 MirInstr::ReadSecurity {
                     dst,
                     selector,
@@ -984,6 +1034,21 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 }
                 MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = read_security_lower_tf [{selector}]", dst.0);
+                }
+                MirInstr::ReadLowerTfProgram {
+                    dst,
+                    program,
+                    output,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_lower_tf_program {program}.{output}",
+                        dst.0
+                    );
+                }
+                MirInstr::LimitRequest { bars, .. } => {
+                    let _ = writeln!(out, "  limit_request v{}", bars.0);
                 }
                 MirInstr::ReadPivotLevels {
                     dst,
