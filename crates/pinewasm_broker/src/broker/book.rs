@@ -63,7 +63,11 @@ impl Part for PendingOrder {
         if self.opens_trade() {
             total.entries = 1;
             total.entry_ids = self.id.len() as u64;
-            total.set_exits(total.entry_ids, LaterExits::default(), self.named_exits);
+            total.set_exits(
+                total.entry_ids,
+                LaterExits::default(),
+                self.named_exits.later,
+            );
         }
         total
     }
@@ -91,7 +95,7 @@ impl Part for Lot {
 impl Part for PersistentExit {
     fn total(&self) -> Total {
         Total {
-            bytes: self.text_bytes(),
+            bytes: self.text_bytes() + text_len(self.from_entry.as_ref()),
             ..Total::default()
         }
     }

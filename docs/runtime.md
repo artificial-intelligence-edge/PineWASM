@@ -2371,6 +2371,43 @@ The script still runs on these bars and ticks as it does on any other.
   earlier partial fill (**verified**:
   `strategy_close_closes_a_named_entry_with_partial_qty`,
   `separately_reserved_partial_exits_survive_each_others_fills`).
+- A `strategy.exit` call with `from_entry` creates, changes or removes only the
+  exits of the trades and the waiting entries it names. A call that names none
+  of them does nothing, as the
+  [Pine manual](https://www.tradingview.com/pine-script-docs/concepts/strategies/#strategyexit)
+  says. So one exit id can serve a long and a short entry, with both calls on
+  every bar. A call without `from_entry` applies to all open trades, and to the
+  entries that fill before the position closes. An entry that reverses the
+  position or fills after it has closed does not get that exit.
+  `strategy.cancel` with an exit id removes the exits of every entry. Calls
+  reserve a trade in the order in which the script makes them, also before the
+  entry fills (**verified**:
+  `one_exit_id_serves_a_long_and_a_short_entry`,
+  `exits_wait_for_the_entry_they_name`,
+  `an_unnamed_exit_still_serves_later_entries`,
+  `waiting_exits_reserve_in_the_order_of_their_calls`,
+  `cancel_removes_a_shared_exit_from_every_entry`). The manual does not
+  describe these cases, so they are **assumed**:
+  - Trades that are open together and share an exit id each keep the exit of
+    the last call that names them (`two_trades_keep_their_own_exit`).
+  - When calls with and without `from_entry` share an exit id, the last call
+    that reaches a trade decides
+    (`calls_with_and_without_from_entry_share_an_id`). A waiting entry keeps
+    the exit that names it if a later call without `from_entry` ends before the
+    entry fills (`a_named_exit_outlives_a_later_call_that_ends_first`).
+  - A named call without a usable price or size removes the exit of its own
+    entries only
+    (`a_named_call_without_an_order_removes_only_its_own_exit`).
+  - Calls for two entries are two commands in an `oca_name` group, also with
+    one exit id: a fill of one reduces the other
+    (`calls_for_two_entries_share_a_named_oca_group`).
+
+  One gap remains under the default `close_entries_rule="FIFO"`. Each exit fill
+  closes the oldest trade, also when its call names a newer one, and the closed
+  trade takes its own exits with it. If the price reaches the exits of two
+  trades on the same tick, an exit of the newer trade can therefore close the
+  older one, and the newer trade stays open. With `"ANY"`, each exit closes its
+  own trade.
 - `strategy.entry`/`strategy.order` support `strategy.oca.none`, `.cancel`, and
   `.reduce`; exit brackets use OCA-reduce behavior and accept named OCA groups
   (**verified**: `strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups`,
@@ -2404,9 +2441,9 @@ The script still runs on these bars and ticks as it does on any other.
   the direction of the position moves the stop too, before the rest of the bar
   counts (**verified**: `a_favorable_gap_moves_a_trailing_stop`,
   `an_open_beyond_the_best_price_moves_the_trail`).
-- A repeated `strategy.exit` call with the same id changes the waiting exit, so
-  a script can make the call on every bar. A trail that is active stays active
-  and keeps its best price if `trail_price` and
+- A repeated `strategy.exit` call with the same id changes the waiting exits of
+  the entries it applies to, so a script can make the call on every bar. A
+  trail that is active stays active and keeps its best price if `trail_price` and
   `trail_points` are the same. Each trade has its own trail (**verified**:
   `a_repeated_trailing_exit_keeps_its_best_price`,
   `each_trade_keeps_its_own_trail`). The
@@ -2422,10 +2459,10 @@ The script still runs on these bars and ticks as it does on any other.
   - The trail ends when a calculation of the script leaves the exit without
     one, for example with an `na` offset. A later call starts a new trail
     (`a_trail_starts_again_after_a_call_without_one`).
-  - Of several calls with one id in a calculation, the last one decides. If it
-    reaches the trade and has a trail, the best price is kept, whatever the
-    earlier calls said. If it names another entry, it removes the exit from
-    this trade (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
+  - Of several calls with one id in a calculation, the last one that reaches
+    the trade decides. If it has a trail, the best price is kept, whatever the
+    earlier calls said. A call for another entry does not count
+    (`the_last_exit_call_of_a_calculation_decides_about_the_trail`).
 
   `strategy.cancel`, `strategy.cancel_all` and a fill also end the trail, and
   another exit id has its own (`a_cancelled_trail_starts_again`,
@@ -2739,7 +2776,7 @@ the script through indexed accessor functions:
 
 | Option                     | Default               | Enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | -------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. A strategy's order call charges one extra unit for every four parts of the order book that it goes through: waiting orders, stored exits, open trades and, counted twice, the waiting entries that stored exits name. While exits with and without `from_entry` both wait for entries, each part costs a whole unit. So a loop of order calls over a large book can reach the limit, also when the calls change nothing. A `strategy.exit()` call charges four more for each open trade after the first that it can close. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`, `an_order_call_charges_the_book_it_goes_through`, `a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit`, `an_exit_charges_the_trades_it_can_close` |
+| `max_instructions_per_bar` | 64,000,000            | one unit charged per executed instruction, with honest extra charges for work inside an instruction. `WINDOW_MEAN` and rescanning `CALL_TA` functions charge their window work; O(n) collection calls charge their element work; numeric `CALL_PURE` functions cost one unit, while string-bearing pure calls precharge the UTF-8 bytes inspected plus a conservative projected output size. `STR_CONCAT` likewise charges its projected result bytes. A strategy's order call charges one extra unit for every four parts of the order book that it goes through: waiting orders, stored exits, open trades and, counted twice, the waiting entries that stored exits name. While exits with and without `from_entry` both wait for entries, or a call gives one kind the id of the other, each part costs a whole unit. So a loop of order calls over a large book can reach the limit, also when the calls change nothing. A `strategy.exit()` call charges four more for each open trade after the first that it can close. Exhaustion aborts with `InstructionLimitExceeded` before a projected string allocation — **verified**: `instruction_limit_is_enforced`, `window_mean_metering_charges_length_units`, `call_ta_metering_charges_the_window_cost`, `call_pure_costs_one_budget_unit`, `str_repeat_large_projection_exhausts_tiny_instruction_budget_before_allocating`, `an_order_call_charges_the_book_it_goes_through`, `a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit`, `an_exit_charges_the_trades_it_can_close` |
 | `max_instructions_per_run` | 4,000,000,000         | independent cumulative counter shared by all historical bars and realtime ticks, and by every start of a run that [grows its history buffer](#max_bars_back-how-far-history-reaches). Every dispatch and honest extra charge decrements both counters before effects, except that each lower bar of the [bar magnifier](#bar-magnifier) costs four instructions of this counter only; exhaustion aborts with `RunInstructionLimitExceeded` — **verified**: `cumulative_instruction_budget_is_exact_across_bars` and the native and VM-backed AOT budget tests in `crates/pinewasm_aot/tests/differential.rs`. On a live tick, a `request.security` expression that the [tree](#compound-sub-expressions) holds costs only the chart bars since its last read, and every chart bar the first time. One that [runs as a program](#requested-expressions-that-run-as-programs) also costs one unit for every chart bar of the run, so a long live session on a long history can reach this limit: on 20,000 bars, three such requests cost about 60,000 units a tick |
 | `max_string_bytes_per_run` | 268,435,456 (256 MiB) | cumulative bytes reserved for runtime-created scalar strings from constant pushes, `CALL_PURE`/`STR_CONCAT`, collection clones/splits/joins, broker-retained order metadata, and textual regex compilation/cache storage. Projectable outputs reserve before allocation; reservations are conservative and are never returned, so allocation churn is bounded as well as retained output. One case is different: a run or a request program that starts again to [grow its history buffer](#max_bars_back-how-far-history-reaches) does not count the strings of its earlier start (**verified** by `a_run_that_starts_again_does_not_count_its_earlier_text` and `a_request_that_starts_again_keeps_the_limits_of_its_bar`). Exceeding the cap aborts with `StringLimitExceeded`. `str.match` additionally limits patterns to 16 KiB before and after their translation for the regex engine, its memo to 64 entries and 256 KiB of textual keys/errors, regex backtracking to 100,000 steps, and delegated NFA/DFA construction to 256 KiB each; the error names the limit — **verified**: `string_allocation_budget_is_cumulative_across_bars`, `pushing_owned_string_constants_is_charged_before_each_clone`, `array_new_string_charges_every_clone_without_double_charging_elements`, `str_split_rejects_100001_pieces_before_collecting_or_reserving_strings`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `max_vm_bytes_per_run`     | 268,435,456 (256 MiB) | overflow-safe logical-payload preflight covers slot rings and the SMA, WMA, extremum and pivot observation rings, each capped at the run length rounded up to a power of two (an incremental session charges their growth with the append that needs it), written flags, TA state, output/result copies, stack/profile buffers, nested feed/run-option/program clones, the resolved input table with its string copies, strategy bar state, realtime traces, synthesized identity lanes, and incremental feed/output growth before large nested allocation. Script-selected security/pivot/time memo caches charge their projected storage and O(bars) construction before compute (a security memo that replaces one dropped by a live tick charges only the growth; the engines of [request programs](#requested-expressions-that-run-as-programs) kept between live ticks count while they are kept), and each resolved request selector charges its bytes. Sparse table cells and log/alert growth reserve conservative cumulative bytes before effects, so clear churn cannot recycle the cap. An order call reserves, before its effects, only what the [order state](#memory-of-orders) can grow beyond its largest size so far, so replacing or cancelling orders does not add up, and a cancelled order gives nothing back. The counter is not a process-RSS or allocator-capacity ceiling. Realtime rollback snapshot allocations—including duplicated slot/output cells, retained TA-engine payload, the heap arena (including collected slots), drawing/table state, alert-dedup state, the bar start kept for a re-run of the last committed bar and its broker checkpoint—are outside this byte counter. Other collection/string/object and drawing limits constrain portions of the source state, but snapshot duplication can make peak process memory exceed `max_vm_bytes_per_run`. Exhaustion aborts with `VmMemoryLimitExceeded` — **verified**: `vm_preallocation_budget_accepts_exact_limit_and_rejects_one_byte_over`, `nested_market_data_and_run_options_are_rejected_before_vm_cloning`, `vm_preallocation_budget_counts_the_run_input_table_at_exact_limit`, `realtime_trace_is_included_in_the_preallocation_budget`, `realtime_preallocation_reserves_synthesized_identity_lanes`, `incremental_advance_uses_the_one_shot_realtime_memory_budget`, `broker_growth_and_retained_strings_are_reserved_before_order_effects`, `tampered_slot_ring_is_rejected_before_nested_allocation`, `preflight_charges_each_slot_its_own_ring`, `preflight_still_refuses_many_deep_slot_rings`, `an_append_whose_buffers_do_not_fit_changes_nothing`, `a_selected_length_decides_what_its_window_reserves`, `script_selected_resample_caches_respect_the_vm_memory_budget`, `table_merge_cells_respects_cumulative_vm_memory_budget`, `event_stream_respects_cumulative_vm_memory_budget`, the tests in `crates/pinewasm_vm/src/tests/order_memory.rs`, and the public-API order test `waiting_orders_are_bounded_and_replaced_orders_are_not` in `crates/pinewasm_aot/tests/order_reservation_bound.rs`. A `request.security` expression that a live tick has read keeps its state for the next ones. Its memory stays reserved on ticks that do not read it |
@@ -2818,8 +2855,9 @@ and comments that one closed trade can copy, and each waiting entry and open
 trade the longest `strategy.risk.*` alert message. An exit for all of a trade
 leaves nothing for later exits, so the ones after it add no exit order to a
 waiting entry. Every partial exit with an id of its own counts for each waiting
-entry it can apply to, also when earlier ones already use up the entry. A
-call that repeats an entry still keeps room for one more order.
+entry it can apply to, also when earlier ones already use up the entry. Calls
+that name two entries are two exits, also with one id. A call that
+repeats an entry still keeps room for one more order.
 
 For example:
 

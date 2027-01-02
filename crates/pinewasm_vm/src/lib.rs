@@ -15859,15 +15859,20 @@ impl Vm {
         // memory, so only this bounds their work. To make an exit order takes
         // much longer than to compare a part of the book.
         if let Some(broker) = self.broker.as_ref() {
-            let mut extra = broker.order_scan_cost();
-            if kind == OrderKind::Exit {
-                let from_entry = match &self.stack[self.stack.len() - count + 1] {
-                    Value::String(entry) => Some(entry.as_str()),
-                    _ => None,
-                };
+            let operand = |index: usize| match &self.stack[self.stack.len() - count + index] {
+                Value::String(text) => Some(text.as_str()),
+                _ => None,
+            };
+            let extra = if kind == OrderKind::Exit {
+                let from_entry = operand(1);
                 let trades = broker.exit_trade_count(from_entry);
-                extra += INSTRUCTIONS_PER_EXIT_ORDER * trades.saturating_sub(1);
-            }
+                broker.order_scan_cost(broker::OrderGrowth::Exit {
+                    id: operand(0).unwrap_or_default(),
+                    from_entry,
+                }) + INSTRUCTIONS_PER_EXIT_ORDER * trades.saturating_sub(1)
+            } else {
+                broker.order_scan_cost(broker::OrderGrowth::None)
+            };
             let extra = extra as u64;
             self.charge_instructions(budget, extra, pc)?;
             self.profile_extra(pc, extra);

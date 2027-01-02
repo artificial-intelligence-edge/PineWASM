@@ -76,9 +76,9 @@ fn order_calls_that_replace_or_cancel_do_not_add_up() {
     // the one order they can create, and adds an order and a stored exit. Each
     // exit order names its entry, and each order counts the longest id again.
     let entry = 2560 + 1 + 1;
-    let exits = 2 * (1536 + 1 + 16);
+    let exits = 2 * (1536 + 1 + 1 + 16);
     let later = 2560 + 1 + 1 + 1;
-    let call = later + (1536 + 1 + 16);
+    let call = later + (1536 + 1 + 1 + 16);
     assert_eq!(
         reserved(&source("", THREE_EXITS), 100),
         entry + exits + later + call
@@ -322,18 +322,23 @@ fn a_loop_of_order_calls_that_change_nothing_reaches_the_instruction_limit() {
 /// the square of its size.
 #[test]
 fn a_grid_of_entries_with_exits_stays_under_the_instruction_limit() {
-    let source = source(
-        ", pyramiding = 5000, margin_long = 0",
-        "if barstate.isfirst\n    for i = 1 to 1000\n        n = str.tostring(i)\n\
-        \x20       strategy.entry(\"E\" + n, strategy.long, 1, limit = close * (1 - i * 0.00001))\n\
-        \x20       strategy.exit(\"X\" + n, \"E\" + n, profit = 100 + i)\n",
-    );
     let options = RunOptions {
         max_instructions_per_bar: RunOptions::default().max_instructions_per_bar / 25,
         ..RunOptions::default()
     };
-    let outcome = run(&compile(&source), &rising(2), &options);
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    // The exits of all entries can also share one id.
+    for id in ["\"X\" + n", "\"X\""] {
+        let source = source(
+            ", pyramiding = 5000, margin_long = 0",
+            &format!(
+                "if barstate.isfirst\n    for i = 1 to 1000\n        n = str.tostring(i)\n\
+                \x20       strategy.entry(\"E\" + n, strategy.long, 1, limit = close * (1 - i * 0.00001))\n\
+                \x20       strategy.exit({id}, \"E\" + n, profit = 100 + i)\n"
+            ),
+        );
+        let outcome = run(&compile(&source), &rising(2), &options);
+        assert!(outcome.errors.is_empty(), "{id}: {:?}", outcome.errors);
+    }
 }
 
 /// A stored exit counts once, and twice more for each waiting entry it names.
@@ -382,10 +387,10 @@ fn an_exit_charges_the_trades_it_can_close() {
         charge(&mut vm, OrderKind::Exit, exit("X", name("B"))),
         61 / 4 + 19 * 4
     );
-    // Twenty exit orders for `B`.
+    // Twenty exit orders for `B`, and the one for `A1`, which that call kept.
     assert_eq!(
         charge(&mut vm, OrderKind::Exit, exit("X", Value::Na)),
-        80 / 4 + 59 * 4
+        81 / 4 + 59 * 4
     );
     // An exit order for each trade, and the stored exit.
     assert_eq!(scan(&vm), 2 * trades + 1);

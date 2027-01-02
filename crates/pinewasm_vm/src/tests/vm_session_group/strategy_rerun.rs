@@ -1039,13 +1039,23 @@ fn trail_history(bars: usize) -> MarketData {
     }
 }
 
-fn trail_source(props: &str) -> String {
+/// The exit calls of a trail for the long. The call for a short entry that
+/// never comes has the same exit id and changes nothing.
+const TRAIL_EXITS: [&str; 3] = [
+    "strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n",
+    "strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n\
+     strategy.exit(\"X\", \"S\", trail_points = 100, trail_offset = 300)\n",
+    "strategy.exit(\"X\", \"S\", trail_points = 100, trail_offset = 300)\n\
+     strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n",
+];
+
+fn trail_source(props: &str, exits: &str) -> String {
     format!(
         "//@version=6\n\
         strategy(\"T\", default_qty_value = 1{props})\n\
         if bar_index == 0\n    \
             strategy.entry(\"L\", strategy.long)\n\
-        strategy.exit(\"X\", \"L\", trail_points = 100, trail_offset = 300)\n\
+        {exits}\
         plot(strategy.position_size)\n"
     )
 }
@@ -1071,14 +1081,16 @@ fn a_rerun_starts_from_the_best_price_before_the_bar() {
     ];
     let data = trail_history(4);
     let before = trail_history(3);
-    for props in ["", ", calc_on_every_tick = true"] {
-        let source = trail_source(props);
-        let appended = rerun_outcomes(&source, &before, &ticks);
-        for outcome in &appended {
-            assert_eq!(exit_fills(outcome), [(4, 107.0)], "appended{props}");
-        }
-        for outcome in rerun_outcomes(&source, &data, &ticks) {
-            assert_same_outcome(&outcome, &appended[0], props);
+    for exits in TRAIL_EXITS {
+        for props in ["", ", calc_on_every_tick = true"] {
+            let source = trail_source(props, exits);
+            let appended = rerun_outcomes(&source, &before, &ticks);
+            for outcome in &appended {
+                assert_eq!(exit_fills(outcome), [(4, 107.0)], "{props}: {exits}");
+            }
+            for outcome in rerun_outcomes(&source, &data, &ticks) {
+                assert_same_outcome(&outcome, &appended[0], props);
+            }
         }
     }
 }
@@ -1094,8 +1106,10 @@ fn exit_calls_on_each_live_tick_keep_the_best_price() {
         tick(2, 108.0, false),
         tick(2, 107.0, true),
     ];
-    let source = trail_source(", calc_on_every_tick = true");
-    for outcome in rerun_outcomes(&source, &data, &ticks) {
-        assert_eq!(exit_fills(&outcome), [(2, 107.0)]);
+    for exits in TRAIL_EXITS {
+        let source = trail_source(", calc_on_every_tick = true", exits);
+        for outcome in rerun_outcomes(&source, &data, &ticks) {
+            assert_eq!(exit_fills(&outcome), [(2, 107.0)], "{exits}");
+        }
     }
 }
