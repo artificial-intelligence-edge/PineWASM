@@ -47,6 +47,7 @@ fn update(price: f64, volume: f64) -> Tick {
         volume,
         time: T0 + HISTORY as i64 * HOUR,
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
     }
 }
@@ -307,6 +308,7 @@ plot(r)
                 volume: (i + 1) as f64 * 10.,
                 time: data.time[3],
                 trading_day: None,
+                time_now: None,
                 is_bar_close: i == 3,
             };
             let live = session.advance(&[tick]);
@@ -577,6 +579,7 @@ plot(r)
                     volume: (i + 1) as f64 * 10.,
                     time: feed.time[bar_index],
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: i == 3,
                 });
             }
@@ -765,8 +768,7 @@ plot(request.security(syminfo.tickerid, "1W", volume))
     }
 }
 
-/// A request for the chart's own period groups on the first bar's clock, so
-/// the hour that a clock change repeats holds two requested bars, not one.
+/// A request for the chart's own period keeps repeated local hours separate.
 #[test]
 fn a_live_request_for_the_charts_period_keeps_both_repeated_hours_apart() {
     let program = compile(
@@ -792,6 +794,35 @@ plot(request.security(syminfo.tickerid, "60", volume))
         tick.open = bar as f64 + 1.0;
         let values = assert_a_fresh_run_agrees(&program, &mut session, tick);
         assert_eq!(values[0], Value::Float(bar as f64 + 1.0));
+    }
+}
+
+/// When local bars compress across the spring transition the live request
+/// still publishes each bar's own open.
+#[test]
+fn a_live_request_for_the_charts_period_keeps_spring_bars_apart() {
+    let program = compile(
+        r#"//@version=6
+indicator("Live")
+plot(request.security(syminfo.tickerid, "240", open))
+plot(request.security(syminfo.tickerid, "240", ta.sma(open, 1)))
+"#,
+    );
+    let first = 1_710_046_800_000_i64;
+    let mut history = hourly(1);
+    history.timeframe = "240".into();
+    history.time = vec![first];
+    history.open = vec![1.0];
+    history.syminfo.timezone = "America/New_York".into();
+    history.syminfo.session_hours = "24x7".into();
+    let mut session = IncrementalSession::new(&program, &history, &RunOptions::default()).unwrap();
+    for (bar, hours) in [3, 7, 11].into_iter().enumerate() {
+        let mut tick = update(101.0, 1.0);
+        tick.bar_index = bar + 1;
+        tick.time = first + hours * HOUR;
+        tick.open = bar as f64 + 2.0;
+        let values = assert_a_fresh_run_agrees(&program, &mut session, tick);
+        assert_eq!(values, vec![Value::Float(bar as f64 + 2.0); 2]);
     }
 }
 

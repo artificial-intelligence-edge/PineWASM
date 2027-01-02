@@ -17,13 +17,13 @@ fn color() -> Value {
 }
 
 /// A non-finite float offset is not an offset (`na`), as is a negative or
-/// non-numeric one; a fractional one truncates toward zero.
+/// non-numeric one; a fractional one rounds down.
 #[test]
 fn history_offset_rejects_non_finite_and_non_numeric_values() {
-    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0, 1e30] {
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0, -0.5, 1e30] {
         assert_eq!(vm_ops::history_offset(&Value::Float(bad)), None, "{bad}");
     }
-    assert_eq!(vm_ops::history_offset(&Value::Float(-0.5)), Some(0));
+    assert_eq!(vm_ops::history_offset(&Value::Float(-0.0)), Some(0));
     assert_eq!(vm_ops::history_offset(&Value::Float(2.9)), Some(2));
     assert_eq!(vm_ops::history_offset(&Value::Int(-1)), None);
     assert_eq!(vm_ops::history_offset(&Value::Int(4)), Some(4));

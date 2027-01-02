@@ -270,7 +270,7 @@ if strategy.position_size == 3
 if n == 1
     strategy.order(\"A\", strategy.long, limit=97)
 if n == 2
-    strategy.order(\"A2\", strategy.long)
+    strategy.order(\"M2\", strategy.long)
     strategy.order(\"B\", strategy.long, stop=104)
 if n == 4
     strategy.order(\"B2\", strategy.long)
