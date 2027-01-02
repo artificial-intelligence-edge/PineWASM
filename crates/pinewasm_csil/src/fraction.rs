@@ -67,7 +67,7 @@ pub enum Use {
     /// a fraction: comparisons, the float conversion, the rounding casts,
     /// `na()`, `bool()`.
     Numeric,
-    /// A history offset: a fractional operand truncates toward zero.
+    /// A history offset: a fractional operand rounds down.
     Offset,
     /// Formats the value as text, fraction included.
     Render,
@@ -130,7 +130,7 @@ pub fn classify(instr: &CsilInstr) -> Use {
         CsilInstr::NewObject { .. }
         | CsilInstr::SetField { .. }
         | CsilInstr::CallCollection {
-            func: CollectionFunc::ArrayFrom,
+            func: CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_),
             ..
         } => Use::Stored,
         _ => Use::Other,
@@ -184,6 +184,8 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         CsilInstr::LimitRequest { .. } => true,
         // (source, length): the source is a float.
         CsilInstr::EmaSimpleDynamic { .. } => operand == 1,
+        // (ticks per row, value area, imbalance): the percentages are floats.
+        CsilInstr::BuildFootprintRequest => operand == 0,
 
         // Take the value as a number, fraction included ([`classify`]).
         CsilInstr::IntAdd
@@ -201,7 +203,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::CmpNe
         | CsilInstr::IntToF64
         | CsilInstr::Log { .. } => false,
-        // A history offset: the interpreter truncates it toward zero itself.
+        // A history offset: the interpreter rounds it down itself.
         CsilInstr::ReadBuiltinDynamic { .. } | CsilInstr::ReadUserSlotDynamic { .. } => false,
         // Truncating integer division: never emitted from source, and its
         // operands are whole numbers. Left alone.
@@ -260,6 +262,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::ReadRequestProgram { .. }
         | CsilInstr::ReadRequest { .. }
         | CsilInstr::BuildFootprint { .. }
+        | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
         | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
@@ -309,7 +312,7 @@ fn collection_reads_whole_part(
 /// as a number and are deliberately absent.
 fn elem_reads_whole_part(func: CollectionFunc) -> bool {
     match func {
-        CollectionFunc::ArrayFrom => STORED_READS_WHOLE,
+        CollectionFunc::ArrayFrom | CollectionFunc::ArrayFromTyped(_) => STORED_READS_WHOLE,
         // The initial value of a new container.
         CollectionFunc::ArrayNewFloat
         | CollectionFunc::ArrayNewInt
@@ -387,7 +390,8 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         // Operands 3 and 4 are the bars-back offsets.
         PureFunc::TimeOpen | PureFunc::TimeClose => operand == 3 || operand == 4,
         // All six operands are whole numbers.
-        PureFunc::Timestamp => true,
+        PureFunc::Timestamp | PureFunc::TimestampExchange => true,
+        PureFunc::TimestampString => false,
         // Operand 0 is the timezone; operands 1 and up are whole numbers.
         PureFunc::TimestampTz => operand >= 1,
 
@@ -427,7 +431,9 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         | PureFunc::StrategyConvertToAccount
         | PureFunc::StrategyConvertToSymbol
         | PureFunc::StrategyDefaultEntryQty => false,
-        PureFunc::Ticker(func) => ticker_reads_whole_part(func, operand),
+        PureFunc::Ticker(func) | PureFunc::StructuredTicker(func) => {
+            ticker_reads_whole_part(func, operand)
+        }
         // String, color or symbol parameters only.
         PureFunc::StrTonumber
         | PureFunc::StrLength
@@ -450,6 +456,8 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
         | PureFunc::ColorTFloat
         | PureFunc::TimeframeInSeconds
         | PureFunc::CastColor
+        | PureFunc::TickerPrefix
+        | PureFunc::TickerSymbol
         | PureFunc::SyminfoPrefix
         | PureFunc::SyminfoTicker => false,
     }
@@ -459,6 +467,10 @@ fn pure_reads_whole_part(func: PureFunc, operand: usize) -> bool {
 fn slot_read(instr: &CsilInstr) -> Option<usize> {
     match instr {
         CsilInstr::ReadUserSlot { slot, .. } | CsilInstr::ReadUserSlotDynamic { slot } => {
+            Some(*slot as usize)
+        }
+        // The cell a run-time number of bars back.
+        CsilInstr::WindowStatisticDynamic { slot, func } if crate::reads_past_cell(*func) => {
             Some(*slot as usize)
         }
         _ => None,

@@ -310,6 +310,24 @@ pub fn lower_mir_with_pass_record(mir: &MirBody) -> Result<LoweredWithPassRecord
             stage += 1;
         }
     })?;
+    // An overlong string constant keeps the unoptimized code. Its
+    // coalescing certificate is the identity at that same boundary.
+    if coalescing.is_none()
+        && program
+            .constants
+            .iter()
+            .any(|s| pinewasm_hir::exceeds_string_limit(s))
+    {
+        let source = PassSnapshot {
+            code: program.main().code.clone(),
+            source_map: program.main().source_map.clone(),
+        };
+        coalescing = Some(CoalescingCapture {
+            keep_mask: vec![true; source.code.len()],
+            target: source.clone(),
+            source,
+        });
+    }
     Ok(LoweredWithPassRecord {
         program,
         coalescing: coalescing.expect("capture is constructed when enabled"),
@@ -379,11 +397,23 @@ fn lower_mir_with_outcome(
         max_stack: ctx.max_stack,
     };
 
-    optimize(
-        &mut ctx.code,
-        &mut ctx.source_map,
-        &mir.metadata.series_slots,
-    );
+    // Pushing an oversized string faults even when its destination is
+    // never read. The slot-only pass and its budget-reference replay have
+    // no constant pool to distinguish such pushes. Keep the pre-pass
+    // program in this exceptional case, so the branch that executes the
+    // push determines whether and where it faults.
+    if !ctx
+        .constants
+        .strings
+        .iter()
+        .any(|s| pinewasm_hir::exceeds_string_limit(s))
+    {
+        optimize(
+            &mut ctx.code,
+            &mut ctx.source_map,
+            &mir.metadata.series_slots,
+        );
+    }
 
     let mut program = assemble_program(mir, ctx);
     program.request_programs = request_programs;
@@ -903,7 +933,9 @@ pub fn refit_erased_program(program: &mut CsilProgram) {
     finish_ta_input_tables(program);
 }
 
-/// The lowest runtime ABI an assembled program needs: 7 for per-bar prices,
+/// The lowest runtime ABI an assembled program needs: 9 for a TA length read
+/// when the call runs, 8 for another TA parameter read on each call, 7 for
+/// per-bar prices,
 /// 6 for a request whose symbol the run works out, or whose timeframe
 /// older runtimes cannot, 5 for a request program, 4 for call-validated
 /// lengths, 3 for a calculated TA
@@ -917,6 +949,20 @@ pub(crate) fn required_runtime_abi(program: &CsilProgram) -> u32 {
             .iter()
             .flat_map(|function| function.code.iter())
     };
+    if program
+        .ta_states
+        .iter()
+        .any(pinewasm_hir::TaStateDecl::reads_length_on_call)
+    {
+        return crate::TA_RUNTIME_LENGTH_ABI_VERSION;
+    }
+    if program
+        .ta_states
+        .iter()
+        .any(|decl| decl.runtime_params != 0)
+    {
+        return crate::TA_RUNTIME_PARAMETER_ABI_VERSION;
+    }
     if code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. })) {
         return crate::DYNAMIC_SECURITY_ABI_VERSION;
     }
@@ -1528,7 +1574,9 @@ fn const_instr(
             t: (*t).into(),
         },
         // Heap handles and displaced-table provenance are runtime-only.
-        Value::Ref(_) | Value::DisplacedTable(_) => return Err(LowerError::NonConstValue(span)),
+        Value::Ref(_) | Value::HistoricalRef(_) | Value::DisplacedTable(_) => {
+            return Err(LowerError::NonConstValue(span))
+        }
     })
 }
 
@@ -1740,7 +1788,9 @@ impl LowerCtx {
                 self.check_fresh(2, *dst, span)?;
                 self.check_guard_op(*op, *lhs, span)
             }
-            MirInstr::Select { dst, .. } => self.check_fresh(3, *dst, span),
+            MirInstr::Select { dst, .. } | MirInstr::BuildFootprintRequest { dst, .. } => {
+                self.check_fresh(3, *dst, span)
+            }
             MirInstr::ClearCells { dst, .. } | MirInstr::MergeCells { dst, .. } => {
                 self.check_fresh(5, *dst, span)
             }
@@ -2042,11 +2092,24 @@ impl LowerCtx {
             }
             MirInstr::BuildFootprint { dst, selector, .. } => {
                 self.emit(
-                    CsilInstr::BuildFootprint {
+                    CsilInstr::BuildFootprintRows {
                         selector: selector.clone(),
                     },
                     span,
                 );
+                self.push_value(*dst);
+            }
+            MirInstr::BuildFootprintRequest {
+                dst,
+                ticks_per_row,
+                va_percent,
+                imbalance_percent,
+                ..
+            } => {
+                self.pop_value(*imbalance_percent, span)?;
+                self.pop_value(*va_percent, span)?;
+                self.pop_value(*ticks_per_row, span)?;
+                self.emit(CsilInstr::BuildFootprintRequest, span);
                 self.push_value(*dst);
             }
             MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
@@ -2775,6 +2838,37 @@ mod coalescing_tests {
                 CsilInstr::Return
             ]
         );
+    }
+
+    #[test]
+    fn oversized_dead_string_stores_keep_an_identity_capture() {
+        for extra in [0, 1] {
+            let text = "🌲".repeat(pinewasm_hir::MAX_STRING_CHARS + extra);
+            let source =
+                format!("//@version=6\nindicator(\"Length\")\nunused = \"{text}\"\nplot(close)\n");
+            let parsed = pinewasm_parse::parse(&source);
+            let analysis = pinewasm_semantics::analyze(&parsed.program);
+            let mir = pinewasm_mir::lower(&analysis.hir);
+            let ordinary = lower_mir(&mir).unwrap();
+            let capture = lower_mir_with_pass_record(&mir).unwrap();
+            assert_eq!(capture.program, ordinary);
+            assert_eq!(lower_mir_validated(&mir).unwrap(), ordinary);
+            crate::validate(&ordinary).unwrap();
+            assert_eq!(
+                ordinary
+                    .main()
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, CsilInstr::PushStr(_))),
+                extra == 1
+            );
+            if extra == 1 {
+                assert!(ordinary.main().budget_reference.is_none());
+                assert_eq!(capture.coalescing.source, capture.coalescing.target);
+                assert!(capture.coalescing.keep_mask.iter().all(|&keep| keep));
+                assert_eq!(capture.coalescing.source.code, ordinary.main().code);
+            }
+        }
     }
 
     #[test]

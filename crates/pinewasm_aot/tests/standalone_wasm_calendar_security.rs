@@ -5,8 +5,8 @@
 //! dated by its calculated close minus one millisecond (the request carries no
 //! `timeClose` or `tradingDay` lane), read on the exchange's clock, but a daily bar
 //! is in the month of the day it covers when the session lies within one local
-//! day; weeks start on Monday, `n` weeks restart at the first Monday of
-//! each year, and `n` months follow the absolute month index. Every test here
+//! day. Weekly buckets follow the declared exchange week, and `n` months
+//! follow the absolute month index. Every test here
 //! runs the interpreter over the same bars, timeframe, timezone and session
 //! and compares bar for bar: the plot lanes and, from a strategy module, the
 //! trades and the net profit. Where the interpreter refuses to group, the
@@ -478,6 +478,26 @@ fn calendar_literals_group_bars_as_the_interpreter_does() {
         }
     }
     assert!(traded > 500, "the fixtures must trade: {traded}");
+}
+
+#[test]
+fn a_sunday_exchange_week_matches_the_interpreter() {
+    // Sunday January 5, 2025 at 10:00 in Riyadh (07:00 UTC).
+    let first = 1_736_060_400_000_i64;
+    let bars = bars_at(
+        (0..42)
+            .filter(|day| day % 7 < 5)
+            .flat_map(|day| (0..5).map(move |hour| first + day * DAY + hour * HOUR)),
+    );
+    let exchange = Exchange {
+        timezone: "Asia/Riyadh",
+        session: "1000-1500:12345",
+    };
+    for timeframe in ["W", "2W"] {
+        let source = literal_source(timeframe);
+        let wasm = build(&source).expect("standalone strategy");
+        assert_matches(&source, &wasm, &bars, "60", exchange, &[]);
+    }
 }
 
 #[test]
@@ -1412,4 +1432,39 @@ fn a_weekly_bar_ending_in_june_stays_in_june() {
     assert_matches(source, &wasm, &bars, "1W", exchange, &[]);
     let data = market_data(&bars, "1W", exchange.timezone, exchange.session);
     assert_eq!(data.time_close_at(0), 1_719_604_800_000);
+}
+
+#[test]
+fn explicit_weeks_use_the_feed_anchor_and_the_dated_change() {
+    let monday = 20_458_i64; // 2026-01-05
+    for source in [
+        counts_source(&["1W".into(), "2W".into(), "3W".into(), "1M".into()]),
+        literal_source("1W"),
+    ] {
+        let wasm = build(&source).expect("calendar requests");
+        for session in [
+            "1;1000-1500",
+            "1;1000-1500:12345",
+            "1;1000-1500:12345#20260105/2;1000-1500:23456",
+        ] {
+            let exchange = Exchange {
+                timezone: "UTC+3",
+                session,
+            };
+            for (tf, per_day, stamp) in [
+                ("60", 5, 7 * HOUR),
+                ("1D", 1, -3 * HOUR),
+                ("1D", 1, 7 * HOUR),
+            ] {
+                let days = (monday - 29..monday + 28).filter(|day| {
+                    let offset = i64::from(!session.contains('#') || *day < monday);
+                    (day - monday + offset).rem_euclid(7) < 5
+                });
+                let bars = bars_at(
+                    days.flat_map(|day| (0..per_day).map(move |h| day * DAY + stamp + h * HOUR)),
+                );
+                assert_matches(&source, &wasm, &bars, tf, exchange, &[]);
+            }
+        }
+    }
 }

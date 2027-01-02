@@ -116,7 +116,7 @@ fn native_blocker_census() {
     );
     assert_eq!(
         (native, hosted, standalone, imports_vm, links_ta),
-        (50, 2, 32, 18, 7),
+        (50, 2, 31, 19, 7),
         "AOT census changed; review the boundary, update this assertion, \
          and reassess the AOT description"
     );

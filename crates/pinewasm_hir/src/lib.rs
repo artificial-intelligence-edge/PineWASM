@@ -83,6 +83,9 @@ pub mod htf_shape;
 // Request symbols and timeframes that are worked out when the script runs.
 pub mod request_tree;
 
+// The text functions that the run and the compiler share.
+pub mod text_functions;
+
 // ---------------------------------------------------------------------------
 // Types and qualifiers
 // ---------------------------------------------------------------------------
@@ -112,6 +115,11 @@ pub enum Type {
     /// lane.
     PlotDisplay,
     PlotSimpleDisplay,
+    /// Built-in `plot.style_*` constants (Pine's `plot_style`), encoded by
+    /// member name.
+    PlotStyle,
+    /// Built-in `hline.style_*` constants, encoded by member name.
+    HlineStyle,
     /// An RGBA color (`#RRGGBB`/`#RRGGBBAA` literals, `color.*` constants and
     /// functions). Values are `Value::Color { r, g, b, t }`.
     Color,
@@ -147,6 +155,10 @@ pub enum Type {
     Unknown,
     /// Produced by checker failures; suppresses cascading diagnostics.
     Error,
+    /// Built-in `backadjustment.*` options, encoded by member name.
+    BackAdjustment,
+    /// Built-in `settlement_as_close.*` options, encoded by member name.
+    Settlement,
 }
 
 impl Type {
@@ -157,8 +169,12 @@ impl Type {
             Type::Float => "float".into(),
             Type::String => "string".into(),
             Type::TextFormat => text_format::TEXT_FORMAT_TYPE.into(),
+            Type::BackAdjustment => "backadjustment".into(),
+            Type::Settlement => "settlement".into(),
             Type::PlotDisplay => display_set::PLOT_DISPLAY_TYPE.into(),
             Type::PlotSimpleDisplay => "plot_simple_display".into(),
+            Type::PlotStyle => "plot_style".into(),
+            Type::HlineStyle => "hline_style".into(),
             Type::Color => "color".into(),
             Type::Void => "void".into(),
             Type::Plot => "plot".into(),
@@ -167,14 +183,42 @@ impl Type {
             Type::Matrix(elem) => format!("matrix<{}>", elem.describe()),
             Type::Map(key, val) => format!("map<{}, {}>", key.describe(), val.describe()),
             Type::Enum(name) => name.clone(),
-            Type::Object(name) => name.clone(),
+            Type::Object(name) => ObjectTypeDecl::display_name(name).to_owned(),
             Type::Unknown => "unknown".into(),
             Type::Error => "<error>".into(),
         }
     }
 
+    /// [`Self::describe`] for a message that also names `other`. A record can
+    /// have the name of a built-in object type such as `line`. When the two
+    /// types print alike, each name says which one it is.
+    pub fn describe_beside(&self, other: &Type) -> String {
+        fn kinds(ty: &Type) -> String {
+            match ty {
+                Type::Array(elem) => format!("array<{}>", kinds(elem)),
+                Type::Matrix(elem) => format!("matrix<{}>", kinds(elem)),
+                Type::Map(key, value) => format!("map<{}, {}>", kinds(key), kinds(value)),
+                Type::Object(name) if ObjectTypeDecl::is_builtin_name(name) => {
+                    format!("built-in {name}")
+                }
+                Type::Object(_) => format!("user-defined {}", ty.describe()),
+                _ => ty.describe(),
+            }
+        }
+        let plain = self.describe();
+        if self != other && plain == other.describe() {
+            kinds(self)
+        } else {
+            plain
+        }
+    }
+
     pub fn is_error(&self) -> bool {
         matches!(self, Type::Error)
+    }
+
+    pub fn is_ticker_option(&self) -> bool {
+        matches!(self, Type::BackAdjustment | Type::Settlement)
     }
 
     /// A nominal built-in constant type; it is not a string or a valid
@@ -187,6 +231,18 @@ impl Type {
     /// not a string and not a valid explicit Pine type keyword.
     pub fn is_plot_display(&self) -> bool {
         matches!(self, Type::PlotDisplay | Type::PlotSimpleDisplay)
+    }
+
+    /// The nominal types of `plot.style_*` and `hline.style_*`. Neither is a
+    /// string or a valid explicit Pine type keyword.
+    pub fn is_output_style(&self) -> bool {
+        matches!(self, Type::PlotStyle | Type::HlineStyle)
+    }
+
+    /// The nominal option types of `plot()` and `hline()`: a style or a
+    /// display set. An `na` cannot stand for one, and a choice needs every branch.
+    pub fn is_output_option(&self) -> bool {
+        self.is_plot_display() || self.is_output_style()
     }
 
     /// True for the reference-typed collection shapes (`array`/`matrix`/`map`).
@@ -544,9 +600,8 @@ pub struct UnsupportedVisualOption {
     pub reason: String,
 }
 
-/// One style scalar the compiler could not fold to a literal, but which is
-/// side-effect-free over `input.*` declarations and therefore fixed for the
-/// whole run.
+/// A fixed style scalar carried as an expression. This includes literal
+/// stroke widths too large for [`DisplayStyle::line_width`].
 ///
 /// Pine's qualifier lattice is what makes this safe: an expression built only
 /// from constants, input reads, and pure functions is at most `input`-qualified,
@@ -847,7 +902,8 @@ pub struct DisplayStyle {
     pub plot_style: PlotStyleKind,
     /// Stroke pattern for line-like outputs.
     pub line_style: PlotLineStyle,
-    /// Stroke-width value retained for host rendering.
+    /// Stroke width when no `linewidth` binding overrides it. Larger literal
+    /// widths use an exact integer in [`DisplayStyle::bound_scalars`].
     pub line_width: u32,
     /// Requested chart destinations, such as the pane or price scale.
     pub display: PlotDisplay,
@@ -915,9 +971,8 @@ pub struct DisplayStyle {
     /// Requested options a portable host cannot reproduce exactly.
     pub unsupported: Vec<UnsupportedVisualOption>,
     /// Style scalars the host must resolve from the run's inputs before
-    /// creating the series. Empty for the overwhelmingly common case of an
-    /// all-literal style, and skipped on the wire so those programs serialize
-    /// exactly as they did before this field existed.
+    /// creating the series. A binding takes precedence over the corresponding
+    /// static field. Empty lists are omitted on the wire.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bound_scalars: Vec<BoundStyleScalar>,
     /// Compiler-owned references, absent from resolved runtime snapshots.
@@ -1069,9 +1124,8 @@ pub enum RequestFunc {
     /// value comes from the optional host table (host-or-default `na`). No real
     /// seed feed is involved — data sourcing is a host concern.
     Seed,
-    /// `request.quandl` — **deprecated**. Registered as an accepted stub so
-    /// scripts referencing it compile; it always evaluates to `na`.
-    /// No host table is consulted.
+    /// The retired Quandl feed. The front end lowers this call to a
+    /// runtime error or a missing value without consulting a host table.
     Quandl,
 }
 
@@ -1614,11 +1668,11 @@ pub struct IndicatorInfo {
     #[serde(default = "input_active_default_true")]
     pub behind_chart: bool,
     /// The declared `max_bars_back=N` argument, when present: a request for a
-    /// history ceiling of `N` bars. `None` means the script did not declare
-    /// one. The effective ceiling, which also counts top-level
-    /// `max_bars_back(...)` calls, literal history offsets and the compiler's
-    /// default, is [`HirProgram::max_bars_back`]; that value bounds history
-    /// offsets computed at run time and is part of the observable-depth
+    /// history buffer of at least `N` bars. `None` means the script did not
+    /// declare one. The buffer that a run starts with, which also counts
+    /// `max_bars_back(...)` calls, constant history offsets and the
+    /// compiler's default, is [`HirProgram::max_bars_back`]; that value is
+    /// part of the observable-depth
     /// calculation used to size the VM and AOT user-slot history rings (see
     /// `docs/runtime.md`).
     #[serde(default)]
@@ -1759,10 +1813,10 @@ fn default_true() -> bool {
 
 /// Metadata from the `strategy(...)` declaration. Accepted `strategy()`
 /// parameters are const-folded here. Parameters
-/// that require chart-host facilities (lower-timeframe bar magnifier data,
-/// synthetic-chart standard OHLC, and realtime tick scheduling) remain
-/// explicit metadata rather than being silently discarded; the runtime
-/// capability report documents whether the supplied feed can realize them.
+/// that require chart-host facilities (synthetic-chart standard OHLC and
+/// realtime tick scheduling) remain explicit metadata rather than being
+/// silently discarded; the runtime capability report documents whether the
+/// supplied feed can realize them.
 ///
 /// A script that declares `strategy(...)` is a *strategy* script and may not
 /// also declare `indicator(...)` (`E0240`); the two are mutually exclusive
@@ -1840,9 +1894,8 @@ pub struct StrategyInfo {
     /// execution input. Defaults to `false`.
     #[serde(default)]
     pub calc_on_every_tick: bool,
-    /// `calc_on_order_fills` — recalculate after broker fills in addition to
-    /// the normal bar execution. **Honored** by the emulator. Defaults to
-    /// `false`.
+    /// `calc_on_order_fills` — also calculate on each tick that fills an
+    /// order. **Honored** by the emulator. Defaults to `false`.
     #[serde(default)]
     pub calc_on_order_fills: bool,
     /// `currency` — account currency token (metadata only). Defaults to
@@ -1873,7 +1926,8 @@ pub struct StrategyInfo {
     /// Annual risk-free rate used by strategy performance ratios.
     #[serde(default = "default_strategy_risk_free_rate")]
     pub risk_free_rate: f64,
-    /// Request lower-timeframe intrabars for historical fill simulation.
+    /// Fill historical orders along the lower-timeframe bars that the host
+    /// supplies. The strategy result reports the bars that had none.
     #[serde(default)]
     pub use_bar_magnifier: bool,
     /// On synthetic charts, request host-supplied standard OHLC for fills.
@@ -1890,9 +1944,9 @@ pub struct StrategyInfo {
     /// sets it.
     #[serde(default)]
     pub calc_on_every_history_tick: bool,
-    /// The message from a `//@strategy_alert_message=...` compiler annotation,
-    /// if present (metadata only; the default alert message for the strategy).
-    /// Empty when the annotation is absent.
+    /// The default strategy alert message from the last standalone
+    /// `//@strategy_alert_message ...` annotation, or empty when absent.
+    /// The legacy equals-sign separator also works. This is metadata only.
     pub alert_message: String,
     pub span: Span,
 }
@@ -2546,7 +2600,8 @@ impl UnOp {
 }
 
 /// A run-constant numeric history index. Arithmetic retains fractional Pine
-/// integer division; truncation happens only at an explicit cast or index use.
+/// integer division until an explicit cast (whole part) or the index use
+/// (rounded down).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HtfHistoryOffset {
     Int(i64),
@@ -2772,6 +2827,7 @@ pub enum HtfExpr {
     /// Boolean result marker. The secondary evaluator carries booleans as
     /// exact `0.0`/`1.0` cells; this root marker preserves the Pine result type
     /// at the CSIL stack and VM boundary without changing arithmetic nodes.
+    /// A missing result becomes false there.
     BoolResult(Box<HtfExpr>),
     /// A numeric constant (ints already widened to float — the secondary
     /// context is float-only).
@@ -2798,7 +2854,7 @@ pub enum HtfExpr {
         source: Box<HtfExpr>,
     },
     /// History whose offset is run-constant numeric input arithmetic.
-    /// Binds and truncates the index before evaluating requested bars.
+    /// Binds and rounds down the index before evaluating requested bars.
     HistoryInput {
         history_slot: u32,
         offset: HtfHistoryOffset,
@@ -2816,8 +2872,8 @@ pub enum HtfExpr {
     /// Unary negation of a sub-expression.
     Neg(Box<HtfExpr>),
     /// A binary arithmetic/comparison over two sub-expressions. Comparisons
-    /// yield `1.0`/`0.0` (the secondary context is float-typed); an `na`
-    /// operand propagates to `na`.
+    /// yield `1.0`/`0.0` (the secondary context is float-typed). With an `na`
+    /// operand, arithmetic gives `na` and a comparison gives `0.0`.
     Binary {
         op: BinOp,
         /// True when the HIR node was integer-typed (`int OP int -> int`).
@@ -3306,6 +3362,10 @@ pub struct DynamicSecurity {
 /// Both forms of a counted loop report the same runtime step error.
 pub const LOOP_STEP_ERROR: &str = "'step' in loop must be greater than zero.";
 
+/// `line.get_price` reports this for a line whose x-coordinates are times.
+pub const LINE_PRICE_ANCHOR_ERROR: &str =
+    "line.get_price() needs a line with xloc.bar_index, and this line uses xloc.bar_time.";
+
 /// A positive literal step needs no runtime guard, whether the loop stays
 /// a `For` or uses a `While` to run its end's statements at each check.
 pub fn positive_literal_step(expr: &HirExpr) -> bool {
@@ -3480,6 +3540,15 @@ pub enum HirExprKind {
     BuildFootprint {
         selector: String,
     },
+    /// `request.footprint(ticks_per_row, va_percent, imbalance_percent)` with
+    /// the numeric arguments of the public manual, all three present and in
+    /// that order: an int, a float and a float. The VM works out the key of
+    /// the host table from their values ([`footprint::request_key`]), so an
+    /// input or a chart-dependent value chooses the entry. The object is the
+    /// one that [`HirExprKind::BuildFootprint`] builds.
+    BuildFootprintRequest {
+        args: Vec<HirExpr>,
+    },
     /// `request.security_lower_tf(symbol, timeframe, expression, ...)` — build the
     /// current bar's `array<float>` of intrabar values. `selector`
     /// is a stable, run-deterministic key from the (constant) symbol/timeframe
@@ -3580,7 +3649,7 @@ pub enum HirExprKind {
     /// `(expr)[n]` on a compound series expression: evaluate `expr`, store
     /// it into the hidden slot for the current bar, then read the slot at
     /// offset `n`. The slot belongs to a synthetic [`Symbol`] (`%h0`, ...)
-    /// allocated per syntactic site, so history composes: `close[1][2]`
+    /// allocated per syntactic site, so history composes: `(close[1])[2]`
     /// reads its hidden slot — which holds `close[1]` per bar — two bars
     /// back, giving `close[3]`. Identifier targets keep the direct
     /// [`HirExprKind::ReadBuiltin`]/[`HirExprKind::ReadVar`] offset path.
@@ -3602,10 +3671,9 @@ pub enum HirExprKind {
     /// A stateful `ta.*` call (`ta.change(...)`, `ta.sma(...)`). Each call
     /// site owns its own hidden slot (a synthetic `%hN` [`Symbol`], like
     /// [`HirExprKind::MaterializeHistory`]): when the site executes, the
-    /// coerced-to-float `source` is stored into the slot's current-bar cell
-    /// and the function's value is computed from the slot's history.
-    /// `length` is a compile-time int literal (1..=100000, `E0219`
-    /// otherwise).
+    /// source is stored in its current-bar cell. Change retains the source
+    /// type (int, float or bool). SMA stores floats. The compiled length is
+    /// the fixed value or the default replaced by a bound input at run time.
     TaCall {
         func: TaFunc,
         slot: SeriesSlot,
@@ -3615,8 +3683,10 @@ pub enum HirExprKind {
     /// `ta.sma`, `ta.highest`, `ta.lowest`, `ta.median`, `ta.mode`,
     /// `ta.range`, `ta.wma`, or `ta.ema` with a runtime int length. The
     /// source and length are evaluated on every execution of the call site.
-    /// `ta.median`, `ta.mode` and `ta.range` retain source history; the
-    /// averages and extrema keep a per-site ring of observed values; EMA uses the slot as a state
+    /// Windows keep a per-site ring of present observations. The lags `ta.change`,
+    /// `ta.mom` and `ta.roc` read two endpoints; change keeps an int or bool
+    /// source as it is. The float `ta.valuewhen` tag gives the earlier endpoint
+    /// alone. EMA uses the slot as a state
     /// identity. Fixed literals and direct inputs keep their existing
     /// specialized paths.
     TaCallDynamic {
@@ -3738,8 +3808,11 @@ pub enum HirExprKind {
     },
     /// A compound drawing setter that writes several fields of ONE object in a
     /// single call (`line.set_xy1`, `box.set_lefttop`, the `chart.point`-taking
-    /// setters, ...). `obj` is evaluated **once**; each `(field_idx, value)`
-    /// write targets that same handle. Produces **void**. Distinct from
+    /// setters, ...). `obj` is evaluated **once**, then every value, left to
+    /// right; only then does each `(field_idx, value)` write target that same
+    /// handle. A value that reads the object, as in
+    /// `line.set_xy2(l, x, line.get_price(l, x))`, therefore sees it as it was
+    /// before the call. Produces **void**. Distinct from
     /// [`HirExprKind::SetFieldExpr`] precisely so the receiver (which may be a
     /// side-effecting `<ns>.new(...)`) is not re-evaluated per field. An `na`
     /// receiver is a structured runtime error (each underlying field write
@@ -3756,8 +3829,9 @@ pub enum HirExprKind {
     /// receiver is not re-registered) and its four endpoint fields
     /// (`x1`,`y1`,`x2`,`y2`) are read from the captured handle; the result is
     /// `y1 + (x - x1) * (y2 - y1) / (x2 - x1)` (linear interpolation,
-    /// extrapolating outside the segment). `ty` is `Type::Float`. An `na`
-    /// receiver is a structured runtime error.
+    /// extrapolating outside the segment). A line whose x-coordinates are
+    /// times stops the run with [`LINE_PRICE_ANCHOR_ERROR`]. `ty` is
+    /// `Type::Float`. An `na` or deleted line gives `na`.
     LineGetPrice {
         obj: Box<HirExpr>,
         recv_slot: SeriesSlot,
@@ -3889,7 +3963,7 @@ pub enum HirStmt {
     /// Desugared `log.info/warning/error(formatString, arg0, ...)`. The
     /// message is built with `str.format` placeholder rules from `format` and
     /// `args`; the VM records `(level, bar, message)` into the run outcome's
-    /// `logs` stream. `format` is a `string`; each `arg` is a scalar value.
+    /// `logs` stream. `format` is a `string`; each `arg` is a scalar or array.
     Log {
         level: LogLevel,
         format: HirExpr,
@@ -3999,7 +4073,15 @@ impl HirStmt {
     }
 }
 
-/// Default historical-buffer ceiling used for Pine-style `max_bars_back`.
+/// The most bars of history that a series keeps, and the largest
+/// `max_bars_back` that a script may ask for.
+pub const MAX_BARS_BACK_LIMIT: u32 = 5_000;
+
+/// The most bars of history that the built-in series of
+/// [`BuiltinSeries::has_extended_history`] keep.
+pub const EXTENDED_BARS_BACK_LIMIT: u32 = 10_000;
+
+/// The history buffer that a run starts with when the script asks for no more.
 pub fn default_max_bars_back() -> u32 {
     500
 }
@@ -4012,11 +4094,12 @@ pub struct HirProgram {
     #[serde(default)]
     pub strategy: Option<StrategyInfo>,
     pub body: Vec<HirStmt>,
-    /// Effective historical-buffer ceiling: the `max_bars_back` argument of
-    /// the declaration, or the default without one, raised to the largest
-    /// top-level `max_bars_back(...)` call and the deepest literal history
-    /// offset. Semantics rejects a literal offset past the hard limit; dynamic
-    /// offsets are checked by the VM against this carried value.
+    /// The history buffer that the script's own series start with: the
+    /// `max_bars_back` argument of the declaration, or the default without
+    /// one, raised to the largest `max_bars_back(...)` call and the
+    /// deepest constant history offset. Semantics rejects a literal offset
+    /// past the hard limit. The VM checks dynamic offsets against this value
+    /// and starts a historical run again with a larger one when it is short.
     #[serde(default = "default_max_bars_back")]
     pub max_bars_back: u32,
     /// All user variables, indexed by `SymbolId`.
@@ -4115,6 +4198,20 @@ pub struct ObjectTypeDecl {
     /// has established it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_lanes: Vec<Option<Lane>>,
+}
+
+impl ObjectTypeDecl {
+    /// Display a shadowing script declaration by its source spelling.
+    /// Keep the qualified identity for type comparisons and dispatch.
+    pub fn display_name(name: &str) -> &str {
+        name.strip_prefix("@script.").unwrap_or(name)
+    }
+
+    /// Whether this spelling already has a built-in object layout.
+    pub fn is_builtin_name(name: &str) -> bool {
+        DrawKind::all().iter().any(|kind| kind.type_name() == name)
+            || matches!(name, footprint::FOOTPRINT_TYPE | footprint::VOLUME_ROW_TYPE)
+    }
 }
 
 /// The runtime tag every non-na value stored in a slot or an object field
@@ -4687,6 +4784,12 @@ fn dump_expr_kind(
         }
         HirExprKind::BuildFootprint { selector } => {
             let _ = writeln!(out, "BuildFootprint [{selector}] : {ty}");
+        }
+        HirExprKind::BuildFootprintRequest { args } => {
+            let _ = writeln!(out, "BuildFootprintRequest argc={} : {ty}", args.len());
+            for arg in args {
+                dump_expr(out, program, arg, depth + 1, annotate);
+            }
         }
         HirExprKind::ReadSecurityLowerTf { selector } => {
             let _ = writeln!(out, "ReadSecurityLowerTf [{selector}] : {ty}");

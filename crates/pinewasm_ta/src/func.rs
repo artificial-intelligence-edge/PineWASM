@@ -152,8 +152,8 @@ pub enum TaFunc {
     Wvad,
     /// `ta.iii` — intraday intensity index (variable-style, per-bar).
     Iii,
-    /// `ta.vwap` — the bare **variable** form: volume-weighted average of
-    /// `hlc3`, cumulative from bar 0 (no operand, empty signature).
+    /// The variable `ta.vwap` of programs compiled earlier: VWAP of `hlc3`
+    /// from bar 0, no operand. The compiler now emits `VwapAnchored` for it.
     Vwap,
     /// `ta.vwap(source)` — volume-weighted average price of the supplied
     /// source, cumulative from bar 0.

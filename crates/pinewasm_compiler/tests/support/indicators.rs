@@ -60,6 +60,10 @@ pub const INDICATORS: &[(&str, &str)] = &[
     ("ta.percentrank", "ta.percentrank(close, 5)"),
     ("ta.pivothigh", "ta.pivothigh(high, 2, 1)"),
     ("ta.pivotlow", "ta.pivotlow(low, 2, 1)"),
+    (
+        "ta.pivot_point_levels",
+        "ta.pivot_point_levels(\"Traditional\", bar_index % 5 == 0).get(1)",
+    ),
     ("ta.pvi", "ta.pvi"),
     ("ta.pvt", "ta.pvt"),
     ("ta.range", "ta.range(close, 5)"),

@@ -106,6 +106,7 @@ fn a_count_reserves_its_memory_once() {
             time: START + 10 * crate::MS_PER_DAY,
             trading_day: None,
             is_bar_close: false,
+            time_now: None,
         };
         let run = session.advance(&[tick]);
         assert!(run.errors.is_empty(), "{:?}", run.errors);
