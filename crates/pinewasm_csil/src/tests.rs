@@ -471,6 +471,164 @@ fn requested_pivot_levels_round_trip_as_a_request_program() {
     validate(&loaded).expect("requested pivot levels");
 }
 
+/// A script whose two requests of lower-timeframe bars share one program, and one more
+/// request on the bars of a higher timeframe.
+fn intrabar_program() -> CsilProgram {
+    let program = compile_to_csil(
+        "//@version=6\nindicator(\"Rows\")\nn = input.int(4)\n[a, b] = request.security_lower_tf(syminfo.tickerid, \"5\", [ta.atr(n) + close, bar_index])\nplot(a.size() + b.size())\nplot(request.security(syminfo.tickerid, \"D\", nz(ta.highest(high, n))))\n",
+    );
+    assert_eq!(program.request_programs.len(), 2);
+    program
+}
+
+#[test]
+fn a_program_on_lower_timeframe_bars_round_trips_without_a_newer_abi() {
+    let program = intrabar_program();
+    validate(&program).expect("a valid program");
+    let abi = program.header.runtime_abi_version;
+    assert_eq!(abi, crate::REQUEST_PROGRAM_ABI_VERSION);
+    let feed = program.request_programs[0].intrabars.as_ref();
+    let feed = feed.expect("lower-timeframe bars");
+    let key = feed.key(pinewasm_hir::BuiltinSeries::Hl2);
+    assert_eq!(key, "security_lower_tf/syminfo.tickerid/5/Hl2");
+    assert_eq!(program.request_programs[1].intrabars, None);
+    let json = serde_json::to_string(&program).expect("json");
+    assert_eq!(json.matches("intrabars").count(), 1);
+    let loaded: CsilProgram = serde_json::from_str(&json).expect("the program again");
+    assert_eq!(loaded, program);
+    let text = dump_csil(&program);
+    assert!(text.contains("READ_LOWER_TF_PROGRAM 0.1"), "{text}");
+    // A reader from before this instruction does not know its name.
+    let older = json.replace("ReadLowerTfProgram", "ReadLowerTfProgram2");
+    let error = serde_json::from_str::<CsilProgram>(&older).expect_err("an unknown name");
+    assert!(error.to_string().contains("unknown variant"), "{error}");
+}
+
+/// The bars that a host supplies have no time, whichever way a program asks for it. A
+/// read cannot take a program for one of the other kind.
+#[test]
+fn validator_rejects_what_lower_timeframe_bars_do_not_have() {
+    use crate::{BuiltinSeries, PureFunc, TaStateDecl};
+    type Change = fn(&mut CsilProgram);
+    fn first(p: &mut CsilProgram, instr: CsilInstr) {
+        p.request_programs[0].program.functions[0].code[0] = instr;
+    }
+    fn builtin(source: BuiltinSeries) -> CsilInstr {
+        CsilInstr::ReadBuiltin { source, offset: 0 }
+    }
+    let cases: [(&str, Change); 16] = [
+        ("requires runtime ABI 5", |p| {
+            p.header.runtime_abi_version = 1;
+        }),
+        ("output 0.2 out of range", |p| {
+            for instr in &mut p.functions[0].code {
+                if let CsilInstr::ReadLowerTfProgram { output, .. } = instr {
+                    *output += 1;
+                }
+            }
+        }),
+        (
+            "request program 1: a read of it is for the other kind",
+            |p| {
+                for instr in &mut p.functions[0].code {
+                    if let CsilInstr::ReadLowerTfProgram { program, output } = instr {
+                        (*program, *output) = (1, 0);
+                    }
+                }
+            },
+        ),
+        (
+            "request program 0: a read of it is for the other kind",
+            |p| {
+                for instr in &mut p.functions[0].code {
+                    if let CsilInstr::ReadRequestProgram { program, .. } = instr {
+                        *program = 0;
+                    }
+                }
+            },
+        ),
+        (
+            "request program 0: a read of it is for the other kind",
+            |p| {
+                p.request_programs[0].intrabars = None;
+            },
+        ),
+        ("not those of the chart's symbol", |p| {
+            let feed = p.request_programs[0].intrabars.as_mut();
+            feed.expect("bars").symbol = "NASDAQ:AAPL".into();
+        }),
+        ("its lower-timeframe bars: ", |p| {
+            let feed = p.request_programs[0].intrabars.as_mut();
+            feed.expect("bars").timeframe = "5x".into();
+        }),
+        ("may not contain READ_BUILTIN TIME", |p| {
+            first(p, builtin(BuiltinSeries::Time));
+        }),
+        ("may not contain READ_BUILTIN TIME_CLOSE", |p| {
+            first(p, builtin(BuiltinSeries::TimeClose));
+        }),
+        ("may not contain READ_BUILTIN_DYNAMIC HOUR", |p| {
+            let source = BuiltinSeries::Hour;
+            first(p, CsilInstr::ReadBuiltinDynamic { source });
+        }),
+        ("may not contain READ_BUILTIN SESSION.ISMARKET", |p| {
+            first(p, builtin(BuiltinSeries::SessionIsmarket));
+        }),
+        ("may not contain READ_BUILTIN TIMENOW", |p| {
+            first(p, builtin(BuiltinSeries::Timenow));
+        }),
+        ("may not contain CALL_PURE time", |p| {
+            let func = PureFunc::TimeOpen;
+            first(p, CsilInstr::CallPure { func, argc: 5 });
+        }),
+        ("may not contain READ_TIME_TF", |p| {
+            first(
+                p,
+                CsilInstr::ReadTimeTf {
+                    close: false,
+                    tf_seconds: 86_400,
+                },
+            );
+        }),
+        // The compiler does not write this call. A stored program can hold it.
+        ("may not contain CALL_TA", |p| {
+            let program = &mut p.request_programs[0].program;
+            let state = program.ta_states.len() as u32;
+            program.ta_states.push(TaStateDecl {
+                func: pinewasm_hir::TaFunc::TimeframeChange,
+                params: vec![86_400],
+                runtime_params: 0,
+            });
+            first(p, CsilInstr::CallTa { state });
+        }),
+        ("may not contain READ_LOWER_TF_PROGRAM", |p| {
+            first(
+                p,
+                CsilInstr::ReadLowerTfProgram {
+                    program: 0,
+                    output: 0,
+                },
+            );
+        }),
+    ];
+    for (index, (expected, change)) in cases.into_iter().enumerate() {
+        let mut program = intrabar_program();
+        change(&mut program);
+        let errors = validate(&program).expect_err(expected);
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        let named = errors.iter().any(|error| error.contains(expected));
+        assert!(named, "case {index}: expected {expected:?}, got {errors:?}");
+    }
+    // On the bars of a higher timeframe the opening time is known.
+    let mut program = intrabar_program();
+    program.request_programs[1].program.functions[0].code[0] = builtin(BuiltinSeries::Time);
+    let errors = validate(&program).err().unwrap_or_default();
+    let refused = errors
+        .iter()
+        .any(|error| error.to_string().contains("may not contain"));
+    assert!(!refused, "{errors:?}");
+}
+
 /// A request program gets no room that a script does not have, and nothing that
 /// would reach past its own plots.
 #[test]

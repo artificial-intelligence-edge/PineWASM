@@ -365,10 +365,10 @@ fn a_built_in_that_is_not_exported_can_be_destructured() {
     let source = script(INDICATOR, "ta", "[a] = ta.sma(close, 2)\nplot(a)");
     let average = vec![None, Some(1.5), Some(2.5), Some(3.5)];
     assert_eq!(plots(&run_script(&source, &exports)), [average]);
-    // The only fault here is the tuple of `f`.
-    let nested = "f() => [close, open]\n[a, b] = request.security_lower_tf(syminfo.tickerid, \"1\", f())\nplot(1)";
-    let found = errors("request", "export twice(float x) => x * 2", nested);
-    assert!(found.iter().all(|e| e.starts_with("E0225")), "{found:?}");
+    let nested = "f() => [close, open]\n[a, b] = request.security_lower_tf(syminfo.tickerid, \"1\", f())\nplot(a.size() + b.size())";
+    let source = script(INDICATOR, "request", nested);
+    let compiled = compile_with_libraries(&source, &exports, CompileOptions::default());
+    assert!(compiled.success, "{:?}", compiled.diagnostics);
 }
 
 /// A library that exports no `point` leaves the built-in type alone.

@@ -534,6 +534,11 @@ impl<'r> Analyzer<'r> {
                     BuiltinFunctionKind::Request(func) => {
                         self.analyze_request_call(func, args, span)
                     }
+                    BuiltinFunctionKind::SecurityLowerTf
+                        if allow_tuple && self.discarded_call != Some(span) =>
+                    {
+                        self.analyze_security_lower_tf_tail_call(args, span)
+                    }
                     BuiltinFunctionKind::SecurityLowerTf => {
                         self.analyze_security_lower_tf_call(args, span)
                     }

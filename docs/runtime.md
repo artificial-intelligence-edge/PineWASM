@@ -2327,7 +2327,7 @@ the script through indexed accessor functions:
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. `request.security` groups only those bars. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `random_seed` | none | the seed of the `math.random` calls that pass no `seed` argument. Without it they use a fixed built-in seed. It has no limit and no cost. See [`math.random` determinism](#mathrandom-determinism). **Verified**: `random_seed_selects_the_stream_of_unseeded_calls`, `a_run_seed_needs_no_budget` |
 | `time_now` | none | what `timenow` reads on every bar, in epoch milliseconds. Without it `timenow` is the close of the last bar. It has no limit and no cost. See [the clock that `timenow` reads](#the-clock-that-timenow-reads). **Verified**: `run_clock_sets_timenow_on_every_bar`, `a_run_without_a_tick_clock_keeps_no_clocks` |
-| `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
+| `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The arrays of `request.security_lower_tf` count like every other array. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
 
 ### String length and the allocation budget
 
@@ -3783,15 +3783,16 @@ second-`CsilFunction` execution — data sourcing is a host concern).
 **`request.security_lower_tf` (MISC).** `request.security_lower_tf(symbol,
 timeframe, expression, ignore_invalid_symbol?, currency?,
 ignore_invalid_timeframe?, calc_bars_count?)` accepts all seven arguments by
-position or name. The symbol must select the chart feed, the timeframe must
-have a fixed host key, and each expression must be a plain OHLCV or derived
-price series (`E0246`). Each source has its own
-`security_lower_tf/<symbol>/<timeframe>/<expression>` selector. The remaining
-host controls (`ignore_invalid_symbol`, `currency` and `calc_bars_count`) are
-type-checked and leave the supplied rows unchanged.
+position or name. The symbol must select the chart feed and the timeframe must
+have a fixed host key (`E0246`). The expression is a price, or a
+[calculation on the lower-timeframe bars](#expressions-on-lower-timeframe-bars).
+The host supplies the values of each price in its own entry,
+`security_lower_tf/<symbol>/<timeframe>/<Price>`. The remaining host controls
+(`ignore_invalid_symbol`, `currency` and `calc_bars_count`) are type-checked and leave
+the supplied rows unchanged.
 
 The compiler checks literal timeframe syntax (`E0219`) and emits a guard
-before `READ_SECURITY_LOWER_TF`. A blank interval means the chart interval.
+before the read. A blank interval means the chart interval.
 The guard compares durations using `timeframe.in_seconds` and evaluates
 `ignore_invalid_timeframe` once per executed call, including tuple requests.
 A higher interval stops execution unless the flag is true on that bar.
@@ -3804,12 +3805,107 @@ changed input that selects a higher interval follows the same rule above.
 A changed input that selects an eligible interval stops with an explicit
 error because the instruction cannot select a different host key at run time.
 
-For an equal or lower interval, the VM builds a fresh `array<float>` from
-the optional table
-`MarketData::security_lower_tf_data: HashMap<String, Vec<Vec<f64>>>` — a **missing**
-key or uncovered bar (the default) yields an **empty** array, a **present** entry
-its per-bar intrabar values (non-finite → `na`). This VM only aggregates _up_, so
-lower-timeframe intrabar decomposition stays a host concern (matrix note).
+For an equal or lower interval, the VM reads the optional table
+`MarketData::security_lower_tf_data: HashMap<String, Vec<Vec<f64>>>`. An entry has one
+row for each chart bar, with the values of one price on the lower-timeframe bars in it,
+earliest first. For a price on its own (`READ_SECURITY_LOWER_TF`), the VM builds a new
+`array<float>` of the row of the current bar. A **missing** key or an uncovered bar (the
+default) yields an **empty** array, and a non-finite value `na`. This VM only aggregates
+_up_, so lower-timeframe intrabar decomposition stays a host concern (matrix note).
+
+### Expressions on lower-timeframe bars
+
+Any other expression of `request.security_lower_tf` becomes a program of its own
+(`READ_LOWER_TF_PROGRAM`), like the
+[requested expressions that run as programs](#requested-expressions-that-run-as-programs):
+
+```pine
+moves = request.security_lower_tf(syminfo.tickerid, "5", ta.change(close) / (high - low))
+[averages, up] = request.security_lower_tf(syminfo.tickerid, "5", [ta.sma(close, 3), close > open])
+```
+
+It takes what a program of `request.security` takes: calculations, conditions, history,
+inputs, `ta.*` functions, functions with statements, and tuples. The rules there on the
+code before the call, on what the code may change, on lengths, on loops and on the size
+of the code hold here too. The differences are these.
+
+- **The bars.** The rows of all chart bars, one after the other, are the bars of one
+  calculation. So `close[1]` on the first bar in a chart bar is the last bar before it,
+  also across chart bars without rows. `ta.*` functions and `var` variables keep their
+  state from one chart bar to the next, and `bar_index` counts from 0 at the first
+  supplied row. The values are the ones that the same code plots on a chart of these bars
+  (`every_expression_has_the_values_of_the_lower_chart`,
+  `every_indicator_has_the_values_of_the_lower_chart`, `hand_calculated_rows`). A call
+  in a branch that skips chart bars still sees every row
+  (`a_call_that_skips_bars_sees_every_row`).
+- **The result.** An array with one element for each lower-timeframe bar in the chart
+  bar, or one array for each value of a tuple. The elements are floats, ints or bools.
+  An `array<int>` holds the whole part of an uneven `int / int`, like every int array,
+  where `request.security` keeps the fraction. So a ratio of two ints can come back as
+  zeros. The compiler warns (`W0012`) where a requested int can have a fraction: request
+  `float(x)`, or divide by a float, to keep it, or `int(x)` if you want the whole part
+  (`a_dropped_fraction_is_a_warning`). An int of 2^53 or more
+  stops the script on the chart bar that reads it (`results_keep_their_type`). Each read
+  gives a new array
+  (`each_call_keeps_its_own_state_and_gives_a_new_array`).
+- **The entries it reads.** A price reads its own entry. `hl2` reads `.../Hl2` and is
+  not worked out from `high` and `low` (`a_price_reads_its_own_entry`). An
+  `input.source` reads the entry of the chosen price. An indicator that takes the bar
+  itself needs the entries of what it takes: `High`, `Low` and `Close` for the true range
+  (`ta.atr`, `ta.tr`, `ta.supertrend`, `ta.dmi`), for example. The
+  [table for hosts](browser.md#lower-timeframe-values) lists them. *Assumed:* an
+  expression that reads no price, such as `bar_index`, has as many bars as the `Close`
+  entry (`an_indicator_needs_only_the_entries_that_it_reads`).
+- **Missing and uneven rows.** Without one of the entries every array is empty, and the
+  program does not run (`a_missing_entry_gives_empty_arrays`). The rows of all entries
+  that one expression reads must have the same length on each chart bar of the run. If
+  they do not, the script stops with `MalformedMarketData`, and the message names two
+  entries, their lengths and the chart bar (`unequal_rows_name_both_entries`). An entry
+  that ends early has 0 values on the later bars. A tuple is one expression: if one of
+  its values is not a plain price, all of them come from one program, and their arrays
+  have the same size. A tuple of plain prices, also one that a function returns, reads
+  each entry as it is.
+- **What it knows about its bar.** The prices, the volume, `bar_index`,
+  `last_bar_index`, `timeframe.*` and `barstate.isfirst`, `islast`, `isnew`,
+  `ishistory` and `isrealtime`. `timeframe.*` describes the requested timeframe, and
+  `timeframe.main_period` stays the chart's
+  (`the_expression_describes_the_lower_timeframe`). The host supplies no times for these
+  bars. So the script is refused (`E0246`) if the expression needs one: `time`,
+  `time_close`, `time_tradingday`, `timenow`, `last_bar_time`, the calendar fields such
+  as `hour`, `session.*`, `time(...)`, `time_close(...)`, `timeframe.change(...)`,
+  `ta.vwap` without an anchor (the variable too), `barstate.isconfirmed` and `barstate.islastconfirmedhistory`
+  (`a_refusal_names_what_needs_the_time_of_a_bar`). `hour(t)`, `timestamp(...)` and
+  `str.format_time(t, ...)` with a time of the script are accepted. Everything else that a
+  program of `request.security` cannot hold is `E0246` here
+  (`a_refusal_names_what_the_expression_uses`).
+- **Loops.** Published versions of `request.security` take some calculations that a loop
+  changes, and some in the end of a `for`, and keep them. No published version took these
+  expressions, so here a calculation that uses what the loop changes is always refused,
+  and the end of a `for` holds only a plain price (`E0246`,
+  `a_loop_cannot_request_what_it_changes`).
+- **Code around a plain price.** A function that returns a plain price runs on the chart,
+  with every change that it makes. With a calculation in its place, the function runs in
+  the program, which cannot change an object of the script.
+- **Live bars.** A session reads the rows of a live chart bar from the table that it
+  started with. Rows of a live chart bar are realtime bars. Each one is the last bar when
+  it runs, and it is new. When a tick runs a chart bar again with the same row, the values
+  are used again. If its row is another one, or if the bar has become live, all rows run
+  again, which gives the values of a calculation that goes on from the state before that
+  chart bar (`a_live_session_matches_a_fresh_run`,
+  `new_rows_start_from_the_state_before_the_chart_bar`). A strategy that runs a history bar
+  once for each of its ticks sees the whole row each time, and the program runs once
+  (`a_replay_of_the_history_runs_the_rows_once`).
+- **The limits.** The program runs over all rows when the call is first read, and that
+  counts on this chart bar. Each row costs what the program runs on it. Finding the
+  rows costs one unit for each chart bar and entry, copying them one for each value, and
+  each read one for each element. The bars, the engine and the values take their memory
+  from `max_vm_bytes_per_run` before they are built
+  (`rows_spend_the_limits_of_the_script`). A long history of short bars, or a loop in the
+  expression, can need a higher `max_instructions_per_bar`. The message then names
+  `request.security_lower_tf`.
+
+A linked chart module asks its host for these arrays and gives the same ones. A
+standalone module refuses the script by the name `request.security_lower_tf`.
 
 The names and signatures are listed in the coverage matrix; host-dependent
 behavior and edge cases remain matrix-noted assumptions.

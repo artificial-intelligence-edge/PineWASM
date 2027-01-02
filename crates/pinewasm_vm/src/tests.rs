@@ -11138,6 +11138,8 @@ mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
 mod host_clock;
+#[path = "tests/lower_tf_runs.rs"]
+mod lower_tf_runs;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
 #[path = "tests/random_seed.rs"]

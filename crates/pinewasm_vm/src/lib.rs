@@ -3709,6 +3709,9 @@ struct Vm {
     /// (see [`request_program`]), kept like the two memos above.
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    /// The values of the `request.security_lower_tf` expressions that are programs of
+    /// their own.
+    intrabar_memo: request_program::IntrabarMemo,
     /// The request programs that have run, shared by their runs.
     request_programs: HashMap<u32, request_program::SharedProgram>,
     /// While live ticks can follow: the engine of each request program, kept so
@@ -6368,6 +6371,10 @@ fn vm_program_bytes(program: &CsilProgram) -> Option<usize> {
     }
     for request in &program.request_programs {
         bytes = bytes.checked_add(vm_program_bytes(&request.program)?)?;
+        if let Some(feed) = &request.intrabars {
+            bytes = bytes.checked_add(feed.symbol.len())?;
+            bytes = bytes.checked_add(feed.timeframe.len())?;
+        }
     }
     Some(bytes)
 }
@@ -6671,6 +6678,7 @@ impl Vm {
             security_expr_memo: HashMap::new(),
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: HashMap::new(),
+            intrabar_memo: request_program::IntrabarMemo::default(),
             request_programs: HashMap::new(),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -7414,6 +7422,10 @@ impl Vm {
         let mut bytes = 7usize
             .checked_mul(size_of::<f64>())?
             .checked_add(2usize.checked_mul(size_of::<i64>())?)?;
+        let chart = self.requesting_chart.as_ref();
+        let averages = chart.and_then(|chart| chart.averages.as_ref());
+        let averages = averages.map_or(0, |lanes| lanes.iter().flatten().count());
+        bytes = bytes.checked_add(averages.checked_mul(size_of::<f64>())?)?;
         let output_lanes = self
             .plot_colors
             .iter()
@@ -7541,14 +7553,17 @@ impl Vm {
     }
 
     /// Drop every `request.security` memo, because a tick has changed the feed they
-    /// were built from. Their memory stays reserved for the next ones.
+    /// were built from. Their memory stays reserved for the next ones. The rows of
+    /// `request.security_lower_tf` do not follow the ticks of a history bar, so its
+    /// memo stays here ([`request_program::IntrabarMemo`]).
     fn drop_request_memos(&mut self) {
         self.security_memo.clear();
         self.security_expr_memo.clear();
         self.request_program_memo.clear();
         self.request_memo.used = 0;
         self.request_memo.idle = self.live_security.next_tick();
-        self.request_runs.forget_first_reads(self.bar);
+        let intrabars = &self.intrabar_memo;
+        (self.request_runs).forget_first_reads(self.bar, |program| intrabars.holds(program));
     }
 
     /// Strategies that recalculate on every historical tick have only the
@@ -7813,6 +7828,20 @@ impl Vm {
         vm_ops::feed_series_read(series, self.bar, offset, self.bars, &self.feed_cols())
     }
 
+    /// [`Self::read_feed`], for one of the four averages. On lower-timeframe bars the host
+    /// supplies them, as lane `lane` of [`request_program::RequestingChart::averages`].
+    #[inline(always)]
+    fn read_average(&self, series: vm_ops::FeedSeries, lane: usize, offset: u32) -> Value {
+        let chart = self.requesting_chart.as_ref();
+        let Some(averages) = chart.and_then(|chart| chart.averages.as_ref()) else {
+            return self.read_feed(series, offset);
+        };
+        let () = debug_assert!(averages[lane].is_some(), "{series:?} is a price it reads");
+        vm_ops::history_index(self.bar, offset)
+            .and_then(|bar| averages[lane].as_ref()?.get(bar))
+            .map_or(Value::Na, |value| Value::from_f64(*value))
+    }
+
     /// The market-data lanes of the feed kernel.
     #[inline(always)]
     fn feed_cols(&self) -> vm_ops::FeedCols<'_> {
@@ -7850,10 +7879,10 @@ impl Vm {
             BuiltinSeries::High => return self.read_feed(vm_ops::FeedSeries::High, offset),
             BuiltinSeries::Low => return self.read_feed(vm_ops::FeedSeries::Low, offset),
             BuiltinSeries::Volume => return self.read_feed(vm_ops::FeedSeries::Volume, offset),
-            BuiltinSeries::Hl2 => return self.read_feed(vm_ops::FeedSeries::Hl2, offset),
-            BuiltinSeries::Hlc3 => return self.read_feed(vm_ops::FeedSeries::Hlc3, offset),
-            BuiltinSeries::Ohlc4 => return self.read_feed(vm_ops::FeedSeries::Ohlc4, offset),
-            BuiltinSeries::Hlcc4 => return self.read_feed(vm_ops::FeedSeries::Hlcc4, offset),
+            BuiltinSeries::Hl2 => return self.read_average(vm_ops::FeedSeries::Hl2, 0, offset),
+            BuiltinSeries::Hlc3 => return self.read_average(vm_ops::FeedSeries::Hlc3, 1, offset),
+            BuiltinSeries::Ohlc4 => return self.read_average(vm_ops::FeedSeries::Ohlc4, 2, offset),
+            BuiltinSeries::Hlcc4 => return self.read_average(vm_ops::FeedSeries::Hlcc4, 3, offset),
             BuiltinSeries::BarIndex => return self.read_feed(vm_ops::FeedSeries::BarIndex, offset),
             BuiltinSeries::Time => return self.read_feed(vm_ops::FeedSeries::Time, offset),
             BuiltinSeries::LastBarTime => {
@@ -16523,6 +16552,9 @@ impl Vm {
                 let value = self.build_security_lower_tf(selector, pc)?;
                 self.push(value, pc)?;
             }
+            CsilInstr::ReadLowerTfProgram { program, output } => {
+                self.read_lower_tf_program(*program, *output, pc, budget)?;
+            }
             CsilInstr::ReadPivotLevels {
                 system,
                 anchor_seconds,
@@ -18060,6 +18092,7 @@ impl Vm {
                 // or too short. Clear them so the next read recomputes over the
                 // current data (including the appended/updated bar); otherwise an
                 // appended bar reads `na` and a re-run reads the pre-tick value.
+                self.intrabar_memo.clear();
                 self.drop_request_memos();
 
                 // Set the driver/barstate context and execute once.
@@ -18615,6 +18648,7 @@ pub(crate) struct AotVmState {
     security_expr_memo: SecurityExprMemo,
     request_program_memo:
         HashMap<request_program::RequestProgramRead, request_program::RequestProgramSeries>,
+    intrabar_memo: request_program::IntrabarMemo,
     request_programs: HashMap<u32, request_program::SharedProgram>,
     request_memo: RequestMemoReservation,
     request_timeframes: HashMap<usize, SecurityTimeframe>,
@@ -18839,6 +18873,7 @@ impl AotVmState {
             security_memo: HashMap::new(),
             security_expr_memo: HashMap::new(),
             request_program_memo: HashMap::new(),
+            intrabar_memo: request_program::IntrabarMemo::default(),
             request_programs: HashMap::new(),
             request_memo: RequestMemoReservation::default(),
             request_timeframes: HashMap::new(),
@@ -19087,6 +19122,7 @@ impl Vm {
             security_expr_memo: std::mem::take(&mut st.security_expr_memo),
             live_security: live_security::LiveSecurity::default(),
             request_program_memo: std::mem::take(&mut st.request_program_memo),
+            intrabar_memo: std::mem::take(&mut st.intrabar_memo),
             request_programs: std::mem::take(&mut st.request_programs),
             request_runs: request_program::KeptRuns::default(),
             live_bars: None,
@@ -19149,6 +19185,7 @@ impl Vm {
         st.security_memo = std::mem::take(&mut self.security_memo);
         st.security_expr_memo = std::mem::take(&mut self.security_expr_memo);
         st.request_program_memo = std::mem::take(&mut self.request_program_memo);
+        st.intrabar_memo = std::mem::take(&mut self.intrabar_memo);
         st.request_programs = std::mem::take(&mut self.request_programs);
         st.request_memo = self.request_memo;
         st.request_timeframes = std::mem::take(&mut self.request_timeframes);

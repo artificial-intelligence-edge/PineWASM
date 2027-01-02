@@ -198,6 +198,9 @@ pub(crate) fn render_instr(instr: &CsilInstr) -> String {
         CsilInstr::ReadSecurityLowerTf { selector } => {
             format!("READ_SECURITY_LOWER_TF {selector}")
         }
+        CsilInstr::ReadLowerTfProgram { program, output } => {
+            format!("READ_LOWER_TF_PROGRAM {program}.{output}")
+        }
         CsilInstr::ReadPivotLevels {
             system,
             anchor_seconds,

@@ -586,6 +586,56 @@ from an earlier run is read without an error in two cases:
   when a per-execution request in the program could read that source from a
   host symbol.
 
+## Lower-timeframe values
+
+`request.security_lower_tf` reads `market.securityLowerTfData`. Each entry has the
+values of one price. Its name is
+`security_lower_tf/<symbol>/<timeframe>/<Price>`:
+
+- `<symbol>` is `syminfo.tickerid`, or `syminfo.ticker` where the script writes that. It
+  is this text, and not the name of the chart's symbol. An empty symbol is
+  `syminfo.tickerid`.
+- `<timeframe>` is the text in the script, or the default of its timeframe input.
+- `<Price>` is `Open`, `High`, `Low`, `Close`, `Volume`, `Hl2`, `Hlc3`, `Ohlc4` or `Hlcc4`.
+
+An entry is an array with one row for each chart bar. A row has the values on the
+lower-timeframe bars in that chart bar, earliest first. It can be empty.
+
+```ts
+const market = {
+  ...chart,
+  securityLowerTfData: {
+    "security_lower_tf/syminfo.tickerid/5/Close": [[10, 11], [12], [], [13, 12.5]],
+    "security_lower_tf/syminfo.tickerid/5/High": [[10.5, 11], [12.5], [], [13, 13]],
+  },
+};
+```
+
+The script can request a [calculation](runtime.md#expressions-on-lower-timeframe-bars).
+Then supply the entry of every price that it reads:
+
+| The expression has | Entries |
+| --- | --- |
+| `open`, `high`, `low`, `close`, `volume` | the entry of that price |
+| `hl2`, `hlc3`, `ohlc4`, `hlcc4` | its own entry, with the average already worked out |
+| an `input.source` | the entry of the chosen price |
+| `ta.highest`, `ta.highestbars` or `ta.pivothigh` without a source | `High` |
+| `ta.lowest`, `ta.lowestbars` or `ta.pivotlow` without a source | `Low` |
+| no price, such as `bar_index` | `Close` |
+| `ta.atr`, `ta.tr`, `ta.dmi`, `ta.supertrend`, `ta.sar`, `ta.wpr`, `ta.wad` | `High`, `Low`, `Close` |
+| `ta.kc`, `ta.kcw` | `High`, `Low`, `Close`; without `Close` if `useTrueRange` is `false` |
+| `ta.obv`, `ta.nvi`, `ta.pvi`, `ta.pvt` | `Close`, `Volume` |
+| `ta.accdist`, `ta.iii` | `High`, `Low`, `Close`, `Volume` |
+| `ta.wvad` | `Open`, `High`, `Low`, `Close`, `Volume` |
+| `ta.pivot_point_levels` | `Open`, `High`, `Low`, `Close` |
+| `ta.vwma`, `ta.mfi`, `ta.vwap` with an anchor | `Volume`, and what the source reads |
+
+The rows of these entries must have the same length on each chart bar. If they do not,
+the run stops with an error that names two of them. If one entry is missing, every array
+of that call is empty and nothing reports it: these requests do not appear in
+`requestedFeeds`. A `Tick` has no rows. For live bars, put their rows in the table
+before you create the session.
+
 ## Libraries
 
 Libraries are supplied as an array of `[importPath, source]` pairs. The import path is an arbitrary key that the main source must use:

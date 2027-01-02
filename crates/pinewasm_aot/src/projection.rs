@@ -1920,6 +1920,7 @@ fn may_allocate(instr: &CsilInstr) -> bool {
             | CsilInstr::ReadSecurity { .. }
             | CsilInstr::ReadSecurityExpr { .. }
             | CsilInstr::ReadSecurityLowerTf { .. }
+            | CsilInstr::ReadLowerTfProgram { .. }
             | CsilInstr::ReadRequest { .. }
             | CsilInstr::BuildFootprint { .. }
             | CsilInstr::BuildFootprintRows { .. }

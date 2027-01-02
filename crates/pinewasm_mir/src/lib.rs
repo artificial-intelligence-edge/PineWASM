@@ -213,6 +213,15 @@ pub enum MirInstr {
         selector: String,
         span: Span,
     },
+    /// Build the array of an output of a request program that runs on
+    /// lower-timeframe bars. Lowers 1:1 to
+    /// `pinewasm_csil::CsilInstr::ReadLowerTfProgram`.
+    ReadLowerTfProgram {
+        dst: ValueId,
+        program: u32,
+        output: u32,
+        span: Span,
+    },
     /// Build the current bar's `array<float>` of pivot levels for the pivot
     /// `system` from the prior completed `anchor_seconds`-period HLC
     /// (`ta.pivot_point_levels`). Lowers 1:1 to
@@ -581,6 +590,7 @@ impl MirInstr {
             | MirInstr::BuildFootprint { span, .. }
             | MirInstr::BuildFootprintRequest { span, .. }
             | MirInstr::ReadSecurityLowerTf { span, .. }
+            | MirInstr::ReadLowerTfProgram { span, .. }
             | MirInstr::ReadPivotLevels { span, .. }
             | MirInstr::CallPivotPointLevels { span, .. }
             | MirInstr::ReadTimeTf { span, .. }
@@ -732,7 +742,7 @@ pub struct MirMetadata {
     /// fresh heap object.
     pub object_types: Vec<ObjectTypeDecl>,
     /// Requested expressions that run as programs of their own, indexed by
-    /// `ReadRequestProgram`'s `program` operand.
+    /// the `program` operand of `ReadRequestProgram` and `ReadLowerTfProgram`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_programs: Vec<RequestProgram<MirBody>>,
 }
@@ -983,6 +993,18 @@ fn dump_mir_impl(body: &MirBody, annotate: bool) -> String {
                 }
                 MirInstr::ReadSecurityLowerTf { dst, selector, .. } => {
                     let _ = writeln!(out, "  v{} = read_security_lower_tf [{selector}]", dst.0);
+                }
+                MirInstr::ReadLowerTfProgram {
+                    dst,
+                    program,
+                    output,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  v{} = read_lower_tf_program {program}.{output}",
+                        dst.0
+                    );
                 }
                 MirInstr::ReadPivotLevels {
                     dst,

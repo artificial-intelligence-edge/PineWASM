@@ -283,6 +283,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         | I::BuildFootprint { .. }
         | I::BuildFootprintRows { .. }
         | I::ReadSecurityLowerTf { .. }
+        | I::ReadLowerTfProgram { .. }
         | I::ReadPivotLevels { .. }
         | I::ReadTimeTf { .. }
         | I::WindowMean { .. }

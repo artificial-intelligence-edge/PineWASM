@@ -524,6 +524,7 @@ pub fn lane_pushes(
         CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::BuildFootprintRequest
         | CsilInstr::CallPivotPointLevels { .. }

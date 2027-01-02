@@ -166,6 +166,10 @@ pub(crate) enum CallKind {
     /// Arguments 0, 1, 2: the ticks per row, the value area and the imbalance.
     BuildFootprintRequest,
     ReadSecurityLowerTf(String),
+    ReadLowerTfProgram {
+        program: u32,
+        output: u32,
+    },
     ReadPivotLevels {
         system: PivotSystem,
         anchor_seconds: i64,
@@ -643,6 +647,12 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
         CallKind::ReadSecurityLowerTf(selector) => MirInstr::ReadSecurityLowerTf {
             dst,
             selector,
+            span,
+        },
+        CallKind::ReadLowerTfProgram { program, output } => MirInstr::ReadLowerTfProgram {
+            dst,
+            program,
+            output,
             span,
         },
         CallKind::ReadPivotLevels {

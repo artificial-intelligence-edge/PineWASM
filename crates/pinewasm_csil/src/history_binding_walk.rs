@@ -721,6 +721,7 @@ mod tests {
             | I::BuildFootprint { .. }
             | I::BuildFootprintRows { .. }
             | I::ReadSecurityLowerTf { .. }
+            | I::ReadLowerTfProgram { .. }
             | I::ReadPivotLevels { .. }
             | I::BuildFootprintRequest
             | I::CallPivotPointLevels { .. }

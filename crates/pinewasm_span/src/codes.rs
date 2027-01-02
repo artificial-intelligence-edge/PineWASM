@@ -171,8 +171,10 @@ pub const E0244: &str = "E0244";
 /// wrong arity, wrong receiver object type, or named arguments after the
 /// leading string of the host form of `request.footprint`.
 pub const E0245: &str = "E0245";
-/// `request.*` order-flow interface restriction (`request.footprint`): a
-/// symbol other than `syminfo.tickerid` (the chart's own feed).
+/// Restriction of a `request.*` function that only reads host data for the chart's
+/// own feed. `request.footprint`: a symbol other than `syminfo.tickerid`.
+/// `request.security_lower_tf`: another symbol, a timeframe that is not fixed, or an
+/// expression that cannot run on the lower-timeframe bars.
 pub const E0246: &str = "E0246";
 /// `ta.pivot_point_levels` pivot-system argument error: not a constant
 /// string literal, or not a supported system name.
@@ -242,10 +244,13 @@ pub const W0010: &str = "W0010";
 /// The `active` argument of an input reads a value that has no description
 /// for the host, so the input always stays enabled.
 pub const W0011: &str = "W0011";
-/// The compiler does not know the text of a constant title, so the output
-/// keeps the name it has without one.
-pub const W0015: &str = "W0015";
+/// `request.security_lower_tf` puts an int that can hold a fraction (an uneven
+/// `int / int`) into an int array, which keeps its whole part.
+pub const W0012: &str = "W0012";
 /// The main source has no version line (treated as version 6).
 pub const W0013: &str = "W0013";
 /// A call to the retired Quandl feed fails unless invalid symbols are ignored.
 pub const W0014: &str = "W0014";
+/// The compiler does not know the text of a constant title, so the output
+/// keeps the name it has without one.
+pub const W0015: &str = "W0015";

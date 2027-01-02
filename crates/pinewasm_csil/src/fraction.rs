@@ -262,6 +262,7 @@ pub fn reads_whole_part(instr: &CsilInstr, operand: usize, arity: usize) -> bool
         | CsilInstr::BuildFootprint { .. }
         | CsilInstr::BuildFootprintRows { .. }
         | CsilInstr::ReadSecurityLowerTf { .. }
+        | CsilInstr::ReadLowerTfProgram { .. }
         | CsilInstr::ReadPivotLevels { .. }
         | CsilInstr::ReadTimeTf { .. }
         | CsilInstr::WindowMean { .. }
@@ -515,7 +516,7 @@ pub(crate) fn mark_requested_fractions(
 
 /// For each output of a request program, whether it is an int that may hold a
 /// fraction. An output that the analysis cannot follow may.
-pub(crate) fn fractional_outputs(request: &RequestProgram<CsilProgram>) -> Vec<bool> {
+pub fn fractional_outputs(request: &RequestProgram<CsilProgram>) -> Vec<bool> {
     let code = &request.program.main().code;
     let ints = request.outputs.iter().map(|lane| *lane == Lane::I64);
     if leaves_unchanged(code) {

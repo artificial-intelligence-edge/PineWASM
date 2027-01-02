@@ -4999,7 +4999,7 @@ fn a_rejected_request_does_not_report_the_length_it_would_have_kept() {
             "E0244",
         ),
         (
-            "array.size(request.security_lower_tf(syminfo.tickerid, \"1\", ta.ema(close, n + 1)))",
+            "array.size(request.security_lower_tf(syminfo.tickerid, \"1\", ta.ema(close, n + 1) + nz(bid)))",
             "E0246",
         ),
     ] {
@@ -10258,8 +10258,7 @@ fn security_rejects_non_price_float_sources() {
     // A host supplies `dividends.future_*`, `earnings.future_*` and `bid`/`ask`
     // for the chart's bars alone, so a request must reject them instead of
     // reading `na`: `request.security` → E0244; `request.security_lower_tf` →
-    // E0246, which also takes no other non-price source. `syminfo.*` is the same
-    // on every timeframe.
+    // E0246. `syminfo.*` is the same on every timeframe.
     for (source, requested) in [
         ("dividends.future_amount", false),
         ("earnings.future_revenue", false),
@@ -10280,9 +10279,10 @@ fn security_rejects_non_price_float_sources() {
             "//@version=6\nindicator(\"L\")\n\
              plot(array.size(request.security_lower_tf(syminfo.tickerid, \"1\", {source})))\n"
         ));
-        assert!(
+        assert_eq!(
             error_codes(&diags).contains(&"E0246"),
-            "{source}: expected E0246, got {diags:?}"
+            !requested,
+            "{source}: {diags:?}"
         );
     }
 

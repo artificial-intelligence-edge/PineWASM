@@ -152,6 +152,7 @@ pub fn lower_with_diagnostics(hir: &HirProgram) -> (MirBody, Vec<Diagnostic>) {
         program: lower(&request.program),
         inputs: request.inputs.clone(),
         outputs: request.outputs.clone(),
+        intrabars: request.intrabars.clone(),
     });
 
     let body = MirBody {
@@ -1218,6 +1219,13 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         HirExprKind::ReadSecurityLowerTf { selector } => {
             (CallKind::ReadSecurityLowerTf(selector.clone()), 0)
         }
+        HirExprKind::ReadLowerTfProgram { program, output } => (
+            CallKind::ReadLowerTfProgram {
+                program: *program,
+                output: *output,
+            },
+            0,
+        ),
         HirExprKind::ReadPivotLevels {
             system,
             anchor_seconds,
