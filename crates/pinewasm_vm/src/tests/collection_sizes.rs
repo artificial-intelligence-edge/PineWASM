@@ -71,19 +71,25 @@ fn an_array_grows_to_100_000_elements_and_no_further() {
         last("plot(array.size(array.new_float(100000)))\n", 1),
         [Some(100_000.0)]
     );
-    for create in [
-        "array.new_float(100001)",
-        "str.split(str.repeat(\"a,\", 100000), \",\")",
-    ] {
-        assert_eq!(
-            refusal(
-                &format!("plot(array.size({create}))\n"),
-                &RunOptions::default()
-            ),
-            format!("{SIZE}an array can hold 100000 elements, and this one would hold 100001"),
-            "{create}"
-        );
-    }
+    assert_eq!(
+        refusal(
+            "plot(array.size(array.new_float(100001)))\n",
+            &RunOptions::default()
+        ),
+        format!("{SIZE}an array can hold 100000 elements, and this one would hold 100001"),
+    );
+    // The source string reaches its own limit first. The split preflight
+    // for an oversized host value is exercised directly in the VM tests.
+    let too_big = outcome(
+        r#"plot(array.size(str.split(str.repeat("a,", 100000), ",")))"#,
+        1,
+        &RunOptions::default(),
+    );
+    assert_eq!(too_big.errors.len(), 1);
+    assert_eq!(
+        too_big.errors[0].kind,
+        RuntimeErrorKind::StringLimitExceeded
+    );
 }
 
 #[test]

@@ -163,6 +163,11 @@ pub const KEPT_INT_DIVISION_BODIES_ON_MAIN: &[(&str, &str)] = &[
         "var int through nz",
         "k = n / 2 + 1\nvar int m = na\nm := nz(m, k) + k\nplot(m)\n",
     ),
+    // On both sides of zero: an offset between -1 and 0 is -1.
+    (
+        "history offset around zero",
+        "plot(close[(bar_index % 5 - 2) / n])\n",
+    ),
     // `float(x)` reads the value as a number, fraction included.
     ("float cast", "k = n / 2 + 1\nplot(float(k))\n"),
     (

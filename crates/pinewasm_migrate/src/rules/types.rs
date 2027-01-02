@@ -295,10 +295,12 @@ impl Cx<'_, '_> {
                 if let Expr::History { target, offset, .. } = inner {
                     if let (Expr::Ident(ident), Some(n)) = (peel(target), const_number(offset)) {
                         if self.never_na_global_bool(ident) {
-                            if self
-                                .edits
-                                .replace(s, e, format!("(bar_index < {})", n as i64))
-                            {
+                            #[allow(
+                                clippy::cast_possible_truncation,
+                                reason = "Preserve the existing history rewrite: truncate toward zero and saturate out-of-range constants."
+                            )]
+                            let bars = n as i64;
+                            if self.edits.replace(s, e, format!("(bar_index < {bars})")) {
                                 self.note("D2i", RuleClass::Exact, Severity::Info, (s, e), "This boolean is never `na` in v5 except before its history exists, so the history test becomes a bar-count test.", true);
                             }
                             return;
