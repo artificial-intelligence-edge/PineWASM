@@ -9,6 +9,8 @@
 use super::super::{compile, data_from_close, floats, ohlc_data, run_strategy_full, tick};
 use crate::{run, IncrementalSession, RealtimeSim, RunOptions, RunOutcome, Tick};
 
+mod reached_orders;
+
 type Ohlc = (f64, f64, f64, f64);
 /// Settings, ticks, and the run counter and position of each bar.
 type LiveCase<'a> = (&'a str, &'a [Tick], [f64; 3], [f64; 3]);

@@ -485,6 +485,29 @@ fn a_fill_at_every_lower_price_runs_the_script_once_each() {
     }
 }
 
+/// A stop that is reached in the run that places it fills at the next price of
+/// the same lower bar. Nothing trades between two lower bars, so after the
+/// last price of one the order is judged again at the next open.
+#[test]
+fn a_reached_stop_fills_at_the_next_lower_price() {
+    let lower = [(100.0, 110.0, 90.0, 107.0), (104.0, 106.0, 99.0, 100.0)];
+    let data = magnified((100.0, 110.0, 90.0, 100.0), &lower);
+    for (at, stop, average) in [
+        (110.0, 106.0, 90.0),
+        (107.0, 106.0, 106.0),
+        (107.0, 104.0, 104.0),
+    ] {
+        let source = format!(
+            "//@version=6\n\
+             strategy(\"S\", use_bar_magnifier=true, calc_on_every_history_tick=true)\n\
+             if bar_index == 1 and close == {at}\n    \
+                 strategy.order(\"a\", strategy.long, stop={stop})\n\
+             plot(strategy.position_avg_price)\n"
+        );
+        assert_eq!(plot(&outcome(&source, &data), 0)[1], average, "{at} {stop}");
+    }
+}
+
 /// The setting changes the broker, not the chart.
 #[test]
 fn chart_values_do_not_change() {

@@ -484,6 +484,10 @@ pub struct PendingOrder {
     pub trail_best: Option<f64>,
     /// The arguments that `trail_activation` comes from.
     pub trail_source: TrailActivation,
+    /// A script run placed or changed this order after the last tick. If its
+    /// price is already reached there, it fills on the next tick, and not on
+    /// the tick of that run (see [`Broker::fill_of_new_order`]).
+    new_from_run: bool,
     /// Label recorded on a closing order made by `strategy.close`
     /// (`"Close entry(s) order <id>"`) or `strategy.close_all`
     /// (`"Close position order"`). `None` for every other order.
@@ -525,6 +529,11 @@ impl PendingOrder {
             + text_len(self.oca_name.as_ref())
             + text_len(self.target_entry.as_ref())
     }
+
+    /// False for a market order.
+    fn has_price(&self) -> bool {
+        self.limit.is_some() || self.stop.is_some() || self.trail_activation.is_some()
+    }
 }
 
 /// The three `strategy.oca.*` policies.  The group identity is the pair
@@ -552,9 +561,22 @@ impl OcaType {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FillWindow {
     Bar,
+    /// The move from one historical tick to the next.
     Segment,
+    /// The rest of a move, after a fill inside it and the run for that fill.
+    /// Only the orders of that run can fill, at the end of the move.
     AfterCrossing,
     Close,
+}
+
+/// What a move does to an order that a script run placed at its start.
+enum NewOrderFill {
+    /// The price is not reached there, so the order rests on the whole move.
+    NotReached,
+    /// The order cannot fill on this move.
+    Waits,
+    /// Price, kind, and whether the fill belongs to the end of the move.
+    At(f64, FillKind, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2298,6 +2320,10 @@ impl Broker {
     /// Without an `open`, the first known price of the session sets the
     /// baselines of the loss rules.
     pub fn begin_session(&mut self, session_key: i64, bar: usize, open: f64) {
+        // The next available tick of an order from the last bar is this open.
+        for order in &mut self.pending {
+            order.new_from_run = false;
+        }
         let opening_equity = self.equity_at_price(open);
         if self.current_session_key == Some(session_key) {
             if open.is_finite() && opening_equity.is_finite() {
@@ -3371,6 +3397,7 @@ impl Broker {
                 template.trail_price.filter(|price| price.is_finite()),
                 template.trail_points.filter(|points| points.is_finite()),
             ),
+            new_from_run: false,
             exit_order_name: None,
             exit_names_entry: template.from_entry.is_some(),
         })
@@ -3664,6 +3691,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             trail_source: (None, None),
+            new_from_run: true,
             exit_order_name: None,
             exit_names_entry: false,
         };
@@ -3765,6 +3793,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             trail_source: (None, None),
+            new_from_run: true,
             exit_order_name: None,
             exit_names_entry: false,
         };
@@ -3887,6 +3916,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             trail_source: (None, None),
+            new_from_run: false,
             exit_order_name,
             exit_names_entry: false,
         };
@@ -3998,6 +4028,14 @@ impl Broker {
             .collect();
         if !lot_ids.is_empty() {
             self.add_exit_children(&template, &lot_ids, self.execution_price);
+            for order in &mut self.pending {
+                // Children that a later fill attaches are not from a run, and
+                // neither are those that this call leaves to another entry.
+                order.new_from_run |= order.id == id
+                    && order
+                        .target_lot
+                        .is_some_and(|lot| lot_ids.binary_search(&lot).is_ok());
+            }
         }
         if from_entry.is_none() {
             // A no-from-entry call remains active for later lots only after it
@@ -4097,9 +4135,16 @@ impl Broker {
     }
 
     /// Advance one historical tick. The previous price anchors crossings
-    /// for resting orders. A market order could first trade at this tick.
-    /// Return the fill count and whether all fills preceded the endpoint.
-    pub fn process_tick_segment(&mut self, bar: usize, previous: f64, price: f64) -> (usize, bool) {
+    /// for resting orders. A market order, or an order from a script run whose
+    /// price is already reached, could first trade at this tick.
+    /// Return the fill count. If all fills preceded the endpoint, also return
+    /// the price of the last one.
+    pub fn process_tick_segment(
+        &mut self,
+        bar: usize,
+        previous: f64,
+        price: f64,
+    ) -> (usize, Option<f64>) {
         self.process_pending(
             bar,
             [previous, previous.max(price), previous.min(price), price],
@@ -4107,11 +4152,16 @@ impl Broker {
         )
     }
 
-    /// A resting order filled before the end of a segment. A market
-    /// order from the resulting calculation can trade at the endpoint.
-    /// Do not walk the segment twice for resting or trailing orders.
-    pub fn fill_markets_after_crossing(&mut self, bar: usize, price: f64) {
-        let (fills, _) = self.process_pending(bar, [price; 4], FillWindow::AfterCrossing);
+    /// Orders filled before the end of a move, the last one at `from`. A
+    /// market order from the resulting calculation can trade at the endpoint
+    /// `price`, and so can an order whose price is already reached at `from`.
+    /// Do not walk the move twice for resting or trailing orders.
+    pub fn fill_after_crossing(&mut self, bar: usize, from: f64, price: f64) {
+        let (fills, _) = self.process_pending(
+            bar,
+            [from, from.max(price), from.min(price), price],
+            FillWindow::AfterCrossing,
+        );
         self.immediate_fill_count = self.immediate_fill_count.saturating_add(fills);
     }
 
@@ -4120,10 +4170,10 @@ impl Broker {
         bar: usize,
         prices: [f64; 4],
         window: FillWindow,
-    ) -> (usize, bool) {
+    ) -> (usize, Option<f64>) {
         // Nothing trades without a price, so the whole book waits.
         let Some([open, high, low, close]) = known_prices(prices) else {
-            return (0, false);
+            return (0, None);
         };
         let tick = if window == FillWindow::Bar {
             open
@@ -4131,7 +4181,7 @@ impl Broker {
             close
         };
         if !tick.is_finite() {
-            return (0, false);
+            return (0, None);
         }
         // The session starts at this price, before anything fills at it.
         if self.session_awaits_price {
@@ -4178,7 +4228,7 @@ impl Broker {
             }
         }
         if self.pending.is_empty() {
-            return (queued_fills, false);
+            return (queued_fills, None);
         }
         let open = self.quantize_fill_price(open);
         let high = self.quantize_fill_price(high);
@@ -4194,8 +4244,26 @@ impl Broker {
         let mut executable = Vec::new();
         let mut still_pending = Vec::new();
         for mut order in orders {
-            match self.fill_price(&mut order, open, high, low, close, window) {
-                Some((raw_price, kind)) => executable.push((order, raw_price, kind)),
+            let from_run = core::mem::take(&mut order.new_from_run);
+            let new_fill = if from_run
+                && order.has_price()
+                && matches!(window, FillWindow::Segment | FillWindow::AfterCrossing)
+            {
+                self.fill_of_new_order(&mut order, open, close, window)
+            } else {
+                NewOrderFill::NotReached
+            };
+            let fill = match new_fill {
+                NewOrderFill::At(price, kind, at_end) => Some((price, kind, at_end)),
+                NewOrderFill::Waits => None,
+                NewOrderFill::NotReached => self
+                    .fill_price(&mut order, open, high, low, close, window)
+                    .map(|(price, kind)| (price, kind, price == close)),
+            };
+            match fill {
+                Some((raw_price, kind, at_end)) => {
+                    executable.push((order, raw_price, kind, at_end));
+                }
                 None => {
                     // A market order fills at every known price; a resting
                     // limit/stop that did not trigger stays live for the next bar.
@@ -4204,10 +4272,13 @@ impl Broker {
             }
         }
 
-        let mut filled_at_end = queued_fills != 0;
+        // A fill on a move without a length is on its tick, also when a limit
+        // order records its own price there.
+        let mut filled_at_end = queued_fills != 0 || open == close;
+        let mut last_fill: Option<f64> = None;
         let mut fills = queued_fills;
         let nothing_fills = executable.is_empty();
-        for (order, raw_price, kind) in executable {
+        for (order, raw_price, kind, at_end) in executable {
             // Existing trades reach the order's actual fill price before a
             // closing/reversal fill removes them. This enforces the closing-bar
             // path boundary without giving a newly opened lot
@@ -4223,7 +4294,12 @@ impl Broker {
             self.discard_deferred_opening_placement(order.opening_placement_id);
             if filled_qty > 0.0 {
                 fills += 1;
-                filled_at_end |= raw_price == close;
+                filled_at_end |= at_end;
+                // A recorded limit can lie outside the move.
+                let price = raw_price.max(low).min(high);
+                if last_fill.is_none_or(|last| (price - open).abs() > (last - open).abs()) {
+                    last_fill = Some(price);
+                }
                 self.record_order_fill_alert(&order, kind, bar);
                 self.note_script_fill(bar, raw_price);
                 // Only orders that were ineligible on this tick remain subject
@@ -4276,7 +4352,7 @@ impl Broker {
             self.reconcile_exit_reservations();
             self.prune_deferred_named_exits();
         }
-        (fills, fills > 0 && !filled_at_end)
+        (fills, last_fill.filter(|_| !filled_at_end))
     }
 
     /// The fill mode of `process_orders_on_close`.
@@ -4296,6 +4372,64 @@ impl Broker {
         self.calc_on_every_history_tick
     }
 
+    /// The fill of an order with a price that a script run placed at
+    /// `placed_at`, on the move from there to the next tick at `price`. The
+    /// order cannot trade at `placed_at`. If its price is reached there, it
+    /// fills at the next tick like a market order. A limit order never fills
+    /// worse than its limit: if the next tick is worse, the order fills at the
+    /// limit on the way. After a crossing it is too late for that, but a
+    /// reached stop of the same exit still fills at the next tick. Both prices
+    /// are known: an order waits over a missing one, and `placed_at` is then
+    /// the last known price.
+    fn fill_of_new_order(
+        &self,
+        order: &mut PendingOrder,
+        placed_at: f64,
+        price: f64,
+        window: FillWindow,
+    ) -> NewOrderFill {
+        let reached = self.fill_at_one_price(order, placed_at);
+        let buy = order.sign > 0.0;
+        match (reached, order.limit) {
+            (Some((_, FillKind::Limit)), Some(limit)) => {
+                let at_end = if buy { price <= limit } else { price >= limit };
+                if window == FillWindow::AfterCrossing && !at_end {
+                    // The account is already marked at `price`, so a fill
+                    // before it would come too late.
+                    if !order.reduce_only {
+                        return NewOrderFill::Waits;
+                    }
+                    // The stop legs of an exit do not need its limit.
+                    order.limit = None;
+                    let stop = if order.has_price() {
+                        self.fill_at_one_price(order, placed_at)
+                    } else {
+                        None
+                    };
+                    order.limit = Some(limit);
+                    return stop.map_or(NewOrderFill::Waits, |(_, kind)| {
+                        NewOrderFill::At(price, kind, true)
+                    });
+                }
+                let fill = self.limit_execution_price(buy, limit, price);
+                NewOrderFill::At(fill, FillKind::Limit, at_end)
+            }
+            (Some((_, kind)), _) => NewOrderFill::At(price, kind, true),
+            (None, _) if window == FillWindow::AfterCrossing => NewOrderFill::Waits,
+            (None, _) => NewOrderFill::NotReached,
+        }
+    }
+
+    /// The fill of `order` if the market only trades at `price`. This look must
+    /// not move the trail. A stop that activated its limit order there stays
+    /// activated.
+    fn fill_at_one_price(&self, order: &mut PendingOrder, price: f64) -> Option<(f64, FillKind)> {
+        let trail_best = order.trail_best;
+        let fill = self.fill_price(order, price, price, price, price, FillWindow::Segment);
+        order.trail_best = trail_best;
+        fill
+    }
+
     /// Determine the raw (pre-slippage) fill price for `order` against a bar,
     /// or `None` if a resting limit/stop did not trigger this bar.
     fn fill_price(
@@ -4308,9 +4442,7 @@ impl Broker {
         window: FillWindow,
     ) -> Option<(f64, FillKind)> {
         let buy = order.sign > 0.0;
-        if window == FillWindow::AfterCrossing
-            && (order.limit.is_some() || order.stop.is_some() || order.trail_activation.is_some())
-        {
+        if window == FillWindow::AfterCrossing && order.has_price() {
             return None;
         }
         // Reference price for a plain market fill.
@@ -5158,6 +5290,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             trail_source: (None, None),
+            new_from_run: false,
             exit_order_name: None,
             exit_names_entry: false,
         };
@@ -5622,6 +5755,7 @@ impl Broker {
             trail_offset_ticks: None,
             trail_best: None,
             trail_source: (None, None),
+            new_from_run: false,
             exit_order_name: None,
             exit_names_entry: false,
         };
@@ -8962,6 +9096,142 @@ mod tests {
             broker.process_fills(bar, c, c, c, c, true);
         }
         broker.record_equity(bar, c);
+    }
+
+    /// A strategy that calculates on the close only has the next open as its
+    /// next tick. Its orders fill the same with and without the rule for orders
+    /// of a script run, which `process_bar_ticks` does not have.
+    #[test]
+    fn orders_of_a_closing_run_fill_alike_on_both_history_walks() {
+        let (mut closed, mut opened, mut both_ways) = (0, 0, 0);
+        for seed in 1..=if cfg!(miri) { 1_u64 } else { 120 } {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % n
+            };
+            let config = BrokerConfig {
+                pyramiding: next(3) as u32,
+                process_orders_on_close: next(4) == 0,
+                backtest_fill_limits_assumption: if next(3) == 0 { 5 } else { 0 },
+                slippage: next(2) as u32 * 2,
+                ..config()
+            };
+            let mut ticks = Broker::new(&config, 0.25);
+            let mut bars = Broker::new(&config, 0.25);
+            let mut close = 100.0;
+            for bar in 0..40 {
+                let mut price = |from: f64| from + (next(33) as f64 - 16.0) * 0.25;
+                let open = if bar % 3 == 0 { close } else { price(close) };
+                let (a, b) = (price(open), price(open));
+                close = price(open);
+                let high = open.max(close).max(a);
+                let low = open.min(close).min(b);
+                let path = if (high - open).abs() <= (open - low).abs() {
+                    [open, high, low, close]
+                } else {
+                    [open, low, high, close]
+                };
+                ticks.begin_session(bar as i64, bar, open);
+                let mut previous = open;
+                for price in path {
+                    ticks.process_tick_segment(bar, previous, price);
+                    ticks.observe_market(bar, price, price, price, price);
+                    previous = price;
+                }
+                ticks.capture_script_snapshot(bar);
+                bars.begin_session(bar as i64, bar, open);
+                bars.process_bar_ticks(bar, open, high, low, close)
+                    .expect("no caps set");
+
+                let mut level = || (next(3) > 0).then(|| close + (next(25) as f64 - 12.0) * 0.25);
+                let (limit, stop, trail) = (level(), level(), level());
+                let sign = if next(2) == 0 { 1.0 } else { -1.0 };
+                let id = ["A", "B"][next(2) as usize].to_string();
+                let oca = [OcaType::None, OcaType::Cancel, OcaType::Reduce][next(3) as usize];
+                let metadata = OrderMetadata {
+                    oca_name: Some("G".into()),
+                    oca_type: oca,
+                    ..OrderMetadata::default()
+                };
+                let (command, offset) = (next(5), next(3) as f64 * 4.0);
+                for broker in [&mut ticks, &mut bars] {
+                    broker.begin_script_execution();
+                    let (id, metadata) = (id.clone(), metadata.clone());
+                    match command {
+                        0 | 1 => broker.place_entry(id, sign, Some(2.0), limit, stop, metadata),
+                        2 => broker.place_order(id, sign, Some(1.0), limit, stop, metadata),
+                        _ => broker.place_exit(
+                            "X".into(),
+                            (command == 3).then_some(id),
+                            None,
+                            Some(50.0),
+                            None,
+                            limit,
+                            None,
+                            stop,
+                            trail,
+                            None,
+                            Some(offset),
+                            ExitMetadata::default(),
+                        ),
+                    }
+                    broker.finish_bar(bar, close).expect("no caps set");
+                }
+                // The state holds the values of every bar. Miri needs seconds
+                // to write it out, so it compares the last bar only.
+                if !cfg!(miri) || bar == 39 {
+                    assert_eq!(
+                        broker_state(&ticks),
+                        broker_state(&bars),
+                        "seed {seed}, bar {bar}"
+                    );
+                }
+            }
+            closed += ticks.trades.len();
+            opened += ticks.lots.len();
+            both_ways += usize::from(ticks.trades.iter().any(|trade| trade.sign < 0.0));
+        }
+        if !cfg!(miri) {
+            assert!(closed > 500 && opened > 0 && both_ways > 20, "{closed}");
+        }
+    }
+
+    /// Nothing trades at a missing price, and the order keeps its next tick.
+    /// The move to that tick starts at the last known price, where the order
+    /// was placed. So a limit of 102 fills on the way from 100 to 104.
+    #[test]
+    fn a_reached_order_stays_in_the_book_over_missing_prices() {
+        for (limit, stop, price, between) in [
+            (Some(200.0), None, 104.0, None),
+            (None, Some(1.0), 104.0, None),
+            (Some(102.0), None, 102.0, Some(102.0)),
+        ] {
+            let mut broker = Broker::new(&config(), 0.25);
+            broker.begin_session(0, 0, 100.0);
+            broker.begin_script_execution();
+            broker.place_order(
+                "A".into(),
+                1.0,
+                Some(1.0),
+                limit,
+                stop,
+                OrderMetadata::default(),
+            );
+            assert_eq!(
+                broker.process_tick_segment(0, 100.0, f64::NAN),
+                (0, None),
+                "{limit:?}"
+            );
+            broker.fill_after_crossing(0, 100.0, f64::NAN);
+            assert_eq!(broker.take_immediate_fill_count(), 0);
+            assert_eq!(broker.process_tick_segment(0, 100.0, f64::NAN), (0, None));
+            assert_eq!(broker.pending.len(), 1);
+            assert_eq!(broker.process_tick_segment(0, 100.0, 104.0), (1, between));
+            assert_eq!(broker.avg_price(), price);
+        }
     }
 
     /// Drive one bar through the AOT-facing entry points.

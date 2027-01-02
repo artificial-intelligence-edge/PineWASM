@@ -3711,6 +3711,54 @@ fn tick_distances_fill_on_an_exact_touch_like_the_interpreters() {
     }
 }
 
+/// Orders whose price is already reached on the closing tick fill at the next
+/// open in the linked broker runtime too, or at that close with
+/// `process_orders_on_close`.
+#[test]
+fn reached_orders_of_a_closing_run_fill_like_the_interpreters() {
+    let bars = synthetic_bars();
+    let data = market_data(&bars);
+    for (settings, at_close) in [("", false), (", process_orders_on_close=true", true)] {
+        for (entry, exit) in [
+            ("limit=1000000", "limit=0.01"),
+            ("stop=0.01", "stop=1000000"),
+            (
+                "stop=0.01, limit=1000000",
+                "trail_price=0.01, trail_offset=0",
+            ),
+        ] {
+            let source = format!(
+                "//@version=6
+strategy('Reached'{settings})
+if bar_index % 4 == 0
+    strategy.entry('L', strategy.long, {entry})
+if bar_index % 4 == 2
+    strategy.exit('X', 'L', {exit})
+"
+            );
+            let expected = run(&compile_csil(&source), &data, &RunOptions::default());
+            let strategy = expected.strategy.as_ref().expect("strategy");
+            assert!(strategy.trades.len() > 5, "{entry}");
+            let first = &strategy.trades[0];
+            // The nearest hundredth, the feed's price step.
+            let price = |bar: usize| {
+                let price = if at_close {
+                    bars[bar].close
+                } else {
+                    bars[bar + 1].open
+                };
+                (price * 100.0).round() / 100.0
+            };
+            assert_eq!((first.entry_price, first.exit_price), (price(0), price(2)));
+            let mut input: serde_json::Value = serde_json::from_str(&wire(&bars)).unwrap();
+            input["include_results"] = true.into();
+            let wasm = compile_strategy_standalone_wasm(&source);
+            let result = StandaloneWasm::new(&wasm).evaluate_reclaiming(&input.to_string());
+            assert_full_strategy_results(&serde_json::from_slice(&result).unwrap(), &expected);
+        }
+    }
+}
+
 /// A native heap guard inside an outlined region must abort immediately
 /// with its original source PC and bar. Running again after the failure
 /// must initialize the piece globals and broker as a fresh evaluation.

@@ -18360,7 +18360,8 @@ impl Vm {
     /// `calc_on_every_history_tick` flag without exposing future high/low data
     /// to an earlier tick. A tick runs the script once, with its fills applied,
     /// even when it also has a regular calculation. A fill between two ticks,
-    /// and a fill that the regular calculation creates, add a run.
+    /// and a fill that the regular calculation creates, add a run. An order
+    /// from a run whose price is already reached fills on the next tick.
     fn run_strategy_history_bar(&mut self, bar: usize) -> Result<(), RuntimeError> {
         let (open, high, low, close, volume) = (
             self.data.open[bar],
@@ -18430,7 +18431,7 @@ impl Vm {
             self.bar_is_new = point.first;
             self.bar_is_confirmed = last;
 
-            let (fills, crossed) = self.broker.as_mut().map_or((0, false), |broker| {
+            let (fills, crossed) = self.broker.as_mut().map_or((0, None), |broker| {
                 broker.process_tick_segment(bar, point.previous, fill_price)
             });
             if let Some(broker) = self.broker.as_mut() {
@@ -18457,7 +18458,7 @@ impl Vm {
             // A fill at this tick is already in the book when the regular
             // calculation runs, so it needs no run of its own. A fill between
             // two ticks comes first and keeps one.
-            if fills > 0 && on_fill && (crossed || !regular_execution) {
+            if fills > 0 && on_fill && (crossed.is_some() || !regular_execution) {
                 // A historical bar is recalculated after a fill with
                 // the whole bar's prices, not the path up to the fill: an
                 // exit placed from `ta.atr(14)` after a fill at the open uses
@@ -18468,10 +18469,8 @@ impl Vm {
                 self.data.close[bar] = close;
                 self.data.volume[bar] = volume;
                 self.run_bar()?;
-                if crossed {
-                    if let Some(broker) = self.broker.as_mut() {
-                        broker.fill_markets_after_crossing(bar, fill_price);
-                    }
+                if let (Some(from), Some(broker)) = (crossed, self.broker.as_mut()) {
+                    broker.fill_after_crossing(bar, from, fill_price);
                 }
                 if regular_execution {
                     // The calculation below is on the tick of these fills and
