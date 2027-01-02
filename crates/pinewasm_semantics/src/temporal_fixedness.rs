@@ -318,6 +318,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn temporal_binding(&self, symbol: SymbolId, value: &HirExpr) {
+        self.parameter_source(symbol, value);
         let user_symbol = self
             .symbols
             .get(symbol.0 as usize)
@@ -348,6 +349,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn temporal_reassignment(&self, symbol: SymbolId, value: &HirExpr) {
+        self.parameter_source(symbol, value);
         let user_symbol = self
             .symbols
             .get(symbol.0 as usize)
@@ -386,6 +388,7 @@ impl Analyzer<'_> {
     }
 
     pub(crate) fn temporal_declaration(&self, symbol: SymbolId, value: &HirExpr) {
+        self.parameter_source(symbol, value);
         let declaration = &self.symbols[symbol.0 as usize];
         let is_temporal_root = declaration.qualifier < Qualifier::Series
             && self
@@ -403,6 +406,8 @@ impl Analyzer<'_> {
                     | Type::TextFormat
                     | Type::PlotDisplay
                     | Type::PlotSimpleDisplay
+                    | Type::PlotStyle
+                    | Type::HlineStyle
             );
         let can_reset_each_execution = !is_temporal_root
             && !declaration.persistent
@@ -1333,7 +1338,8 @@ pub(super) fn visit_expr(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     expr_children(expr, &mut |child| visit_expr(child, visitor));
 }
 
-pub(super) fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
+/// Call `visitor` for each direct child of `expr`.
+pub fn expr_children(expr: &HirExpr, visitor: &mut dyn FnMut(&HirExpr)) {
     match &expr.kind {
         HirExprKind::Unary { operand, .. }
         | HirExprKind::IntToFloat(operand)

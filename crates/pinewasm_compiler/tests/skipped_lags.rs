@@ -236,22 +236,18 @@ fn the_length_can_come_from_anywhere() {
                 "{script}"
             );
         }
-        // `ta.mom` and `ta.roc` keep the default of a length they cannot
-        // follow, in a skipped call as on every bar. `ta.change` reads it.
+        // Each call reads a length that the program cannot carry, skipped or
+        // on every bar.
         let script = format!(
             "{HEAD}n = input.int(2)\nplot(E ? ta.{function}(close, n / 2) : na)\nplot(ta.{function}(close, n / 2))\n"
         );
         let result = run_with(&script, &[6], &[]);
-        let length = if function == "change" { 3 } else { 1 };
         let got = floats(&result);
-        assert_eq!(got[0], even(function, length), "{script}");
-        let every_bar = model(function, length, |_| true, |bar| Some(CLOSE[bar]));
+        assert_eq!(got[0], even(function, 3), "{script}");
+        let every_bar = model(function, 3, |_| true, |bar| Some(CLOSE[bar]));
         assert_eq!(got[1], every_bar, "{script}");
-        let kept = result
-            .diagnostics
-            .iter()
-            .filter(|d| d.code.as_deref() == Some("W0010"));
-        assert_eq!(kept.count(), if function == "change" { 0 } else { 2 });
+        let codes = result.diagnostics.iter().map(|d| d.code.as_deref());
+        assert!(!codes.into_iter().any(|code| code == Some("W0010")));
     }
 }
 
@@ -519,6 +515,31 @@ fn a_loop_test_cannot_run_a_skipped_call_again() {
                 let call = format!("stateful `ta.{function}` cannot run again");
                 assert!(errors[0].message.starts_with(&call), "{errors:?}");
             }
+        }
+    }
+}
+
+/// A skipped call also follows a calculation that the program cannot carry,
+/// on the chart and in a request for its symbol.
+#[test]
+fn a_skipped_call_follows_every_calculation_of_an_input() {
+    for function in FUNCTIONS {
+        for (setup, length) in [("", "n / 2"), ("half(series int l) => l / 2\n", "half(n)")] {
+            let call = format!("E ? ta.{function}(close, {length}) : na");
+            let script = format!(
+                "{HEAD}n = input.int(4)\n{setup}plot({call})\nplot(request.security(syminfo.tickerid, timeframe.period, {call}))\n"
+            );
+            for (inputs, length) in [(&[][..], 2), (&[6][..], 3)] {
+                let expected = even(function, length);
+                assert_eq!(
+                    plots(&script, inputs),
+                    [expected.clone(), expected],
+                    "{script}"
+                );
+            }
+            let illegal = run_with(&script, &[0], &[]);
+            let kinds: Vec<_> = illegal.runtime_errors.iter().map(|e| e.kind).collect();
+            assert_eq!(kinds, [RuntimeErrorKind::InvalidTaLength], "{script}");
         }
     }
 }

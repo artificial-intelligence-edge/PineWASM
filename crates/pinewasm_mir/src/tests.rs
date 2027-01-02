@@ -413,6 +413,48 @@ fn straight_line_mir_has_single_block() {
 }
 
 #[test]
+fn a_setter_of_several_fields_writes_after_its_last_value() {
+    // A value may read what the call writes, so every value is calculated
+    // first. The writes follow with nothing in between, last field first:
+    // the handle and the value of the last field are on top of the stack.
+    for (call, fields) in [
+        ("line.set_xy1(l, bar_index, line.get_y1(l))", &[1, 0][..]),
+        (
+            "line.set_xy2(l, line.get_x2(l), line.get_price(l, 5))",
+            &[3, 2],
+        ),
+        (
+            "line.set_xloc(l, line.get_x2(l), line.get_x1(l), xloc.bar_index)",
+            &[4, 2, 0],
+        ),
+        (
+            "line.set_first_point(l, chart.point.from_index(line.get_x1(l), close))",
+            &[1, 0],
+        ),
+    ] {
+        let mir = lower_source(&format!(
+            "indicator(\"E\")\nl = line.new(0, 1.0, 1, 2.0)\n{call}\nplot(close)\n"
+        ));
+        let lines: Vec<&str> = mir.lines().map(str::trim).collect();
+        let first = lines
+            .iter()
+            .position(|line| line.starts_with("set_field"))
+            .unwrap_or_else(|| panic!("{call} writes no field:\n{mir}"));
+        let written: Vec<u32> = lines[first..]
+            .iter()
+            .map_while(|line| line.strip_prefix("set_field v")?.split_once('.'))
+            .map(|(_, rest)| rest[..rest.find(',').unwrap()].parse().unwrap())
+            .collect();
+        assert_eq!(written, fields, "{call}:\n{mir}");
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("set_field")).count(),
+            fields.len(),
+            "{call}:\n{mir}"
+        );
+    }
+}
+
+#[test]
 fn if_lowering_produces_diamond() {
     let dump = lower_source(
         "indicator(\"D\")\nvalue = open\nif close > open\n    value := close\nplot(value)\n",

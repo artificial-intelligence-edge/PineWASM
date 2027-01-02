@@ -464,15 +464,23 @@ fn dynamic_input_offsets_and_values_bind_independently_on_each_run() {
     let fractional = source("float lag = input.float(1.9)\nplot((1.0 + 2.0)[lag])");
     let compiled = compile(&fractional, CompileOptions::default());
     assert!(compiled.success, "{:?}", compiled.diagnostics);
-    assert_run(
-        &run_program(
-            &compiled.program.unwrap(),
-            &market(),
-            &RunOptions::default(),
+    let program = compiled.program.unwrap();
+    // An override of the same input: -0.5 rounds down to -1.
+    let mut below_zero = RunOptions::default();
+    below_zero.inputs.insert(0, InputValue::Float(-0.5));
+    for (options, expected) in [
+        (
+            RunOptions::default(),
+            [None, Some(3.0), Some(3.0), Some(3.0)],
         ),
-        &[&[None, Some(3.0), Some(3.0), Some(3.0)]],
-        "fractional offset truncates toward zero",
-    );
+        (below_zero, [None; 4]),
+    ] {
+        assert_run(
+            &run_program(&program, &market(), &options),
+            &[&expected],
+            "a fractional offset rounds down",
+        );
+    }
 }
 
 #[test]
