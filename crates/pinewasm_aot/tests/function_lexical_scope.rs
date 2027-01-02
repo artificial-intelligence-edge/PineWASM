@@ -93,6 +93,17 @@ fn standalone_bodies_and_defaults_resolve_at_the_definition() {
 }
 
 #[test]
+fn standalone_functions_may_have_the_name_of_a_built_in_variable() {
+    assert_standalone(
+        "function named like a built-in variable",
+        "high() =>\n    var float top = high\n    top := math.max(top, high)\n    top\n\
+         hh() =>\n    var float top = high\n    top := math.max(top, high)\n    top\n\
+         low() => low - 1\nplot(high() - hh())\nplot(low - low())",
+        &[0.0, 1.0],
+    );
+}
+
+#[test]
 fn standalone_controls_keep_their_results() {
     for (case, body, expected) in [
         (

@@ -8,8 +8,8 @@
 //! bodies remain opaque rather than becoming execution sites.
 
 use crate::{
-    ast, is_cast_name, BuiltinFunctionKind, BuiltinRegistry, PureFunc, Qualifier, Span, Text,
-    MAX_ANALYSIS_NESTING,
+    ast, is_cast_name, BuiltinFunction, BuiltinFunctionKind, BuiltinRegistry, PureFunc, Qualifier,
+    Span, Text, MAX_ANALYSIS_NESTING,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -41,6 +41,14 @@ pub(super) struct Summary {
     /// The declarations without a qualifier keyword that a `:=` in their scope
     /// assigns to, before or after a read, also in code that never runs.
     pub reassigned: HashSet<Span>,
+    /// The other reassigned variables of functions: each `:=` is in the block of
+    /// the declaration and always runs. The value is the last one of them.
+    pub last_writes: HashMap<Span, Span>,
+    /// Declarations of a `var` or `varip` that a statement can write. One in code that
+    /// never runs is not among them.
+    written: HashSet<Span>,
+    /// A scan stopped early, so `written` can lack some.
+    incomplete: bool,
     #[cfg(test)]
     pub(super) operation_counts: OperationCounts,
 }
@@ -77,6 +85,9 @@ struct Binding {
     written: bool,
     /// Assigned in code that never runs. No fact about the value follows.
     dead_write: bool,
+    /// Assigned in a block inside the one of the declaration.
+    inner_write: bool,
+    last_write: Option<Span>,
     carried_read: bool,
     loop_write: bool,
     unknown_effect: bool,
@@ -121,6 +132,9 @@ struct BranchOutcome {
 
 struct Scan<'r, 'p> {
     registry: &'r BuiltinRegistry,
+    /// Whether a call of this name means a library function, although it is also the
+    /// name of a built-in (`Analyzer::library_call`).
+    library_call: &'r dyn Fn(&str) -> bool,
     helpers: &'r HelperDefinitions<'p>,
     /// Scope records stay allocated after pop so bindings can retain their
     /// event epochs without an end-of-block binding scan.
@@ -151,7 +165,11 @@ struct Scan<'r, 'p> {
 /// Only main-program declarations receive new support. Unresolved calls,
 /// reference effects, loop writes, and helper-local declarations retain the
 /// analyzer's existing conservative persistence rule.
-pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> Summary {
+pub(super) fn summarize(
+    program: &ast::Program,
+    registry: &BuiltinRegistry,
+    library_call: &dyn Fn(&str) -> bool,
+) -> Summary {
     // Count raw plain definitions before testing eligibility. Filtering an
     // overload, invalid duplicate or defaulted definition must not manufacture
     // a unique helper. Methods occupy a separate namespace in the analyzer.
@@ -172,10 +190,13 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
     // caller scalars; unknown calls still record captured-read effects. An initially false
     // persistent guard that is later written must never prune its own flow.
     let empty = HashSet::new();
-    let mut initial = Scan::new(registry, &helpers, &empty, &empty);
+    let mut initial = Scan::new(registry, library_call, &helpers, &empty, &empty);
     initial.program(program);
     if !initial.complete {
-        return Summary::default();
+        return Summary {
+            incomplete: true,
+            ..Summary::default()
+        };
     }
     let readonly = initial
         .bindings
@@ -191,13 +212,16 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         .collect();
     #[cfg(test)]
     let initial_operation_counts = initial.operation_counts;
-    let mut scan = Scan::new(registry, &helpers, &readonly, &loop_written);
+    let mut scan = Scan::new(registry, library_call, &helpers, &readonly, &loop_written);
     scan.program(program);
     // The real analyzer owns its existing nesting diagnostic. If this pure
     // summary cannot finish within that same bound, retain old behavior rather
     // than introducing a different limit or trusting an incomplete summary.
     if !scan.complete {
-        return Summary::default();
+        return Summary {
+            incomplete: true,
+            ..Summary::default()
+        };
     }
     let unknown_effect_epochs = scan
         .scopes
@@ -214,6 +238,7 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         })
         .filter_map(|b| b.declaration)
         .collect();
+    let written = written(&scan.bindings);
     let known_carried_reads = scan
         .bindings
         .iter()
@@ -268,22 +293,59 @@ pub(super) fn summarize(program: &ast::Program, registry: &BuiltinRegistry) -> S
         known_carried_reads,
         potential_carried_reads,
         reassigned,
+        last_writes: HashMap::new(),
+        written,
+        incomplete: false,
         #[cfg(test)]
         operation_counts,
     }
 }
 
+/// What a function body or a library's top level adds to a [`Summary`]: the
+/// declarations that may carry a read, those that a statement can write and those
+/// that are reassigned.
+#[derive(Default)]
+pub(super) struct BodyScan {
+    carried: HashSet<Span>,
+    reassigned: HashSet<Span>,
+    last_writes: HashMap<Span, Span>,
+    written: HashSet<Span>,
+    /// The scan stopped early, so `written` can lack some.
+    incomplete: bool,
+}
+
 impl Summary {
-    /// Function bodies are instantiated by the normal analyzer. Retain only a
-    /// possible temporal dependency and the reassigned declarations here;
-    /// parameter/capture values and overloads are resolved by that actual
-    /// instantiation, never by this lexical pass. No declaration floor or
-    /// known-Series proof is imported from this scan.
-    pub(super) fn include_body(&mut self, body: &[ast::Stmt], registry: &BuiltinRegistry) {
-        let (carried, reassigned) = scan_body(body, registry);
-        self.potential_carried_reads.extend(carried);
-        self.reassigned.extend(reassigned);
+    /// Whether a statement can write the persistent variable declared at `declaration`.
+    pub fn can_write(&self, declaration: Span) -> bool {
+        self.incomplete || self.written.contains(&declaration)
     }
+
+    /// Function bodies are instantiated by the normal analyzer. Retain only a
+    /// possible temporal dependency, what can be written and the reassigned
+    /// declarations here; parameter/capture values and overloads are resolved by
+    /// that actual instantiation, never by this lexical pass. No declaration floor
+    /// or known-Series proof is imported from this scan.
+    pub(super) fn include(&mut self, scan: BodyScan) {
+        self.potential_carried_reads.extend(scan.carried);
+        self.reassigned.extend(scan.reassigned);
+        self.written.extend(scan.written);
+        self.incomplete |= scan.incomplete;
+    }
+
+    /// Include a function body, whose `last_writes` are not among the `reassigned`.
+    pub(super) fn include_function(&mut self, mut scan: BodyScan) {
+        let last_writes = std::mem::take(&mut scan.last_writes);
+        scan.reassigned
+            .retain(|declared| !last_writes.contains_key(declared));
+        self.last_writes.extend(last_writes);
+        self.include(scan);
+    }
+}
+
+/// The persistent declarations among `bindings` that a statement can write.
+fn written(bindings: &[Binding]) -> HashSet<Span> {
+    let kept = bindings.iter().filter(|b| b.persistent && b.written);
+    kept.filter_map(|b| b.declaration).collect()
 }
 
 fn reassigned(bindings: &[Binding]) -> HashSet<Span> {
@@ -293,23 +355,39 @@ fn reassigned(bindings: &[Binding]) -> HashSet<Span> {
     written.filter_map(|b| b.declaration).collect()
 }
 
-/// The declarations of `body` that may carry a read, and those that are reassigned.
-fn scan_body(body: &[ast::Stmt], registry: &BuiltinRegistry) -> (HashSet<Span>, HashSet<Span>) {
+/// The declarations of `body` that may carry a read, those that a statement can
+/// write and those that are reassigned.
+pub(super) fn scan_body(
+    body: &[ast::Stmt],
+    registry: &BuiltinRegistry,
+    library_call: &dyn Fn(&str) -> bool,
+) -> BodyScan {
     let helpers = HelperDefinitions::new();
     let empty = HashSet::new();
-    let mut scan = Scan::new(registry, &helpers, &empty, &empty);
+    let mut scan = Scan::new(registry, library_call, &helpers, &empty, &empty);
     for statement in body {
         scan.stmt(statement);
     }
     if !scan.complete {
-        return Default::default();
+        return BodyScan {
+            incomplete: true,
+            ..BodyScan::default()
+        };
     }
+    let written = written(&scan.bindings);
     let unknown_effect_epochs = scan
         .scopes
         .iter()
         .map(|scope| scope.unknown_effect_epoch)
         .collect::<Vec<_>>();
     let reassigned = reassigned(&scan.bindings);
+    let in_their_block = scan
+        .bindings
+        .iter()
+        .filter(|b| !b.persistent && !b.explicit_qualifier && !b.dead_write && !b.inner_write);
+    let last_writes = in_their_block
+        .filter_map(|b| Some((b.declaration?, b.last_write?)))
+        .collect();
     let carried = scan
         .bindings
         .into_iter()
@@ -322,7 +400,13 @@ fn scan_body(body: &[ast::Stmt], registry: &BuiltinRegistry) -> (HashSet<Span>, 
         })
         .filter_map(|binding| binding.declaration)
         .collect();
-    (carried, reassigned)
+    BodyScan {
+        carried,
+        reassigned,
+        last_writes,
+        written,
+        incomplete: false,
+    }
 }
 
 fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {
@@ -334,12 +418,14 @@ fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {
 impl<'r, 'p> Scan<'r, 'p> {
     fn new(
         registry: &'r BuiltinRegistry,
+        library_call: &'r dyn Fn(&str) -> bool,
         helpers: &'r HelperDefinitions<'p>,
         readonly: &'r HashSet<Span>,
         loop_written: &'r HashSet<Span>,
     ) -> Self {
         Self {
             registry,
+            library_call,
             helpers,
             readonly,
             loop_written,
@@ -360,6 +446,12 @@ impl<'r, 'p> Scan<'r, 'p> {
             #[cfg(test)]
             operation_counts: OperationCounts::default(),
         }
+    }
+
+    fn builtin_function(&self, name: &str, generic: bool) -> Option<&'r BuiltinFunction> {
+        self.registry
+            .lookup_function(name)
+            .filter(|_| generic || !(self.library_call)(name))
     }
 
     fn program(&mut self, program: &ast::Program) {
@@ -885,9 +977,12 @@ impl<'r, 'p> Scan<'r, 'p> {
                     self.read(&name.name);
                     self.unknown_effect();
                 } else if let Some(id) = self.lookup(&name.name) {
+                    let block = self.active_scopes.last().copied();
                     let (persistent, explicit_qualifier) = {
                         let binding = &mut self.bindings[id];
                         binding.written = true;
+                        binding.inner_write |= block != Some(binding.scope_id);
+                        binding.last_write = Some(name.span);
                         binding.carried_read |= binding.read;
                         binding.known_carried_read |=
                             binding.known_read && self.unresolved_control == 0;
@@ -1078,13 +1173,14 @@ impl<'r, 'p> Scan<'r, 'p> {
                 callee,
                 args,
                 type_args,
+                generic,
                 ..
             } => {
                 self.args(args);
                 // Bare cast dispatch precedes user-function/type fallback.
                 // Casts are pure, but their arguments still need the scan above.
                 let builtin_cast = type_args.is_empty() && is_cast_name(&callee.name);
-                if !builtin_cast && self.registry.lookup_function(&callee.name).is_none() {
+                if !builtin_cast && self.builtin_function(&callee.name, *generic).is_none() {
                     self.read(&callee.name);
                     self.unknown_effect();
                 }
@@ -1191,7 +1287,6 @@ impl<'r, 'p> Scan<'r, 'p> {
             || callee.name.contains('.')
             || is_cast_name(&callee.name)
             || self.registry.lookup_function(&callee.name).is_some()
-            || self.registry.lookup_series(&callee.name).is_some()
             || self.registry.lookup_constant(&callee.name).is_some()
             || self.lookup(&callee.name).is_some()
         {
@@ -1314,10 +1409,14 @@ impl<'r, 'p> Scan<'r, 'p> {
                 (known != Some(false) && self.dynamic_expr(then_e, depth + 1))
                     || (known != Some(true) && self.dynamic_expr(else_e, depth + 1))
             }
-            ast::Expr::Call { callee, args, .. } => {
+            ast::Expr::Call {
+                callee,
+                args,
+                generic,
+                ..
+            } => {
                 let intrinsic =
-                    self.registry
-                        .lookup_function(&callee.name)
+                    self.builtin_function(&callee.name, *generic)
                         .is_some_and(|f| match &f.kind {
                             BuiltinFunctionKind::Pure(pure) => {
                                 matches!(pure, PureFunc::MathRandom | PureFunc::StrFormatTime)
@@ -1334,12 +1433,13 @@ impl<'r, 'p> Scan<'r, 'p> {
             }
             ast::Expr::MethodCall { .. }
             | ast::Expr::FieldAccess { .. }
-            | ast::Expr::History { .. } => true,
+            | ast::Expr::History { .. }
+            // What a loop gives is a series value, whatever its body reads.
+            | ast::Expr::Loop(_) => true,
             // A value block needs full semantic/call analysis. Abstain from
             // new backwards qualification rather than inventing its result.
             ast::Expr::If(_)
             | ast::Expr::Switch(_)
-            | ast::Expr::Loop(_)
             | ast::Expr::Tuple { .. }
             | ast::Expr::Int { .. }
             | ast::Expr::Float { .. }
@@ -1455,7 +1555,7 @@ mod tests {
             "test Pine source must parse: {:?}",
             parsed.diagnostics
         );
-        let summary = summarize(&parsed.program, BuiltinRegistry::standard_ref());
+        let summary = summarize(&parsed.program, BuiltinRegistry::standard_ref(), &|_| false);
         (parsed.program, summary)
     }
 
@@ -1712,7 +1812,13 @@ if alias
                 }
             }
             let none = HashSet::new();
-            let mut scan = Scan::new(BuiltinRegistry::standard_ref(), &helpers, &none, &none);
+            let mut scan = Scan::new(
+                BuiltinRegistry::standard_ref(),
+                &|_| false,
+                &helpers,
+                &none,
+                &none,
+            );
             scan.program(&parsed.program);
             let Some(ast::Item::Stmt(ast::Stmt::Assign { value, .. })) =
                 parsed.program.items.last()

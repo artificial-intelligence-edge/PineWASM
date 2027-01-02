@@ -46,6 +46,7 @@ mod tests {
                 name: "probe".into(),
                 persistent: false,
                 varip: false,
+                user_objects: false,
                 lane: None,
             });
         }

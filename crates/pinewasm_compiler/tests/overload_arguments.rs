@@ -276,28 +276,19 @@ fn an_input_in_an_overloaded_call_keeps_its_title_and_its_number() {
     }
 
     // The first argument has a known type, and a function or a method asks for the input.
-    let lib =
-        library("export g() => input.int(1, \"A\")\nexport method m(int x) => input.int(x, \"A\")");
-    let own = "g() => input.int(1, \"A\")\nmethod m(int x) => input.int(x, \"A\")\n";
-    let import = "import me/Lib/1 as lib\n";
-    for (setup, first) in [
-        (own, "int(g())"),
-        (own, "close > 0 ? int(g()) : 5"),
-        (own, "int((1).m())"),
-        (import, "int(lib.g())"),
-        (import, "int((1).m())"),
-    ] {
+    let own = "g() => input.int(1, \"A\")\nmethod m(const int x) => input.int(x, \"A\")\n";
+    for first in ["int(g())", "close > 0 ? int(g()) : 5", "int((1).m())"] {
         let one = format!(
-            "{setup}f(int x, simple float y) => x * 10 + y\nplot(f({first}, input.float(2.0, \"B\")))"
+            "{own}f(int x, simple float y) => x * 10 + y\nplot(f({first}, input.float(2.0, \"B\")))"
         );
         let by_type = format!("{one}\nf(int x, string y) => 0");
         let by_qualifier = format!("{one}\nf(int x, series float y) => 0");
         for body in [one, by_type, by_qualifier] {
             let titles = ["A", "B"].map(|title| Some(title.to_string()));
-            assert_eq!(inputs(&body, &lib), titles, "{body}");
+            assert_eq!(inputs(&body, &[]), titles, "{body}");
             let mut options = RunOptions::default();
             options.inputs.insert(1, InputValue::Float(7.0));
-            assert_eq!(run_with(&body, &lib, &options)[0][2], Some(17.0), "{body}");
+            assert_eq!(run_with(&body, &[], &options)[0][2], Some(17.0), "{body}");
         }
     }
 }
@@ -354,7 +345,7 @@ fn the_closest_qualifier_that_takes_the_argument_wins() {
     assert_eq!(last(colors), [1.0, 1.0, 2.0]);
 }
 
-/// An unqualified typed parameter counts as `series`.
+/// An unqualified typed parameter of an overload takes any argument, as `series` does.
 #[test]
 fn an_unqualified_parameter_compares_as_series() {
     let pair = "f(int x) => 1\nf(simple int x) => 2\nplot(f(3))\nplot(f(bar_index))";
@@ -401,9 +392,10 @@ fn a_reassigned_variable_counts_as_series() {
             "g() =>\n    n = 1\n    m = n\n    a = f(m + 1)\n    n := bar_index\n    a\nplot(g())",
             2.0,
         ),
-        ("g() =>\n    n = 1\n    n := 2\n    n\nplot(f(g()))", 2.0),
+        ("g() =>\n    n = 1\n    n := 2\n    n\nplot(f(g()))", 1.0),
         ("g(int x) => f(x)\nn = 1\nplot(g(n))\nn := bar_index", 2.0),
         ("g(int x) => f(x)\nplot(g(1))", 1.0),
+        ("g(x) => f(x)\nplot(g(1))", 1.0),
         ("g(simple int x) => f(x)\nplot(g(1))", 1.0),
         ("g(series int x) => f(x)\nplot(g(1))", 2.0),
         (
@@ -423,6 +415,132 @@ fn a_reassigned_variable_counts_as_series() {
         let body = body.replace("[c, d] = [n, 3]", "t(x) => [x, 3]\n[c, d] = t(n)");
         assert_eq!(last(&format!("{PAIR}{body}")), [chosen], "{body}");
     }
+}
+
+#[test]
+fn a_declared_type_does_not_change_the_qualifier() {
+    for (body, chosen) in [
+        ("n = 3\nplot(f(n))", 1.0),
+        ("int m = 3\nplot(f(m))", 1.0),
+        ("var int j = 1\nplot(f(j))", 1.0),
+        ("int k = 1\nif close > 0\n    k := 2\nplot(f(k))", 2.0),
+    ] {
+        assert_eq!(last(&format!("{PAIR}{body}")), [chosen], "{body}");
+    }
+    let three = "f(const int x) => 1\nf(simple int x) => 2\nf(series int x) => 3\n\
+        plot(f(3))\nplot(f(syminfo.pointvalue > 0 ? 1 : 2))\nplot(f(input.int(3)))\nplot(f(bar_index))";
+    assert_eq!(last(three), [1.0, 2.0, 2.0, 3.0]);
+}
+
+/// A parameter without a qualifier has that of the argument of each call, and
+/// so has a value that comes from one.
+#[test]
+fn a_parameter_without_a_qualifier_takes_that_of_each_argument() {
+    for function in [
+        "h(int n) => f(n)",
+        "h(n) => f(n)",
+        "h(int n = 3) => f(n)",
+        "h(int n) => f(n + 1)",
+        "h(int n) => f(x = n)",
+        "h(int n) =>\n    k = n\n    f(k)",
+        "h(int n) =>\n    k = 1\n    k := n\n    f(k)",
+        "h(int n) =>\n    int k = n\n    k += 1\n    k := k * 2\n    m = k\n    f(m)",
+        "k(n) => f(n)\nh(int n) => k(n)",
+        "k(int n) => f(n)\nh(int n) => k(n)",
+        "method h(int n) => f(n)",
+    ] {
+        for (first, second) in [("3", "bar_index"), ("bar_index", "3")] {
+            let body = format!("{PAIR}{function}\nplot(h({first}))\nplot(h({second}))");
+            let expected = if first == "3" { [1.0, 2.0] } else { [2.0, 1.0] };
+            assert_eq!(last(&body), expected, "{body}");
+        }
+        let input = format!("{PAIR}{function}\nplot(h(input.int(3)))");
+        assert_eq!(last(&input), [1.0], "{input}");
+    }
+    // A later `:=` still counts for an earlier call, and so does one in a block.
+    for (body, chosen) in [
+        ("h(int n) =>\n    k = 1\n    a = f(k)\n    k := n\n    a\nplot(h(bar_index))", 2.0),
+        ("h(int n) =>\n    k = 1\n    k := 2\n    a = f(k)\n    k := n\n    a\nplot(h(bar_index))", 2.0),
+        ("h(int n) =>\n    k = 1\n    k := n\n    if close > 0\n        k := 2\n    f(k)\nplot(h(3))", 2.0),
+        ("h(int n) =>\n    var k = 1\n    k := n\n    f(k)\nplot(h(3))", 2.0),
+        ("h(int n) => f(n)\nk = 1\nplot(h(k))\nk := 2", 2.0),
+    ] {
+        assert_eq!(last(&format!("{PAIR}{body}")), [chosen], "{body}");
+    }
+    // The choice between two methods follows the same rule.
+    let methods = "type P\n    int a = 0\nmethod m(P p, simple int x) => 1\n\
+        method m(P p, series int x) => 2\nh(P p, int n) => p.m(n)\nplot(h(P.new(), 1))\n\
+        plot(h(P.new(), bar_index))\nmethod r(simple int t) => 1\nmethod r(series int t) => 2\n\
+        k(int n) => n.r()\nplot(k(1))\nplot(k(bar_index))";
+    assert_eq!(last(methods), [1.0, 2.0, 1.0, 2.0]);
+    let lib = library(
+        "export f(simple int x) => 1\nexport f(series int x) => 2\n\
+         export h(int n) => f(n)\nexport method hm(int n) => f(n)",
+    );
+    let importer = "import me/Lib/1 as lib\nq = 1\nown(int n) => lib.f(n)\n\
+        plot(lib.h(1))\nplot(lib.h(bar_index))\nplot(own(1))\nplot(own(bar_index))\n\
+        plot(q.hm())\nplot(lib.hm(q))\nplot(bar_index.hm())";
+    assert_eq!(
+        last_with(importer, &lib),
+        [1.0, 2.0, 1.0, 2.0, 1.0, 1.0, 2.0]
+    );
+}
+
+/// The value that a function returns from such a parameter is series outside of
+/// it, unless the function needs the parameter to be simple.
+#[test]
+fn a_returned_parameter_chooses_series() {
+    for body in [
+        "pass(int n) => n\nplot(f(pass(3)))",
+        "pass(int n) => n\nm = pass(3)\nplot(f(m))",
+        "pass(int n) => n\nh(int n) => f(n)\nplot(h(pass(3)))",
+        "pass(int n) => [n, 1]\n[m, _] = pass(3)\nplot(f(m))",
+        "type P\n    int a = 0\nmethod pass(P p, int n) => n\nplot(f(P.new().pass(3)))",
+        "method pass(int n) => n\nq = 1\nplot(f(q.pass()))",
+    ] {
+        assert_eq!(last(&format!("{PAIR}{body}")), [2.0], "{body}");
+    }
+    let simple = "pass(int n) =>\n    ta.ema(close, n)\n    n\nplot(f(pass(3)))";
+    assert_eq!(last(&format!("{PAIR}{simple}")), [1.0]);
+    let lib = library("export pass(int n) => n\nexport method passed(int n) => n");
+    let importer = format!(
+        "import me/Lib/1 as lib\n{PAIR}q = 1\nplot(f(lib.pass(3)))\nplot(f(q.passed()))\nplot(f(q))"
+    );
+    assert_eq!(last_with(&importer, &lib), [2.0, 2.0, 1.0]);
+}
+
+/// A typed parameter cannot supply a const or an input argument, so it is at
+/// least simple for the choice, also for a literal.
+#[test]
+fn a_typed_parameter_without_a_qualifier_is_at_least_simple() {
+    let fixed = "f(const int x) => 1\nf(simple int x) => 2\n";
+    let body = "h(int n) => f(n)\nplot(h(1))\nplot(h(input.int(3)))\nplot(f(1))";
+    assert_eq!(last(&format!("{fixed}{body}")), [2.0, 2.0, 1.0]);
+    let three = format!("{fixed}f(series int x) => 3\n");
+    assert_eq!(last(&format!("{three}{body}")), [2.0, 2.0, 1.0]);
+    let colors = "f(const color c) => 1\nf(series color c) => 2\nh(color c) => f(c)\n\
+        plot(f(color.red))\nplot(h(color.red))";
+    assert_eq!(last(colors), [1.0, 2.0]);
+    assert_error(
+        &format!("{fixed}h(int n) => f(n)\nplot(h(bar_index))"),
+        "no overload of `f`",
+    );
+    // A variable that changes stays series in such a call.
+    assert_error(
+        &format!("{fixed}h(int n) => f(n)\nk = 1\nplot(h(k))\nk := 2"),
+        "no overload of `f`",
+    );
+    let both = "f(const int a, int b) => 1\nf(int a, const int b) => 2\n\
+        h(int n, int m) => f(n, m)\nplot(h(1, 1))";
+    assert_error(both, "no overload of `f`");
+    let two = "f(simple int a, simple int b) => 1\nf(simple int a, series int b) => 2\n\
+        h(int n, int m) => f(n, m)\nplot(h(1, bar_index))\nplot(h(1, 1))";
+    assert_eq!(last(two), [2.0, 1.0]);
+    // The result of a function is series outside of it.
+    assert_error(
+        &format!("{fixed}pass(int n) => n\nplot(f(pass(3)))"),
+        "no overload of `f`",
+    );
 }
 
 /// Also a `:=` in code that never runs counts, on both sides of it.
@@ -591,14 +709,15 @@ fn a_method_receiver_passes_on_its_written_qualifier() {
     }
     let result = format!("{three}method g(series int t) => t\nq = 1\nplot(f(q.g()))");
     assert_eq!(last(&result), [3.0]);
-    // Without a keyword, the receiver has the qualifier of its value.
+    // Without a keyword, the receiver is at least simple, like any parameter.
     let plain =
         format!("{three}method g(int t) => f(t)\nq = 1\nv = bar_index\nplot(q.g())\nplot(v.g())");
-    assert_eq!(last(&plain), [1.0, 3.0]);
-    // A single method takes the receivers that it took before.
-    let single = "method e(series int n) => ta.ema(close, n)\nmethod g(simple int t) => t + 1\n\
-        v = bar_index\nplot((1).e())\nplot(v.g())";
-    assert_eq!(last(single), [14.0, 3.0]);
+    assert_eq!(last(&plain), [2.0, 3.0]);
+    // A single method checks its receiver against the keyword.
+    let single = "method e(series int n) => ta.sma(close, n)\nmethod g(simple int t) => t + 1\n\
+        v = bar_index\nw = bar_index + 1\nplot((1).e())\nplot(w.e())\nplot((1).g())";
+    assert_eq!(last(single), [14.0, 12.0, 2.0]);
+    assert_error(&format!("{single}\nplot(v.g())"), "E0206");
 }
 
 /// The advice in the message leads to a call that compiles.
@@ -659,4 +778,35 @@ fn overloads_that_differ_in_an_optional_parameter_still_compile() {
     let body = "f(int x, int y = 1) => 1\nf(int x, float z = 1.0) => 2\nplot(f(1, 2.5))";
     assert_eq!(last(body), [2.0]);
     assert!(compile(&script(body), CompileOptions::default()).success);
+}
+
+// ===== An `int` receiver, and a built-in value as the receiver. =====
+
+#[test]
+fn an_input_in_a_call_on_an_int_receiver_keeps_its_number() {
+    let body = "method k(int x, int y, float z) => x + y + z\n\
+        method k(float x, int y, int z) => 0.0\nn = 5\n\
+        plot(n.k(int(input.int(3)), input.float(0.5)))";
+    let options = RunOptions {
+        inputs: [(0, InputValue::Int(7))].into_iter().collect(),
+        ..RunOptions::default()
+    };
+    assert_eq!(run_with(body, &[], &options)[0][2], Some(12.5));
+}
+
+#[test]
+fn a_built_in_receiver_chooses_by_its_qualifier() {
+    let methods = "method m(simple float x) => 1\nmethod m(series float x) => 2\n\
+        method m(float x, int k) => 3\n";
+    for (call, chosen) in [
+        ("close.m()", 2.0),
+        ("ta.tr.m()", 2.0),
+        ("math.pi.m()", 1.0),
+        ("syminfo.mintick.m()", 1.0),
+        ("m(close)", 2.0),
+        ("m(1.5)", 1.0),
+        ("close.m(2)", 3.0),
+    ] {
+        assert_eq!(last(&format!("{methods}plot({call})")), [chosen], "{call}");
+    }
 }
