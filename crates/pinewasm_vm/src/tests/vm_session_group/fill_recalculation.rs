@@ -68,8 +68,8 @@ const LOW_FIRST: [Ohlc; 3] = [
     (108., 108., 108., 108.),
 ];
 
-/// The second bar's path is 10, 12, 8, 11.
-const HIGH_FIRST: [Ohlc; 3] = [(9., 9., 9., 9.), (10., 12., 8., 11.), (12., 12., 12., 12.)];
+/// The second bar's path is 10, 11.5, 8, 11.
+const HIGH_FIRST: [Ohlc; 3] = [(9., 9., 9., 9.), (10., 11.5, 8., 11.), (12., 12., 12., 12.)];
 
 /// An immediate close on the closing tick of bar 2 fills at once and
 /// schedules one more run of that bar. The entry fills at bar 1's open and

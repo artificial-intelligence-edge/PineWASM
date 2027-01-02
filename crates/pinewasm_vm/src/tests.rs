@@ -4088,8 +4088,8 @@ fn broker_growth_and_retained_strings_are_reserved_before_order_effects() {
         Value::Bool(false),
     ];
 
-    // An order, its id, and the id again for a trade row.
-    let order = 2560 + "L".len() + "L".len();
+    // An order, its id, and the id again for a filled entry and a trade row.
+    let order = 2560 + 3 * "L".len();
     let memory_limited = RunOptions {
         max_vm_bytes_per_run: base + order - 1,
         ..defaults.clone()
@@ -11412,6 +11412,8 @@ mod request_runs;
 mod request_selectors;
 #[path = "tests/run_sized_buffers.rs"]
 mod run_sized_buffers;
+#[path = "tests/strategy_order_rules.rs"]
+mod strategy_order_rules;
 #[path = "tests/strategy_replaced_orders.rs"]
 mod strategy_replaced_orders;
 #[path = "tests/strategy_shared_exit_ids.rs"]
@@ -21062,7 +21064,7 @@ fn strategy_oca_cancel_none_and_reduce_apply_to_entry_order_groups() {
     );
     let cross_bars = [
         (10.0, 10.0, 10.0, 10.0),
-        (10.0, 13.0, 7.0, 10.0),
+        (10.0, 12.5, 7.0, 10.0),
         (10.0, 10.0, 10.0, 10.0),
     ];
     let cancelled = run_strategy(cancel, &cross_bars);
@@ -21526,7 +21528,7 @@ fn entry_and_order_modify_one_pending_id_while_exit_keeps_its_own_namespace() {
 }
 
 #[test]
-fn named_exit_does_not_attach_to_same_id_entries_created_after_its_call() {
+fn a_named_exit_also_serves_an_order_of_its_entry_placed_after_the_call() {
     let source = concat!(
         "//@version=6\n",
         "strategy(\"S\", initial_capital=10000, pyramiding=2)\n",
@@ -21546,9 +21548,11 @@ fn named_exit_does_not_attach_to_same_id_entries_created_after_its_call() {
             (13.0, 16.0, 13.0, 15.0),
         ],
     );
-    assert_eq!(outcome.trades.len(), 1);
-    assert_eq!(outcome.trades[0].qty, 1.0);
-    assert_eq!(outcome.position.size, 1.0);
+    // The second entry fills at 11 on bar 2, and bar 3 reaches 15.
+    let trades = outcome.trades.iter();
+    let trades: Vec<_> = trades.map(|t| (t.entry_price, t.exit_price)).collect();
+    assert_eq!(trades, [(10.0, 15.0), (11.0, 15.0)]);
+    assert_eq!(outcome.position.size, 0.0);
 }
 
 #[test]
@@ -22415,7 +22419,7 @@ fn pyramiding_one_same_id_across_executions_modifies_latest_price_generation() {
 }
 
 #[test]
-fn pyramiding_three_same_id_generations_coexist_and_cancel_removes_all() {
+fn a_repeated_entry_changes_its_order_below_the_pyramiding_limit() {
     let source = |cancel: bool| {
         format!(
             "//@version=6\nstrategy(\"S\", initial_capital=10000, pyramiding=3)\n\
@@ -22435,9 +22439,10 @@ fn pyramiding_three_same_id_generations_coexist_and_cancel_removes_all() {
         (10.0, 10.0, 10.0, 10.0),
         (10.0, 10.0, 4.0, 6.0),
     ];
-    let coexist = run_strategy(&source(false), &bars);
-    assert_eq!(coexist.position.size, 3.0);
-    assert_eq!(coexist.position.avg_price, 6.0);
+    // The limits are 5, 6 and 7, and the last call counts.
+    let changed = run_strategy(&source(false), &bars);
+    assert_eq!(changed.position.size, 1.0);
+    assert_eq!(changed.position.avg_price, 7.0);
 
     let cancelled = run_strategy(&source(true), &bars);
     assert_eq!(cancelled.position.size, 0.0);
@@ -23410,24 +23415,24 @@ fn trade_anchored_excursions_respect_entry_and_exit_path_boundaries() {
         "//@version=6\nstrategy(\"S\", initial_capital=10000)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=1, limit=90)\nplot(close)\n",
         &[
             (100.0, 100.0, 100.0, 100.0),
-            (100.0, 120.0, 80.0, 100.0),
+            (100.0, 119.0, 80.0, 100.0),
         ],
     );
     assert_eq!(entered_midbar.max_drawdown, 10.0);
     assert_eq!(entered_midbar.max_runup, 10.0);
 
     // This stop closes at 90 on the later downward segment. The trade sees the
-    // prior high of 120 and the path to its stop, but not the subsequent low 80.
+    // prior high of 119 and the path to its stop, but not the subsequent low 80.
     let exited_midbar = run_strategy(
         "//@version=6\nstrategy(\"S\", initial_capital=10000)\nif bar_index == 0\n    strategy.entry(\"L\", strategy.long, qty=1)\n    strategy.exit(\"X\", \"L\", loss=1000)\nplot(close)\n",
         &[
             (100.0, 100.0, 100.0, 100.0),
-            (100.0, 120.0, 80.0, 100.0),
+            (100.0, 119.0, 80.0, 100.0),
         ],
     );
     assert_eq!(exited_midbar.position.size, 0.0);
     assert_eq!(exited_midbar.max_drawdown, 10.0);
-    assert_eq!(exited_midbar.max_runup, 20.0);
+    assert_eq!(exited_midbar.max_runup, 19.0);
 }
 
 #[test]

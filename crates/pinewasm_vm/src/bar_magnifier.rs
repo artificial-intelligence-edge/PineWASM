@@ -7,8 +7,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::{
-    resample, timeframe_in_seconds, BarMagnifierReport, MarketData, RequestTimeframeBars,
-    StandardPrices,
+    broker::high_comes_first, resample, timeframe_in_seconds, BarMagnifierReport, MarketData,
+    RequestTimeframeBars, StandardPrices,
 };
 
 /// Instructions charged for each lower bar, one for each of its prices.
@@ -171,10 +171,10 @@ impl BarMagnifier {
 }
 
 /// The path of a bar from its open to its close. It visits the extreme nearer
-/// the open first, and the high when both are equally near. Without an open,
-/// the low comes first.
+/// the open first, and the low when both are equally near. Without an open,
+/// the low comes first too.
 pub(crate) fn ohlc_path(open: f64, high: f64, low: f64, close: f64) -> [f64; 4] {
-    if open.is_finite() && (high - open).abs() <= (open - low).abs() {
+    if high_comes_first(open, high, low) {
         [open, high, low, close]
     } else {
         [open, low, high, close]
@@ -313,9 +313,10 @@ impl LowerPath {
     }
 
     /// [`ohlc_path`] of a lower bar. As with prices, two distances from the open that
-    /// differ by less than half a tick are the same. The difference is float noise.
+    /// differ by less than half a tick are the same, and then the low comes first. The
+    /// difference is float noise.
     fn path_of(&self, open: f64, high: f64, low: f64, close: f64) -> [f64; 4] {
-        if (high - open) - (open - low) < self.same {
+        if (open - low) - (high - open) >= self.same {
             [open, high, low, close]
         } else {
             [open, low, high, close]

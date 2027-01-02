@@ -56,7 +56,7 @@
 //!
 //! [`Broker::process_bar_ticks`] follows `run_strategy_history_bar`'s broker
 //! phases without lower bars: the bar decomposes into the four ordered OHLC
-//! vertices (high first iff `|high-open| <= |open-low|`), each adjacent pair
+//! vertices (high first iff `|high-open| < |open-low|`), each adjacent pair
 //! forms a fill segment whose open is the previous vertex (so crossed
 //! stop/limit orders fill at their trigger price, not the extreme). Without
 //! an open, the low comes first. A missing price is skipped, so a segment
@@ -273,9 +273,10 @@ impl StrategyProperties for BrokerConfig {
 pub struct BrokerLimits {
     /// Maximum simultaneously pending (placed-but-unfilled) orders.
     pub max_pending_orders: usize,
-    /// Maximum simultaneously open position lots.
+    /// Maximum simultaneously open position lots, and filled entry orders with a
+    /// quantity left to exit.
     pub max_open_lots: usize,
-    /// Maximum live exit recipes (persistent + deferred named exits).
+    /// Maximum stored `strategy.exit()` calls, with and without `from_entry`.
     pub max_exit_recipes: usize,
 }
 
@@ -298,7 +299,8 @@ impl Default for BrokerLimits {
 pub enum BrokerError {
     /// A [`BrokerLimits`] bound was exceeded.
     CapExceeded {
-        /// Which cap: `"pending orders"`, `"open lots"`, or `"exit recipes"`.
+        /// Which cap: `"pending orders"`, `"open lots"`, `"filled entries"`, or
+        /// `"exit recipes"`.
         cap: &'static str,
         /// The configured bound.
         limit: usize,

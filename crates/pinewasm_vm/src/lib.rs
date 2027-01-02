@@ -6042,6 +6042,18 @@ fn clamp_u8(v: i64, lo: u8, hi: u8) -> u8 {
     v.clamp(i64::from(lo), i64::from(hi)) as u8
 }
 
+/// The sign of a `strategy.long` or `strategy.short` operand.
+fn strategy_direction(v: &Value) -> Option<f64> {
+    match v {
+        Value::String(token) if token == "strategy.long" => Some(1.0),
+        Value::String(token) if token == "strategy.short" => Some(-1.0),
+        // Also accepts a numeric sign for the direction.
+        Value::Float(sign) if sign.is_finite() && *sign != 0.0 => Some(sign.signum()),
+        Value::Int(sign) if *sign != 0 => Some((*sign as f64).signum()),
+        _ => None,
+    }
+}
+
 /// Map an optional string trade field to a `Value`: `Some(s)` → a string value,
 /// `None` (absent id/comment) → `na`.
 fn str_or_na(s: Option<&str>) -> Value {
@@ -16101,7 +16113,10 @@ impl Vm {
         let (growth, text, trade_text) = match kind {
             // The direction and the OCA type are not stored as texts.
             OrderKind::Entry | OrderKind::Order => (
-                OrderGrowth::Opening,
+                OrderGrowth::Opening {
+                    id: string(0).unwrap_or_default(),
+                    long: ops.get(1).and_then(strategy_direction) == Some(1.0),
+                },
                 text - len(1) - len(6),
                 len(0) + len(7),
             ),
@@ -16207,16 +16222,6 @@ impl Vm {
         let as_int = |v: &Value| -> Option<i64> {
             match v {
                 Value::Int(i) => Some(*i),
-                _ => None,
-            }
-        };
-        let strategy_direction = |v: &Value| -> Option<f64> {
-            match v {
-                Value::String(token) if token == "strategy.long" => Some(1.0),
-                Value::String(token) if token == "strategy.short" => Some(-1.0),
-                // Also accepts a numeric sign for the direction.
-                Value::Float(sign) if sign.is_finite() && *sign != 0.0 => Some(sign.signum()),
-                Value::Int(sign) if *sign != 0 => Some((*sign as f64).signum()),
                 _ => None,
             }
         };

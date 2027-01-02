@@ -140,10 +140,15 @@ fn a_trail_starts_again_after_a_call_without_one() {
     bars.push((105.0, 105.0, 101.0, 101.0));
     for exits in [
         "if bar_index == 3\n    strategy.exit(\"X\", \"L\", stop=50)\nelse\n    strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=300)\n",
-        "strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=bar_index == 3 ? na : 300)\n",
         "strategy.exit(\"X\", \"L\", stop=50, trail_price=bar_index == 3 ? na : 101, trail_offset=300)\n",
     ] {
         assert_eq!(exit_fills(&long(exits, &bars)), [(6, 102.0)], "{exits}");
+    }
+    // A missing offset is 0, and the price has passed the level of 101. So the
+    // exit fills at the next open, 107.9.
+    for offset in ["na", "0"] {
+        let exits = format!("strategy.exit(\"X\", \"L\", trail_points=100, trail_offset=bar_index == 3 ? {offset} : 300)\n");
+        assert_eq!(exit_fills(&long(&exits, &bars)), [(4, 107.9)], "{offset}");
     }
 }
 
@@ -338,10 +343,10 @@ fn a_changed_or_new_stop_limit_order_must_reach_its_stop() {
     }
 }
 
-/// Below the pyramiding limit, `strategy.entry` with the id of a waiting entry
-/// places another order. At the limit it changes the last one.
+/// `strategy.entry` with the id of a waiting entry changes that order, also
+/// below the pyramiding limit.
 #[test]
-fn stop_limit_entries_below_the_pyramiding_limit_are_separate_orders() {
+fn a_repeated_stop_limit_entry_is_one_order_whatever_pyramiding_is() {
     let mut bars = vec![PULLBACK[0]; 2];
     bars.extend(PULLBACK);
     let position = |pyramiding: u32, call: &str, bars: &[Bar]| {
@@ -349,13 +354,12 @@ fn stop_limit_entries_below_the_pyramiding_limit_are_separate_orders() {
         let body = format!("if strategy.position_size == 0\n    {call}\n");
         run_body(&props, &body, bars).position
     };
-    // Three calls come before the stop is reached. All orders stay activated.
+    // Three calls come before the stop is reached. The order stays activated.
     let entry = "strategy.entry(\"L\", strategy.long, stop=105, limit=103)";
-    for (pyramiding, size) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
+    for pyramiding in [1, 2, 3] {
         let position = position(pyramiding, entry, &bars);
-        assert_eq!((position.size, position.avg_price), (size, 103.0));
+        assert_eq!((position.size, position.avg_price), (1.0, 103.0));
     }
-    // `strategy.order` always changes the waiting order.
     let order = entry.replace("entry", "order");
     assert_eq!(position(3, &order, &bars).size, 1.0);
 }

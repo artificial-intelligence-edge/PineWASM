@@ -2047,7 +2047,7 @@ mod tests {
             host.core.state.unpark();
         }
         // Two waiting orders and room for a third.
-        let expected = 3 * (2560 + 1 + 1);
+        let expected = 3 * (2560 + 2 + 1);
         let core = &mut host.core;
         let vm = core
             .state

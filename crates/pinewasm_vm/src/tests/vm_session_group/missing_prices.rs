@@ -397,17 +397,13 @@ fn a_waiting_order_can_be_cancelled_and_replaced() {
     }
 }
 
-/// With a free pyramiding slot a repeated call adds an order, as it does for
-/// limit orders on complete data.
+/// A repeated call changes the order that waits for a price, also with a free
+/// pyramiding slot.
 #[test]
-fn a_repeated_entry_takes_a_free_pyramiding_slot() {
+fn a_repeated_entry_changes_the_order_that_waits_for_a_price() {
     let body = "if bar_index == 2 or bar_index == 3\n    strategy.entry(\"L\", strategy.long)\n";
-    for (props, size) in [("", 1.0), (", pyramiding = 2", 2.0)] {
-        assert_eq!(
-            strategy(props, body, &feed()).position.size,
-            size,
-            "{props}"
-        );
+    for props in ["", ", pyramiding = 2"] {
+        assert_eq!(strategy(props, body, &feed()).position.size, 1.0, "{props}");
     }
 }
 
@@ -650,7 +646,7 @@ fn a_fill_after_a_gap_recalculates_once() {
 #[test]
 fn an_order_from_a_history_tick_waits_for_a_price() {
     let body = "if bar_index == 1 and close == 8\n    strategy.entry(\"L\", strategy.long)\n";
-    for (bar, entry) in [((10.0, 12.0, 8.0, NA), 2), ((10.0, NA, 8.0, 11.0), 1)] {
+    for (bar, entry) in [((10.0, 11.5, 8.0, NA), 2), ((10.0, NA, 8.0, 11.0), 1)] {
         let bars = [flat(10.0), bar, flat(11.0)];
         let got = strategy(", calc_on_every_history_tick = true", body, &bars);
         assert_eq!(got.first_entry_bar, Some(entry), "{bar:?}");

@@ -6,10 +6,10 @@ use crate::{CsilProgram, StrategyRunOverrides};
 const TICKS: &str = ", calc_on_every_history_tick=true";
 const LIMIT_CHECK: &str = ", calc_on_order_fills=true, backtest_fill_limits_assumption=5";
 
-/// The path of the second bar is 100, 110, 90, 104.
+/// The path of the second bar is 100, 109, 90, 104.
 const DOWN_LAST: [Ohlc; 4] = [
     (100., 100., 100., 100.),
-    (100., 110., 90., 104.),
+    (100., 109., 90., 104.),
     (104., 112., 95., 106.),
     (106., 108., 99., 101.),
 ];
@@ -70,7 +70,7 @@ fn a_reached_order_fills_on_the_next_tick() {
     let mut low_first = DOWN_LAST;
     low_first[1] = (100., 111., 90., 104.);
     for (direction, open, orders, bars, next) in [
-        ("long", ">", long, DOWN_LAST, 110.),
+        ("long", ">", long, DOWN_LAST, 109.),
         ("short", "<", short, low_first, 90.),
     ] {
         for order in orders {
@@ -331,7 +331,7 @@ if n == 7
 /// reaches it, it fills at the start of the next move and has its own run.
 #[test]
 fn an_order_reached_only_at_the_end_of_a_move_fills_with_the_next_move() {
-    // The path is 100, 110, 90, 104. A fills at 99 on the way to 90, and B at 90.
+    // The path is 100, 109, 90, 104. A fills at 99 on the way to 90, and B at 90.
     for (order, runs) in [
         ("limit=95", [3., 9., 13., 17.]),
         // Reached at 99, so it shares the run at 90.
@@ -354,28 +354,28 @@ if n == 6
 /// those before it are.
 #[test]
 fn excursions_end_at_the_fill_of_a_reached_exit() {
-    // Path 100, 110, 90, 104.
+    // Path 100, 109, 90, 104.
     for (settings, entry, condition, exit, trade, down, up) in [
-        // At 110. The limit is on the way to 90.
+        // At 109. The limit is on the way to 90.
         (
             FILLS_AND_TICKS,
             "",
-            "close == 110",
+            "close == 109",
             "limit=95",
             (100., 1, 95.),
             5.,
-            10.,
+            9.,
         ),
         (
             FILLS_AND_TICKS,
             "",
-            "close == 110",
+            "close == 109",
             "stop=1000",
             (100., 1, 90.),
             10.,
-            10.,
+            9.,
         ),
-        // Between 110 and 90, at 99. The limit rests at 90 and fills later.
+        // Between 109 and 90, at 99. The limit rests at 90 and fills later.
         (
             FILLS,
             ", limit=99",
@@ -419,7 +419,7 @@ plot(strategy.max_drawdown)
 #[test]
 fn a_risk_limit_acts_at_the_tick_after_a_reached_exit() {
     for (settings, entry, condition, price) in [
-        (FILLS_AND_TICKS, "", "close == 110", 95.),
+        (FILLS_AND_TICKS, "", "close == 109", 95.),
         (FILLS, ", limit=99", "strategy.position_size > 0", 90.),
     ] {
         let last = first_close(settings);
@@ -441,8 +441,8 @@ if bar_index == 1 and {condition}
 fn a_reached_order_waits_when_the_next_price_is_missing() {
     let mut bars = DOWN_LAST;
     bars[1].2 = f64::NAN;
-    // The path is now 100, missing, 110, 104. Stops of 105 are reached at 100
-    // but not at 110, and still fill there: the move starts at 100.
+    // The path is now 100, missing, 109, 104. Stops of 105 are reached at 100
+    // but not at 109, and still fill there: the move starts at 100.
     for order in [
         "strategy.order(\"S\", strategy.short, limit=1)",
         "strategy.order(\"S\", strategy.short, stop=1000)",
@@ -461,7 +461,7 @@ if strategy.position_size > 0
 "
         );
         let outcome = run_strategy_full(&counting(FILLS, &body), &bars);
-        assert_eq!(trades(&outcome), [(100., 1, 110.)], "{order}");
+        assert_eq!(trades(&outcome), [(100., 1, 109.)], "{order}");
         let equity = &outcome.strategy.as_ref().unwrap().equity;
         assert!(equity.iter().all(|value| value.is_finite()), "{order}");
     }
@@ -541,7 +541,7 @@ if bar_index == 0 or {again}
 /// only, also when another entry has an exit with the same id.
 #[test]
 fn a_call_for_another_entry_does_not_make_a_shared_exit_new() {
-    for (named, stop, exit) in [("L", 1, 100.), ("M", 105, 110.)] {
+    for (named, stop, exit) in [("L", 1, 100.), ("M", 105, 109.)] {
         let body = format!(
             "if bar_index == 0
     strategy.entry(\"L\", strategy.long)
@@ -561,10 +561,10 @@ if strategy.opentrades == 2
 /// the next move starts. After the last move of a bar that is the next open.
 #[test]
 fn an_exit_that_waited_for_an_entry_between_ticks_fills_with_the_next_move() {
-    // The path is 100, 110, 90, 104, and the next open is 104.
+    // The path is 100, 109, 90, 104, and the next open is 104.
     for (settings, entry, exit) in [
         ("limit=99", 99., 90.),
-        ("stop=105", 105., 110.),
+        ("stop=105", 105., 109.),
         ("limit=100", 100., 100.),
     ]
     .into_iter()
@@ -731,6 +731,6 @@ if strategy.position_size > 0
     let saved = CsilProgram::from_json(&program.to_json()).unwrap();
     for program in [program, saved] {
         let outcome = run(&program, &ohlc_data(&DOWN_LAST), &options);
-        assert_eq!(trades(&outcome), [(100., 1, 110.)]);
+        assert_eq!(trades(&outcome), [(100., 1, 109.)]);
     }
 }
