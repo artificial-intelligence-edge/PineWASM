@@ -7,6 +7,11 @@
 //! This crate must stay free of browser, wasm, and compiler-pipeline
 //! dependencies.
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 
 pub mod codes;
 mod diagnostics;
@@ -124,6 +129,10 @@ impl SourceFile {
 
     /// Convert a byte offset into a 1-based line/column.
     /// Offsets past the end of the buffer clamp to the final position.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Keep the extracted byte-offset conversion. Compiler sources are limited to 1 MiB."
+    )]
     pub fn line_col(&self, offset: u32) -> LineCol {
         line_col_in(&self.line_starts, self.text.len() as u32, offset)
     }
@@ -141,6 +150,10 @@ impl SourceFile {
 ///
 /// Written as an index loop over a byte slice (no `String`, no iterator
 /// adapters) so Aeneas can extract it.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Aeneas extracts this loop with u32 source offsets. Each line start is at most the bounded source length."
+)]
 pub(crate) fn compute_line_starts(bytes: &[u8]) -> Vec<u32> {
     let mut line_starts = vec![0u32];
     let mut i: usize = 0;
@@ -163,6 +176,10 @@ pub(crate) fn compute_line_starts(bytes: &[u8]) -> Vec<u32> {
 /// `<[u32]>::binary_search` did (`Ok(i) => i`, `Err(i) => i - 1`), in the same
 /// `O(log n)` time. Written without closures or `binary_search` so Aeneas can
 /// extract it.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "The extracted one-based line count is at most the compiler source length plus one."
+)]
 pub(crate) fn line_col_in(line_starts: &[u32], text_len: u32, offset: u32) -> LineCol {
     let offset = offset.min(text_len);
     let mut lo: usize = 0;
@@ -194,6 +211,10 @@ impl SourceMap {
     }
 
     pub fn add(&mut self, name: impl Into<String>, text: impl Into<String>) -> SourceId {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Keep the Aeneas source-map root unchanged. A compiler map has one main source and at most 128 libraries."
+        )]
         let id = SourceId(self.files.len() as u32);
         self.files.push(SourceFile::new(id, name, text));
         id
@@ -422,7 +443,7 @@ mod tests {
         let mut line_starts = vec![0u32];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
-                line_starts.push((i + 1) as u32);
+                line_starts.push(u32::try_from(i + 1).unwrap());
             }
         }
         line_starts
@@ -435,7 +456,7 @@ mod tests {
             Err(i) => i - 1,
         };
         LineCol {
-            line: (line_idx + 1) as u32,
+            line: u32::try_from(line_idx + 1).unwrap(),
             col: offset - line_starts[line_idx] + 1,
         }
     }
@@ -462,7 +483,7 @@ mod tests {
         let n = rng.below(max_len + 1);
         let mut s = String::new();
         for _ in 0..n {
-            s.push_str(PIECES[rng.below(PIECES.len() as u64) as usize]);
+            s.push_str(PIECES[usize::try_from(rng.below(PIECES.len() as u64)).unwrap()]);
         }
         s
     }
@@ -471,7 +492,7 @@ mod tests {
         let f = SourceFile::new(SourceId::MAIN, "t", text);
         let expected_starts = reference_line_starts(text);
         assert_eq!(f.line_starts, expected_starts, "line starts for {text:?}");
-        let len = text.len() as u32;
+        let len = u32::try_from(text.len()).unwrap();
         let mut offsets: Vec<u32> = (0..=len + 3).collect();
         offsets.extend([u32::MAX - 1, u32::MAX, len.saturating_add(1000)]);
         for off in offsets {
@@ -523,13 +544,14 @@ mod tests {
         // increasing table that starts at zero, with arbitrary text_len.
         let mut rng = Rng(0x0123_4567_89ab_cdef);
         for _ in 0..2000 {
-            let n = rng.below(30) as usize;
+            let n = rng.below(30);
             let mut table = vec![0u32];
             for _ in 0..n {
                 let last = *table.last().unwrap();
-                table.push(last + 1 + rng.below(8) as u32);
+                table.push(last + 1 + u32::try_from(rng.below(8)).unwrap());
             }
-            let text_len = rng.below(u64::from(*table.last().unwrap()) + 20) as u32;
+            let text_len =
+                u32::try_from(rng.below(u64::from(*table.last().unwrap()) + 20)).unwrap();
             for off in 0..=text_len + 2 {
                 assert_eq!(
                     line_col_in(&table, text_len, off),
@@ -564,14 +586,14 @@ mod tests {
             }
         }
         for _ in 0..500 {
-            let a = rng.next() as u32;
-            let b = rng.next() as u32;
+            let a = u32::try_from(rng.below(1_u64 << 32)).unwrap();
+            let b = u32::try_from(rng.below(1_u64 << 32)).unwrap();
             pairs.push((a.min(b), a.max(b)));
         }
         for &(s1, e1) in &pairs {
             for _ in 0..4 {
-                let &(s2, e2) = &pairs[rng.below(pairs.len() as u64) as usize];
-                let src = SourceId(rng.below(3) as u32);
+                let &(s2, e2) = &pairs[usize::try_from(rng.below(pairs.len() as u64)).unwrap()];
+                let src = SourceId(u32::try_from(rng.below(3)).unwrap());
                 let x = Span::new(src, s1, e1);
                 let y = Span::new(src, s2, e2);
                 let joined = x.to(y);

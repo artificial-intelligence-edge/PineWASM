@@ -2,11 +2,12 @@
 source: crates/pinewasm_parse/src/tests.rs
 expression: dump_program(&result.program)
 ---
-Program @ 0..16
+Program @ 0..18
   Version <none>
-  Assign `x` @ 0..15
-    History @ 4..15
-      History @ 4..12
-        Ident `close` @ 4..9
-        Number 1 (int) @ 10..11
-      Number 2 (int) @ 13..14
+  Assign `x` @ 0..17
+    History @ 4..17
+      Group @ 4..14
+        History @ 5..13
+          Ident `close` @ 5..10
+          Number 1 (int) @ 11..12
+      Number 2 (int) @ 15..16

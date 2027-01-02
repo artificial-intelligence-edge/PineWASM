@@ -63,7 +63,7 @@ fn every_pure_function_has_a_decision() {
     }
     // Four float accessors are added to the 69 pure-function families.
     // Enumeration and the decision match must still cover every variant.
-    assert_eq!(seen, 73);
+    assert_eq!(seen, 75);
 }
 
 #[test]
@@ -83,8 +83,8 @@ fn every_collection_function_has_a_decision() {
         seen += 1;
         func = next_collectionfunc(func);
     }
-    // 10 `IntAggregate` overloads and `ArrayAbsInt` bring 114 to 125.
-    assert_eq!(seen, 125);
+    // 116, 10 `IntAggregate` overloads and `ArrayAbsInt`.
+    assert_eq!(seen, 127);
 }
 
 /// One instruction of every variant that pops at least one value. The
@@ -173,6 +173,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
             },
         },
         I::CallPivotPointLevels { argc: 3 },
+        I::BuildFootprintRequest,
         I::CallCollection {
             func: CollectionFunc::ArrayGet,
             argc: 2,
@@ -210,7 +211,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
 
 /// The number of `CsilInstr` variants that pop at least one value: the arms
 /// of `expected_instr` other than its last one. Raise it with a new arm.
-const OPERAND_TAKING_VARIANTS: usize = 61;
+const OPERAND_TAKING_VARIANTS: usize = 62;
 
 /// The expected description of each opcode. Exhaustive: a new opcode needs
 /// an arm, and one that pops a value needs a sample above.
@@ -231,7 +232,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::PlotF64 { .. } | I::RuntimeError => "1:Other[]",
         I::PlotStyledF64 { .. } => "2:Other[]",
         I::VisualColor { .. } | I::FillColor { .. } => "1:Other[]",
-        // A history offset truncates in the interpreter.
+        // A history offset rounds down in the interpreter.
         I::ReadBuiltinDynamic { .. } | I::ReadUserSlotDynamic { .. } => "1:Offset[]",
         I::IntNeg => "1:Arithmetic[]",
         I::IntToF64 => "1:Numeric[]",
@@ -248,6 +249,8 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         I::CallCollection { .. } => "2:Other[1]",
         I::ReadDynamicSecurity { .. } => "2:Other[]",
         I::CallPivotPointLevels { .. } => "3:Other[]",
+        // (ticks per row, value area, imbalance).
+        I::BuildFootprintRequest => "3:Other[0]",
         // The stored group: every field of a constructor, the value of a
         // field assignment.
         I::NewObject { .. } => "3:Stored[0,1,2]",
@@ -278,6 +281,7 @@ fn expected_instr(instr: &CsilInstr) -> &'static str {
         | I::ReadRequestProgram { .. }
         | I::ReadRequest { .. }
         | I::BuildFootprint { .. }
+        | I::BuildFootprintRows { .. }
         | I::ReadSecurityLowerTf { .. }
         | I::ReadPivotLevels { .. }
         | I::ReadTimeTf { .. }
@@ -500,7 +504,9 @@ fn next_purefunc(prev: Option<PureFunc>) -> Option<PureFunc> {
         Some(PureFunc::Calendar(_)) => PureFunc::Ticker(TickerFunc::New),
         Some(PureFunc::Ticker(_)) => PureFunc::SyminfoPrefix,
         Some(PureFunc::SyminfoPrefix) => PureFunc::SyminfoTicker,
-        Some(PureFunc::SyminfoTicker) => return None,
+        Some(PureFunc::SyminfoTicker) => PureFunc::TimestampExchange,
+        Some(PureFunc::TimestampExchange) => PureFunc::TimestampString,
+        Some(PureFunc::TimestampString) => return None,
     })
 }
 
@@ -625,7 +631,9 @@ fn next_collectionfunc(prev: Option<CollectionFunc>) -> Option<CollectionFunc> {
         Some(CollectionFunc::MatrixPinv) => CollectionFunc::MatrixSort,
         Some(CollectionFunc::MatrixSort) => CollectionFunc::InternalDistanceScanEligible,
         Some(CollectionFunc::InternalDistanceScanEligible) => CollectionFunc::InternalDistanceScan,
-        Some(CollectionFunc::InternalDistanceScan) => {
+        Some(CollectionFunc::InternalDistanceScan) => CollectionFunc::MatrixMultVectorInt,
+        Some(CollectionFunc::MatrixMultVectorInt) => CollectionFunc::MatrixMultVectorFloat,
+        Some(CollectionFunc::MatrixMultVectorFloat) => {
             CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)
         }
         Some(CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayMode)) => {
@@ -735,7 +743,8 @@ fn expected_purefunc(func: PureFunc) -> &'static str {
         PureFunc::TimeframeFromSeconds => "1:Other[0]",
         PureFunc::TimeOpen => "5:Other[3,4]",
         PureFunc::TimeClose => "5:Other[3,4]",
-        PureFunc::Timestamp => "6:Other[0,1,2,3,4,5]",
+        PureFunc::Timestamp | PureFunc::TimestampExchange => "6:Other[0,1,2,3,4,5]",
+        PureFunc::TimestampString => "1:Other[]",
         PureFunc::TimestampTz => "7:Other[1,2,3,4,5,6]",
         PureFunc::CastInt => "1:Numeric[]",
         PureFunc::CastFloat => "1:Numeric[]",
@@ -798,13 +807,13 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::ArrayPercentRank => "2:Other[1]",
         CollectionFunc::ArrayPercentileNearestRank | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::ArrayPercentileNearestRank) => "2:Other[]",
         CollectionFunc::ArrayPercentileLinearInterpolation => "2:Other[]",
-        CollectionFunc::ArrayBinarySearch => "2:Other[1]",
-        CollectionFunc::ArrayBinarySearchLeftmost => "2:Other[1]",
-        CollectionFunc::ArrayBinarySearchRightmost => "2:Other[1]",
+        CollectionFunc::ArrayBinarySearch => "2:Other[1] 3:Other[1,2]",
+        CollectionFunc::ArrayBinarySearchLeftmost => "2:Other[1] 3:Other[1,2]",
+        CollectionFunc::ArrayBinarySearchRightmost => "2:Other[1] 3:Other[1,2]",
         CollectionFunc::ArrayAbs | CollectionFunc::ArrayAbsInt => "1:Other[]",
         CollectionFunc::ArrayStandardize => "1:Other[]",
-        CollectionFunc::ArraySort => "2:Other[1]",
-        CollectionFunc::ArraySortIndices => "2:Other[1]",
+        CollectionFunc::ArraySort => "2:Other[1] 3:Other[1,2]",
+        CollectionFunc::ArraySortIndices => "2:Other[1] 3:Other[1,2]",
         CollectionFunc::MapNew => "2:Other[0,1]",
         CollectionFunc::MapPut => "3:Other[1,2]",
         CollectionFunc::MapGet => "2:Other[1]",
@@ -837,7 +846,7 @@ fn expected_collectionfunc(func: CollectionFunc) -> &'static str {
         CollectionFunc::MatrixConcat => "2:Other[]",
         CollectionFunc::MatrixSum => "2:Other[]",
         CollectionFunc::MatrixDiff => "2:Other[]",
-        CollectionFunc::MatrixMult => "2:Other[]",
+        CollectionFunc::MatrixMult | CollectionFunc::MatrixMultVectorInt | CollectionFunc::MatrixMultVectorFloat => "2:Other[]",
         CollectionFunc::MatrixDet => "1:Other[]",
         CollectionFunc::MatrixInv => "1:Other[]",
         CollectionFunc::MatrixTrace | CollectionFunc::IntAggregate(pinewasm_hir::IntAggregate::MatrixTrace) => "1:Other[]",
