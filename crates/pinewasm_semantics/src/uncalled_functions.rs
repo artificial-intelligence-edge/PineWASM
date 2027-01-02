@@ -742,7 +742,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((_, alias, function)) = analyzer.library_call(name, generic) {
             // A variable and a type of that name come before the library.
             if self.is_variable(alias) {
-                self.own_method_edge(alias, function, span);
+                self.own_method_edge(alias, function, span, false);
             } else if let Some(type_name) = analyzer.declared_type(alias) {
                 self.findings.push(Finding::UnknownTypeMember {
                     type_name,
@@ -785,7 +785,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 }
                 if self.is_variable(head_segment(name)) {
                     // A variable can have the name of its type.
-                    self.own_method_edge(prefix, member, span);
+                    self.own_method_edge(prefix, member, span, false);
                 } else {
                     self.findings.push(Finding::UnknownTypeMember {
                         type_name,
@@ -817,7 +817,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         if let Some((receiver, method)) = name.rsplit_once('.') {
             // A method of a variable, of a field of one, or of an enum member.
             if self.is_variable(head_segment(receiver)) {
-                self.own_method_edge(receiver, method, span);
+                self.own_method_edge(receiver, method, span, false);
                 return;
             }
             if self.enum_member(receiver, callee.span) || self.built_in_receiver(receiver, method) {
@@ -863,7 +863,7 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
                 ..
             }) = args.first()
             {
-                self.own_method_edge(&receiver.name, name, span);
+                self.own_method_edge(&receiver.name, name, span, true);
             }
             return;
         }
@@ -913,8 +913,9 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
 
     /// Note a call of a method on a parameter whose type is written in the
     /// definition. A built-in or imported method of that name is left out: a
-    /// method can replace it, and then this may be a call of the replaced one.
-    fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span) {
+    /// method can replace it, and then this may be a call of the replaced one. The
+    /// call is `receiver.method(...)`, or `method(receiver, ...)` in the `function_form`.
+    fn own_method_edge(&mut self, receiver: &str, method: &str, call: Span, function_form: bool) {
         let Some(Binding::Parameter(place)) = self.local(receiver) else {
             return;
         };
@@ -925,15 +926,18 @@ impl<'a, 'n, 'r> Walk<'a, 'n, 'r> {
         };
         let analyzer = self.analyzer;
         let find = |_: &str| analyzer.receiver_type_key(ty);
-        let Some(receiver) = found_once(&self.names.receivers, &ty.describe(), find) else {
+        let Some(receiver_type) = found_once(&self.names.receivers, &ty.describe(), find) else {
             return;
         };
-        let key = (receiver, method.to_string());
         let methods = analyzer.current_methods();
-        let Some(defs) = methods.and_then(|methods| methods.get(&key)) else {
+        let of_type = |receiver: &str| methods?.get(&(receiver.to_string(), method.to_string()));
+        // In the function form an `int` receiver reaches a `float` method too. With
+        // both, the one that a call means depends on the other arguments.
+        let widened = of_type("float").filter(|_| function_form && receiver_type == "int");
+        let ((Some(defs), None) | (None, Some(defs))) = (of_type(&receiver_type), widened) else {
             return;
         };
-        if !analyzer.is_built_in_method(&key.0, method) && !self.may_import_method(method) {
+        if !analyzer.is_built_in_method(&receiver_type, method) && !self.may_import_method(method) {
             self.edge(defs, call);
         }
     }

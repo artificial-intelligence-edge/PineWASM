@@ -1005,6 +1005,10 @@ type Overloads = Vec<Rc<ast::FuncDef>>;
 /// `Some` for an imported library's.
 type MethodSet = (Overloads, Option<usize>);
 
+/// The methods that a call on a receiver can reach, never empty: those declared
+/// on its type, then for an `int` those declared on `float`.
+type FoundMethods = Vec<MethodSet>;
+
 /// The functions of one namespace, by name.
 type FunctionTable = HashMap<String, Overloads>;
 

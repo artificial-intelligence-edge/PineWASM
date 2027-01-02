@@ -555,6 +555,44 @@ fn recursion_through_methods_is_an_error() {
     }
 }
 
+/// In the function form an `int` receiver calls a `float` method where no `int` one
+/// takes the call. With both, names alone do not show which one is meant. The dot form
+/// calls an `int` method only.
+#[test]
+fn recursion_through_a_widened_receiver_is_an_error() {
+    refused_like_called(
+        "f(int n) => half(n)\nmethod half(float x) => «f(int(x))»",
+        "f(1)",
+        &[("E0224", "function `f` is recursive")],
+    );
+    silent("f(int n) => n.half()\nmethod half(float x) => f(int(x))");
+    let both = "method sc(int x, int y) => x * y + sc(x)\nmethod sc(float x) => x / 2";
+    silent(both);
+    let market = MarketData {
+        open: vec![1.0],
+        high: vec![1.0],
+        low: vec![1.0],
+        close: vec![1.0],
+        volume: vec![1.0],
+        ..MarketData::default()
+    };
+    let run = compile_and_run(
+        &script(&format!("{both}\nplot(sc(5, 2))")),
+        &market,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    assert_eq!(run.diagnostics, []);
+    let plotted = serde_json::to_string(&run.plots[0].values).unwrap();
+    assert_eq!(plotted, "[12.5]");
+    // The dot form calls the library's function here.
+    let source = library("export zero() => 0");
+    let main = "import P/L1/1 as l\nh(int l) => l.zero()\nmethod zero(float x) => h(int(x))";
+    for call in ["close", "h(1)"] {
+        assert_eq!(linked(&format!("{main}\nplot({call})"), &[&source]), []);
+    }
+}
+
 /// A method can replace the built-in one of its name. A call of that name in its
 /// body can mean the built-in, so it is no recursion that names alone show.
 #[test]

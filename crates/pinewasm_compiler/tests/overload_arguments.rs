@@ -783,6 +783,37 @@ fn overloads_that_differ_in_an_optional_parameter_still_compile() {
 // ===== An `int` receiver, and a built-in value as the receiver. =====
 
 #[test]
+fn a_calculated_argument_chooses_between_an_int_and_a_float_method() {
+    let methods = "method k(int x, int y) => 1\nmethod k(float x, float y) => 2\n\
+        method q(int x, string s) => 1\nmethod q(float x, float y) => 2\n\
+        method r(int x, simple int y) => 1\nmethod r(int x, series int y) => 2\n\
+        method r(float x, float y) => 3\n\
+        g() => 2.5\nh() => 2\nword() => \"a\"\nn = 5\n";
+    for (call, chosen) in [
+        ("k(n, ta.sma(close, 1))", 2.0),
+        ("k(n, math.round(close))", 1.0),
+        ("n.k(math.round(close))", 1.0),
+        ("k(n, y = g())", 2.0),
+        ("k(bar_index, g())", 2.0),
+        ("k(bar_index, h())", 1.0),
+        ("k(n + 1, g())", 2.0),
+        ("k(3, h())", 1.0),
+        ("q(n, g())", 2.0),
+        ("q(n, word())", 1.0),
+        ("r(n, g())", 3.0),
+        ("r(n, math.round(close))", 2.0),
+        ("r(n, 2)", 1.0),
+    ] {
+        assert_eq!(last(&format!("{methods}plot({call})")), [chosen], "{call}");
+    }
+    // Also between two namespaces, and each argument still runs once.
+    let libs = library("export method k(int x, int y) => 1");
+    let body = "import me/Lib/1 as lib\nmethod k(float x, float y) => x * 10 + y\n\
+        xs = array.from(1.0, 2.0)\nn = 5\nplot(k(n, xs.pop()))\nplot(xs.size())\nplot(k(n, xs.size()))";
+    assert_eq!(last_with(body, &libs), [52.0, 1.0, 1.0]);
+}
+
+#[test]
 fn an_input_in_a_call_on_an_int_receiver_keeps_its_number() {
     let body = "method k(int x, int y, float z) => x + y + z\n\
         method k(float x, int y, int z) => 0.0\nn = 5\n\
@@ -806,6 +837,9 @@ fn a_built_in_receiver_chooses_by_its_qualifier() {
         ("m(close)", 2.0),
         ("m(1.5)", 1.0),
         ("close.m(2)", 3.0),
+        // An `int` receiver of the `float` methods has its own qualifier.
+        ("m(bar_index)", 2.0),
+        ("m(4)", 1.0),
     ] {
         assert_eq!(last(&format!("{methods}plot({call})")), [chosen], "{call}");
     }

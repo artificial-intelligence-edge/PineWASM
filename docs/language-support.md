@@ -481,7 +481,9 @@ Notes on the grammar:
   bodies call any of them, and an importer calls an exported method on a value
   of its receiver type (`x.m(...)`, also off a call result) or through the alias
   with the receiver first (`alias.m(x, ...)`, where the receiver's type picks
-  the method). The importer's own methods are searched first. An imported
+  the method). The importer's own methods are searched first. In
+  `alias.m(x, ...)` an `int` receiver takes a `float` method when no `int` method
+  can take the call; `x.m(...)` needs a method on `int`. An imported
   method's body runs in the library's namespace, like an exported function's.
   A library's repeated definitions are `E0224` at the library's definition,
   whether or not the importer calls them: a second function with the same
@@ -2356,7 +2358,8 @@ same messages as for a call:
   so are a call through an import alias and a method call, except on a parameter
   with a declared type. A method call that could mean a built-in or imported
   method of the same name is left out too, as in
-  `method sum(array<float> a) => a.sum()`.
+  `method sum(array<float> a) => a.sum()`, and so is one on an `int` that could
+  mean an `int` or a `float` method.
 
 A name that PineWASM does not support counts as unknown, also when it is valid
 Pine. An unused function with such a name therefore refuses the script, and in
@@ -2617,9 +2620,10 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   `obj.a().b()` or `close.twice().twice()`.
 - **Function form.** `f(obj, args)` calls the method as a function, with the
   receiver as its first argument, when no function of that name exists. The
-  receiver is evaluated once and its type picks the method, exactly as for
-  `obj.f(args)`; a receiver of a type with no such method is `E0237`. This
-  also works on the right of a tuple destructure (`[a, b] = f(obj)`).
+  receiver is evaluated once and its type picks the method, as for
+  `obj.f(args)`, and an `int` also reaches a `float` method (see below). A
+  receiver of a type with no such method is `E0237`. This also works on the right
+  of a tuple destructure (`[a, b] = f(obj)`).
 - **Built-in objects.** The `footprint.*` and `volume_row.*` functions are also
   methods of their objects: `fp.poc().up_price()` reads
   `volume_row.up_price(footprint.poc(fp))`. A method that the script or an
@@ -2632,6 +2636,19 @@ method move(Point this, dx, dy) =>       // multi-line body; mutates + returns t
   key). Methods of one name on the same type may also differ in their other
   parameters, or in the qualifier of a scalar receiver. A call picks one as for
   [functions](#functions-user-defined).
+- **An `int` receiver of a `float` method.** Given
+  `method half(float x) => x / 2`, the calls `half(3)` and `half(n)` for an `int`
+  `n` widen the receiver to `float`, as a plain function widens an `int`
+  argument, and so does `alias.half(n)` for a library's method. The dot form does
+  not: `n.half()` and `bar_index.half()` are `E0202`, and `(n + 2).half()` is
+  `E0237`. Write `half(n)` or `float(n).half()`
+  ([`the_dot_form_needs_a_method_on_int`](../crates/pinewasm_compiler/tests/method_receiver_widening.rs)).
+  In the function form a method that declares an `int` receiver goes first. The
+  `float` one is used when the `int` one cannot take the other arguments, by
+  their number, names or types. An argument whose type does not follow from the
+  source, such as `ta.sma(close, 5)`, is evaluated first when the `int` and the
+  `float` methods declare different types for it. Only `int` to `float` widens:
+  an `array<int>` does not reach a method on `array<float>`.
 - **Receiver qualifier.** A qualifier before the receiver's type, as in
   `method m(simple float x)`, limits the receiver as it limits any other
   parameter: a stronger value is `E0206`. It also helps to choose among
