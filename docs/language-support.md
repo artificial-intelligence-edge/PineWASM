@@ -351,7 +351,9 @@ Notes on the grammar:
   time of entry/exit, and the entry/exit id/comment; `profit_percent`,
   `max_runup_percent`, and `max_drawdown_percent` divide the corresponding
   account-currency value by entry notional and multiply by 100.
-  `max_runup`/`max_drawdown` track per-bar marked excursions.
+  `max_runup`/`max_drawdown` track per-bar marked excursions. The strategy-wide
+  `strategy.max_drawdown_percent` and `max_runup_percent` are
+  [percentages of equity](runtime.md#drawdown-and-run-up-percentages) instead.
   `strategy.default_entry_qty(fill_price)` estimates the declaration's default
   order quantity at a prospective fill price.
   `strategy.risk.max_position_size` caps the opened same-direction exposure,
@@ -3593,7 +3595,7 @@ disagreements are `MatrixDimensionMismatch`; a singular `matrix.inv` is
 | `matrix.mult(id, matrix\|scalar)` | `matrix<float>` | Matrix product (inner-dimension check) or scalar scaling. |
 | `matrix.mult(id1, id2)` with a numeric matrix and vector | `array<int>` or `array<float>` | A fresh array of row dot products. The vector length must match the column count. Two integer inputs preserve integer precision. Either floating-point operand selects a floating-point result. |
 | `matrix.det(id)` / `matrix.trace(id)` | `float` | Determinant (LU, partial pivoting) / diagonal sum. |
-| `matrix.rank(id)` | `int` | Numerical rank via Gaussian elimination with partial pivoting. |
+| `matrix.rank(id)` | `int` | Numerical rank via Gaussian elimination with partial pivoting. A pivot smaller than `1e-12` in magnitude counts as zero. From that limit up, a matrix with the same value in every cell has rank 1, and a zero matrix has rank 0. The [Pine manual](https://www.tradingview.com/pine-script-docs/language/matrices/) gives 0 for both; PineWASM returns the mathematical rank. |
 | `matrix.row(id, row)` / `matrix.col(id, column)` | `array<T>` | Extract a row / column as a fresh shallow array; supported scalar cells keep their exact representation. Reference cells keep the same handle. User-defined cells are constructible from source (`matrix.new<MyType>()`), but handle identity through this call is tested only at VM level. Out-of-range index → error. |
 | `matrix.inv(id)` | `matrix<float>` | Inverse (Gauss-Jordan, partial pivoting); `inv(A)·A ≈ I` within `1e-3`; singular → error. |
 | `matrix.pow(id, power)` | `matrix<float>` | Integer matrix power (square only). |
@@ -3839,7 +3841,8 @@ The current high-level boundaries are:
   for one unmodified OHLCV or derived price. The host can supply named bars
   and [rerun with any missing feeds](browser.md#supplying-feeds-on-demand).
   External requests, `request.security_lower_tf` and `request.seed` are host-data interfaces with
-  explicit `na`/empty defaults. Time/session functions, calendar values,
+  explicit `na`/empty defaults. `ignore_invalid_symbol = false` does not stop a run
+  whose data is missing. Time/session functions, calendar values,
   `syminfo.*`, and `timeframe.*` are substantially implemented, with exact
   resampling, calendar, metadata-default, and no-intrabar-feed boundaries
   recorded in the matrix. Standalone WebAssembly serves same-symbol requests
