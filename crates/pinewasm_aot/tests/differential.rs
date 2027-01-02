@@ -17291,3 +17291,35 @@ fn array_from_preserves_the_static_lane_for_missing_and_dynamic_values() {
         differential_with(&format!("//@version=6\nindicator(\"Array\")\n{body}\n"), &synthetic_data(4), name);
     }
 }
+
+/// The run's clock reaches a module that its host serves. Without one `timenow` is the
+/// close of the last bar.
+#[test]
+fn a_run_clock_reaches_a_module_through_its_host() {
+    let data = synthetic_data(9);
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Run clock\")\nf() =>\n    var int kept = 0\n    kept := timenow\n    kept\nplot(timenow)\nplot(year(timenow, \"UTC\"))\nplot(request.security(syminfo.tickerid, \"W\", f(), lookahead = barmerge.lookahead_on))\nplot(timenow[1])\n",
+    );
+    let aot = compile_program_to_wasm(&program).expect("a module");
+    assert!(aot.layout.imports_vm);
+    let close = data.time_at(8) + 86_400_000;
+    for (time_now, value, year) in [
+        (Some(1_700_000_000_123), 1_700_000_000_123, 2023.0),
+        (None, close, 2001.0),
+    ] {
+        let options = RunOptions {
+            time_now,
+            ..RunOptions::default()
+        };
+        let outcome = run(&program, &data, &options);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let context = format!("run clock {time_now:?}");
+        let aot_run = run_aot(&aot, &program, &data, &options);
+        assert_eq!(aot_run.status, status::OK, "{context}");
+        assert_eq!(aot_run.plots[0], [value as f64; 9], "{context}");
+        assert_eq!(aot_run.plots[1], [year; 9], "{context}");
+        assert_eq!(aot_run.plots[2], [value as f64; 9], "{context}");
+        assert_eq!(aot_run.plots[3][1..], [value as f64; 8], "{context}");
+        assert_outcomes_match(&outcome, &aot_run, data.bars(), &context);
+    }
+}

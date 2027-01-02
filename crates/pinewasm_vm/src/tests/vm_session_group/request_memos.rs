@@ -47,6 +47,7 @@ fn update(price: f64, volume: f64) -> Tick {
         volume,
         time: T0 + HISTORY as i64 * HOUR,
         trading_day: None,
+        time_now: None,
         is_bar_close: false,
     }
 }
@@ -307,6 +308,7 @@ plot(r)
                 volume: (i + 1) as f64 * 10.,
                 time: data.time[3],
                 trading_day: None,
+                time_now: None,
                 is_bar_close: i == 3,
             };
             let live = session.advance(&[tick]);
@@ -549,6 +551,7 @@ plot(r)
                     volume: (i + 1) as f64 * 10.,
                     time: feed.time[bar_index],
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: i == 3,
                 });
             }

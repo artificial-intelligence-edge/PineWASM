@@ -2268,7 +2268,7 @@ shadow one (see Declarations).
 | `hlcc4`     | `(high + low + close + close) / 4` (`float`)       |
 | `time`      | Bar open time, epoch ms (`int`)                    |
 | `time_close`| Bar close time, epoch ms (`int`). Within a same-symbol request this reads the [requested closing time](runtime.md#requested-expressions-that-run-as-programs) when the clock is known.                   |
-| `timenow`   | Deterministic: last bar's close time (`int`)       |
+| `timenow`   | The app's [clock](runtime.md#the-clock-that-timenow-reads), or else the last bar's close time (`int`) |
 | `last_bar_index` | `bar_index` of the run's last bar (`int`)     |
 | `last_bar_time`  | `time` of the run's last bar (`int`)          |
 | `year` `month` `dayofmonth` | Calendar fields of `time` (`int`)  |
@@ -2279,8 +2279,9 @@ The time axis comes from `MarketData.time` (bar open times, epoch ms) or,
 when absent, a synthesized daily sequence from 2020-01-01Z; the calendar
 series decompose `time` in the exchange timezone (`syminfo.timezone`, a
 fixed offset or an IANA name whose daylight-saving changes are followed;
-an unknown name is refused). `timenow` is a deterministic
-last-bar-close value rather than a wall-clock value (see `docs/runtime.md`).
+an unknown name is refused). `timenow` never reads the system clock. It is the
+last bar's close, unless the app supplies a time in the `timeNow` run option or on a
+live tick (see [`runtime.md`](runtime.md#the-clock-that-timenow-reads)).
 The `dayofweek.*` constants (`dayofweek.sunday = 1`, …, `.saturday = 7`)
 are `const int`.
 

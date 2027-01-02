@@ -405,6 +405,7 @@ fn live_ticks_give_the_values_of_the_finished_bars() {
                 time: data.time[bar],
                 trading_day: None,
                 is_bar_close: last,
+                time_now: None,
             }]);
             let value = *plotted(&result)[0].last().expect("a bar");
             let before = whole[0][bar - 1].expect("a total");

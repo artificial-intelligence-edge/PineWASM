@@ -724,7 +724,9 @@ alike. The module then answers these reads itself:
   session, or where the next bar opens around the clock and without a session.
   Fixed widths such as `30D` keep their elapsed length. An intraday bar in
   a single daytime session ends no later than that session. Only a VM-backed
-  chart accepts a host's explicit `timeClose` lane.
+  chart accepts a host's explicit `timeClose` lane. A standalone request
+  carries no clock for `timenow`. A module that has a VM, linked or hosted,
+  follows the `timeNow` run option.
 - `time(timeframe)` over a fixed-width literal, and `timeframe.change`, which
   lowers onto it (below).
 

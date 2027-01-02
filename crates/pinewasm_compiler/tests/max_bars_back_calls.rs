@@ -213,6 +213,7 @@ fn live_ticks_read_the_committed_bars() {
         volume: 1.0,
         trading_day: None,
         is_bar_close: last,
+        time_now: None,
     };
     let ticks = (BARS..BARS + 3)
         .flat_map(|bar| [tick(bar, 7.0, false), tick(bar, close(bar), true)])

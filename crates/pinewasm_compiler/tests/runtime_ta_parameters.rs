@@ -648,6 +648,7 @@ fn a_tick_reads_its_own_factor_and_is_rolled_back() {
             volume: 1.0,
             time: whole.time[bar],
             trading_day: None,
+            time_now: None,
             is_bar_close: last,
         })
         .collect();

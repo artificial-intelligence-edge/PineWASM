@@ -502,26 +502,53 @@ truth consulted by both the resolver and the validator):
 | ---------------------------------------------------------------- | -------------- | ----------------------------------------------------------- |
 | `time`                                                           | `series int`   | bar open time (epoch ms)                                    |
 | `time_close`                                                     | `series int`   | Supplied or calculated [chart close](#exchange-time-zones-and-sessions) |
-| `timenow`                                                        | `series int`   | **deterministic**: the last bar's _close_ time on every bar |
+| `timenow`                                                        | `series int`   | the [clock that the host supplies](#the-clock-that-timenow-reads), or else the last bar's _close_ time on every bar |
 | `last_bar_index`                                                 | `series int`   | `bar_index` of the run's last bar (respects `max_bars`, in a request too) |
 | `last_bar_time`                                                  | `series int`   | _open_ `time` of the run's last bar                         |
 | `hl2` / `hlc3` / `ohlc4` / `hlcc4`                               | `series float` | derived OHLC averages (`hlcc4` double-weights close)        |
 | `year`/`month`/`dayofmonth`/`dayofweek`/`hour`/`minute`/`second` | `series int`   | calendar fields of `time` in the exchange timezone          |
-
-**`timenow` is a fixed value.** It is not the wall-clock time of the latest
-chart update: a wall clock would make runs non-reproducible, so this VM pins
-it to the last bar's close time — the same value on every bar. On a live tick
-that is the close of the live bar, and a bar that has run keeps what it did with
-the value of its own time. Inside `request.security` it is the chart's value (see
-[Requested expressions that run as programs](#requested-expressions-that-run-as-programs)).
-Reproducibility is a hard project constraint (cf.
-`math.random`). — **verified**: `time_builtins_over_a_crafted_5_bar_feed`.
 
 **Calendar math** uses Howard Hinnant's `civil_from_days` (proleptic
 Gregorian, valid for all years) after shifting the epoch-ms value into the
 exchange timezone by the offset in force **at that instant**. `dayofweek`
 numbers days 1 = Sunday … 7 = Saturday, matching the
 `dayofweek.*` constants — **verified**: `dayofweek_constants_have_v6_numbering`.
+
+#### The clock that `timenow` reads
+
+The VM never reads the system clock. That would make runs non-reproducible, and
+reproducibility is a hard project constraint (cf. `math.random`). A host that wants the
+current time supplies it, in epoch milliseconds. The same program, data, options and
+ticks give the same result.
+
+- **By default** `timenow` is the last bar's close time, the same value on every bar.
+  On a live tick it is the close of the live bar, and `timenow[1]` is that close too.
+  A variable keeps the value that `timenow` had when its bar ran.
+  **Verified**: `time_builtins_over_a_crafted_5_bar_feed`.
+- **`RunOptions::time_now`** (`timeNow` in JavaScript) sets the value on every bar of
+  the run. It uses no extra memory. **Verified**: `run_clock_sets_timenow_on_every_bar`,
+  `run_clock_changes_nothing_else`, `a_run_without_a_tick_clock_keeps_no_clocks`.
+- **`Tick::time_now`** (also `timeNow`) sets the value on one live tick, for every time
+  that the script runs on it. A bar that is over keeps the value of its last tick, so
+  from the first supplied value on `timenow[1]` is the value of the bar before. For a
+  bar of the history it is the run's clock, or the close of the history's last bar.
+  For a live bar that was over before that first value it is the run's clock, or the
+  close of that bar (*assumed*).
+  **Verified**: `tick_clocks_move_timenow_and_closed_bars_keep_theirs`,
+  `clock_survives_rollback_and_order_fills`.
+- **A tick without a value** keeps the last one that a tick supplied (*assumed*). If no
+  tick has supplied one, `timenow` follows `RunOptions::time_now`, or the default. The
+  clock is not state of the script, so a rollback does not undo it. **Verified**:
+  `tick_clock_follows_the_run_clock`, `live_bars_before_the_first_clock_keep_their_close`.
+- **Any signed 64-bit integer is accepted**, also one that lies before the bar opens or
+  is lower than the last (*assumed*). The clocks of devices get corrected. **Verified**:
+  `a_tick_clock_may_go_back`.
+
+Nothing else follows the clock: `time_close`, `last_bar_time`, `barstate.*`, sessions
+and order fills stay as they are. Inside `request.security`, `timenow` is the chart's
+value (see
+[Requested expressions that run as programs](#requested-expressions-that-run-as-programs)).
+Standalone WebAssembly modules take no clock and always use the default.
 
 ### Exchange time zones and sessions
 
@@ -1985,6 +2012,7 @@ the script through indexed accessor functions:
 | `max_stack_depth`          | 4,096                 | checked on every push; exceeding it aborts with `StackOverflow` — assumed (no dedicated test; guard is unconditional in `Vm::push`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `max_bars`                 | none                  | caps a history-only bar loop at `min(max_bars, data bars)`. `request.security` groups only those bars. A nonempty realtime segment requires the complete supplied history and rejects a truncating value before execution — **verified**: `max_bars_limits_execution`, `realtime_rejects_a_truncated_historical_feed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `random_seed` | none | the seed of the `math.random` calls that pass no `seed` argument. Without it they use a fixed built-in seed. It has no limit and no cost. See [`math.random` determinism](#mathrandom-determinism). **Verified**: `random_seed_selects_the_stream_of_unseeded_calls`, `a_run_seed_needs_no_budget` |
+| `time_now` | none | what `timenow` reads on every bar, in epoch milliseconds. Without it `timenow` is the close of the last bar. It has no limit and no cost. See [the clock that `timenow` reads](#the-clock-that-timenow-reads). **Verified**: `run_clock_sets_timenow_on_every_bar`, `a_run_without_a_tick_clock_keeps_no_clocks` |
 | `max_collection_elements` | 4,000,000 | A budget of live elements across all collections and objects (array items, matrix cells, map pairs, object and drawing fields). On a 64-bit host an element takes 32 bytes and a map pair 64, so the default allows about 128 MB of them, or twice that in maps, plus the room that collections keep spare as they grow and shrink. Strings have a budget of their own, and the copies that a realtime session keeps of the heap are not counted. Separately, one array or matrix holds at most 100,000 elements and one map 50,000 pairs; no option changes that. Constructors and growth preflight both; explicit shrink returns budget. A [request program](#requested-expressions-that-run-as-programs) may hold what the script leaves of the budget. The VM collects unreachable objects at bar boundaries (see [collections](#collections-the-reference-value-heap) for when), marking only the slot cells that can still be read, the current persistent values, operand roots, and live drawings. A single bar can still exceed the cap before the next collection and abort with structured `CollectionLimitExceeded`. **Verified**: `heap_limit_bomb_is_structured_error_no_hang`, `unrelated_dynamic_window_does_not_pin_bar_local_arrays`, `collection_history_reader_survives_unrelated_dynamic_window_gc`, `persistent_collections_survive_collection`, the tests in `crates/pinewasm_vm/src/tests/collection_sizes.rs`, `both_engines_collect_at_the_same_element_counts` and heap reserve/collect tests. |
 
 ### Sizing a run for a long chart
@@ -2121,10 +2149,13 @@ segment** that replays bar-by-bar rollback semantics. It runs after the
 historical loop (and is skipped if history aborted).
 
 **Model.** `RealtimeSim { ticks: Vec<Tick> }`, where each
-`Tick { bar_index, open/high/low/close/volume, time, is_bar_close }` is one
-price update. A tick's `bar_index` must be either the last committed bar
-(re-run it) or the append index `bars` (open a fresh realtime bar); any other
-index is a structured `InvalidProgram` error (not a panic). While a bar is
+`Tick { bar_index, open/high/low/close/volume, time, trading_day, time_now,
+is_bar_close }` is one price update. `trading_day` and `time_now` are optional.
+`time_now` is the
+[clock that `timenow` reads](#the-clock-that-timenow-reads). Once a tick has one, a
+session reserves 16 bytes for each live bar. A tick's `bar_index` must be either
+the last committed bar (re-run it) or the append index `bars` (open a fresh
+realtime bar); any other index is a structured `InvalidProgram` error (not a panic). While a bar is
 open, the only valid index is that bar: a tick that would re-run or append
 another bar before the open bar's `is_bar_close` tick is the same error, so an
 open bar is never abandoned uncommitted. For each tick the
@@ -3076,11 +3107,15 @@ values that the same code plots on a chart of that timeframe
   `ta.ema(close[barstate.isrealtime ? 1 : 0], 10)`, is the one that a run over the
   same bars gives. Its `barstate.islast` is true at the end of every history.
 - **`timenow`.** It is the chart's clock, which moves with each chart bar, also
-  with one that has no trades (`a_request_reads_the_timenow_of_the_chart`). A
+  with one that has no trades (`a_request_reads_the_timenow_of_the_chart`), and
+  with each clock that the host supplies (`a_request_reads_the_supplied_clock`). A
   live requested bar keeps the clock of its last chart bar, and one that ran as
-  history that of the history's last bar. These follow from the bars alone, so a
-  program that has to run its bars again finds the same ones
-  (`a_closed_requested_bar_keeps_its_timenow`).
+  history has the run's clock, or else the close of the history's last bar. Once a tick
+  has supplied a clock, `timenow[n]` counts requested bars (*assumed*). All this
+  follows from the bars and the supplied clocks alone, so a
+  program that has to run its bars again finds the same values
+  (`a_closed_requested_bar_keeps_its_timenow`,
+  `a_closed_requested_bar_keeps_its_supplied_clock`).
 - **Requested closing times.** On the chart's own symbol,
   `request.security(syminfo.tickerid, "D", time_close)` reads the requested
   bar's closing timestamp. History offsets count requested bars. A

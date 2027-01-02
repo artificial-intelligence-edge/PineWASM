@@ -3753,6 +3753,7 @@ fn realtime_trace_is_included_in_the_preallocation_budget() {
                 volume: 1.0,
                 time: 1_577_923_200_000,
                 trading_day: None,
+                time_now: None,
                 is_bar_close: true,
             }],
         }),
@@ -3806,6 +3807,7 @@ fn realtime_preallocation_reserves_synthesized_identity_lanes() {
             volume: 1.0,
             time: next_time,
             trading_day: Some(synthetic.fallback_trading_day_for_time(next_time)),
+            time_now: None,
             is_bar_close: true,
         }],
     };
@@ -10112,6 +10114,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: crate::SYNTHETIC_EPOCH_MS + bar_index as i64 * crate::MS_PER_DAY,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
@@ -10139,6 +10142,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         volume: 1.0,
                         time: 1_700_006_400_000,
                         trading_day: Some(1_699_920_000_000),
+                        time_now: None,
                         is_bar_close: true,
                     },
                     Tick {
@@ -10150,6 +10154,7 @@ fn realtime_trading_day_uses_tick_identity_on_append_and_preserves_existing_reru
                         volume: 1.0,
                         time: derived_time,
                         trading_day: None,
+                        time_now: None,
                         is_bar_close: true,
                     },
                 ],
@@ -10702,6 +10707,7 @@ mod day_session_buckets;
 mod dynamic_requests;
 #[path = "tests/exchange_timezones.rs"]
 mod exchange_timezones;
+mod host_clock;
 #[path = "tests/pivots_runtime.rs"]
 mod pivots_runtime;
 #[path = "tests/random_seed.rs"]
@@ -28953,6 +28959,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     volume: 1.0,
                     time: 0,
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: false,
                 },
                 Tick {
@@ -28964,6 +28971,7 @@ fn profile_accumulates_across_realtime_ticks() {
                     volume: 1.0,
                     time: 0,
                     trading_day: None,
+                    time_now: None,
                     is_bar_close: true,
                 },
             ],
