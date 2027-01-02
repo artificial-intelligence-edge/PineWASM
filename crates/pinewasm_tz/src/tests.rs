@@ -107,6 +107,13 @@ mod bundled {
                     their_offset(&theirs, second),
                     "{name} at {second}"
                 );
+                let instant = Timestamp::from_second(second).unwrap();
+                let info = theirs.to_offset_info(instant);
+                assert_eq!(
+                    bundled_abbreviation(name, second),
+                    Some(info.abbreviation()),
+                    "zone designation for {name} at {second}"
+                );
                 checked += 1;
             }
         }

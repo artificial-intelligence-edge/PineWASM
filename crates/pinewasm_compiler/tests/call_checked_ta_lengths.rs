@@ -375,7 +375,7 @@ fn an_illegal_default_without_a_carried_calculation_is_refused() {
     const EVERY: &[&str] = &[
         "rsi", "wma", "sma", "ema", "rma", "hma", "vwma", "highest", "median", "change",
     ];
-    const FIXED: &[&str] = &["rsi", "wma", "rma", "hma", "change"];
+    const FIXED: &[&str] = &["rsi", "wma", "rma", "hma"];
     let long = format!("ta.F(close, n{})", " + n".repeat(20));
     let helper = "f(series int l) =>\n    ta.F(close, l)\n";
     for (prelude, call, refused) in [

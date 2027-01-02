@@ -400,7 +400,7 @@ impl<'r> Analyzer<'r> {
 
     /// `log.info/warning/error(formatString, arg0, ...)`. The format
     /// string must be `string`; substitution arguments are `str.format`-style
-    /// stringable scalars. Produces a [`HirStmt::Log`]; allowed anywhere a
+    /// stringable scalars or arrays of them. Produces a [`HirStmt::Log`]; allowed anywhere a
     /// statement is (including function bodies and `if` branches).
     pub(crate) fn analyze_log_call(
         &mut self,
@@ -462,22 +462,19 @@ impl<'r> Analyzer<'r> {
                 "expected a format string",
             );
         }
-        // Scalar substitutions exclude colors. Array
-        // substitutions need separate runtime formatting support.
         let mut sub_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in &args[1..] {
             let hir = self.analyze_expr(&a.value);
-            let stringable = is_numeric(&hir.ty) || matches!(hir.ty, Type::Bool | Type::String);
-            if !hir.ty.is_error() && !stringable {
+            if !hir.ty.is_error() && !format_substitution(&hir.ty) {
                 self.error(
                     codes::E0205,
                     format!(
-                        "`log.{}` substitution argument must be a scalar value, found {}",
+                        "`log.{}` substitution argument must be a number, bool, string, or an array of them, found {}",
                         level.member(),
                         hir.ty.describe()
                     ),
                     a.value.span(),
-                    "expected a number, bool, or string",
+                    "use a number, bool, string, or an array of them",
                 );
             }
             sub_args.push(hir);
