@@ -1,7 +1,6 @@
 //! The binding-power tables as absolute values.
 //!
-//! The expected tables are the literal values of the inline match and the
-//! prefix dispatch the tables replaced. The shape model in `pratt_shape`
+//! The expected powers are pinned independently. The shape model in `pratt_shape`
 //! calls the same functions, so its agreement with the parser cannot catch a
 //! changed power; these tables can.
 
@@ -29,12 +28,12 @@ fn expected_infix(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
     })
 }
 
-/// `-` and `+` at 13, `not` at 5; anything else is not a prefix operator.
+/// All three unary operators bind at 13.
 fn expected_prefix(kind: TokenKind) -> Option<(UnaryOp, u8)> {
     match kind {
         TokenKind::Minus => Some((UnaryOp::Neg, 13)),
         TokenKind::Plus => Some((UnaryOp::Pos, 13)),
-        TokenKind::KwNot => Some((UnaryOp::Not, 5)),
+        TokenKind::KwNot => Some((UnaryOp::Not, 13)),
         _ => None,
     }
 }

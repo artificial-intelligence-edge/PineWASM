@@ -737,6 +737,27 @@ fn modulo_on_bools_is_rejected() {
 }
 
 #[test]
+fn not_checks_its_operand_before_the_comparison() {
+    for expr in ["not close > 0", "not 3 == 4", "not close[1] <= open"] {
+        let (_, diagnostics) = check(&format!("indicator(\"N\")\nplot({expr} ? 1 : 0)\n"));
+        let error = diagnostic_with_code(&diagnostics, "E0207");
+        assert!(
+            error.message.contains("unary `not` requires bool"),
+            "{expr}: {diagnostics:?}"
+        );
+    }
+    for expr in [
+        "not (close > 0)",
+        "not (3 == 4)",
+        "not (close[1] <= open)",
+        "not true == false",
+    ] {
+        let (_, diagnostics) = check(&format!("indicator(\"N\")\nplot({expr} ? 1 : 0)\n"));
+        assert!(!has_errors(&diagnostics), "{expr}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn unary_minus_preserves_int_and_rejects_bool() {
     let (dump, diagnostics) = check("indicator(\"N\")\nx = -3\ny = -3.5\nplot(y)\n");
     assert!(
