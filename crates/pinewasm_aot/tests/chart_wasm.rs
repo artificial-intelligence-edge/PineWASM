@@ -3553,6 +3553,30 @@ fn a_ta_parameter_the_module_cannot_use_is_handed_back() {
     assert_eq!((chart.status, chart.err_bar), (status::ABI_MISMATCH, 20));
 }
 
+/// A median, a mode or a pivot runs in a linked chart only in a request, which
+/// the module's host works out. A missing length or width gives the
+/// interpreter's values there.
+#[test]
+fn requested_windows_without_a_length_match_in_linked_charts() {
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(close, n)",
+        "ta.pivothigh(n, n)",
+        "ta.pivotlow(close, 1, n)",
+    ] {
+        for timeframe in ["timeframe.period", "\"1W\""] {
+            for length in ["bar_index % 4 + 1", "(bar_index % 7 + 3) / 2"] {
+                let source = format!(
+                    "//@version=6\nindicator(\"L\")\n\
+                     int n = bar_index < 3 or bar_index % 7 == 5 ? na : {length}\n\
+                     plot(request.security(syminfo.tickerid, {timeframe}, {call}))\n"
+                );
+                assert_source_matches(&source, &RunOptions::default(), &[4, 300]);
+            }
+        }
+    }
+}
+
 /// A history offset computed at run time that no history buffer holds stops
 /// the run in the module's own code. The linked host builds the
 /// interpreter's error for it, which names the offset and the limit. A

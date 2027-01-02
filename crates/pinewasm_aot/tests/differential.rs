@@ -5054,6 +5054,88 @@ fn runtime_windows_only_reject_invalid_lengths_when_the_call_executes() {
     }
 }
 
+/// Medians, modes and pivots run in the interpreter that the module imports,
+/// so a missing length or width gives the same values there.
+#[test]
+fn hosted_windows_without_a_length_match_the_vm() {
+    let data = synthetic_data(70);
+    for call in [
+        "ta.median(close, n)",
+        "ta.mode(bar_index % 3, n)",
+        "ta.pivothigh(n, n)",
+        "ta.pivotlow(close, 1, n)",
+    ] {
+        let program = compile_csil(&format!(
+            "//@version=6\nindicator('Hosted')\n\
+             int n = bar_index < 3 or bar_index % 7 == 5 ? na : bar_index % 4 + 1\nplot({call})\n"
+        ));
+        let artifact = compile_program_to_wasm(&program).expect("a module");
+        assert_eq!(
+            artifact.layout.execution_mode,
+            ExecutionMode::InterpreterHosted
+        );
+        let expected = run(&program, &data, &RunOptions::default());
+        let actual = execute_hosted_wrapper(&artifact, &program, &data, &RunOptions::default());
+        assert!(expected.errors.is_empty(), "{:?}", expected.errors);
+        assert!(
+            plot_floats(&expected, 0).iter().flatten().count() > 5,
+            "{call}"
+        );
+        assert_eq!(actual.plots, expected.plots, "{call}");
+    }
+}
+
+/// Every other window stops on the first bar without a length, in the module's
+/// own code and in the interpreter that a `ta.range` imports.
+#[test]
+fn runtime_windows_stop_on_the_first_bar_without_a_length() {
+    let data = synthetic_data(12);
+    let options = RunOptions::default();
+    for call in [
+        "ta.sma(close, n)",
+        "ta.wma(close, n)",
+        "ta.vwma(close, n)",
+        "ta.highest(close, n)",
+        "ta.lowest(close, n)",
+        "ta.highest(n)",
+        "ta.lowest(n)",
+        "ta.range(close, n)",
+        "ta.change(close, n)",
+        "ta.change(bar_index, n)",
+        "(ta.change(bar_index % 3 == 0, n) ? 1 : 0)",
+        "ta.mom(close, n)",
+        "ta.roc(close, n)",
+    ] {
+        // The second length is a float in the module: it can keep a fraction.
+        for length in ["2", "(bar_index % 7 + 3) / 2"] {
+            let context = format!("{call}: {length}");
+            let program = compile_csil(&format!(
+                "//@version=6\nindicator('Missing length')\n\
+                 int n = bar_index == 6 or bar_index == 9 ? na : {length}\nplot({call})\n"
+            ));
+            let expected = run(&program, &data, &options);
+            let error = &expected.errors[0];
+            assert_eq!(
+                error.kind,
+                pinewasm_vm::RuntimeErrorKind::InvalidTaLength,
+                "{context}"
+            );
+            assert_eq!(error.bar_index, Some(6), "{context}");
+            if call.starts_with("ta.range") {
+                let artifact = compile_program_to_wasm(&program).expect("a module");
+                let actual = execute_hosted_wrapper(&artifact, &program, &data, &options);
+                assert_eq!(actual.errors, expected.errors, "{context}");
+                continue;
+            }
+            let aot = compile_program(&program).expect("native chart lowering");
+            let actual = run_aot(&aot, &program, &data, &options);
+            assert_eq!(actual.status, status::ABI_MISMATCH, "{context}");
+            assert_eq!(Some(actual.err_bar), error.bar_index, "{context}");
+            assert_eq!(Some(actual.err_pc), error.instruction_offset, "{context}");
+        }
+    }
+}
+
 /// `calls` call sites of a run-time average, summed into one plot.
 fn many_runtime_windows(func: &str, calls: usize) -> pinewasm_csil::CsilProgram {
     let mut source = String::from(

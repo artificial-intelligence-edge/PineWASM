@@ -16855,6 +16855,15 @@ impl Vm {
                     Value::Int(value) if (1..=i64::from(MAX_WINDOW_LENGTH)).contains(&value) => {
                         value as usize
                     }
+                    // A window of no values records the source and gives `na`.
+                    Value::Na
+                        if matches!(
+                            func,
+                            TaFunc::Median | TaFunc::MedianInt | TaFunc::Mode | TaFunc::ModeInt
+                        ) =>
+                    {
+                        0
+                    }
                     _ => {
                         return Err(self.fail(
                             RuntimeErrorKind::InvalidTaLength,
@@ -16894,6 +16903,8 @@ impl Vm {
                         {
                             value as u32
                         }
+                        // A missing width asks for no bars.
+                        Value::Na => 0,
                         Value::Int(value) => {
                             return Err(self.fail(
                                 RuntimeErrorKind::InvalidTaLength,
