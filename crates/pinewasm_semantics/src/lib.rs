@@ -142,6 +142,8 @@ pub fn analyze_library_declaration(
             "keep only the library declaration",
         );
     }
+    // The library's own flag decides, also for exports the script never uses.
+    analyzer.check_library_request_exports(program);
     (analyzer.library_declaration, analyzer.diagnostics.finish())
 }
 
@@ -1771,6 +1773,40 @@ impl<'r> Analyzer<'r> {
         self.scopes.len() > 1
     }
 
+    /// The exception for non-exported helper functions does not apply to
+    /// a request in an exported function or method. Even a constant
+    /// condition or global call site cannot lift that restriction.
+    fn check_library_request_exports(&mut self, program: &ast::Program) {
+        if self.library.is_none() || self.declared_dynamic_requests != Some(false) {
+            return;
+        }
+        for item in &program.items {
+            let ast::Item::FuncDef(def) = item else {
+                continue;
+            };
+            if !def.exported {
+                continue;
+            }
+            def.for_each_named_call(&mut |callee| {
+                // The footprint constructor is dispatched separately.
+                if callee.name == "request.footprint"
+                    || (callee.name.starts_with("request.")
+                        && self.registry.lookup_function(&callee.name).is_some())
+                {
+                    self.error(
+                        codes::E0242,
+                        format!(
+                            "library export `{}` cannot call `{}` when the library sets `dynamic_requests = false`",
+                            def.name.name, callee.name
+                        ),
+                        callee.span,
+                        "move the request outside the export or enable dynamic requests in the library",
+                    );
+                }
+            });
+        }
+    }
+
     /// Whether the script's declaration leaves dynamic requests on: the
     /// default, unless `indicator`, `strategy` or `library` passes
     /// `dynamic_requests = false`.
@@ -2284,6 +2320,8 @@ impl<'r> Analyzer<'r> {
                 }
             }
         }
+
+        self.check_library_request_exports(program);
 
         // Attach the `//@strategy_alert_message ...` annotation (parsed in the
         // parser, carried on the Program) as strategy metadata. It is meaningful
