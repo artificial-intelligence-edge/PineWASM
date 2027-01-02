@@ -3914,7 +3914,8 @@ pub enum HirExprKind {
     /// `Name.copy(obj)` — a shallow copy: a NEW handle whose field values are
     /// copied from `obj`. `type_id` indexes [`HirProgram::object_types`]; `obj`
     /// evaluates to the source object handle. The expression's `ty` is
-    /// [`Type::Object`].
+    /// [`Type::Object`]. A copy of an `na` drawing is `na`; a copy of any other
+    /// `na` object is a structured runtime error.
     CopyObject {
         type_id: u32,
         obj: Box<HirExpr>,
@@ -3944,15 +3945,16 @@ pub enum HirExprKind {
     /// registry, running deterministic oldest-first GC if the max count is
     /// exceeded. Evaluates to the same object handle (`ty` = the drawing's
     /// [`Type::Object`]). `chart.point.new` does NOT wrap in this node — a point
-    /// is not registered.
+    /// is not registered. `<ns>.copy(id)` wraps a [`HirExprKind::CopyObject`]
+    /// instead; when that is `na`, nothing is registered and the value is `na`.
     RegisterDrawing {
         kind: DrawKind,
         inner: Box<HirExpr>,
     },
     /// `<ns>.delete(id)` — remove a drawing object from its kind's live
     /// registry. A void expression (used as a bare statement); `id` evaluates
-    /// to the drawing handle. An `na` receiver is a structured runtime error;
-    /// deleting an id that is not (or no longer) live is a no-op.
+    /// to the drawing handle. Deleting an `na` id, or an id that is not (or no
+    /// longer) live, is a no-op.
     DeleteDrawing {
         kind: DrawKind,
         id: Box<HirExpr>,
@@ -3960,8 +3962,9 @@ pub enum HirExprKind {
     /// `<ns>.set_<field>(obj, value)` — a drawing setter: write field
     /// `field_idx` of `obj` and produce **void** (used as a bare statement).
     /// The expression form of [`HirStmt::SetField`] so the setter can flow
-    /// through the analyzer's expression-centric drawing dispatch. An `na`
-    /// receiver is a structured runtime error.
+    /// through the analyzer's expression-centric drawing dispatch. The write
+    /// itself is a structured runtime error on an `na` receiver, so the
+    /// analyzer evaluates this node only when the drawing is not `na`.
     SetFieldExpr {
         obj: Box<HirExpr>,
         field_idx: u32,
@@ -3977,7 +3980,8 @@ pub enum HirExprKind {
     /// [`HirExprKind::SetFieldExpr`] precisely so the receiver (which may be a
     /// side-effecting `<ns>.new(...)`) is not re-evaluated per field. An `na`
     /// receiver is a structured runtime error (each underlying field write
-    /// checks it). `recv_slot` is a hidden series slot that captures the
+    /// checks it), so the analyzer tests the drawing as for
+    /// [`HirExprKind::SetFieldExpr`]. `recv_slot` is a hidden series slot that captures the
     /// evaluated receiver so the MIR lowering can re-read the handle for each
     /// field write without re-evaluating `obj`.
     SetFields {
@@ -4011,9 +4015,11 @@ pub enum HirExprKind {
     /// — write one or more attributes of the cell at
     /// `(column, row)` of table `obj`. `obj` is evaluated **once** into
     /// `recv_slot`; `column`/`row` are `int` expressions; each write pairs a
-    /// [`CellAttr`] with its value expression. Produces **void**. An `na`
-    /// receiver or an out-of-range `(column, row)` (against the table's declared
-    /// `columns`×`rows`) is a structured runtime error (never a panic).
+    /// [`CellAttr`] with its value expression. Produces **void**. An
+    /// out-of-range `(column, row)` (against the table's declared
+    /// `columns`×`rows`) is a structured runtime error (never a panic), and so
+    /// is an `na` receiver of `table.cell`. `table.cell_set_<attr>` does nothing
+    /// on an `na` or deleted table.
     SetCell {
         obj: Box<HirExpr>,
         recv_slot: SeriesSlot,
@@ -4024,7 +4030,8 @@ pub enum HirExprKind {
     /// `table.clear(t, start_column, start_row, end_column?, end_row?)`
     /// — clear every cell in the inclusive `(sc,sr)`..=`(ec,er)` range of
     /// table `obj` (defaulting the end coordinates to the start). Produces
-    /// **void**. `na` receiver / out-of-range coordinates are structured errors.
+    /// **void**. Out-of-range coordinates are structured errors, also on a
+    /// deleted table. An `na` receiver is a no-op.
     ClearCells {
         obj: Box<HirExpr>,
         recv_slot: SeriesSlot,
@@ -4035,7 +4042,8 @@ pub enum HirExprKind {
     },
     /// `table.merge_cells(t, start_column, start_row, end_column, end_row)`
     /// — mark the rectangular span a merged region. Produces
-    /// **void**. `na` receiver / out-of-range coordinates are structured errors.
+    /// **void**. Out-of-range coordinates are structured errors. An `na` or
+    /// deleted table is a no-op.
     MergeCells {
         obj: Box<HirExpr>,
         recv_slot: SeriesSlot,

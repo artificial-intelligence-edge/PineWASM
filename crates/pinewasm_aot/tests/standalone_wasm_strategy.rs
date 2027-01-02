@@ -1978,7 +1978,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
         )),
         "line, user-defined type fields"
     );
-    // Only the getter's implicit guard is suppressed. An explicit test of
+    // A setter names itself through its field write, not through its guard.
+    assert_eq!(
+        feature_of(&gated(
+            "var label t = na\nlabel.set_y(t, close)\nx = label.get_y(t)\n"
+        )),
+        feature_of(&gated("var label t = na\nx = label.get_y(t)\n"))
+    );
+    // Only the implicit guards of getters, setters and copies are
+    // suppressed. An explicit test of
     // a possibly retired drawing id still needs the host.
     assert_eq!(
         feature_of(&gated(
@@ -3297,9 +3305,37 @@ fn line_field_count(program: &pinewasm_csil::CsilProgram) -> u32 {
 
 #[test]
 fn erased_drawings_match_the_interpreter_bar_for_bar() {
+    assert_erased_drawings_match(DRAWING_STRATEGY, compile_strategy_standalone_wasm);
+
+    let program = compile_csil(DRAWING_STRATEGY);
+    let wasm = compile_strategy_standalone_wasm(DRAWING_STRATEGY);
+    // One line per bar at most, `field_count` elements each, against the
+    // default 4,000,000-element budget and the 1,000,000-object cap.
+    let fields = u64::from(line_field_count(&program));
+    assert_eq!(
+        capabilities(&wasm)["max_bars"].as_u64(),
+        Some((4_000_000 / fields).min(1_000_000))
+    );
+}
+
+/// Setters on every bar, also before the first line exists, and copies are
+/// erased like the line itself when the module keeps only what its orders and
+/// plots need.
+#[test]
+fn erased_setters_on_na_drawings_match_the_interpreter() {
+    let source = format!(
+        "{DRAWING_STRATEGY}line.set_x2(x, bar_index)\nx.set_xy1(bar_index - 1, close)\n\
+         line.set_color(x, bull ? color.green : color.red)\n\
+         x.set_second_point(chart.point.from_index(bar_index, high))\n\
+         var table t = na\nt.set_bgcolor(color.red)\nc = x.copy()\nc.set_y1(low)\n"
+    );
+    assert_erased_drawings_match(&source, compile_strategy_sliced);
+}
+
+fn assert_erased_drawings_match(source: &str, emit: fn(&str) -> Vec<u8>) {
     let bars = synthetic_bars();
     let data = market_data(&bars);
-    let program = compile_csil(DRAWING_STRATEGY);
+    let program = compile_csil(source);
     let expected = run(&program, &data, &RunOptions::default());
     assert!(expected.errors.is_empty(), "{:?}", expected.errors);
     let strategy = expected.strategy.as_ref().expect("strategy outcome");
@@ -3312,23 +3348,15 @@ fn erased_drawings_match_the_interpreter_bar_for_bar() {
     // output has no alert field, so nothing is compared or lost there.
     assert!(!expected.alerts.is_empty(), "the fixture must fire alerts");
 
-    let wasm = compile_strategy_standalone_wasm(DRAWING_STRATEGY);
+    let wasm = emit(source);
     pinewasm_aot::audit_standalone_wasm(&wasm).expect("standalone audit");
-    // One line per bar at most, `field_count` elements each, against the
-    // default 4,000,000-element budget and the 1,000,000-object cap.
-    let fields = u64::from(line_field_count(&program));
-    assert_eq!(
-        capabilities(&wasm)["max_bars"].as_u64(),
-        Some((4_000_000 / fields).min(1_000_000))
-    );
-
     // Posture, from the OUT signal document.
     let out = StandaloneWasm::new(&wasm)
         .evaluate(&wire(&bars))
         .expect("evaluate");
     let signals = posture_signals(&out, &bars, bars.len());
     let aot = posture_lane(&signals, &bars);
-    let reference = interpreter_posture(DRAWING_STRATEGY, &data);
+    let reference = interpreter_posture(source, &data);
     for (bar, (a, e)) in aot.iter().zip(&reference).enumerate() {
         assert_eq!(a, e, "posture diverges at bar {bar}");
     }

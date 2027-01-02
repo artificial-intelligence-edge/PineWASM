@@ -763,6 +763,20 @@ setters to `SET_FIELD`, getters to `GET_FIELD`, and `.copy` to `COPY_OBJECT`.
 A setter of several fields pushes the handle and the value for every field
 before its first `SET_FIELD`, and then writes the last field first. Its values
 therefore read the drawing as it was before the call.
+
+`GET_FIELD` and `SET_FIELD` raise `NaFieldAccess` on an `na` handle, so the
+compiler puts a test in front of them: a getter lowers to `na(id) ? na : …`, and
+a setter writes only when `na(id)` is false. The id and the arguments are
+evaluated before the test. The function form of a setter on a `<ns>.new(...)`
+call has no test.
+
+`.copy` has no test, because `na(id)` is also true for a deleted drawing, and a
+deleted drawing can still be copied. `COPY_OBJECT` of a drawing type pushes `na`
+for an `na` handle, and `REGISTER_DRAWING` passes that `na` on and registers
+nothing. `COPY_OBJECT` copies the fields of a deleted or evicted drawing like
+those of a live one. `chart.point` is not a registered drawing, so
+`chart.point.copy` of an `na` point raises `NaFieldAccess`.
+
 The drawing namespaces add **no new opcodes** — they are new `DrawKind`
 variants flowing through the existing `REGISTER_DRAWING`/`DELETE_DRAWING`
 tags, so `table.new`/`polyline.new`/`linefill.new` and their setters/getters
@@ -791,8 +805,19 @@ per-cell 2D grid, which is stored **out-of-line** keyed by the table handle
 and each `table.cell_set_<attr>(...)` (one attribute). `CLEAR_CELLS` and
 `MERGE_CELLS` each pop `end_row`, `end_column`, `start_row`, `start_column`,
 then the table handle, and respectively remove or merge-flag every cell in the
-inclusive range. An `na` receiver raises `NaFieldAccess`; an out-of-range
-`(column, row)` raises `CollectionIndexOutOfBounds` — never a panic. Each pushes
+inclusive range. An out-of-range `(column, row)` on a live table raises
+`CollectionIndexOutOfBounds` — never a panic. Without a live table they write
+nothing:
+
+- On an `na` table, `SET_CELL` with every attribute (`table.cell`) raises
+  `NaFieldAccess`. `SET_CELL` with one attribute, `CLEAR_CELLS` and
+  `MERGE_CELLS` do nothing.
+- On a deleted table, `SET_CELL` with every attribute and `CLEAR_CELLS` still
+  check their coordinates against the size of the table. The others do nothing.
+- On a table that a later table at the same position replaced, all three do
+  nothing.
+
+Each pushes
 a placeholder `na` for the void mutator's discard. The cell grid rides along
 with the drawing registry through realtime snapshot/rollback and is serialized
 under `drawings.tables[i].cells` (see runtime.md). **Metering:** `SET_CELL` costs `attrs.len()` units (min 1); the range
@@ -1380,15 +1405,15 @@ Semantics are as implemented by `pinewasm_vm`.
 | `FILL_COLOR fill_slot color_count` | fill slot, declared color-channel count | N→0 | Pop and record N color-or-`na` channels for the declared `fill(...)` band. |
 | `RUNTIME_ERROR` | — | 1→0 | Pop a string message and abort at this bar/instruction with `RuntimeErrorKind::UserError`; an `na` message becomes empty text. Earlier completed bars retain their output. |
 | `NEW_OBJECT type_id field_count` | object-type id, field count | field_count→1 | Pop `field_count` field values (declaration order; the last field on top), allocate a fresh `HeapObj::Object { type_id, fields }`, and push its `Value::Ref` handle. The validator checks `field_count` against `object_types[type_id].field_count`. Growth past the budget raises `CollectionLimitExceeded`. **Metering:** costs `field_count` units. |
-| `COPY_OBJECT type_id` | object-type id | 1→1 | Pop an object handle and push a NEW handle whose field values are shallow-copied. An `na` source raises `NaFieldAccess`. **Metering:** costs the source's field count. |
+| `COPY_OBJECT type_id` | object-type id | 1→1 | Pop an object handle and push a NEW handle whose field values are shallow-copied. An `na` source gives `na` for a drawing type and raises `NaFieldAccess` for any other type. **Metering:** costs the source's field count. |
 | `GET_FIELD field_idx` | field index | 1→1 | Pop an object handle and push field `field_idx`. An `na` object raises `NaFieldAccess`. **Metering:** costs 1 unit. |
 | `SET_FIELD field_idx` | field index | 2→0 | Pop the value (top) then the object handle, and write field `field_idx`. An `na` object raises `NaFieldAccess`. **Metering:** costs 1 unit. |
-| `REGISTER_DRAWING kind` | drawing kind | 1→1 | Pop a freshly built drawing handle, register it live for `kind` (oldest-first GC past the kind's max count), and push the same handle. **Metering:** costs 1 unit. |
+| `REGISTER_DRAWING kind` | drawing kind | 1→1 | Pop a freshly built drawing handle, register it live for `kind` (oldest-first GC past the kind's max count), and push the same handle. An `na` operand (a copy of an `na` drawing) registers nothing and is pushed back. **Metering:** costs 1 unit. |
 | `DELETE_DRAWING kind` | drawing kind | 1→0 (+1 `na`) | Pop a drawing handle, remove it from `kind`'s live registry (no-op if absent), and push a placeholder `na`. An `na` receiver is a no-op. **Metering:** costs 1 unit. |
 | `READ_DRAWINGS_ALL kind` | drawing kind | 0→1 | Take no operand; build and push a fresh `array<drawing>` (a heap `Ref`) of `kind`'s live objects in creation order — the runtime of the `line.all`/`label.all`/`box.all`/`table.all`/`polyline.all`/`linefill.all` accessors. **Metering:** costs the live-object count (it copies that many handles); the heap cap bounds the array. |
-| `SET_CELL attrs` | cell-attribute list | (3+N)→0 (+1 `na`) | Pop N attribute values (last on top), then `row`, `column`, then the table handle; write each attribute of the cell at `(column, row)` of the out-of-line grid. `na` receiver → `NaFieldAccess`; out-of-range coordinate → `CollectionIndexOutOfBounds`. **Metering:** costs N units (min 1). |
-| `CLEAR_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; remove every cell in the inclusive range. `na`/out-of-range as above. **Metering:** costs 1 unit. |
-| `MERGE_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; mark every cell in the span merged. `na`/out-of-range as above. **Metering:** costs 1 unit. |
+| `SET_CELL attrs` | cell-attribute list | (3+N)→0 (+1 `na`) | Pop N attribute values (last on top), then `row`, `column`, then the table handle; write each attribute of the cell at `(column, row)` of the out-of-line grid. `na` receiver → `NaFieldAccess` with every attribute, no effect with one; out-of-range coordinate → `CollectionIndexOutOfBounds`. See "Table cells" for deleted and replaced tables. **Metering:** costs N units (min 1). |
+| `CLEAR_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; remove every cell in the inclusive range. An `na` receiver has no effect; out-of-range as above. **Metering:** costs 1 unit. |
+| `MERGE_CELLS` | — | 5→0 (+1 `na`) | Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table handle; mark every cell in the span merged. An `na` receiver has no effect; out-of-range as above. **Metering:** costs 1 unit. |
 | `LOG level argc` | log level, arg count | argc→0 | Pop `argc` operands (format string deepest, args on top), render via `str.format` rules, and append a `LogEntry` (`level`, current bar, message). **Metering:** costs `argc` units. When an argument is an array, it also costs the length in bytes of the format and of the finished message, and each use of an array in the format costs its element count times (1 + the length of its number pattern). |
 | `ALERT` | — | 2→0 | Pop `freq` then `message`; append an `AlertEvent` honoring the `alert.freq_*` firing rules (once-per-bar dedup is per call site, keyed by pc). **Metering:** costs 1 unit. |
 | `ALERT_CONDITION` | — | 3→0 | Pop `message`, `title`, then a bool `condition`; append an `AlertEvent` (freq `once_per_bar_close`) only when `condition` is true. **Metering:** costs 1 unit. |

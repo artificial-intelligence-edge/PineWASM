@@ -96,7 +96,7 @@ LimitRequest	0	0
 ReadDynamicRequest	0	0
 [CsilInstr never exercised] ReadRequestProgram BuildFootprint BuildFootprintRequest ReadPivotLevels ReadTimeTf FootprintRowByPrice WindowExtremumDynamic WindowPivotDynamic IntDiv VisualColor FillColor ReadDrawingsAll SetCell ClearCells MergeCells ReadDynamicSecurity ReadLowerTfProgram LimitRequest ReadDynamicRequest
 [PureFunc] 79 variants, 48 exercised, 31 never exercised
-Na	7	78
+Na	8	78
 Nz	3	516
 MathAbs	2	358
 MathSign	2	398
@@ -337,7 +337,7 @@ chart	native	f7bd3913849f46f46cbc63befaa016064f95bba5fb91acf46f705085f64ba264	6	
 strategy	refused:StandaloneWasmNoDesignatedPlot
 indicator	ok	431ec7ae2d68fe962413ba7b0b0d18c1fcc22d4681df89468cba63bc5408df56	284	b8dfcac3c5b8cac34a097428dac1dd77ee853a17a174bf151abd82cd1619cabf
 P	fixture:compile-pass/str_format_number.pine
-chart	native	127481bba150c1ef8707ebf79ebc83037da0815fc77712dffb4a47cf2cce840d	22	5228a198d666af9a1d5c2cdc1cb5343f418cf3f07cd1c40c8af18c016a147748
+chart	native	5355e9a5fa49a67ba19561b6f8f66ba844ef3cd58a3fb50866fe8176b05f92a8	22	47751400af568cbbcc1f748582613e269493069a80ffa1c4a98d30a2d3e0f547
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/strategy_basic.pine
@@ -382,7 +382,7 @@ chart	native	ff10f7b0b38cfb9ca8a3177e624d6732e185cc8eca81f23e04cbbf518d0f093d	6	
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/udt_field_series.pine
-chart	native	d72c66f126bd5df771aaa0131b2e366f3cfc870bf8688e8e086612b1b2f54dfe	6	f70ff84577a0817c7103bc28d1abeed321c66b76dc97317a52d4979743eedea2
+chart	native	10427ea43bcf98ed64ce78b61fae3773391b0acad23d8a061550ba1afc843346	6	3b18e610c7f183421888e4ddcb7e3d32181a789e72b6423551b6441102a0d5c1
 strategy	refused:StandaloneWasmNotStandalone
 indicator	refused:StandaloneWasmNotStandalone
 P	fixture:compile-pass/udt_methods.pine
@@ -44278,28 +44278,28 @@ F	fixture:compile-pass/runtime_window_averages.pine	indicator
 282	7099	4592a99c0b926a75
 283	164	94d2184d80584f0d
 F	fixture:compile-pass/str_format_number.pine	chart
-0	408	1a8088cb3da8ee8b
-1	268	5f4f07b8db9ea6ea
-2	100	7779cc6f590cbf25
-3	185	4c17d6defd8c7fc9
-4	185	07e0ff4c2a1b9c46
-5	185	ff711085d701f3d2
-6	130	46aed4f54ad58bf8
-7	130	ed042bbd66f16e34
-8	130	344f54037bb7edc6
-9	65	04880b94a3b23312
-10	65	bd66b769395c33a3
-11	65	7f0f50cd4da8ee3c
-12	42	e9734603aa408502
-13	42	ecb8e4073024804d
-14	42	38c8ea24eb6febf5
+0	416	23391dfc34de156d
+1	270	af92313436cadde4
+2	100	9dabfb2012c99dc7
+3	185	60605ff99d7c6327
+4	185	71fa45a83fc5979e
+5	185	fee9a5d550b66ba6
+6	130	270514d81b101a5a
+7	130	1dd360b275e65657
+8	130	2283f4a66e1728c6
+9	65	558b94671e486823
+10	65	6ee4c2d6680e437c
+11	65	0d09f95a7a4eb80e
+12	42	83e0f9bffdd41f82
+13	42	42ecb913c3a5ba66
+14	42	fb7e14965ca572ff
 15	222	245ed28bee1fdce8
 16	236	d1ecab323452ed83
-17	338	c2528a87903078a3
+17	338	3f8884e1236169d4
 18	25	dc0e4a2bbcf119bf
 19	18	3e5647ee0b6d69ad
-20	46	d21a066a48ee2c4d
-21	6598	ca7efec68ba70473
+20	46	42e52d8e3ae920f5
+21	7330	d696cbd0c6dfefa9
 F	fixture:compile-pass/strategy_basic.pine	chart
 0	4	ffa2edca2d3a0ef8
 1	4	37a5b89b8f209f43
@@ -47401,12 +47401,12 @@ F	fixture:compile-pass/udt.pine	chart
 4	46	372da60953ac024a
 5	8605	546551bff75c4847
 F	fixture:compile-pass/udt_field_series.pine	chart
-0	523	c266647a21b8cd93
-1	171	2ab62cf8a5d938ba
+0	531	4360bd85ac577609
+1	173	fbc28b5ec9c00fa7
 2	25	dc0e4a2bbcf119bf
 3	18	146b21f9c7ecba6b
-4	46	ac1d2a63bd3e651b
-5	6286	a938c1089e928c09
+4	46	d2ffddc47d8603fb
+5	6865	eeecd730c6c5f816
 F	fixture:compile-pass/udt_methods.pine	chart
 0	848	db7ac0490499a666
 1	171	82e71aa214b11b3e

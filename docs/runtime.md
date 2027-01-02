@@ -1350,6 +1350,9 @@ does not match either one. The
 pins this distinction, with additional checks for aliases, maps,
 matrices, object fields and copies. Scalar comparisons still observe the
 displaced value as `na`, and its wire representation remains `null`.
+An alias of a deleted table keeps only the number of its columns and rows, which
+`table.cell` and `table.clear` check. It has no identity, so a collection search
+never finds it.
 
 The identity is assigned to the owning table object, preserved by in-process
 heap cloning, and copied into a retired value without retaining a heap root.
@@ -1686,8 +1689,12 @@ the live registry and heap on realtime rollback). The grid is **sparse** — onl
 cells written by `table.cell(...)` / `table.cell_set_<attr>(...)` /
 `table.merge_cells(...)` exist — and bounded by the table's declared
 `columns × rows` (validated at `table.new`); a `(column, row)` outside those
-bounds is a structured `CollectionIndexOutOfBounds` runtime error, and an `na`
-table receiver is a `NaFieldAccess` error — never a panic. Each cell holds the
+bounds is a structured `CollectionIndexOutOfBounds` runtime error — never a
+panic. `table.cell` on a table variable that was never assigned is a
+`NaFieldAccess` error; the other cell functions do nothing there. On a deleted
+table all of them do nothing, but `table.cell` and `table.clear` still check
+their coordinates against its size. On a table that a later table at the same
+position replaced, they do nothing with any coordinates. Each cell holds the
 optional attributes `text`/`width`/`height`/`text_color`/`text_halign`/
 `text_valign`/`text_size`/`bgcolor`/`tooltip`/`text_font_family`/
 `text_formatting` plus a `merged` flag; `table.clear(start_column, start_row,
@@ -1762,8 +1769,11 @@ the drawing is still live. Deleting it or exceeding the drawing limit makes
 all aliases report missing, including earlier values held in history, arrays,
 matrices, maps or object fields. Getters return `na`, and setters and repeated
 deletes have no effect. Rolling back a live tick restores the live list, so
-the previous id works again if that tick alone removed it. Copying a deleted or
-evicted drawing raises a runtime error.
+the previous id works again if that tick alone removed it. A deleted or evicted
+drawing keeps its fields while a variable holds it, so its copy is a new live
+drawing with the same fields. A copy of an id that was never assigned is `na`
+and creates nothing. See "Drawings that are `na`" in
+[`language-support.md`](language-support.md).
 
 For two `line` IDs or two `label` IDs, `==` and `!=` compare identity.
 An alias names the same drawing. A copy has its own ID even if all its
@@ -4492,8 +4502,8 @@ from the optional host table — allocating a `volume_row` heap object per host
 row, the `rows` array, then the `footprint` object — and pushes its handle. Each
 `footprint.*`/`volume_row.*` accessor is a plain field read (`GET_FIELD`) over
 that object, so an **`na` receiver is a structured `NaFieldAccess` runtime
-error** (never a panic), like the drawing object setters. Drawing getters
-differ: on an `na` drawing id they return `na`.
+error** (never a panic). Drawing objects differ: on an `na` drawing id, getters
+return `na` and setters do nothing.
 `footprint.get_row_by_price(fp, price)` (the `FOOTPRINT_ROW_BY_PRICE` opcode)
 scans the footprint's rows and returns the first `volume_row` whose
 `[down_price, up_price]` range contains `price`, or `na`.

@@ -419,13 +419,13 @@ if bar_index == 1
 }
 
 #[test]
-fn every_value_runs_before_a_missing_drawing_stops_the_script() {
+fn every_value_runs_before_a_setter_skips_a_missing_drawing() {
     for (second, stops_with) in [
-        ("1.0", RuntimeErrorKind::NaFieldAccess),
-        // The second value fails first, so the call never reaches its writes.
+        ("1.0", None),
+        // The second value still runs, and fails.
         (
             "array.get(array.new<float>(), 3)",
-            RuntimeErrorKind::CollectionIndexOutOfBounds,
+            Some(RuntimeErrorKind::CollectionIndexOutOfBounds),
         ),
     ] {
         let result = execute(
@@ -433,6 +433,6 @@ fn every_value_runs_before_a_missing_drawing_stops_the_script() {
             &[],
         );
         let kinds: Vec<_> = result.runtime_errors.iter().map(|e| e.kind).collect();
-        assert_eq!(kinds, [stops_with], "{second}");
+        assert_eq!(kinds, Vec::from_iter(stops_with), "{second}");
     }
 }

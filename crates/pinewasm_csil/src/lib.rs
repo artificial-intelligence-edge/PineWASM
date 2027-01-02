@@ -1218,8 +1218,10 @@ pub enum CsilInstr {
         field_count: u32,
     },
     /// Pop an object handle and push a NEW handle whose field values are copied
-    /// (shallow copy). An `na` source is a structured runtime error. Metering:
-    /// costs the source object's field count.
+    /// (shallow copy). An `na` source gives `na` for a drawing type and is a
+    /// structured runtime error for any other type. A deleted or evicted
+    /// drawing is copied like a live one. Metering: costs the source object's
+    /// field count.
     CopyObject {
         type_id: u32,
     },
@@ -1252,8 +1254,8 @@ pub enum CsilInstr {
         kind: DrawKind,
     },
     /// Pop a drawing-object handle and remove it from `kind`'s live registry
-    /// (push nothing). An `na` receiver is a structured runtime error; deleting
-    /// an already-absent handle is a no-op. Metering: 1 unit.
+    /// (push nothing). Deleting an `na` handle, or one that is already absent,
+    /// is a no-op. Metering: 1 unit.
     DeleteDrawing {
         kind: DrawKind,
     },
@@ -1261,9 +1263,13 @@ pub enum CsilInstr {
     // ---- table cells -----------------------------------------------------
     /// Pop `attrs.len()` attribute values (last attr on top), then `row`, then
     /// `column`, then the table object handle, and write each attribute of the
-    /// cell at (`column`, `row`). Pushes nothing. An `na` receiver or an
-    /// out-of-range coordinate (against the table's declared `columns`×`rows`)
-    /// is a structured runtime error. Metering: `attrs.len()` units (min 1).
+    /// cell at (`column`, `row`). Pushes nothing. An out-of-range coordinate
+    /// (against the table's declared `columns`×`rows`) is a structured runtime
+    /// error, and so is an `na` receiver when `attrs` is every attribute
+    /// (`table.cell`). With one attribute an `na` or deleted table is a no-op.
+    /// With every attribute a deleted table only checks the coordinates. On a
+    /// table that another table replaced, this and the next two instructions do
+    /// nothing. Metering: `attrs.len()` units (min 1).
     /// See docs/ir.md (table cells).
     SetCell {
         #[serde(deserialize_with = "pinewasm_hir::deserialize_exact_vec")]
@@ -1271,12 +1277,13 @@ pub enum CsilInstr {
     },
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
     /// handle (table lowest), and clear every cell in the inclusive range.
-    /// Pushes nothing. `na` receiver / out-of-range = structured error.
+    /// Pushes nothing. Out-of-range = structured error, also for a deleted
+    /// table, which has no cells to clear. An `na` receiver is a no-op.
     /// Metering: 1 unit.
     ClearCells,
     /// Pop `end_row`, `end_column`, `start_row`, `start_column`, then the table
-    /// handle, and mark the span merged. Pushes nothing. `na` receiver /
-    /// out-of-range = structured error. Metering: 1 unit.
+    /// handle, and mark the span merged. Pushes nothing. Out-of-range =
+    /// structured error. An `na` or deleted table is a no-op. Metering: 1 unit.
     MergeCells,
 
     // ---- event streams ---------------------------------------------------

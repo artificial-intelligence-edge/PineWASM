@@ -5728,12 +5728,13 @@ fn sort_key_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
 
 /// Collection search preserves reference identity independently of scalar
 /// missingness: two displaced aliases can name the same table lifetime.
-/// Retired identities remain distinct from literal `na`. The existing missing-
+/// Retired identities remain distinct from literal `na`. A deleted table has
+/// no identity left and equals nothing, like `na`. The existing missing-
 /// value fallback is unchanged; scalar comparisons still normalize displaced
 /// aliases to `na` before applying their comparison policy.
 fn values_equal(a: &Value, b: &Value) -> bool {
     if let (Value::DisplacedTable(a), Value::DisplacedTable(b)) = (a, b) {
-        return a == b;
+        return a == b && host_exec::deleted_table_size(*a).is_none();
     }
     if a.is_na() || b.is_na() {
         return false;
@@ -10678,26 +10679,36 @@ impl Vm {
         row: &Value,
         pc: usize,
     ) -> Result<(i64, i64), RuntimeError> {
-        let (columns, rows) = match self.heap.get(h) {
-            Some(HeapObj::Object { fields, .. }) => {
-                let cols = match fields.get(1) {
-                    Some(Value::Int(n)) => *n,
-                    _ => 0,
-                };
-                let rows = match fields.get(2) {
-                    Some(Value::Int(n)) => *n,
-                    _ => 0,
-                };
-                (cols, rows)
-            }
-            _ => {
-                return Err(self.fail(
-                    RuntimeErrorKind::InvalidProgram,
-                    "table cell receiver is not a table object".into(),
-                    pc,
-                ))
-            }
+        let Some(size) = self.table_size(h) else {
+            return Err(self.fail(
+                RuntimeErrorKind::InvalidProgram,
+                "table cell receiver is not a table object".into(),
+                pc,
+            ));
         };
+        self.cell_coord(size, column, row, pc)
+    }
+
+    /// The declared `columns` and `rows` of the table `h`.
+    fn table_size(&self, h: HandleId) -> Option<(i64, i64)> {
+        let Some(HeapObj::Object { fields, .. }) = self.heap.get(h) else {
+            return None;
+        };
+        let size = |field: usize| match fields.get(field) {
+            Some(Value::Int(n)) => *n,
+            _ => 0,
+        };
+        Some((size(1), size(2)))
+    }
+
+    /// [`Self::table_cell_coord`] for a table of `columns` and `rows`.
+    fn cell_coord(
+        &self,
+        (columns, rows): (i64, i64),
+        column: &Value,
+        row: &Value,
+        pc: usize,
+    ) -> Result<(i64, i64), RuntimeError> {
         let col = match column {
             Value::Int(n) => *n,
             _ => {

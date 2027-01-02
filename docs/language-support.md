@@ -2874,14 +2874,51 @@ creations/mutations/deletions.
   (`table_id` on table members, `id` elsewhere). With the right number of
   arguments, an unknown or repeated name is `E0228`, and a named `table.clear`
   call that leaves `start_column` or `start_row` unbound is `E0204`. With a wrong
-  number, most members report `E0238` before they check the names. A getter
-  on an `na` object returns `na`, and a delete does nothing. A setter or a
-  table-cell function on an id that holds no object, and a setter on a deleted
-  table, are structured **runtime** errors, `NaFieldAccess` (never a panic). A
-  setter on any other deleted drawing has no effect. A bare `na` as the object
-  follows the same rules as a variable that holds `na`.
+  number, most members report `E0238` before they check the names. An `na`
+  object is no error, except for `table.cell` (see below). A bare `na` as the object follows the same rules as a variable that
+  holds `na`.
 
 See `tests/compile-pass/drawings.pine`.
+
+**Drawings that are `na`.** A script can declare `var line l = na`, create the
+line on a later bar and call its setters on every bar:
+
+```pine
+var line l = na
+if bar_index == 1
+    l := line.new(0, close, bar_index, close)
+line.set_x2(l, bar_index + 5)
+```
+
+- A setter on an `na` line, label, box, linefill or polyline does nothing.
+- A setter of a whole table, such as `table.set_bgcolor`, does nothing on an
+  `na` table. `table.set_position` has two gaps, on every table: it
+  does not remove another table that is already at the new position, and it does
+  not check the text of the position.
+- A getter and `line.get_price` return `na`. `delete` does nothing.
+- These rules also hold for a deleted or evicted drawing, because `na(id)` is
+  true for it.
+- A copy of an id that was never assigned is `na`, and no drawing is created.
+- A copy of a deleted or evicted line, label or box is a new live drawing with
+  the fields of the old one. `na(id)` of the old one stays true. A linefill and
+  a polyline follow the same rule (*assumed*). A deleted or replaced table keeps
+  no fields, so its copy is `na` (*assumed*).
+- The arguments of the call still run, once each and in parameter order.
+  They run before the drawing is tested and before the first field is written.
+- `table.cell` on a table that was never assigned stops the run with
+  `NaFieldAccess`. `table.cell_set_*`, `table.clear` and `table.merge_cells` do
+  nothing there, with any coordinates.
+- On a deleted table, `table.cell` and `table.clear` do nothing when their
+  coordinates are inside the table, and stop the run with
+  `CollectionIndexOutOfBounds` when they are outside. `table.cell_set_*` and
+  `table.merge_cells` do nothing with any coordinates. For a table that another
+  table replaced, see **Replacement receivers** below.
+- An object of a user-defined type and a `chart.point` still stop the run with
+  `NaFieldAccess`. If `t` is `na`, `t.ln.set_x1(3)` stops at the read of `t.ln`.
+
+The object can come from any expression: a variable, its history, an element of
+a collection, a field, a function result or a bare `na`
+([tests](../crates/pinewasm_compiler/tests/na_drawing_setters.rs)).
 
 **Compound and point-taking setters.** Beyond the single-field
 `set_<field>`, the drawing namespaces offer setters that touch several fields at
@@ -2920,11 +2957,9 @@ the call, so `l.set_xy2(x, l.get_price(x))` extends a line along its slope
   the three table colors become `na` (no color). See the
   [focused test](../crates/pinewasm_compiler/tests/v6_drawing_default_contracts.rs).
 
-A setter on an id that holds no drawing (or, for the point setters, with an `na`
-point) is a structured runtime error, never a panic. Otherwise a setter on a
-deleted line, label or box has no effect. `line.get_price` on an `na` or deleted
-line returns `na`. An `na` point in `line.new`, `label.new` or `box.new` is the
-same runtime error as in a point setter.
+A point setter reads its point only when the drawing is there. Then an `na`
+point is the runtime error `NaFieldAccess`, never a panic. An `na` point in
+`line.new`, `label.new` or `box.new` is the same error. Both are *assumed*.
 
 **Additional drawing namespaces.** Three further stateful namespaces
 reuse the same heap-reference-object model, live registry, GC, and
@@ -2938,15 +2973,17 @@ reuse the same heap-reference-object model, live registry, GC, and
   `drawings.tables`.
   - **Replacement receivers.** Creating a new table at an occupied position
     displaces the earlier table and makes its aliases `na`-observable. The VM
-    retains a runtime-only distinction: a full `table.cell` call on that
+    retains a runtime-only distinction: a `table.cell` call on that
     displaced receiver completes without modifying the replacement table.
-    Arguments still evaluate normally. A never-initialized `table t = na`
-    remains an error receiver, as do displaced receivers for the existing
-    single-property and table-level setters. The literal-`na` diagnostic
-    remains `NaFieldAccess`; zero-column tables raise PineWASM's own bounds
-    error.
+    `table.cell_set_*`, `table.clear`, `table.merge_cells` and the table-level
+    setters do nothing on it either (*assumed*). Arguments still evaluate
+    normally, but the cell coordinates are not checked. For a never-initialized
+    `table t = na` and for a table that `table.delete` removed, see **Drawings
+    that are `na`** above. Zero-column tables raise PineWASM's own bounds error.
     [Direct-source tests](../crates/pinewasm_compiler/tests/table_displaced_cell.rs)
-    cover the narrow full-cell call and marker; the
+    cover the full-cell call and marker, and
+    [setter tests](../crates/pinewasm_compiler/tests/na_drawing_setters.rs) the
+    other functions; the
     [VM lifetime tests](../crates/pinewasm_vm/src/tests/table_displacement.rs)
     cover copied aliases, ordinary unavailable-value cases and rollback.
     Displaced table handles keep their identity inside collections. The
@@ -2970,9 +3007,9 @@ reuse the same heap-reference-object model, live registry, GC, and
     start_column, start_row, end_column?, end_row?)` removes an inclusive cell
     range (end defaults to start); and `table.merge_cells(table, start_column,
     start_row, end_column, end_row)` marks a rectangular span merged. An
-    out-of-range `(column, row)` or an ordinary `na` table receiver is a
-    structured runtime error — never a panic; the displaced-receiver exception
-    above applies only to the full `table.cell` call. The populated cells serialize under
+    out-of-range `(column, row)` is a structured runtime error — never a panic.
+    An `na`, deleted or displaced table follows the rules above. The populated
+    cells serialize under
     `drawings.tables[i].cells` as `{ column, row, merged?, attrs }` entries in
     `(column, row)` order.
 - **`polyline`** — `polyline.new(points, curved?, closed?, xloc?, line_color?,
@@ -4477,7 +4514,7 @@ assignment.
 | E0235 | error | Collection operation/receiver error. The receiver is not the required array/map/matrix type, an operation is unavailable for that element type (for example, `array.every` on strings), or a collection call uses a disallowed argument form or attempts to write through a known historical ID. |
 | E0236 | error | User-defined type declaration error, including a field default that is a function call or other expression rather than a literal, a built-in variable or constant, or an enum member |
 | E0237 | error | User-defined type field or method resolution error |
-| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. Constructors, `copy`, and some setters report a wrong argument count as `E0204` or `E0237` (see **Drawing objects**). (A getter on an `na` drawing object returns `na`, a setter on one is a structured **runtime** error, `NaFieldAccess`, not this compile code, and a delete on one is a no-op.) |
+| E0238 | error | Drawing-API error. A call to an unknown drawing member (`line.foo`), a getter/setter naming an unknown field, a wrong-arity or wrong-receiver-type drawing call, or an unknown, repeated, or missing `table.cell` parameter. Constructors, `copy`, and some setters report a wrong argument count as `E0204` or `E0237` (see **Drawing objects**). (A getter or a copy of an `na` drawing object returns `na`, and a setter or a delete on one is a no-op. A table-cell function on an `na` table is a structured **runtime** error, `NaFieldAccess`, not this compile code.) |
 | E0239 | error | Enum error. A duplicate enum name, a name or title shared by two members, an enum with the name of a built-in type or namespace (`enum ta`), or a reference to a member that the enum does not declare (`Signal.typo`). (`E0236`/`E0237` are the type-declaration and field/method-resolution errors, described in the [User-defined types](#user-defined-types) section.) |
 | E0240 | error | Script-kind conflict: a script declares more than one of `indicator(...)`, `strategy(...)`, `library(...)` (they are mutually exclusive) |
 | E0241 | error | Strategy primitive/getter used without a `strategy(...)` declaration (order primitives, getters, per-trade accessors, risk rules, conversions) — see the [broker-emulator contract](runtime.md#strategies-the-broker-emulator) |
