@@ -92,7 +92,7 @@ impl Analyzer<'_> {
                 return None;
             }
             if element.ty.is_text_format()
-                || element.ty.is_plot_display()
+                || element.ty.is_output_option()
                 || matches!(element.ty, Type::Plot | Type::Hline)
             {
                 self.error(
@@ -107,7 +107,9 @@ impl Analyzer<'_> {
         if matches!(value.kind, HirExprKind::Tuple { .. }) {
             let missing = Self::tuple_default(&value, span, Self::missing_value);
             let mut stores = [(std::mem::take(body), value), (Vec::new(), missing)];
-            let read = self.prepare_tuple_value_blocks(&mut stores, Qualifier::Series, span)?;
+            let none = std::iter::empty();
+            let read =
+                self.prepare_tuple_value_blocks(&mut stores, Qualifier::Series, span, none)?;
             let [(filled, _), (reset, _)] = stores;
             *body = filled;
             return Some((read, reset));

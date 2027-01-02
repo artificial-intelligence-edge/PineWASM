@@ -125,6 +125,12 @@ pub const DYNAMIC_SECURITY_ABI_VERSION: u32 = 7;
 /// of leaving the values on the stack and running the placeholders.
 pub const TA_RUNTIME_PARAMETER_ABI_VERSION: u32 = 8;
 
+/// A TA call that reads a length, or the occurrence of `ta.valuewhen`, when it
+/// runs ([`TaStateDecl::reads_length_on_call`]) requires this ABI. It includes
+/// everything the lower versions allow. Readers of version 8 accept only the
+/// other parameters there.
+pub const TA_RUNTIME_LENGTH_ABI_VERSION: u32 = 9;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CsilHeader {
     pub magic: String,
@@ -723,19 +729,18 @@ pub enum CsilInstr {
         slot: u32,
         offset: u32,
     },
-    /// Pop an int-typed `offset` from the stack and push builtin `source`
-    /// read at `current_bar - offset`. A fractional runtime value produced
-    /// by Pine int division is truncated toward zero. A non-numeric (or `na`)
-    /// offset, a negative truncated offset, or unavailable history pushes
-    /// `na`.
+    /// Pop a numeric `offset` from the stack and push builtin `source`
+    /// read at `current_bar - offset`. A fractional runtime value rounds
+    /// down, so `-0.5` is `-1`. A non-numeric (or `na`) offset, an offset
+    /// that is negative after rounding, or unavailable history pushes `na`.
     /// The literal-offset form stays [`CsilInstr::ReadBuiltin`]. Stack effect
     /// `(1, 1)`.
     ReadBuiltinDynamic {
         source: BuiltinSeries,
     },
-    /// Pop an int-typed `offset` from the stack and push user `slot` read at
-    /// `current_bar - offset`; fractional runtime values truncate toward
-    /// zero (out-of-range / `na` offset → `na`). The
+    /// Pop a numeric `offset` from the stack and push user `slot` read at
+    /// `current_bar - offset`; fractional runtime values round down, so
+    /// `-0.5` is `-1` (out-of-range / `na` offset → `na`). The
     /// literal-offset form stays [`CsilInstr::ReadUserSlot`]. Stack effect
     /// `(1, 1)`.
     ReadUserSlotDynamic {
@@ -795,7 +800,8 @@ pub enum CsilInstr {
     /// `pinewasm_vm::resample` and docs/runtime.md, "secondary contexts").
     /// Metering: costs 1 unit (the VM memoizes the whole back-mapped series per
     /// site per run). Pushes **bool** when the tree has an `HtfExpr::BoolResult`
-    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`.
+    /// root, otherwise **float**. An HTF gap or `na` sub-result reads `na`, or
+    /// false for a bool.
     ///
     /// A `selector` names the host's series for a symbol that is worked out in
     /// the run. The tree then runs when that symbol is the chart's.
@@ -988,9 +994,8 @@ pub enum CsilInstr {
     /// function's value. Most numeric functions are stateless and O(1);
     /// `MathRandom` advances the deterministic per-run PRNG, time/calendar
     /// functions read run context, and string functions may scan or allocate
-    /// proportional to their UTF-8 inputs/results. Functions propagate `na`
-    /// except where their contract inspects or replaces it (`Na`/`Nz`). The
-    /// validator enforces per-function argument bounds and operand types.
+    /// proportional to their UTF-8 inputs/results. Most functions propagate
+    /// `na`; docs/runtime.md describes the exceptions. The validator enforces per-function argument bounds and operand types.
     /// Metering charges the dispatch unit plus string bytes inspected or
     /// projected, and string-producing calls reserve the run-wide string-byte
     /// budget (see docs/ir.md and docs/runtime.md).
@@ -1066,8 +1071,8 @@ pub enum CsilInstr {
     /// Metering: costs 1 unit.
     Select,
 
-    // Comparison (na-propagating; push bool). Numeric-polymorphic: int-int
-    // compares exactly, float-float as f64, mixed promotes the int side.
+    // Comparison (push bool; false with an na operand). Numeric-polymorphic:
+    // int-int compares exactly, float-float as f64, mixed promotes the int side.
     CmpGt,
     CmpGe,
     CmpLt,

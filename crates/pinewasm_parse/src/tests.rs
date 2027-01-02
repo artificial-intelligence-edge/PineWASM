@@ -275,9 +275,50 @@ fn int_literal_out_of_range_is_a_parse_error() {
 
 #[test]
 fn parse_history_of_history() {
-    let result = parse("x = close[1][2]\n");
+    let result = parse("x = (close[1])[2]\n");
     assert!(result.diagnostics.is_empty());
     insta::assert_snapshot!(dump_program(&result.program));
+}
+
+#[test]
+fn repeated_history_reports_the_second_bracket_and_recovers() {
+    for first in ["close[1]", "x[n] ", "f()[0]", "(a + b)[i]", "(close[1])[2]"] {
+        let source = format!("x = {first}[2][3]\nplot(close)\n");
+        let result = parse(&source);
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "{source}: {:?}",
+            result.diagnostics
+        );
+        let error = &result.diagnostics[0];
+        assert_eq!(error.code.as_deref(), Some("E0110"));
+        assert!(error.message.contains("(close[1])[2]"));
+        let at = u32::try_from("x = ".len() + first.len()).unwrap();
+        let span = error.labels[0].span;
+        assert_eq!((span.start, span.end), (at, at + 1));
+        assert_eq!(result.program.items.len(), 2);
+    }
+}
+
+#[test]
+fn independent_and_grouped_history_reads_still_parse() {
+    for expr in [
+        "a[b[1]]",
+        "a[1] + b[2]",
+        "(a[1])[2]",
+        "((a[0])[n])[m]",
+        "a[1].field[2]",
+        "a[1].get(0)[2]",
+        "[a[1], b[1]]",
+    ] {
+        let result = parse(&format!("x = {expr}\n"));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{expr}: {:?}",
+            result.diagnostics
+        );
+    }
 }
 
 #[test]
@@ -428,22 +469,38 @@ fn parse_string_escapes() {
 }
 
 #[test]
-fn parse_unsupported_string_escapes_as_literal_characters() {
-    let result = parse("message = \"session\\sHigh and \\SLOW\"\n");
-    assert!(
-        result.diagnostics.is_empty(),
-        "diagnostics: {:?}",
-        result.diagnostics
-    );
-    let pinewasm_syntax::Item::Stmt(pinewasm_syntax::Stmt::Assign { value, .. }) =
-        &result.program.items[0]
-    else {
-        panic!("expected string assignment");
-    };
-    let pinewasm_syntax::Expr::Str { value, .. } = value else {
-        panic!("expected string expression");
-    };
-    assert_eq!(value, "session\\sHigh and \\SLOW");
+fn parse_unsupported_escapes_keeps_the_following_character_once() {
+    for (literal, expected) in [
+        (r#""session\sHigh and \SLOW""#, "sessionsHigh and SLOW"),
+        (r#""\This""#, "This"),
+        (r"'a\qb'", "aqb"),
+        (r#""\é\🦀""#, "é🦀"),
+        (r#""\\q""#, r"\q"),
+        (r#""\\\q""#, r"\q"),
+        (r#""\\\\q""#, r"\\q"),
+        (r#""C:\\Users\\price\\Q1\\""#, r"C:\Users\price\Q1\"),
+        (r#""\"a\qb\"""#, "\"aqb\""),
+        (r"'\'\q\''", "'q'"),
+        ("\"a\\q\r\n  b\"", "aq b"),
+        ("\"\"\"a\\q\r\n  b\\t\\n\"\"\"", "aq\n  b\t\n"),
+        ("'''a\\q\\\r\n  b'''", "aq\\\n  b"),
+        (r#""""one\"""two""""#, "one\"\"\"two"),
+    ] {
+        let result = parse(&format!("message = {literal}\n"));
+        assert!(
+            result.diagnostics.is_empty(),
+            "{literal}: {:?}",
+            result.diagnostics
+        );
+        let pinewasm_syntax::Item::Stmt(pinewasm_syntax::Stmt::Assign {
+            value: pinewasm_syntax::Expr::Str { value, .. },
+            ..
+        }) = &result.program.items[0]
+        else {
+            panic!("expected string assignment for {literal}");
+        };
+        assert_eq!(value, expected, "{literal}");
+    }
 }
 
 #[test]
@@ -1484,7 +1541,7 @@ fn deep_call_chain_is_bounded() {
 fn shallow_postfix_chains_still_parse() {
     // A handful of postfix ops must remain fine — the bound only trips deep
     // adversarial chains.
-    let result = parse("z = close[1]\ny = a[1][2][3]\n");
+    let result = parse("z = close[1]\ny = ((a[1])[2])[3]\n");
     assert!(
         !has_errors(&result.diagnostics),
         "diagnostics: {:?}",
@@ -2819,12 +2876,51 @@ fn comma_separated_statements_in_blocks_and_inline_bodies() {
 }
 
 #[test]
-fn comma_does_not_end_declaration_lines() {
-    // Declarations and type fields still end at the line end.
-    let result = parse("indicator(\"x\"), a = 1\n");
-    assert!(has_errors(&result.diagnostics));
-    let result = parse("type T\n    int a, int b\n");
-    assert!(has_errors(&result.diagnostics));
+fn comma_may_follow_the_declaration_statement() {
+    for (name, node) in [
+        ("indicator", "Indicator"),
+        ("strategy", "Strategy"),
+        ("library", "Library"),
+    ] {
+        let heads = item_heads(&format!("{name}(\"x\"), a = 1, plot(a)\nb = 2\n"));
+        assert_eq!(heads.len(), 4, "{heads:#?}");
+        assert!(heads[0].starts_with(node), "{heads:#?}");
+        assert!(heads[1].starts_with("Assign `a`"), "{heads:#?}");
+        assert!(heads[2].starts_with("ExprStmt"), "{heads:#?}");
+        assert!(heads[3].starts_with("Assign `b`"), "{heads:#?}");
+
+        // Between other statements.
+        let heads = item_heads(&format!("a = 1, {name}(\"x\"), b = 2\n"));
+        assert_eq!(heads.len(), 3, "{heads:#?}");
+        assert!(heads[1].starts_with(node), "{heads:#?}");
+        assert!(heads[2].starts_with("Assign `b`"), "{heads:#?}");
+
+        // A trailing comma ends the statement at a line end, before a
+        // comment and at the end of the script.
+        for tail in [",\nb = 2\n", ", // note\nb = 2\n", ",\n\nb = 2"] {
+            let heads = item_heads(&format!("{name}(\"x\"){tail}"));
+            assert_eq!(heads.len(), 2, "{heads:#?}");
+        }
+        assert_eq!(item_heads(&format!("{name}(\"x\"),")).len(), 1);
+
+        // Only one comma separates two statements, and one is needed.
+        for bad in [",, a = 1\n", " a = 1\n", ", , a = 1\n"] {
+            let result = parse(&format!("{name}(\"x\"){bad}"));
+            assert!(has_errors(&result.diagnostics), "{name}{bad}");
+        }
+    }
+}
+
+#[test]
+fn comma_does_not_end_import_field_or_member_lines() {
+    for source in [
+        "import me/Lib/1 as lib, a = 1\n",
+        "type T\n    int a, int b\n",
+        "enum E\n    a, b\n",
+    ] {
+        let result = parse(source);
+        assert!(has_errors(&result.diagnostics), "{source}");
+    }
 }
 
 #[test]
@@ -2850,6 +2946,121 @@ fn multiline_triple_quoted_strings_keep_lines() {
 fn unterminated_triple_quoted_string_is_e0102() {
     let result = lex("s = \"\"\"never closed\nx = 1\n");
     assert_eq!(result.diagnostics[0].code.as_deref(), Some("E0102"));
+}
+
+/// Blanks and capital letters in a version line do not turn it into a comment.
+#[test]
+fn a_version_line_may_have_blanks_and_capitals() {
+    for line in [
+        "// @version=5",
+        "//@version = 5",
+        "//@version =5",
+        "//@version= 5",
+        "//@Version=5",
+        "//\t@VERSION\t=\t5 \t",
+        "//   @version=005",
+        "// @version=000000005",
+        "// @version = 5\u{a0}",
+        "//\u{a0}@version=5",
+        "//@version\u{a0} =\u{a0}\u{a0}5 \u{a0} ",
+    ] {
+        for (before, after) in [
+            ("", "\nplot(close)\n"),
+            ("  ", "\r\nplot(close)\r\n"),
+            ("plot(close)\n\t", ""),
+            ("plot(math.max(open,\n", "\n  close))\n"),
+        ] {
+            let source = format!("{before}{line}{after}");
+            let result = parse(&source);
+            assert!(
+                result.diagnostics.is_empty(),
+                "{source:?}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(result.program.items.len(), 1, "{source:?}");
+            let version = result.program.version.expect("a version");
+            let span = version.span.start as usize..version.span.end as usize;
+            assert_eq!((version.version, &source[span]), (5, line), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn a_comment_that_only_mentions_a_version_stays_a_comment() {
+    for line in [
+        "// @version",
+        "// @version=",
+        "// @version 5",
+        "// @version: 5",
+        "// @version = 1.2",
+        "// @version=5 // old",
+        "// @version=5 by the author",
+        "// @version = abc",
+        "// @version = 1234567890",
+        "// @version = 4294967296",
+        "// @version = 20261231123456",
+        "// @version = 5\u{a0}old",
+        "// @version = 5\u{e0}",
+        "//@ version=5",
+        "// @versions=5",
+        "// @my_version=5",
+        "// see @version=5",
+        "/// @version=5",
+        "x = 1 // @version=5",
+        "x = \"\"\"\n// @version=5\n\"\"\"",
+        "//",
+        "// ",
+        "// @",
+    ] {
+        for source in [format!("{line}\nplot(close)\n"), line.to_string()] {
+            let result = parse(&source);
+            assert!(
+                result.diagnostics.is_empty(),
+                "{source:?}: {:?}",
+                result.diagnostics
+            );
+            assert!(result.program.version.is_none(), "{source:?}");
+        }
+    }
+    // The exact spelling is always a directive, and must have a number.
+    let malformed = parse("//@version=5 // old\nplot(close)\n");
+    assert_eq!(malformed.diagnostics[0].code.as_deref(), Some("E0110"));
+    let too_large = parse("//@version=99999999999\nplot(close)\n");
+    assert_eq!(too_large.diagnostics[0].code.as_deref(), Some("E0110"));
+    // A long number before a version line does not hide it.
+    let stamped = parse("// @version=99999999999\n// @version=6\nplot(close)\n");
+    assert!(stamped.diagnostics.is_empty(), "{:?}", stamped.diagnostics);
+    assert_eq!(stamped.program.version.map(|v| v.version), Some(6));
+}
+
+/// A script can state its own release number in a comment. The exact
+/// `//@version=` line then says which language it is written in.
+#[test]
+fn an_exact_version_line_decides_over_other_spellings() {
+    for (source, version, warnings) in [
+        ("// @version = 2\n//@version=6\nplot(close)\n", 6, 0),
+        ("//@version=6\n// @version = 2\nplot(close)\n", 6, 0),
+        ("plot(close)\n// @version = 6\n//@version=5\n", 5, 0),
+        ("// @version=5\n//@Version=6\nplot(close)\n", 5, 1),
+        (
+            "// @version=2\n//@version=6\n//@version=5\nplot(close)\n",
+            6,
+            1,
+        ),
+    ] {
+        let result = parse(source);
+        assert_eq!(
+            result.program.version.map(|v| v.version),
+            Some(version),
+            "{source:?}"
+        );
+        let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.clone()).collect();
+        assert_eq!(
+            codes,
+            vec![Some("W0005".to_string()); warnings],
+            "{source:?}"
+        );
+    }
 }
 
 #[test]

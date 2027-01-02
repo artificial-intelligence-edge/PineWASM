@@ -270,15 +270,29 @@ pub(super) fn summarize(
     }
 }
 
-/// Function bodies are instantiated by the normal analyzer. Retain only a
-/// possible temporal dependency here; parameter/capture values and overloads
-/// are resolved by that actual instantiation, never by this lexical pass.
-/// No declaration floor or known-Series proof is imported from this scan.
-pub(super) fn function_potential_reads(
+/// What a function body or a library's top level adds to a [`Summary`]: the
+/// declarations that may carry a read.
+#[derive(Default)]
+pub(super) struct BodyScan {
+    carried: HashSet<Span>,
+}
+
+impl Summary {
+    /// Function bodies are instantiated by the normal analyzer. Retain only a
+    /// possible temporal dependency here; parameter/capture values and overloads
+    /// are resolved by that actual instantiation, never by this lexical pass.
+    /// No declaration floor or known-Series proof is imported from this scan.
+    pub(super) fn include(&mut self, scan: BodyScan) {
+        self.potential_carried_reads.extend(scan.carried);
+    }
+}
+
+/// The declarations of `body` that may carry a read.
+pub(super) fn scan_body(
     body: &[ast::Stmt],
     registry: &BuiltinRegistry,
     library_call: &dyn Fn(&str) -> bool,
-) -> HashSet<Span> {
+) -> BodyScan {
     let helpers = HelperDefinitions::new();
     let empty = HashSet::new();
     let mut scan = Scan::new(registry, library_call, &helpers, &empty, &empty);
@@ -286,14 +300,15 @@ pub(super) fn function_potential_reads(
         scan.stmt(statement);
     }
     if !scan.complete {
-        return HashSet::new();
+        return BodyScan::default();
     }
     let unknown_effect_epochs = scan
         .scopes
         .iter()
         .map(|scope| scope.unknown_effect_epoch)
         .collect::<Vec<_>>();
-    scan.bindings
+    let carried = scan
+        .bindings
         .into_iter()
         .filter(|binding| {
             binding.persistent
@@ -303,7 +318,8 @@ pub(super) fn function_potential_reads(
                     || binding.loop_write)
         })
         .filter_map(|binding| binding.declaration)
-        .collect()
+        .collect();
+    BodyScan { carried }
 }
 
 fn has_unknown_effect(binding: &Binding, scope_epochs: &[u64]) -> bool {

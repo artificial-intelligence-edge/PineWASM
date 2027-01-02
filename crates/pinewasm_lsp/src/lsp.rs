@@ -878,13 +878,10 @@ fn code_actions(state: &ServerState, params: CodeActionParams) -> RequestResult 
     to_value(actions)
 }
 
-/// Whether the first version directive in `source` is `//@version=5`.
+/// Whether the compiler reads `source` as a version 5 script.
 fn declares_version_5(source: &str) -> bool {
-    source
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("//@version="))
-        .is_some_and(|line| line.trim_start_matches("//@version=").trim() == "5")
+    let version = pinewasm_parse::parse(source).program.version;
+    version.is_some_and(|directive| directive.version == 5)
 }
 
 /// The most edits one code-action request offers as individual quick fixes.
@@ -1507,16 +1504,21 @@ mod tests {
     use super::*;
     use crate::query::{did_you_mean, valid_identifier};
     use lsp_server::RequestId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_workspace(label: &str) -> (PathBuf, PathBuf) {
+        // Tests that run side by side can read the same time from the clock, so
+        // a counter keeps their directories apart.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock must follow the Unix epoch")
             .as_nanos();
         let sandbox = std::env::temp_dir().join(format!(
-            "pinewasm-lsp-{label}-{}-{nonce}",
+            "pinewasm-lsp-{label}-{}-{nonce}-{number}",
             std::process::id()
         ));
         let root = sandbox.join("workspace");
@@ -1918,6 +1920,40 @@ mod tests {
         assert!(edits[0].new_text.contains("int(5 / 2)"), "{edits:?}");
         assert!(!edits[0].new_text.contains("@version"), "{edits:?}");
 
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
+    /// The editor converts exactly the documents that the compiler rejects as
+    /// version 5.
+    #[test]
+    fn conversion_is_offered_when_the_compiler_reads_version_5() {
+        let (sandbox, root) = scratch_workspace("version-spelling");
+        std::fs::write(root.join("old.pine"), "").unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.canonicalize().unwrap().join("old.pine")).unwrap();
+        for (lines, converts) in [
+            ("//@version=5", true),
+            ("// @version=5", true),
+            ("//@version = 5", true),
+            ("  //@Version=5", true),
+            ("// @version = 2\n//@version=5", true),
+            ("// @version=5\n//@version=6", false),
+            ("// @version=6", false),
+            ("// @version=4", false),
+            ("// from @version=5", false),
+            ("// @version=5\nonce\n    x = 1", true),
+            ("// @version = 20261231123456\n// @version=5", true),
+        ] {
+            let source = format!("{lines}\nindicator(\"T\")\nplot(5 / 2)\n");
+            state.update_document(uri.clone(), 1, source);
+            let document = &state.documents[&uri];
+            assert_eq!(document.migration.is_some(), converts, "{lines:?}");
+            let rejected = document.analysis.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code.as_deref() == Some("E0249")
+                    && diagnostic.message.contains("version=5")
+            });
+            assert_eq!(rejected, converts, "{lines:?}");
+        }
         let _ = std::fs::remove_dir_all(sandbox);
     }
 
@@ -2369,6 +2405,70 @@ mod tests {
         let (file, signals) = state.library_source("example/Signals/1").unwrap();
         assert!(file.is_none() && signals.contains("fromClient"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_error_in_a_library_is_published_at_the_import_line() {
+        let (sandbox, root) = scratch_workspace("library-error");
+        let folder = root.join("library/me/L");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("1.pine");
+        let library = |call: &str| format!("//@version=6\nlibrary(\"L\")\nexport g() => {call}\n");
+        std::fs::write(&file, library("nosuch(1)")).unwrap();
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        let source = "//@version=6\nindicator(\"T\")\nimport me/L/1 as l\nplot(l.g())\n";
+        state.update_document(uri.clone(), 1, source.to_string());
+        let published = |state: &ServerState| {
+            let (server, client) = Connection::memory();
+            publish_one(&server, &uri, &state.documents[&uri]).unwrap();
+            let Message::Notification(sent) = client.receiver.recv().unwrap() else {
+                panic!("expected a notification");
+            };
+            serde_json::from_value::<PublishDiagnosticsParams>(sent.params)
+                .unwrap()
+                .diagnostics
+        };
+
+        let found = published(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(found[0].code, Some(NumberOrString::String("E0243".into())));
+        assert_eq!(
+            found[0].message,
+            "error in library `me/L/1`: unknown function `nosuch`\n\nimported here"
+        );
+        assert_eq!(
+            found[0].range,
+            Range::new(Position::new(2, 0), Position::new(2, 18))
+        );
+        assert_eq!(
+            found[0].related_information,
+            Some(vec![DiagnosticRelatedInformation {
+                location: Location::new(
+                    Url::from_file_path(file.canonicalize().unwrap()).unwrap(),
+                    Range::new(Position::new(2, 14), Position::new(2, 20)),
+                ),
+                message: "unknown function `nosuch`".into(),
+            }])
+        );
+
+        // A library that the client supplies has no file to point at.
+        let supply = |state: &mut ServerState, call: &str| {
+            state.set_client_libraries(vec![ClientLibrary {
+                import_path: "me/L/1".into(),
+                source: library(call),
+            }]);
+            state.reanalyze_all();
+        };
+        supply(&mut state, "other(1)");
+        let found = published(&state);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("unknown function `other`"));
+        assert_eq!(found[0].related_information, None);
+        supply(&mut state, "1");
+        assert_eq!(published(&state), []);
+        let _ = std::fs::remove_dir_all(sandbox);
     }
 
     #[test]

@@ -219,9 +219,6 @@ fn exported_overloads_are_chosen_by_their_parameters() {
         "plot(math.abs(5))\nplot(math.abs(\"a\"))",
         &[1.0, 2.0],
     );
-    // The built-in `math.sign` would make this argument an int.
-    let user = "f(int x) => 1\nf(string x) => 2\nplot(f(math.sign(3)))";
-    assert!(errors("math", exports, user)[0].starts_with("E0224"));
 }
 
 /// `for ... in` is no call in the script: the calls that it becomes stay built-ins.
@@ -682,4 +679,141 @@ fn the_name_of_the_alias_does_not_change_the_program() {
             "{alias}"
         );
     }
+}
+
+/// The errors of a script or library compiled with `libraries`.
+fn all_errors(source: &str, libraries: &[(String, String)]) -> Vec<String> {
+    let compiled = compile_with_libraries(source, libraries, CompileOptions::default());
+    let errors = compiled.diagnostics.iter().filter(|d| d.is_error());
+    errors
+        .map(|d| format!("{}: {}", d.code.as_deref().unwrap_or(""), d.message))
+        .collect()
+}
+
+/// An export may not create an input or, without dynamic requests, a request. A
+/// library function that replaces one of these built-ins is neither.
+#[test]
+fn checks_of_exports_follow_the_alias() {
+    let inner = library(
+        "K",
+        "export price(float x) => x * 2\nexport security(float x) => x * 3",
+    );
+    let declared = |alias: &str, body: &str| {
+        format!("//@version=6\nlibrary(\"M\", dynamic_requests = false)\nimport me/K/1 as {alias}\n{body}\n")
+    };
+    let main = script(INDICATOR, "m", "plot(m.f(5))");
+    for (alias, body, expected) in [
+        ("input", "export f(float x) => input.price(x)", 10.0),
+        ("request", "export f(float x) => request.security(x)", 15.0),
+    ] {
+        let source = declared(alias, body);
+        let inner = [inner.clone()];
+        assert_eq!(all_errors(&source, &inner), [""; 0], "{source}");
+        let libraries = [("me/M/1".to_string(), source), inner[0].clone()];
+        assert_eq!(plots(&run_script(&main, &libraries)), [[Some(expected); 4]]);
+    }
+    // What the library does not export stays the built-in.
+    for (alias, body, code) in [
+        (
+            "input",
+            "export f(float x) => input.float(1.0) + x",
+            "E0243",
+        ),
+        ("k", "export f(float x) => input.int(1) + x", "E0243"),
+        (
+            "request",
+            "export f(float x) => request.security_lower_tf(syminfo.tickerid, \"1\", x).size()",
+            "E0242",
+        ),
+    ] {
+        let source = declared(alias, body);
+        let found = all_errors(&source, std::slice::from_ref(&inner));
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(found[0].starts_with(code), "{source}: {found:?}");
+    }
+}
+
+/// A record and a library may both have the name of a drawing.
+#[test]
+fn a_record_and_a_library_may_share_the_name_of_a_drawing() {
+    let exports = "export get_x1(float x) => x * 10\nexport copy(float x) => x * 100\nexport mk() => line.new(0, 5, 1, 6)\nexport y(line x) => x.get_y1()";
+    check(
+        "line",
+        exports,
+        "a = line.copy(3.0)\nplot(a)\nplot(line.get_x1(2))\nplot(line.y(line.mk()))\nplot(line.new(0, 7, 1, 8).get_y1())",
+        &[300.0, 20.0, 5.0, 7.0],
+    );
+    let record = "type line\n    float n\n";
+    check(
+        "line",
+        exports,
+        &format!("{record}a = line.new(3)\nb = line.copy(a)\nb.n := 4\nplot(a.n)\nplot(b.n)\nplot(line.all.size())"),
+        &[3.0, 4.0, 0.0],
+    );
+    // As with any alias, the type has no other function.
+    assert_eq!(
+        errors("line", exports, &format!("{record}plot(line.get_x1(2))")),
+        ["E0237: type `line` has no method `get_x1`"]
+    );
+}
+
+/// A function that nothing calls means the same functions as one that is called.
+#[test]
+fn an_uncalled_function_follows_the_alias() {
+    let exports = "export round(float x, string s) => x\nexport get_x1(float x) => x\nexport plot(float x) => x\nexport entry(float x) => x";
+    for (alias, call) in [
+        ("math", "math.round(x, \"a\")"),
+        ("math", "math.abs(x)"),
+        ("math", "math.missing(x)"),
+        ("line", "line.get_x1(x)"),
+        ("line", "line.missing(x)"),
+        ("line", "line.all.size()"),
+        ("line", "line.all.missing()"),
+        ("strategy", "strategy.entry(x)"),
+        ("chart", "chart.point.missing(x)"),
+        ("ta", "ta.missing(x)"),
+        ("footprint", "footprint.plot(x)"),
+    ] {
+        let uncalled = format!("f(float x) => {call}\nplot(close)");
+        let called = format!("f(float x) => {call}\nplot(f(close))");
+        let found =
+            |body: &str| all_errors(&script(INDICATOR, alias, body), &[library("M", exports)]);
+        assert_eq!(found(&uncalled), found(&called), "{alias}: {call}");
+    }
+    let typed = "type line\n    float n\nf(float x) => line.get_x1(x)\nplot(close)";
+    assert_eq!(
+        errors("line", exports, typed),
+        ["E0237: type `line` has no method `get_x1`"]
+    );
+}
+
+/// A typed parameter of such a function is `series` unless the function needs it to
+/// be `simple`, as in any other function.
+#[test]
+fn a_typed_parameter_of_the_function_has_the_usual_qualifier() {
+    let ema = "export abs(int n) => ta.ema(close, n)";
+    check("math", ema, "plot(math.abs(1) - close)", &[0.0]);
+    let refused = errors("math", ema, "plot(math.abs(bar_index + 1))");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+
+    let pass = "export abs(int n) => n\nexport sign(simple int n) => n";
+    check(
+        "math",
+        pass,
+        "plot(ta.ema(close, math.sign(1)) - close)",
+        &[0.0],
+    );
+    let refused = errors("math", pass, "plot(ta.ema(close, math.abs(1)))");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+}
+
+/// The compiler works out `str.lower("A")` as the function of the library.
+#[test]
+fn a_constant_text_comes_from_the_library_function() {
+    let exports = "export lower(string s) => \"own\"\nexport upper(string s) => s + \"x\"";
+    let source = script(INDICATOR, "str", "plot(close, str.lower(\"A\"))");
+    let run = run_script(&source, &[library("M", exports)]);
+    assert_eq!(run.plots[0].title.as_deref(), Some("own"));
+    let refused = errors("str", exports, "plot(close, str.upper(\"A\"))");
+    assert_eq!(refused.len(), 1, "{refused:?}");
 }

@@ -21,7 +21,7 @@ lineStyle = switch lineStyleName
     "Dashed" => line.style_dashed
     "Dotted" => line.style_dotted
 
-guideStyle(string name) =>
+guideStyle(name) =>
     switch name
         "Solid" => hline.style_solid
         "Dashed" => hline.style_dashed

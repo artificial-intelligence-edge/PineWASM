@@ -1,6 +1,7 @@
 //! Rules about where calls may appear and what a script may declare,
 //! checked by these tests:
 //!
+//! - a UDT cannot reuse a fundamental type name;
 //! - an enum may not take the name of a built-in type or namespace;
 //! - a library must export at least one definition, and `library()` binds
 //!   `title`, `overlay` and `dynamic_requests` by name;
@@ -13,7 +14,7 @@
 //! - a field default is a literal, a built-in variable or constant, or an
 //!   enum member;
 //! - a script uses at most 64 plot counts, and a scope declares at most
-//!   1,000 variables;
+//!   1,200 variables;
 //! - `syminfo.current_contract` exists.
 
 use pinewasm_compiler::{
@@ -303,35 +304,123 @@ fn a_script_uses_at_most_64_plot_counts() {
     );
 }
 
+/// `count` declarations, one per line behind `indent`.
+fn variables(count: usize, indent: &str) -> String {
+    (0..count)
+        .map(|i| format!("{indent}v{i} = {i}\n"))
+        .collect()
+}
+
 #[test]
-fn a_scope_declares_at_most_1000_variables() {
-    let variables = |n: usize, indent: &str| -> String {
-        (0..n).map(|i| format!("{indent}v{i} = {i}\n")).collect()
-    };
-    assert_compiles(&format!(
-        "indicator(\"V\")\n{}plot(close)",
-        variables(1000, "")
-    ));
+fn a_scope_declares_at_most_1200_variables() {
+    let scopes = [
+        ("global scope", "", ""),
+        ("if", "if close > open\n", "    "),
+        ("else", "if close > open\n    1\nelse\n", "    "),
+        ("switch", "switch\n    close > open =>\n", "        "),
+        ("while", "while false\n", "    "),
+        ("function", "f() =>\n", "    "),
+    ];
+    for (what, head, indent) in scopes {
+        let source = |count| {
+            let call = if what == "function" { "f()\n" } else { "" };
+            format!(
+                "indicator(\"V\")\n{head}{}{call}plot(close)",
+                variables(count, indent)
+            )
+        };
+        assert_compiles(&source(1200));
+        let result = assert_rejected(&source(1201), "E0253");
+        let errors: Vec<_> = result.diagnostics.iter().filter(|d| d.is_error()).collect();
+        assert_eq!(errors.len(), 1, "{what}: {errors:?}");
+        assert_eq!(
+            errors[0].message, "a scope may declare at most 1200 variables",
+            "{what}"
+        );
+    }
     // The compiler's own `for...in` temporaries are not script variables:
-    // 997 + `a` + `m` + `last` is exactly 1,000.
+    // 1,197 + `a` + `m` + `last` is exactly 1,200.
     assert_compiles(&format!(
         "indicator(\"V\")\n{}a = array.from(1)\nm = map.new<int, int>()\nfor x in a\n    x\nfor [k, v] in m\n    k\nlast = 0\nplot(close)",
-        variables(997, "")
+        variables(1197, "")
     ));
-    assert_rejected(
-        &format!("indicator(\"V\")\n{}plot(close)", variables(1001, "")),
-        "E0253",
-    );
+}
+
+/// The variables in a loop header use up the count of the loop body, unless
+/// they are `_`. The parameters of a function do not use up the count of its
+/// body.
+#[test]
+fn loop_header_variables_count_and_function_parameters_do_not() {
+    let array = "a = array.from(1)\n";
+    let map = "m = map.new<int, int>()\n";
+    for (before, head, after, most) in [
+        ("", "for i = 0 to 1", "", 1199),
+        ("", "for _ = 0 to 1", "", 1200),
+        (array, "for x in a", "", 1199),
+        (array, "for _ in a", "", 1200),
+        (array, "for [i, x] in a", "", 1198),
+        (array, "for [_, x] in a", "", 1199),
+        (map, "for [k, x] in m", "", 1198),
+        ("", "f(p, q) =>", "f(1, 2)\n", 1200),
+    ] {
+        let source = |count| {
+            format!(
+                "indicator(\"V\")\n{before}{head}\n{}{after}plot(close)",
+                variables(count, "    ")
+            )
+        };
+        assert_compiles(&source(most));
+        assert_rejected(&source(most + 1), "E0253");
+    }
+}
+
+#[test]
+fn each_scope_counts_its_own_variables() {
     assert_compiles(&format!(
-        "indicator(\"V\")\nif close > open\n{}plot(close)",
-        variables(1000, "    ")
+        "indicator(\"V\")\n{}if close > open\n{}else\n{}plot(close)",
+        variables(1200, ""),
+        variables(1200, "    "),
+        variables(1200, "    ")
     ));
-    assert_rejected(
-        &format!(
-            "indicator(\"V\")\nif close > open\n{}plot(close)",
-            variables(1001, "    ")
-        ),
-        "E0253",
+}
+
+#[test]
+fn a_scope_with_1200_variables_keeps_every_value() {
+    // Each variable adds its own number to the one before it: 0 + 1 + ... + 1,199.
+    let chain: String = (1..1200)
+        .map(|i| format!("v{i} = v{} + {i}\n", i - 1))
+        .collect();
+    let source =
+        format!("//@version=6\nindicator(\"V\")\nv0 = close\n{chain}plot(v1199)\nplot(v600[1])\n");
+    let closes = vec![1.0, 2.0, 3.0];
+    let data = MarketData {
+        open: closes.clone(),
+        high: closes.clone(),
+        low: closes.clone(),
+        volume: vec![1.0; closes.len()],
+        close: closes,
+        ..MarketData::default()
+    };
+    let result = compile_and_run(
+        &source,
+        &data,
+        CompileOptions::default(),
+        &RunOptions::default(),
+    );
+    let compiled = result.compile.as_ref().expect("compile result");
+    assert!(compiled.success, "{:?}", compiled.diagnostics);
+    assert!(
+        result.runtime_errors.is_empty(),
+        "{:?}",
+        result.runtime_errors
+    );
+    assert_eq!(
+        serde_json::to_value(&result.plots[0].values).unwrap(),
+        serde_json::json!([719_401.0, 719_402.0, 719_403.0])
+    );
+    assert_eq!(
+        serde_json::to_value(&result.plots[1].values).unwrap(),
+        serde_json::json!([null, 180_301.0, 180_302.0])
     );
 }
 
@@ -378,5 +467,41 @@ fn syminfo_current_contract_is_the_hosts_contract_or_na() {
             serde_json::json!([present, present, present]),
             "{contract}"
         );
+    }
+}
+
+#[test]
+fn udt_names_cannot_reuse_fundamental_types_even_in_libraries() {
+    for name in ["int", "float", "bool", "string", "color"] {
+        let local = format!("indicator(\"Types\")\ntype {name}\n    float x\nplot(close)");
+        assert_rejected(&local, "E0236");
+        let body = format!("library(\"Types\")\nexport type {name}\n    float x");
+        assert_rejected(&body, "E0236");
+
+        let library = format!("//@version=6\n{body}\nexport f() => 3\n");
+        let main = "//@version=6\nindicator(\"Caller\")\nimport me/Types/1 as t\nplot(t.f())\n";
+        let result = compile_with_libraries(
+            main,
+            &[("me/Types/1".to_string(), library.clone())],
+            CompileOptions::default(),
+        );
+        assert!(!result.success);
+        assert!(
+            result.diagnostics.iter().any(|d| {
+                d.code.as_deref() == Some("E0236")
+                    && d.labels.iter().any(|label| {
+                        let span = label.span;
+                        span.source == pinewasm_span::SourceId(1)
+                            && library.get(span.start as usize..span.end as usize) == Some(name)
+                    })
+            }),
+            "{name}: {:?}",
+            result.diagnostics
+        );
+    }
+    for name in ["Color", "Int", "ta", "math"] {
+        assert_compiles(&format!(
+            "indicator(\"Types\")\ntype {name}\n    float x\nv = {name}.new(3.0)\nplot(v.x)"
+        ));
     }
 }

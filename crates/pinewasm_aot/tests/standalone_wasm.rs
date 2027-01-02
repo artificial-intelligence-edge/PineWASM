@@ -737,6 +737,19 @@ fn a_standalone_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     );
 }
 
+/// `ta.valuewhen` of a bool is false, not missing, before its first occurrence.
+#[test]
+fn a_bool_valuewhen_without_an_occurrence_is_false() {
+    let source = "//@version=6\nindicator(\"Missing bools\")\nb = ta.valuewhen(bar_index == 2, true, 0)\nplot(b ? 1 : not b ? 2 : 3)";
+    let standalone =
+        compile_standalone_program(&compile_csil(source)).expect("a standalone module");
+    let bars = [1, 2, 3, 4].map(|time| bar(time, 10.0, 10.0));
+    assert_eq!(
+        run_standalone_plot0(&standalone.wasm, &bars),
+        [2.0, 2.0, 1.0, 1.0]
+    );
+}
+
 #[test]
 fn numeric_math_overloads_match_expected_values_in_emitted_wasm() {
     // Each case is a math overload PineWASM implements, with its expected
@@ -2304,6 +2317,47 @@ fn a_ta_backed_artifact_evaluates_through_the_whole_standalone_wasm_sequence() {
     assert_same_signals(&got, &expected, "ta posture");
 }
 
+/// A `ta.*` field default advances on every bar in a standalone module, also when
+/// `T.new()` runs only on some bars. The expected values are added up here.
+#[test]
+fn a_ta_field_default_advances_on_every_bar_in_a_standalone_module() {
+    let closes = [10.0, 12.0, 11.0, 9.0, 8.0, 9.0, 10.0, 11.0, 12.0, 11.0];
+    let bars: Vec<Bar> = closes
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| bar(1_700_000_000_000 + i as i64 * 60_000, 10.0, close))
+        .collect();
+    let mut volume = 0.0;
+    let mut expected = vec![0.0];
+    for i in 1..closes.len() {
+        volume += if closes[i] > closes[i - 1] {
+            100.0
+        } else {
+            -100.0
+        };
+        expected.push(if i % 2 == 1 { volume } else { 0.0 });
+    }
+    let script = "indicator(\"D\")\ntype T\n    float v = ta.obv\nfloat x = 0\n\
+         if bar_index % 2 == 1\n    x := T.new().v\n";
+    let standalone = compile_standalone_program(&compile_csil(&format!("{script}plot(x)\n")))
+        .expect("standalone");
+    assert_eq!(run_standalone_plot0(&standalone.wasm, &bars), expected);
+
+    let sides: Vec<f64> = expected
+        .iter()
+        .map(|&v| f64::from(i8::from(v > 0.0) - i8::from(v < 0.0)))
+        .collect();
+    let posture = format!("{script}plot(x > 0 ? 1 : x < 0 ? -1 : 0)\n");
+    let mut module = StandaloneWasm::new(&compile_standalone_wasm(&posture));
+    let expected = edge_detect(&sides, &bars);
+    assert!(expected.len() >= 3, "{expected:?}");
+    // The second evaluation starts from fresh state.
+    for run in ["first run", "second run"] {
+        let out = module.evaluate(&wire_v1(&bars)).expect("evaluate succeeds");
+        assert_same_signals(&signals(&out), &expected, run);
+    }
+}
+
 #[test]
 fn a_resident_instance_resets_the_ta_engine_between_evaluations() {
     // The resident-instance statelessness rule, aimed at this state. A TA site
@@ -2505,6 +2559,87 @@ fn runtime_ta_parameters_follow_each_evaluation() {
     }
     assert_eq!(seen.len(), 3, "the parameter matters");
     let illegal = resident.evaluate(&wire("\"params\":{\"x\":1.0},", &bars));
+    assert!(illegal.unwrap_err().contains("out of range"));
+    resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
+}
+
+/// A window that is sized when its call runs refuses a module only where the
+/// signal needs it.
+#[test]
+fn a_window_sized_on_call_outside_the_signal_leaves_the_module_buildable() {
+    let script = |signal: &str| {
+        format!(
+            "indicator(\"Drawn\")\nn = input.int(6, \"N\")\nd = ta.stdev(close, n / 2)\n\
+             plot({signal} ? 1 : -1, \"Signal\")\nplot(d, \"Drawn\")\n"
+        )
+    };
+    let bars = spaced_walk(120, 3_600_000, false);
+    let source = script("ta.sma(close, 3) > close");
+    let wasm = compile_standalone_wasm_sliced(&source, 0, true).expect("builds");
+    audit_standalone_wasm(&wasm).expect("importless");
+    let signals = posture_of(&wasm, &bars);
+    assert!(signals.len() > 5, "{} signals", signals.len());
+    assert_same_signals(&signals, &vm_posture(&source, 0, &bars, "60"), &source);
+    for (source, slice) in [(source, false), (script("d > 1"), true)] {
+        assert!(
+            matches!(
+                compile_standalone_wasm_sliced(&source, 0, slice),
+                Err(AotError::UnsupportedOpcode(ref reason)) if reason.starts_with("CallTa")
+            ),
+            "{source}"
+        );
+    }
+}
+
+/// The same for a length that sizes no window.
+#[test]
+fn runtime_ta_lengths_follow_each_evaluation() {
+    lengths_follow_each_evaluation(
+        "r = ta.rsi(close, n / 2)\nb = ta.rma(close, n / 2)\n\
+         [m, s, h] = ta.macd(close, n / 2, n * 5 / 2, 4)\n\
+         plot(r > 50 and close > b or h > 0 ? 1 : -1)\n",
+    );
+}
+
+/// `ta.wma`, `ta.mom` and `ta.roc` read a calculated length in the run-time
+/// window of the module.
+#[test]
+fn run_time_windows_follow_each_evaluation() {
+    for body in [
+        "plot(close > ta.wma(close, n / 2) ? 1 : -1)\n",
+        "plot(ta.mom(close, n / 2) > 0 ? 1 : -1)\n",
+        "plot(ta.roc(close, n / 2) > 0.5 ? 1 : -1)\n",
+        "h = ta.wma(2 * ta.wma(close, n / 2) - ta.wma(close, n), math.round(math.sqrt(n)))\n\
+         plot(h > h[1] ? 1 : -1)\n",
+    ] {
+        lengths_follow_each_evaluation(body);
+    }
+}
+
+/// One module gives the signals of the literal form for each value of the
+/// input `n`, and fails an evaluation with an illegal length.
+fn lengths_follow_each_evaluation(body: &str) {
+    let script = |n: &str| format!("indicator(\"p\")\nn = {n}\n{body}");
+    let bars: Vec<_> = (0..120)
+        .map(|i| {
+            let close = 100.0 + f64::from((i * 17) % 31) + f64::from(i % 7) * 0.3;
+            bar(1_700_000_000_000 + i64::from(i) * 60_000, close, close)
+        })
+        .collect();
+    let mut resident =
+        StandaloneWasm::new(&compile_standalone_wasm(&script("input.int(6, \"N\")")));
+    let mut seen = std::collections::BTreeSet::new();
+    for value in ["6", "20", "3", "6"] {
+        let params = format!("\"params\":{{\"n\":{value}}},");
+        let actual = resident.evaluate(&wire(&params, &bars)).expect("evaluates");
+        let expected = StandaloneWasm::new(&compile_standalone_wasm(&script(value)))
+            .evaluate(&wire_v1(&bars))
+            .expect("the literal evaluates");
+        assert_eq!(signals(&actual), signals(&expected), "{value}");
+        seen.insert(format!("{:?}", signals(&actual)));
+    }
+    assert_eq!(seen.len(), 3, "the length matters");
+    let illegal = resident.evaluate(&wire("\"params\":{\"n\":1},", &bars));
     assert!(illegal.unwrap_err().contains("out of range"));
     resident.evaluate(&wire_v1(&bars)).expect("evaluates again");
 }
@@ -3018,6 +3153,7 @@ fn a_display_array_of_requested_values_does_not_refuse_the_module() {
     for value in [
         request("math.max(close, open)"),
         request("bar_index"),
+        request("ta.pivot_point_levels(\"DM\", close > open).get(0)"),
         format!("{} ? 1.0 : 0.0", request("close > open and high > low")),
     ] {
         let module = compile_standalone_wasm_sliced(&source(&value), 2, true)
@@ -3252,6 +3388,8 @@ fn a_request_that_only_display_code_reads_does_not_refuse_the_module() {
             "syminfo.tickerid, timeframe.isintraday ? \"240\" : \"W\", ta.highest(high, n + 1)",
             program,
         ),
+        ("syminfo.tickerid, \"240\", ta.rsi(close, n / 2)", program),
+        ("syminfo.tickerid, \"240\", ta.stdev(close, n / 2)", program),
     ] {
         let q = format!("q = request.security({request})\n");
         for display in DISPLAYS {
@@ -4938,6 +5076,11 @@ fn a_request_the_module_cannot_serve_names_the_failed_condition() {
             price,
             program,
         ),
+        (
+            "syminfo.tickerid, \"240\", ta.pivot_point_levels(\"DM\", close > open).get(0)",
+            price,
+            program,
+        ),
     ] {
         let source = format!("indicator(\"WORKED OUT\")\nx = request.security({request})\nplot(close > x ? 1 : -1, \"Signal\")\n");
         let error = compile_standalone_wasm_sliced(&source, 0, true).expect_err(request);
@@ -6012,12 +6155,15 @@ fn held_text_input_refusals() {
     assert_invalid(&[(1, SECRET)], 1, "not a text input");
     assert_invalid(&[(2, SECRET)], 2, "select its value with params instead");
 
-    let at_limit = "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES);
+    // Two bytes per character reach the byte limit below the limit on the
+    // characters of a string.
+    let marked = |bytes: usize| {
+        let rest = bytes - SECRET.len();
+        format!("{SECRET}{}{}", "é".repeat(rest / 2), "a".repeat(rest % 2))
+    };
+    let at_limit = "é".repeat(MAX_INPUT_ACTIVE_STRING_BYTES / 2);
     compile_held(source, 0, &[(0, &at_limit)], true).expect("a value at the limit compiles");
-    let over = format!(
-        "{SECRET}{}",
-        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES + 1 - SECRET.len())
-    );
+    let over = marked(MAX_INPUT_ACTIVE_STRING_BYTES + 1);
     assert_invalid(
         &[(0, &over)],
         0,
@@ -6031,10 +6177,7 @@ fn held_text_input_refusals() {
         many.push_str(&format!("s{i} = input.string(\"\", \"S{i}\")\n"));
     }
     many.push_str("plot(s0 == \"\" and close > open ? 1 : -1, \"Signal\")\n");
-    let value = format!(
-        "{SECRET}{}",
-        "a".repeat(MAX_INPUT_ACTIVE_STRING_BYTES - SECRET.len())
-    );
+    let value = marked(MAX_INPUT_ACTIVE_STRING_BYTES);
     let held: Vec<(u32, &str)> = (0..=count as u32).map(|id| (id, value.as_str())).collect();
     standalone_eligibility(
         &compile_csil(&many),

@@ -6,13 +6,13 @@
 use super::{compile, data_from_close, floats, run};
 use crate::{resample, IncrementalSession, MarketData, RunOptions, RuntimeErrorKind, Tick};
 
-const MINUTE: i64 = 60_000;
-const DAY: i64 = 1_440 * MINUTE;
+pub(super) const MINUTE: i64 = 60_000;
+pub(super) const DAY: i64 = 1_440 * MINUTE;
 /// 09:30 in New York on these days. The clocks went forward on Sunday
 /// 10 March 2024 and back on Sunday 3 November 2024.
-const FRI_8_MAR: i64 = 1_709_908_200_000;
-const MON_11_MAR: i64 = 1_710_163_800_000;
-const WED_3_JUL: i64 = 1_720_013_400_000;
+pub(super) const FRI_8_MAR: i64 = 1_709_908_200_000;
+pub(super) const MON_11_MAR: i64 = 1_710_163_800_000;
+pub(super) const WED_3_JUL: i64 = 1_720_013_400_000;
 const FRI_1_NOV: i64 = 1_730_467_800_000;
 const MON_4_NOV: i64 = 1_730_730_600_000;
 const WED_16_DEC: i64 = 1_797_431_400_000;
@@ -21,13 +21,13 @@ const FRI_18_DEC: i64 = 1_797_604_200_000;
 const MON_21_DEC: i64 = 1_797_863_400_000;
 const TUE_22_DEC: i64 = 1_797_949_800_000;
 
-const STOCK: &str = "0930-1600:23456";
+pub(super) const STOCK: &str = "0930-1600:23456";
 /// Minutes from 09:30 to 16:00.
 const LENGTH: i64 = 390;
 
 /// A New York feed whose bars open at `times`. The close of each bar is its
 /// index.
-fn feed(timeframe: &str, session: &str, times: Vec<i64>) -> MarketData {
+pub(super) fn feed(timeframe: &str, session: &str, times: Vec<i64>) -> MarketData {
     let closes: Vec<f64> = (0..times.len()).map(|bar| bar as f64).collect();
     let mut data = data_from_close(&closes);
     data.time = times;
@@ -47,7 +47,7 @@ fn bars(days: &[i64], step: i64) -> Vec<i64> {
     days.iter().flat_map(|open| day(*open)).collect()
 }
 
-fn plots(source: &str, data: &MarketData) -> Vec<Vec<Option<f64>>> {
+pub(super) fn plots(source: &str, data: &MarketData) -> Vec<Vec<Option<f64>>> {
     let source = format!("//@version=6\nindicator(\"T\")\n{source}");
     let outcome = run(&compile(&source), data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "{source}: {:?}", outcome.errors);
@@ -799,7 +799,7 @@ fn a_feed_off_the_sessions_grid_goes_on_at_the_charts_length() {
 }
 
 /// `call` on the last bar alone. History bars never run it.
-fn on_the_last_bar(call: &str, data: &MarketData) -> i64 {
+pub(super) fn on_the_last_bar(call: &str, data: &MarketData) -> i64 {
     let plots = plots(&format!("plot(barstate.islast ? {call} : na)\n"), data);
     plots[0].last().copied().flatten().expect("a time") as i64
 }
@@ -1530,7 +1530,7 @@ fn the_charts_next_bar_follows_a_clock_that_changes_inside_the_session() {
     }
 }
 
-fn tick(bar_index: usize, time: i64, close: f64, is_bar_close: bool) -> Tick {
+pub(super) fn tick(bar_index: usize, time: i64, close: f64, is_bar_close: bool) -> Tick {
     Tick {
         bar_index,
         open: close,
@@ -1540,6 +1540,7 @@ fn tick(bar_index: usize, time: i64, close: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
