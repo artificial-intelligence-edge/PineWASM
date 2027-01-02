@@ -714,6 +714,72 @@ if time >= stop
 }
 
 #[test]
+fn numeric_timestamps_share_the_exchange_clock_with_chart_closes() {
+    let source = r#"strategy("Exchange")
+plot(timestamp(2024, 1, 1))
+plot(timestamp(2024, 7, 1))
+plot(timestamp(year=2024, day=10, month=3, hour=2, minute=30))
+plot(timestamp(2024, 11, 3, 1, 30))
+plot(timestamp(2024, 1, bar_index == 0 ? int(na) : 1, bar_index))
+plot(timestamp("UTC", 2024, 1, 1))
+plot(time_close)
+"#;
+    let bars = walk(6, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(source, kind).expect("exchange clock");
+        for zone in ["America/New_York", "US/Eastern", "UTC-05:30", "Asia/Tokyo"] {
+            assert_matches_interpreter_on(source, &wasm, &bars, "60", zone, "");
+        }
+    }
+}
+
+#[test]
+fn numeric_timestamp_zone_is_optional_isolated_and_checked_on_each_request() {
+    let source = "strategy(\"Exchange\")\nplot(timestamp(2024, 1, 1))\n";
+    let bars = walk(3, JAN_2024, HOUR);
+    for kind in [
+        StandaloneWasmModuleType::Indicator,
+        StandaloneWasmModuleType::Strategy,
+    ] {
+        let wasm = build_as(source, kind).expect("timestamp with no chart fields");
+        let capabilities = custom_section(&wasm, "pinewasm_capabilities").unwrap();
+        assert!(capabilities.get("required_fields").is_none());
+        let mut instance = Instance::new(&wasm);
+        let mut read = |fields: &str| {
+            let request = request_raw(&bars, &format!("{fields}\"include_results\":true,"));
+            let bytes = instance.evaluate(request.as_bytes())?;
+            let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            Ok::<_, String>(document["plots"][0][0].as_f64().unwrap())
+        };
+        let midnight = 1_704_067_200_000.0;
+        assert_eq!(read("").unwrap(), midnight);
+        assert_eq!(
+            read("\"timezone\":\"America/New_York\",").unwrap(),
+            midnight + 18_000_000.0
+        );
+        for invalid in [
+            "\"timezone\":\"Invalid/Zone\",",
+            "\"timezone\":123,",
+            "\"timezone\":\"UTC\",\"timezone\":\"UTC\",",
+        ] {
+            let error = read(invalid).unwrap_err();
+            assert!(
+                error.contains("timezone") || error.contains("time zone"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            read("\"timezone\":\"UTC+5:30\",").unwrap(),
+            midnight - 19_800_000.0
+        );
+        assert_eq!(read("").unwrap(), midnight);
+    }
+}
+
+#[test]
 fn a_timestamp_without_a_known_literal_timezone_still_needs_a_host() {
     // An unknown zone or a timezone chosen at run time keeps the host.
     for call in [
@@ -1195,8 +1261,7 @@ fn binary_and_resident_requests_carry_the_timeframe() {
 
 #[test]
 fn timeframe_isticks_alone_needs_no_timeframe() {
-    // There are no tick charts, so the predicate is false whatever the
-    // timeframe; the module answers it without one.
+    // Older callers can omit the field. Supplying it must change the answer.
     let source = "strategy(\"Ticks\")\nplot(timeframe.isticks ? 1 : 0)\n";
     let wasm = build(source).expect("compiles");
     let capabilities = custom_section(&wasm, "pinewasm_capabilities").expect("capabilities");
@@ -1208,6 +1273,60 @@ fn timeframe_isticks_alone_needs_no_timeframe() {
     .expect("no timeframe needed");
     let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
     assert_eq!(out["plots"], serde_json::json!([[0.0, 0.0, 0.0]]));
+}
+
+#[test]
+fn tick_timeframes_match_the_interpreter_on_both_routes() {
+    let source = concat!(
+        "strategy(\"Ticks\")\n",
+        "plot(timeframe.isticks ? timeframe.multiplier : 0)\n",
+        "plot(timeframe.isticks[1] ? 1 : 0)\n",
+        "plot(timeframe.isintraday ? 1 : 0)\nplot(timeframe.isdwm ? 1 : 0)\n",
+        "plot(timeframe.isseconds or timeframe.isminutes ? 1 : 0)\n",
+        "plot(timeframe.isdaily or timeframe.isweekly or timeframe.ismonthly ? 1 : 0)\n",
+        "plot(timeframe.period == \"10T\" ? 1 : 0)\nplot(time)\nplot(year(time, \"UTC\"))\n",
+    );
+    let bars = walk(3, JAN_2024, 17);
+    for kind in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, kind).expect("chart timeframe");
+        for tf in [
+            "T", "1T", "10T", "100T", "1000T", " 10t ", "", "0T", "2T", "11T", "01T", "+1T", "1 T",
+            "1TT", "badT", "1001T", "60", "30S", "1D",
+        ] {
+            assert_matches_interpreter(source, &wasm, &bars, tf);
+        }
+        let alone =
+            build_as("strategy(\"T\")\nplot(timeframe.isticks ? 1 : 0)\n", kind).expect("optional");
+        let capabilities = custom_section(&alone, "pinewasm_capabilities").expect("capabilities");
+        assert!(capabilities.get("required_fields").is_none());
+        for (field, expected) in [
+            ("", 0.0),
+            ("\"timeframe\":\"10T\",", 1.0),
+            ("\"timeframe\":\"10\",", 0.0),
+        ] {
+            let fields = format!("{field}\"include_results\":true,");
+            let bytes = evaluate(&alone, request(&bars, &fields).as_bytes()).expect("tick query");
+            let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                actual["plots"],
+                serde_json::json!([[expected, expected, expected]])
+            );
+        }
+        for invalid in [
+            "\"timeframe\":1,",
+            "\"timeframe\":\"10T\",\"timeframe\":\"60\",",
+            "\"timeframe\":\"1\\u0054\",",
+        ] {
+            assert!(evaluate(&alone, request(&bars, invalid).as_bytes()).is_err());
+        }
+        let metadata = br#"{"version":1,"params":{},"timeframe":"1000T","include_results":true}"#;
+        let bytes = evaluate(&alone, &binary_packet(&bars, metadata)).expect("binary tick query");
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(actual["plots"], serde_json::json!([[1.0, 1.0, 1.0]]));
+    }
 }
 
 #[test]
@@ -1345,6 +1464,77 @@ fn timeframe_in_seconds_of_a_known_string_matches_the_interpreter() {
     }
 }
 
+/// An empty string measures the chart's timeframe, so a module in which one can
+/// reach the call needs the request's timeframe.
+#[test]
+fn timeframe_in_seconds_of_an_empty_string_is_the_charts() {
+    let source = concat!(
+        "strategy(\"Empty timeframe\", initial_capital = 100000)\n",
+        "chosen = input.timeframe(\"\", \"Chosen\", options = [\"\", \"1W\"])\n",
+        "plot(timeframe.in_seconds(chosen), \"input\")\n",
+        "plot(timeframe.in_seconds(\"\"), \"literal\")\n",
+        "plot(timeframe.in_seconds(close > open ? \"\" : \"  \"), \"choice\")\n",
+        "plot(timeframe.in_seconds(close > open ? \"\" : na), \"or na\")\n",
+        "if timeframe.in_seconds(chosen) > 90000 and close > open\n",
+        "    strategy.entry(\"L\", strategy.long)\n",
+        "if close < open\n",
+        "    strategy.close(\"L\")\n",
+    );
+    let bars = walk(200, JAN_2024, HOUR);
+    for module_type in [
+        StandaloneWasmModuleType::Strategy,
+        StandaloneWasmModuleType::Indicator,
+    ] {
+        let wasm = build_as(source, module_type)
+            .unwrap_or_else(|error| panic!("{module_type:?}: {error:?}"));
+        for (chart, seconds) in [
+            ("30S", 30.0),
+            ("60", 3_600.0),
+            ("D", 86_400.0),
+            ("1W", 604_800.0),
+            ("1M", 2_628_003.0),
+            ("3M", 7_884_009.0),
+        ] {
+            assert_matches_interpreter(source, &wasm, &bars, chart);
+            let fields = format!("\"timeframe\":\"{chart}\",\"include_results\":true,");
+            let out = evaluate(&wasm, request(&bars, &fields).as_bytes()).expect("evaluates");
+            let out: serde_json::Value = serde_json::from_slice(&out).expect("output JSON");
+            for plot in 0..3 {
+                for value in out["plots"][plot].as_array().expect("plot lane") {
+                    assert_eq!(value.as_f64(), Some(seconds), "{chart}, plot {plot}");
+                }
+            }
+        }
+    }
+
+    // Only a string that can be empty needs the timeframe.
+    for (argument, needed) in [
+        ("close > open ? \"\" : \"D\"", true),
+        ("close > open ? \"60\" : \"D\"", false),
+    ] {
+        let source = format!(
+            "strategy(\"Needed\")\nif timeframe.in_seconds({argument}) > 60 and close > open\n    strategy.entry(\"L\", strategy.long)\n"
+        );
+        let wasm = build(&source).expect("compiles");
+        let capabilities = custom_section(&wasm, "pinewasm_capabilities").expect("capabilities");
+        assert_eq!(
+            capabilities.get("required_fields"),
+            needed.then(|| serde_json::json!(["timeframe"])).as_ref(),
+            "{argument}"
+        );
+        let out = evaluate(&wasm, request(&bars, "").as_bytes());
+        if needed {
+            let error = out.expect_err("needs the timeframe");
+            assert!(
+                error.contains("missing required field: timeframe"),
+                "{error}"
+            );
+        } else {
+            out.expect("needs no timeframe");
+        }
+    }
+}
+
 #[test]
 fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
     // A free timeframe input the caller holds at a fixed value.
@@ -1358,7 +1548,7 @@ fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
         "    strategy.close(\"L\")\n",
     );
     let bars = walk(200, JAN_2024, HOUR);
-    for held in ["240", "D", " 15 ", "2W", "x"] {
+    for held in ["240", "D", " 15 ", "2W", "x", "", "   "] {
         let wasm = compile_standalone_wasm_program_with_config(
             &compile_csil(source),
             &StandaloneWasmOptions {
@@ -1372,7 +1562,7 @@ fn timeframe_in_seconds_of_held_text_matches_the_interpreter() {
             },
         )
         .unwrap_or_else(|error| panic!("{held:?}: {error:?}"));
-        for chart in ["60", "D"] {
+        for chart in ["60", "D", "1M"] {
             let mut data = market_data(&bars, chart);
             data.syminfo.timezone = "UTC".to_string();
             let mut options = RunOptions::default();
@@ -2346,6 +2536,8 @@ fn a_daily_bar_closes_with_its_session_in_both_module_types() {
             ("1D", new_york, "24x7", friday, friday + DAY),
             ("1D", new_york, "", friday, friday + DAY),
             ("2D", new_york, STOCK, friday, friday + 2 * DAY),
+            // A bar of ticks has the nominal length of a day, but is not one.
+            ("1T", new_york, STOCK, friday, friday + DAY),
         ] {
             let label = format!("{tf}, {zone}, {hours}, {open}");
             let bars = walk(1, open, DAY);
@@ -2366,6 +2558,12 @@ fn a_daily_bar_closes_with_its_session_in_both_module_types() {
             }
             assert_matches_interpreter_on(SOURCE, &wasm, &bars, tf, zone, hours);
         }
+        // Bars of their own for days that the session leaves out, from 17:00 and from
+        // midnight in New York on 6 June 2024 on.
+        for open in [1_717_707_600_000, 1_717_646_400_000] {
+            let (bars, hours) = (walk(6, open, DAY), "1700-1700:23456");
+            assert_matches_interpreter_on(SOURCE, &wasm, &bars, "1D", new_york, hours);
+        }
         // Only a bar that follows a session needs the clock of the exchange.
         let bars = walk(1, friday, DAY);
         for hours in [STOCK, SPLIT, EVENING, "1700-1600:23456"] {
@@ -2379,6 +2577,7 @@ fn a_daily_bar_closes_with_its_session_in_both_module_types() {
             // The list does not tell on which date the day ends.
             ("1D", "0900-1500,2100-0230"),
             ("2D", STOCK),
+            ("1T", STOCK),
             ("60", SPLIT),
         ] {
             let fields = format!(

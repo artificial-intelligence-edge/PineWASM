@@ -107,6 +107,13 @@ mod bundled {
                     their_offset(&theirs, second),
                     "{name} at {second}"
                 );
+                let instant = Timestamp::from_second(second).unwrap();
+                let info = theirs.to_offset_info(instant);
+                assert_eq!(
+                    bundled_abbreviation(name, second),
+                    Some(info.abbreviation()),
+                    "zone designation for {name} at {second}"
+                );
                 checked += 1;
             }
         }
@@ -1122,4 +1129,61 @@ fn every_daily_bar_ends_at_the_close_on_the_exchanges_clock() {
         }
     }
     assert!(read > 500_000, "{read}");
+}
+
+/// A feed can have a bar of its own for a day that the session leaves out, such as
+/// the short Sunday of a currency feed whose bars start at midnight. The bar ends on
+/// its own date, before the next one opens.
+#[cfg(feature = "bundled")]
+#[test]
+fn a_daily_bar_on_a_closed_day_ends_on_its_own_date() {
+    let sessions = [
+        "0930-1600:23456",
+        "2100-2300,0900-1500:23456",
+        "1700-1600:23456",
+        "1700-1700:23456",
+        "1800-1700:23456",
+    ];
+    let mut read = 0;
+    for name in bundled_names() {
+        let zone = zone(name);
+        let clock = |time: i64| time.div_euclid(1000) + i64::from(zone.offset_at(time / 1000));
+        let midnight = |day: i64| zone.utc_from_local(day * DAY) * 1000;
+        for hours in sessions {
+            let shape = session_shape(hours).expect("a session");
+            let trading = shape.trading_day().expect("hours");
+            // Two years of Saturdays and Sundays.
+            for day in (19_723..20_454).filter(|&day| !trading.trades_on(day)) {
+                let ends = day * DAY + i64::from(trading.close_minute) * 60;
+                for open in [midnight(day), day * DAY_MS] {
+                    // Where 00:00 UTC is local midnight, it counts as a local time.
+                    let utc = open == day * DAY_MS && clock(open) != day * DAY;
+                    let label = format!("{hours} {name} day {day} utc {utc}");
+                    // 00:00 UTC can be the open of another trading day, or come after
+                    // the session.
+                    if utc && (trading.opens_at(clock(open) * 1000) || clock(open) >= ends) {
+                        continue;
+                    }
+                    let close = shape.chart_close(&zone, open, DAY_MS, None);
+                    let close = close.expect("a close");
+                    let skipped = clock(zone.utc_from_local(ends) * 1000) != ends;
+                    assert!(close > open, "{label}: {close}");
+                    assert!(clock(close) == ends || skipped, "{label}: {close}");
+                    // Monday's bar comes after Sunday's.
+                    if trading.trades_on(day + 1) && (utc || clock(open) == day * DAY) {
+                        let monday = if utc {
+                            open + DAY_MS
+                        } else {
+                            midnight(day + 1)
+                        };
+                        assert!(utc || close <= monday, "{label}: {close}");
+                        let next = shape.next_open(&zone, open, None);
+                        assert_eq!(next, Some(monday), "{label}");
+                    }
+                    read += 1;
+                }
+            }
+        }
+    }
+    assert!(read > 100_000, "{read}");
 }

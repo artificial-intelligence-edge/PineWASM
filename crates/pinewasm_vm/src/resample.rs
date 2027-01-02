@@ -967,6 +967,13 @@ impl MarketData {
         self.bucket_refusal_with(seconds, calendar, host_feeds, &mut FeedScan::default())
     }
 
+    pub(crate) fn has_requested_clock(&self, seconds: i64, calendar: CalendarAlignment) -> bool {
+        self.request_bars
+            .keys()
+            .chain(self.request_time_close.keys())
+            .any(|tf| host_timeframe_key(tf) == Some((seconds, calendar)))
+    }
+
     /// [`Self::bucket_refusal`], remembering in `scan` which bars the checks
     /// have read, so an incremental caller scans only new bars.
     pub(crate) fn bucket_refusal_with(
@@ -976,11 +983,7 @@ impl MarketData {
         host_feeds: bool,
         scan: &mut FeedScan,
     ) -> Option<String> {
-        let host_feed = |tf: &String| host_timeframe_key(tf) == Some((seconds, calendar));
-        if host_feeds
-            && (self.request_bars.keys().any(host_feed)
-                || self.request_time_close.keys().any(host_feed))
-        {
+        if host_feeds && self.has_requested_clock(seconds, calendar) {
             return None;
         }
         let own_or_lower = match calendar {

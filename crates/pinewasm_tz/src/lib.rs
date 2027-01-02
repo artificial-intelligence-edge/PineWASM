@@ -20,6 +20,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "bundled")]
+mod date_string;
+#[cfg(feature = "bundled")]
+pub use date_string::parse_date_string;
+
 /// The IANA Time Zone Database release that [`resolve`] reads. A new release
 /// is a change of the `jiff-tzdb` pin in this crate's manifest, and a test
 /// keeps this constant equal to the release that crate reports.
@@ -730,6 +735,25 @@ impl TradingDay {
         day
     }
 
+    /// The span of the trading day containing an intraday bar's opening
+    /// instant. A split day spans its breaks. An overnight session belongs
+    /// to the day on which it closes. Unlike a daily bar's date stamp, an
+    /// intraday open at 00:00 UTC always denotes an instant.
+    pub fn intraday_span(self, zone: &TimeZone<'_>, time_ms: i64) -> Option<SessionBucket> {
+        let local = local_ms(zone, time_ms);
+        let minute = local.rem_euclid(DAY_MS) / 60_000;
+        let evening =
+            self.open_minute >= self.close_minute && minute >= i64::from(self.open_minute);
+        let day = local.div_euclid(DAY_MS) + i64::from(evening);
+        if !self.trades_on(day) {
+            return None;
+        }
+        // Resolve the endpoints independently across clock changes.
+        let open_ms = self.opens_on(zone, day)?;
+        let close_ms = local_minute_ms(zone, day, self.close_minute)?;
+        (open_ms <= time_ms && time_ms < close_ms).then_some(SessionBucket { open_ms, close_ms })
+    }
+
     /// When the trading day `day` opens, in epoch milliseconds. `None` when
     /// that is outside the range of i64.
     pub fn opens_on(self, zone: &TimeZone<'_>, day: i64) -> Option<i64> {
@@ -768,6 +792,9 @@ struct DatedOpen {
     open: i64,
     /// The stamp is 00:00 UTC, which names the date and not an instant.
     utc: bool,
+    /// The stamp is an instant after the end of its own local date's trading, so
+    /// it counts as the next date.
+    evening: bool,
 }
 
 impl DatedOpen {
@@ -824,6 +851,7 @@ impl SessionShape {
             stamped,
             open,
             utc,
+            evening: !utc && stamped != local.div_euclid(DAY_MS),
         }
     }
 
@@ -871,11 +899,11 @@ impl SessionShape {
     }
 
     /// The trading day of a daily bar. When the evening before opens the trading
-    /// day, the evening of a closed day opens the next one. Otherwise the bar has its
+    /// day, the evening of a closed day opens the next one. Any other bar has its
     /// own date, because an exchange can trade on a day that its session leaves out.
     fn day_of(self, dated: DatedOpen) -> i64 {
         match self.trading_day() {
-            Some(hours) if hours.opens_the_evening_before() => dated.day,
+            Some(hours) if dated.evening && hours.opens_the_evening_before() => dated.day,
             _ => dated.stamped,
         }
     }
@@ -891,10 +919,24 @@ impl SessionShape {
         width_ms: i64,
         calendar: Option<CalendarPeriod>,
     ) -> Option<i64> {
+        self.chart_close_before(zone, open, None, width_ms, calendar)
+    }
+
+    /// [`Self::chart_close`] of a bar in a feed whose next bar opens at `next`. The
+    /// end of a daily bar's session does not pass that open, because a feed can have a
+    /// bar for a day that the session leaves out.
+    pub fn chart_close_before(
+        self,
+        zone: &TimeZone<'_>,
+        open: i64,
+        next: Option<i64>,
+        width_ms: i64,
+        calendar: Option<CalendarPeriod>,
+    ) -> Option<i64> {
         let nominal = open.checked_add(width_ms)?;
         let Some(period) = calendar else {
             return Some(if width_ms == DAY_MS {
-                self.day_close(zone, open).unwrap_or(nominal)
+                self.day_close(zone, open, next).unwrap_or(nominal)
             } else {
                 self.within_session(zone, open, nominal)
             });
@@ -911,19 +953,22 @@ impl SessionShape {
         Some(if close > open { close } else { nominal })
     }
 
-    /// The end of the trading day of a daily bar that opens at `open`. `None` when
-    /// the session does not name it, or it is not after the open.
-    fn day_close(self, zone: &TimeZone<'_>, open: i64) -> Option<i64> {
+    /// The end of the trading day of a daily bar that opens at `open`, before the
+    /// open `next` of the bar after it. `None` when the session does not name it, or
+    /// it is not after the open.
+    fn day_close(self, zone: &TimeZone<'_>, open: i64, next: Option<i64>) -> Option<i64> {
         let hours = match self {
             Self::Absent | Self::Continuous(_) => return None,
             _ => self.trading_day()?,
         };
         let dated = self.dated(zone, open);
         let mut close = local_minute_ms(zone, self.day_of(dated), hours.close_minute)?;
-        // A clock that skips the time of the close can move it past the next open.
-        // The next stamp of 00:00 UTC names a date and not an open.
+        // A clock that skips the time of the close can move it past the next open, and
+        // so can a bar for a day that the session leaves out. The next stamp of 00:00
+        // UTC names a date and not an open.
         if !dated.utc {
-            close = close.min(self.next_open(zone, open, None)?);
+            let usual = self.next_open(zone, open, None)?;
+            close = close.min(next.map_or(usual, |next| next.min(usual)));
         }
         (close > open).then_some(close)
     }
@@ -1363,6 +1408,67 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 fn weekday_of(days: i64) -> i64 {
     // 1970-01-01 was a Thursday.
     (days + 4).rem_euclid(7)
+}
+
+/// The active short designation recorded by a bundled IANA zone, including
+/// the POSIX footer after its last transition. Fixed-offset spellings that
+/// are absent from the database have no designation.
+///
+/// Read the designation only for formatting. This view uses the bundled
+/// bytes exclusively and leaves the offset reader, its cached representation
+/// and the zone-data-free artifact runtime unchanged.
+#[cfg(feature = "bundled")]
+pub fn bundled_abbreviation(name: &str, utc_seconds: i64) -> Option<&'static str> {
+    let (_, bytes) = bundled_tzif(name)?;
+    let (v1, after_v1) = Header::read(bytes)?;
+    let (header, data) = Header::read(after_v1.get(v1.data_len(4, 8)?..)?)?;
+    if header.leapcnt != 0 || header.typecnt == 0 {
+        return None;
+    }
+    let (times, rest) = split(data, header.timecnt.checked_mul(8)?)?;
+    let (indices, rest) = split(rest, header.timecnt)?;
+    let (types, rest) = split(rest, header.typecnt.checked_mul(6)?)?;
+    let (abbreviations, rest) = split(rest, header.charcnt)?;
+    let (mut low, mut high) = (0, indices.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let at = mid * 8;
+        if be_i64(&times[at..at + 8]) <= utc_seconds {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if low == indices.len() {
+        let (_, rest) = split(rest, header.isstdcnt)?;
+        let (_, rest) = split(rest, header.isutcnt)?;
+        let footer = rest.strip_prefix(b"\n")?.strip_suffix(b"\n")?;
+        if !footer.is_empty() {
+            let rule = Posix::parse(footer)?;
+            let mut cursor = Cursor {
+                text: footer,
+                at: 0,
+            };
+            let mut start = 0;
+            cursor.name()?;
+            if rule.offset_at(utc_seconds) != rule.standard {
+                cursor.hms(24)?;
+                start = cursor.at;
+                cursor.name()?;
+            }
+            let text = core::str::from_utf8(footer.get(start..cursor.at)?).ok()?;
+            return Some(text.trim_start_matches('<').trim_end_matches('>'));
+        }
+    }
+    let kind = if low == 0 {
+        0
+    } else {
+        usize::from(*indices.get(low - 1)?)
+    };
+    let start = usize::from(*types.get(kind * 6 + 5)?);
+    let names = abbreviations.get(start..)?;
+    let end = names.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(names.get(..end)?).ok()
 }
 
 #[cfg(test)]

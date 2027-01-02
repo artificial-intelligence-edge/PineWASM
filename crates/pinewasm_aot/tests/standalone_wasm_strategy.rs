@@ -614,17 +614,17 @@ const BASELINE: [(&str, &str, &str); 3] = [
     (
         "standalone-wasm-posture-strategy-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "9412e31fb68197d44de60df45775c233861d450f7029c557a1f75e3fcfd44434",
+        "abfb4c191280e4e2c9f67557ec9926c5c9e085c20e1ff60765cb8ce19759a92c",
     ),
     (
         "standalone-wasm-ta-strategy-type",
         "indicator(\"T\")\nplot(ta.ema(close, 14) > close ? 1 : -1)\n",
-        "6de35e7e02f300a4306ced3f03114e8bd81b7d496086d6a91583f904be0aded8",
+        "3fef4849fa2b795f766a39251e950212731c02ea960dbdb349ebc822ef19a372",
     ),
     (
         "standalone-wasm-indicator-type",
         "indicator(\"X\")\nplot(close > open ? 1 : -1)\n",
-        "b3ab2b3c7da9de0fc7237604e63627fbeaac82bc5705f24a6cf5bbfd99444b6b",
+        "09d2b19b37b2c80794d52724799107a979288b00a895351b493422b5b86e7e2c",
     ),
 ];
 
@@ -665,7 +665,7 @@ fn indicator_artifact_hashes_are_stable() {
     identities.push(("standalone-ta", sha256_hex(&ta_standalone.wasm)));
     expected_identities.push((
         "standalone-ta",
-        "996ba7060cbeb160717364cac9057bd7723968e9a5b4a08cdafc958b1be88504".to_owned(),
+        "dca8e0b985966aab76dd44b4d4d045b72a9a17d3f0cca8397077bf1676e60a5f".to_owned(),
     ));
     assert_eq!(identities, expected_identities, "artifact bytes moved");
 }
@@ -738,6 +738,33 @@ fn aot_posture_matches_the_interpreter_position_sign_bar_for_bar() {
     );
 }
 
+#[test]
+fn color_input_comparisons_can_decide_orders_without_a_palette() {
+    let source = r#"//@version=6
+strategy("Color comparisons")
+a = input.color(#123456, "First")
+b = input.color(#123456, "Second")
+c = bar_index % 4 < 2 ? a : color.new(b, 40)
+if c[1] == b
+    strategy.entry("L", strategy.long)
+if c[1] != a
+    strategy.close("L")
+"#;
+    let bars = &synthetic_bars()[..24];
+    let expected = interpreter_posture(source, &market_data(bars));
+    assert!(expected.contains(&1));
+    assert!(expected.windows(2).any(|p| p == [1, 0]));
+    for wasm in [
+        compile_strategy_standalone_wasm(source),
+        compile_strategy_sliced(source),
+    ] {
+        pinewasm_aot::audit_standalone_wasm(&wasm).unwrap();
+        let out = StandaloneWasm::new(&wasm).evaluate(&wire(bars)).unwrap();
+        let signals = posture_signals(&out, bars, bars.len());
+        assert_eq!(posture_lane(&signals, bars), expected);
+    }
+}
+
 /// A strategy's standalone artifact links the broker runtime, which carries
 /// its own copy of the pivot rule: an equal older bar is allowed, an equal
 /// newer bar is not.
@@ -767,6 +794,76 @@ fn a_strategy_pivot_may_equal_an_older_bar_but_not_a_newer_one() {
     // Bar 3 confirms the pivot high of 5 and bar 5 the pivot low of 2. Each
     // order fills on the bar after.
     assert_eq!(lane, [0, 0, 0, 0, 1, 1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_statistics_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse observations")
+x = bar_index == 2 ? na : bar_index + 1.0
+m = ta.median(x, 2)
+r = ta.range(x, 2)
+w = ta.wma(x, 2)
+h = ta.hma(x, 2)
+v = ta.mode(x, 2)
+rising = ta.rising(x, 2)
+if bar_index == 2 and m == 1.5 and r == 1 and w > 1 and h > 2 and v == 1 and not rising
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and m == 3 and r == 2 and w > 3 and h > 4 and v == 2 and rising
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_sums_and_bands_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse prices")
+x = bar_index == 2 ? na : bar_index + 1.0
+s = math.sum(x, 2)
+[m, u, l] = ta.bb(x, 2, 1.0)
+w = ta.bbw(x, 2, 1.0)
+d = ta.dev(x, 2)
+if bar_index == 2 and s == 3 and m == 1.5 and u == 2 and l == 1 and w > 0 and d == 0.5
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and s == 6 and m == 3 and u == 4 and l == 2 and w > 0 and d == 1
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
+    assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
+}
+
+#[test]
+fn sparse_oscillators_drive_compiled_strategy_orders() {
+    let bars = exact_bars(6);
+    let source = r#"//@version=6
+strategy("Sparse oscillators")
+x = bar_index == 2 ? na : bar_index + 1.0
+c = ta.cci(x, 2)
+g = ta.cog(x, 2)
+r = ta.correlation(x, x, 2)
+if bar_index == 2 and na(c) and g < -1 and r > 0.9
+    strategy.entry("L", strategy.long)
+if bar_index == 3 and c > 60 and g < -1 and r > 0.9
+    strategy.entry("S", strategy.short)
+"#;
+    let out = StandaloneWasm::new(&compile_strategy_standalone_wasm(source))
+        .evaluate(&wire(&bars))
+        .expect("evaluate succeeds");
+    let lane = posture_lane(&posture_signals(&out, &bars, bars.len()), &bars);
+    assert_eq!(lane, [0, 0, 0, 1, -1, -1]);
     assert_eq!(interpreter_posture(source, &market_data(&bars)), lane);
 }
 
@@ -1749,6 +1846,15 @@ fn strategy_host_features_are_named_in_pine_not_in_csil_opcodes() {
     };
     let gated =
         |value: &str| format!("{value}if x > 1\n    strategy.entry(\"L\", strategy.long)\n");
+
+    let drawing = feature_of(&gated(
+        "a = label.new(bar_index, close, \"a\")\nb = a.copy()\nx = a != b ? 2 : 0\n",
+    ));
+    assert!(
+        drawing.contains("drawing ID comparison (== / !=)"),
+        "{drawing}"
+    );
+    assert!(!drawing.contains("string comparison"), "{drawing}");
 
     // An array operation the native heap has no lowering for, was
     // "CallCollection". `array.from` has one and is held back only by

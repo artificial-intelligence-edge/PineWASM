@@ -98,22 +98,32 @@ fn every_way_to_ask_for_a_daily_close_gives_the_same_one() {
     }
 }
 
-/// A request that names the chart's timeframe reads the closes of requested bars, and
-/// only the host knows those. It stops, and does not return a close worked out here.
+/// A request that names the chart's timeframe reads the chart's own bars, so it has
+/// their closes. The closes of longer bars are known to the host only. Such a request
+/// stops, and does not return a close worked out here.
 #[test]
-fn a_request_that_names_the_day_still_needs_a_supplied_close() {
-    let program = compile("//@version=6\nindicator(\"T\")\nplot(request.security(syminfo.tickerid, \"1D\", time_close))\n");
+fn a_request_that_names_a_longer_timeframe_still_needs_a_supplied_close() {
+    let source = |timeframe: &str| {
+        format!("plot(request.security(syminfo.tickerid, \"{timeframe}\", time_close))\n")
+    };
     let mut data = march(STAMPS[0]);
+    let closes: Vec<i64> = (0..5).map(|day| MONDAY_CLOSE + day * DAY).collect();
+    for own in ["1D", "D"] {
+        assert_eq!(plots(&source(own), &data), [all(closes.iter().copied())]);
+    }
+    let program = compile(&format!("//@version=6\nindicator(\"T\")\n{}", source("1W")));
     let outcome = run(&program, &data, &RunOptions::default());
     let error = outcome.errors.first().expect("an error");
     assert_eq!(error.kind, RuntimeErrorKind::Unsupported);
     assert!(error.message.contains("requestTimeClose"), "{error:?}");
-    let closes: Vec<i64> = (0..5).map(|day| MONDAY_CLOSE + day * DAY).collect();
     data.time_close = closes.clone();
-    data.request_time_close.insert("1D".into(), closes.clone());
+    data.request_time_close
+        .insert("1W".into(), vec![closes[4]; 5]);
     let outcome = run(&program, &data, &RunOptions::default());
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(floats(&outcome.plots[0].values), all(closes));
+    let mut weekly = vec![None; 4];
+    weekly.push(Some(closes[4] as f64));
+    assert_eq!(floats(&outcome.plots[0].values), weekly);
 }
 
 /// A session argument can end the bar earlier, and not later.
@@ -183,6 +193,76 @@ fn a_bar_from_friday_evening_closes_on_monday() {
             "{hours}"
         );
     }
+}
+
+/// A currency feed whose bars start at midnight has a bar of its own for Sunday, a day
+/// that the session leaves out. It ends before Monday's bar opens, so a request does
+/// not read Monday's close on it.
+#[test]
+fn a_bar_on_a_closed_sunday_ends_before_mondays_opens() {
+    // Midnight in New York on 6, 7, 9 and 10 June 2024, a Thursday, Friday, Sunday
+    // and Monday.
+    const THURSDAY: i64 = 1_717_646_400_000;
+    let opens: Vec<i64> = [0, 1, 3, 4].map(|day| THURSDAY + day * DAY).to_vec();
+    for (hours, end) in [
+        ("1700-1700:23456", 17),
+        ("1800-1700:23456", 17),
+        ("1700-1600:23456", 16),
+    ] {
+        let data = feed("1D", hours, opens.clone());
+        let source = "plot(time_close)\nplot(time_close[1] > time ? 1 : 0)\n";
+        let read = plots(source, &data);
+        assert_eq!(read[0], all(opens.iter().map(|open| open + end * HOUR)));
+        assert_eq!(read[1], all([0; 4]), "{hours}");
+        // Monday's bar follows a feed that ends on Sunday.
+        let sunday = feed("1D", hours, opens[..3].to_vec());
+        let last = |call: &str| on_the_last_bar(call, &sunday);
+        assert_eq!(last("timenow"), opens[2] + end * HOUR, "{hours}");
+        assert_eq!(last("time(\"1D\", bars_back = -1)"), opens[3], "{hours}");
+    }
+    // Days from 17:00 to 17:00 that end on Thursday, Friday and Monday.
+    let mut data = feed("1D", "1700-1700:23456", opens);
+    let ends = [17, 41, 113].map(|hour| THURSDAY + hour * HOUR);
+    let days = host_bars(ends.map(|end| end - DAY).to_vec(), ends.to_vec());
+    for symbol in ["E:Y", "E:Z"] {
+        let feeds = data.request_feeds.entry(symbol.into()).or_default();
+        feeds.insert("1D".into(), days.clone());
+    }
+    let source = "plot(request.security(close >= 0 ? \"E:Y\" : \"E:Z\", \"1D\", close))\n";
+    assert_eq!(plots(source, &data)[0], all([1, 2, 2, 3]));
+}
+
+/// A feed can have bars of its own for evenings that the session leaves out. No bar
+/// ends after the next one opens, so a request reads nothing of the next bar.
+#[test]
+fn a_calculated_close_does_not_pass_the_next_bar() {
+    // 17:00 in New York on Thursday 6 June 2024.
+    const THURSDAY: i64 = 1_717_707_600_000;
+    let evenings = |days: &[i64]| days.iter().map(|day| THURSDAY + day * DAY).collect();
+    let read = |hours: &str, opens: Vec<i64>| {
+        let data = feed("1D", hours, opens);
+        let lengths = plots("plot(time_close - time)\n", &data).swap_remove(0);
+        let hours = lengths.iter().map(|ms| ms.expect("a close") as i64 / HOUR);
+        hours.collect::<Vec<_>>()
+    };
+    let hours = "1700-1700:23456";
+    assert_eq!(read(hours, evenings(&[0, 1, 2, 3, 4])), [24; 5]);
+    // A bar for Friday evening only, then Sunday evening's.
+    assert_eq!(read(hours, evenings(&[0, 1, 3, 4])), [24, 48, 24, 24]);
+    // Without a later bar, Friday evening opens Monday's trading day.
+    assert_eq!(read(hours, evenings(&[0, 1])), [24, 72]);
+    // 00:00 UTC is 20:00 in New York, when this session opens.
+    let utc = (0..5).map(|day| THURSDAY + 3 * HOUR + day * DAY).collect();
+    assert_eq!(read("2000-2000:23456", utc), [24; 5]);
+    // A request on Friday evening's bar reads what has closed by Saturday evening.
+    let mut data = feed("1D", hours, evenings(&[0, 1, 2, 3]));
+    let days = host_bars(evenings(&[-1, 0, 1, 2, 3]), evenings(&[0, 1, 2, 3, 4]));
+    for symbol in ["E:Y", "E:Z"] {
+        let feeds = data.request_feeds.entry(symbol.into()).or_default();
+        feeds.insert("1D".into(), days.clone());
+    }
+    let source = "plot(request.security(close >= 0 ? \"E:Y\" : \"E:Z\", \"1D\", close))\n";
+    assert_eq!(plots(source, &data)[0], all([2, 3, 4, 5]));
 }
 
 /// New York closed at 13:00 on 3 July 2024. Only the host knows that.
@@ -384,5 +464,43 @@ fn a_request_reads_the_early_close_that_time_close_does_not_know() {
         };
         assert_eq!(needs(&lane), needs(&plain), "{call}");
         assert_eq!(needs(&bars), needs(&plain), "{call}");
+    }
+}
+
+/// A tick chart has the nominal length of a day, but none of its bars is a day.
+#[test]
+fn a_tick_bar_does_not_end_with_the_session() {
+    let opens: Vec<i64> = (-3..3).map(|hour| MONDAY_CLOSE + hour * HOUR).collect();
+    let closes = all(opens.iter().map(|open| open + DAY));
+    for chart in ["T", "1T", "100T"] {
+        for hours in [STOCK, "0400-2000:23456", "1700-1600:23456"] {
+            let data = feed(chart, hours, opens.clone());
+            let read = plots("plot(time_close)\nplot(timenow)\n", &data);
+            assert_eq!(read[0], closes, "{chart}, {hours}");
+            assert_eq!(read[1], vec![closes[5]; 6], "{chart}, {hours}");
+        }
+    }
+}
+
+/// Each daily bar covers a whole session, wherever its close is: the flags of the
+/// first and the last bar of a session stay true, also over midnight.
+#[test]
+fn the_session_flags_of_a_daily_bar_do_not_follow_its_close() {
+    let reads = "plot(session.isfirstbar ? 1 : 0)\nplot(session.islastbar ? 1 : 0)\nplot(session.islastbar_regular ? 1 : 0)\nplot(session.ismarket ? 1 : 0)\n";
+    for (hours, regular) in [
+        (STOCK, ""),
+        ("0400-2000:23456", STOCK),
+        ("1700-1600:23456", ""),
+        ("2100-0400:23456", ""),
+        ("2100-2300,0900-1500:23456", ""),
+    ] {
+        for stamp in STAMPS {
+            let mut data = march(stamp);
+            data.syminfo.session_hours = hours.into();
+            data.syminfo.regular_session_hours = regular.into();
+            for (index, plot) in plots(reads, &data).into_iter().enumerate() {
+                assert_eq!(plot, all([1; 5]), "{hours}, {stamp}, {index}");
+            }
+        }
     }
 }

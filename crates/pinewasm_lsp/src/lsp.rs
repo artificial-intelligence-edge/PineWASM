@@ -1,7 +1,7 @@
 //! Language Server Protocol transport and feature adapters.
 
 use crate::analysis::{
-    exported_symbol_from_source, is_keyword, language_function, symbols_from_source,
+    call_hint, exported_symbol_from_source, is_keyword, overloads, symbols_from_source,
     CompletionCandidate, DocumentAnalysis, InspectionStage, LanguageItemKind, LocalSymbol,
     LocalSymbolKind, SERVER_NAME,
 };
@@ -553,7 +553,11 @@ fn completion(state: &ServerState, params: CompletionParams) -> RequestResult {
                 ),
                 documentation: Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: local_markdown(symbol, analysis.line_index()),
+                    value: local_markdown(
+                        symbol,
+                        analysis.line_index(),
+                        analysis.local_documentation(symbol),
+                    ),
                 })),
                 insert_text: Some(
                     if matches!(
@@ -658,31 +662,53 @@ fn hover(state: &ServerState, params: HoverParams) -> RequestResult {
 
 fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestResult {
     let (analysis, offset) = document_position(state, &params.text_document_position_params)?;
-    let Some(call) = analysis.enclosing_call(offset) else {
+    let Some((call, start, names, active_name)) = call_hint(&analysis.source()[..offset as usize])
+    else {
         return to_value(Option::<SignatureHelp>::None);
     };
-    if let Some(item) = language_function(&call.callee) {
-        let parameters = item
-            .parameters
+    if let Some(item) = analysis.callable_at(&call.callee, start) {
+        let forms = overloads(item);
+        let selected = forms
             .iter()
-            .map(|parameter| ParameterInformation {
-                label: ParameterLabel::Simple(parameter.label.clone()),
-                documentation: Some(Documentation::String(parameter.detail.clone())),
+            .position(|form| {
+                names
+                    .iter()
+                    .all(|name| form.parameters.iter().any(|p| p.label == *name))
             })
-            .collect::<Vec<_>>();
-        let active = call.argument.min(parameters.len().saturating_sub(1)) as u32;
+            .unwrap_or_default();
+        let signatures: Vec<_> = forms
+            .iter()
+            .map(|form| {
+                let parameters = form
+                    .parameters
+                    .iter()
+                    .map(|parameter| ParameterInformation {
+                        label: ParameterLabel::Simple(parameter.label.clone()),
+                        documentation: Some(Documentation::String(parameter.detail.clone())),
+                    })
+                    .collect::<Vec<_>>();
+                let active_parameter = (!parameters.is_empty())
+                    .then(|| {
+                        active_name
+                            .and_then(|name| form.parameters.iter().position(|p| p.label == name))
+                            .unwrap_or_else(|| call.argument.min(parameters.len() - 1))
+                    })
+                    .and_then(|index| u32::try_from(index).ok());
+                SignatureInformation {
+                    label: form.signature.clone().unwrap_or_else(|| form.name.clone()),
+                    documentation: Some(Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: query::builtin_signature_markdown(form),
+                    })),
+                    parameters: Some(parameters),
+                    active_parameter,
+                }
+            })
+            .collect();
         return to_value(Some(SignatureHelp {
-            signatures: vec![SignatureInformation {
-                label: item.signature.clone().unwrap_or_else(|| item.name.clone()),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: builtin_markdown(item),
-                })),
-                parameters: Some(parameters),
-                active_parameter: Some(active),
-            }],
-            active_signature: Some(0),
-            active_parameter: Some(active),
+            active_parameter: signatures[selected].active_parameter,
+            signatures,
+            active_signature: u32::try_from(selected).ok(),
         }));
     }
     if let Some(symbol) = analysis
@@ -693,7 +719,15 @@ fn signature_help(state: &ServerState, params: SignatureHelpParams) -> RequestRe
         return to_value(Some(SignatureHelp {
             signatures: vec![SignatureInformation {
                 label: symbol.signature.clone().unwrap_or_default(),
-                documentation: Some(Documentation::String(symbol.detail.clone())),
+                documentation: Some(analysis.call_documentation(symbol).map_or_else(
+                    || Documentation::String(symbol.detail.clone()),
+                    |text| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: text.to_owned(),
+                        })
+                    },
+                )),
                 parameters: None,
                 active_parameter: Some(call.argument as u32),
             }],
@@ -1444,16 +1478,21 @@ mod tests {
     use super::*;
     use crate::query::{did_you_mean, valid_identifier};
     use lsp_server::RequestId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_workspace(label: &str) -> (PathBuf, PathBuf) {
+        // Tests that run side by side can read the same time from the clock, so
+        // a counter keeps their directories apart.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock must follow the Unix epoch")
             .as_nanos();
         let sandbox = std::env::temp_dir().join(format!(
-            "pinewasm-lsp-{label}-{}-{nonce}",
+            "pinewasm-lsp-{label}-{}-{nonce}-{number}",
             std::process::id()
         ));
         let root = sandbox.join("workspace");
@@ -1469,6 +1508,132 @@ mod tests {
             ),
             new_name: "renamed".to_string(),
             work_done_progress_params: WorkDoneProgressParams::default(),
+        }
+    }
+
+    fn editor_request(body: &str, method: &str) -> Value {
+        let (sandbox, root) = scratch_workspace("editor");
+        let mut state = ServerState::new(Workspace::new(&root).unwrap());
+        let uri = Url::from_file_path(root.join("main.pine")).unwrap();
+        let mut source = format!("//@version=6\nindicator(\"Editor\")\n{body}\n");
+        let byte = source.find('|').unwrap();
+        source.remove(byte);
+        state.update_document(uri.clone(), 1, source);
+        let position = state
+            .analysis(&uri)
+            .unwrap()
+            .line_index()
+            .position(u32::try_from(byte).unwrap());
+        let params = json!({"textDocument":{"uri":uri},"position":position});
+        let value = match method {
+            "completion" => completion(&state, serde_json::from_value(params).unwrap()),
+            "signature" => signature_help(&state, serde_json::from_value(params).unwrap()),
+            _ => hover(&state, serde_json::from_value(params).unwrap()),
+        }
+        .unwrap();
+        std::fs::remove_dir_all(sandbox).unwrap();
+        value
+    }
+
+    #[test]
+    fn accessor_completion_is_unique_and_uses_the_receivers_type() {
+        for (body, name, insert) in [
+            ("line.|", "new", "new("),
+            ("line.|", "get_y1", "get_y1("),
+            ("chart.|", "point", "point"),
+            ("chart.point.|", "new", "new("),
+            ("footprint.|", "poc", "poc("),
+            ("volume_row.|", "has_sell_imbalance", "has_sell_imbalance("),
+            ("line ln = na\nln.|", "get_y1", "get_y1()"),
+            ("ln = line.new(0,1,1,2)\nln.ge|", "set_xy1", "set_xy1("),
+        ] {
+            let result = editor_request(body, "completion");
+            let items = result.as_array().unwrap();
+            let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
+            assert_eq!(found.len(), 1, "{body} {name}");
+            assert_eq!(found[0]["insertText"], insert, "{body} {name}");
+            if body.contains("ln.") {
+                assert!(!items
+                    .iter()
+                    .any(|v| matches!(v["label"].as_str(), Some("new" | "all"))));
+            }
+        }
+    }
+
+    #[test]
+    fn a_variable_named_like_a_drawing_namespace_keeps_the_namespace_members() {
+        for namespace in ["line", "label", "box", "table"] {
+            for body in [
+                format!("var {namespace} {namespace} = na\n{namespace}.|"),
+                format!("{namespace} = {namespace}.copy(na)\n{namespace}.|"),
+                // A drawing of another kind does not change what the name means.
+                format!("linefill {namespace} = na\n{namespace}.|"),
+            ] {
+                let result = editor_request(&body, "completion");
+                let items = result.as_array().unwrap();
+                for (name, insert) in [("new", "new("), ("delete", "delete("), ("all", "all")] {
+                    let found: Vec<_> = items.iter().filter(|v| v["label"] == name).collect();
+                    assert_eq!(found.len(), 1, "{body} {name}");
+                    assert_eq!(found[0]["insertText"], insert, "{body} {name}");
+                }
+            }
+        }
+        let result = editor_request("var line line = na\nline.|", "completion");
+        let items = result.as_array().unwrap();
+        assert!(items.iter().any(|v| v["label"] == "style_dashed"));
+        // `label.` has no `get_y1`, so the method of the `line` gives no signature.
+        let result = editor_request("line label = na\nplot(label.get_y1(|))", "signature");
+        assert!(result.is_null(), "{result}");
+    }
+
+    #[test]
+    fn drawing_signatures_keep_overloads_named_parameters_and_method_arguments() {
+        let result = editor_request(
+            "a = line.new(first_point=chart.point.from_index(0, 1.0), second_point=|)",
+            "signature",
+        );
+        assert_eq!(result["signatures"].as_array().unwrap().len(), 2);
+        assert_eq!(result["activeSignature"], 1);
+        assert_eq!(result["activeParameter"], 1);
+        assert_eq!(
+            result["signatures"][1]["parameters"][0]["label"],
+            "first_point"
+        );
+        for (body, active, label) in [
+            ("a = line.new(x2=|)", 2, "x2"),
+            ("line ln = na\nline.set_xy1(y=|, id=ln, x=0)", 2, "y"),
+            ("line ln = na\nln.set_xy1(y=|, x=0)", 1, "y"),
+            ("line ln = na\nln.set_xy1(0, math.max(2,3)+|)", 1, "y"),
+            (
+                "fp = request.footprint()\nrow = footprint.get_row_by_price(price=|, id=fp)",
+                1,
+                "price",
+            ),
+            ("table.cell(table_id=|)", 0, "table_id"),
+        ] {
+            let result = editor_request(body, "signature");
+            assert_eq!(result["activeParameter"], active, "{body}: {result}");
+            assert_eq!(
+                result["signatures"][0]["parameters"][active]["label"], label,
+                "{body}"
+            );
+        }
+        let result = editor_request("line ln = na\nplot(ln.get_y1(|))", "signature");
+        assert!(result["activeParameter"].is_null());
+        assert_eq!(result["signatures"][0]["parameters"], json!([]));
+    }
+
+    #[test]
+    fn unknown_or_shadowed_members_never_receive_drawing_signatures() {
+        for body in [
+            "plot(line.get_force_overlay(|))",
+            "float n = close\nplot(n.get_y1(|))",
+            "line ln = na\nln.new(|)",
+            "line ln = na\nif close > open\n    float ln = close\n    x = ln.get_y1(|)",
+            "label mark = na\nplot(mark.get_y1(|))",
+            "plot(volume_row.unknown(|))",
+        ] {
+            assert!(editor_request(body, "signature").is_null(), "{body}");
         }
     }
 
@@ -2178,5 +2343,85 @@ mod tests {
         };
         assert!(shutdown.response_result.is_ok());
         server_thread.join().unwrap();
+    }
+    #[test]
+    fn local_help_and_completion_share_the_hover_documentation() {
+        let source = "//@function Echoes the price.\n//@param x Input series.\n//@returns Unchanged price.\necho(float x) => x";
+        let signature = editor_request(&format!("{source}\nplot(echo(|close))"), "signature");
+        let completion = editor_request(&format!("{source}\nplot(ec|)"), "completion");
+        let item = completion
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["label"] == "echo")
+            .unwrap();
+        let hover = editor_request(&format!("{source}\nplot(ec|ho(close))"), "hover");
+        for value in [
+            &signature["signatures"][0]["documentation"]["value"],
+            &item["documentation"]["value"],
+            &hover["contents"]["value"],
+        ] {
+            let text = value.as_str().unwrap();
+            for phrase in ["Echoes the price.", "Input series.", "Unchanged price."] {
+                assert!(text.contains(phrase), "{text}");
+            }
+        }
+    }
+    #[test]
+    fn drawing_help_and_local_documentation_work_on_the_same_names() {
+        let hover = |body: &str| {
+            let value = editor_request(body, "hover");
+            value["contents"]["value"].as_str().unwrap().to_owned()
+        };
+        // The type comes from the drawing call, the text from the comment.
+        for declaration in ["ln = line.new(0, 1, 1, 2)", "var ln = line.copy(na)"] {
+            let text = hover(&format!(
+                "//@variable Trend line.\n{declaration}\nplot(l|n.get_y1())"
+            ));
+            assert!(
+                text.contains("\nline\n") && text.contains("Trend line."),
+                "{text}"
+            );
+            let text = hover(&format!(
+                "//@variable Trend line.\n{declaration}\nplot(ln.get|_y1())"
+            ));
+            assert!(
+                text.contains("get_y1() -> series float") && !text.contains("Trend line."),
+                "{text}"
+            );
+            let text = hover(&format!(
+                "//@function Moves the line.\nmethod shift(line self) => self.get_y1()\n{declaration}\nplot(ln.sh|ift())"
+            ));
+            assert!(text.contains("Moves the line."), "{text}");
+        }
+        // A method of the script wins over the builtin of the same name, but
+        // only for its own receiver type.
+        let source =
+            "//@function Own price.\nmethod get_y1(line self) => 42.0\nline ln = na\nplot(ln.";
+        let text = hover(&format!("{source}get|_y1())"));
+        assert!(
+            text.contains("Own price.") && !text.contains("-> series float"),
+            "{text}"
+        );
+        assert!(editor_request(&format!("{source}get_y1(|))"), "signature").is_null());
+        let text = hover(
+            "//@function Own price.\nmethod get_y1(label self) => 42.0\nline ln = na\nplot(ln.get|_y1())",
+        );
+        assert!(
+            text.contains("get_y1() -> series float") && !text.contains("Own price."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_named_point_argument_still_selects_the_point_overload() {
+        for body in [
+            "ln = line.new(color=color.red, first_point=p, width=|)",
+            "ln = line.new(color=color.blue, second_point=p, |",
+            "ln = line.new(\n    // supply the points below\n    first_point=p, color=|)",
+        ] {
+            let result = editor_request(body, "signature");
+            assert_eq!(result["activeSignature"], 1, "{body}: {result}");
+        }
     }
 }

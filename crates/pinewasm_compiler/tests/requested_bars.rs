@@ -105,6 +105,7 @@ fn live(
         volume: data.volume[bar],
         time: data.time[bar],
         trading_day: data.trading_day.get(bar).copied(),
+        time_now: None,
         is_bar_close: true,
     });
     ticks

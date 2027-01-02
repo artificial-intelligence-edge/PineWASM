@@ -469,9 +469,8 @@ fn a_hosts_own_bars_settle_a_request_but_not_a_time_bucket() {
 
 #[test]
 fn the_charts_own_period_keeps_its_grid() {
-    // A literal equal to the chart's period walks from midnight, session or
-    // not: 09:30 is in the slot from 09:00 and 09:50 in the one from 09:45.
-    // From the session's open both would share the slot up to 10:15.
+    // A literal equal to the chart's period reads each chart bar, session or
+    // not. From the session's open both would share the slot up to 10:15.
     let data = feed("45", STOCK, vec![FRI_8_MAR, FRI_8_MAR + 20 * MINUTE]);
     let own = &plots(
         "plot(request.security(syminfo.tickerid, \"45\", close))\n",
@@ -1541,6 +1540,7 @@ pub(super) fn tick(bar_index: usize, time: i64, close: f64, is_bar_close: bool) 
         volume: 1.0,
         time,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }
