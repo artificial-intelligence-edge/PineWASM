@@ -5402,13 +5402,18 @@ fn sort_indices(items: &[Value], descending: bool) -> Vec<usize> {
     idx
 }
 
+/// Whether a value is `na` or an empty string, which Pine treats as a missing
+/// string.
+fn missing_or_empty(value: &Value) -> bool {
+    value.is_na() || matches!(value, Value::String(text) if text.is_empty())
+}
+
 /// Comparison for the sort functions. na elements and empty strings sort as
 /// the greatest values. Numbers compare
 /// numerically and strings by code point; `descending` reverses the order.
 fn sort_cmp(a: &Value, b: &Value, descending: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let missing = |v: &Value| v.is_na() || matches!(v, Value::String(s) if s.is_empty());
-    let ord = match (missing(a), missing(b)) {
+    let ord = match (missing_or_empty(a), missing_or_empty(b)) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
@@ -5484,6 +5489,13 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Float(x), Value::Float(y)) => x == y,
         (l, r) => std::mem::discriminant(l) == std::mem::discriminant(r) && l == r,
     }
+}
+
+/// Whether two map keys name the same pair. `na` is one key of its own, so it
+/// matches `na` here, unlike in [`values_equal`] and in the script's `==`. An
+/// empty string is a missing string, so it is that same key.
+fn same_map_key(a: &Value, b: &Value) -> bool {
+    (missing_or_empty(a) && missing_or_empty(b)) || values_equal(a, b)
 }
 
 /// Count a float's Display representation without allocating the temporary
@@ -11058,14 +11070,8 @@ impl Vm {
         }
     }
 
-    /// The receiver-taking `map.*` operations. Resolves the receiver handle
-    /// (`na` → structured error), then reads/mutates the heap map. Maps are
-    /// insertion-ordered: `put` overwrites in place (keeping position) or
-    /// appends; `keys`/`values` project in insertion order. Every void mutator
-    /// returns `Value::Na`.
-    /// Coerce a map key and reject `na`: an `na` key can never be found by
-    /// `values_equal` (na compares unequal to everything), so accepting one
-    /// would create an unreachable, unremovable entry. Keys are non-na.
+    /// Coerce a map key. A Pine bool has no `na`, so a bool key that is
+    /// missing at run time stops the run; `na` of any other type is a key.
     fn map_key(
         &self,
         func: CollectionFunc,
@@ -11074,16 +11080,21 @@ impl Vm {
         pc: usize,
     ) -> Result<Value, RuntimeError> {
         let key = self.coerce_element(func, key_ty, raw, pc)?;
-        if key.is_na() {
+        if key.is_na() && key_ty == ElemType::Bool {
             return Err(self.fail(
                 RuntimeErrorKind::TypeMismatch,
-                "map key must not be `na`".to_string(),
+                "a `bool` map key must not be `na`".to_string(),
                 pc,
             ));
         }
         Ok(key)
     }
 
+    /// The receiver-taking `map.*` operations. Resolves the receiver handle
+    /// (`na` → structured error), then reads/mutates the heap map. Maps are
+    /// insertion-ordered: `put` overwrites in place (keeping position) or
+    /// appends; `keys`/`values` project in insertion order. Every void mutator
+    /// returns `Value::Na`.
     fn call_map_op(
         &mut self,
         func: CollectionFunc,
@@ -11109,7 +11120,7 @@ impl Vm {
                 self.reserve_string_bytes(key_bytes, pc)?;
                 let found = match self.heap.get(h) {
                     Some(HeapObj::Map { entries, .. }) => {
-                        entries.iter().any(|(k, _)| values_equal(k, &key))
+                        entries.iter().any(|(k, _)| same_map_key(k, &key))
                     }
                     _ => false,
                 };
@@ -11122,7 +11133,7 @@ impl Vm {
                 self.reserve_string_bytes(key_bytes, pc)?;
                 let existing = match self.heap.get(h) {
                     Some(HeapObj::Map { entries, .. }) => {
-                        entries.iter().position(|(k, _)| values_equal(k, &key))
+                        entries.iter().position(|(k, _)| same_map_key(k, &key))
                     }
                     _ => None,
                 };
@@ -11152,7 +11163,7 @@ impl Vm {
                 // append.
                 let existing = match self.heap.get(h) {
                     Some(HeapObj::Map { entries, .. }) => {
-                        entries.iter().position(|(k, _)| values_equal(k, &key))
+                        entries.iter().position(|(k, _)| same_map_key(k, &key))
                     }
                     _ => None,
                 };
@@ -11181,7 +11192,7 @@ impl Vm {
                 let removed = if let Some(HeapObj::Map { entries, .. }) = self.heap.get_mut(h) {
                     entries
                         .iter()
-                        .position(|(k, _)| values_equal(k, &key))
+                        .position(|(k, _)| same_map_key(k, &key))
                         .map(|idx| {
                             let (_, value) = entries.remove(idx);
                             give_back_room(entries);
@@ -11319,7 +11330,7 @@ impl Vm {
                             .filter(|(key, _)| {
                                 !dst_entries
                                     .iter()
-                                    .any(|(dst_key, _)| values_equal(dst_key, key))
+                                    .any(|(dst_key, _)| same_map_key(dst_key, key))
                             })
                             .count();
                         let clone_bytes = self.projected_string_clone_bytes(
@@ -11344,7 +11355,7 @@ impl Vm {
                     // Overwrite in place, else reserve and append.
                     let existing = match self.heap.get(h) {
                         Some(HeapObj::Map { entries, .. }) => {
-                            entries.iter().position(|(ek, _)| values_equal(ek, &k))
+                            entries.iter().position(|(ek, _)| same_map_key(ek, &k))
                         }
                         _ => None,
                     };
