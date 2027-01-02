@@ -461,6 +461,7 @@ fn a_loop_that_starts_at_a_size_a_position_or_a_time_is_removed() {
         "n = time_close(\"D\", \"0000-2400\")",
         "n = timestamp(2020, 1, 1)",
         "n = timestamp(\"UTC\", 2020, 1, 1)",
+        "text = close > 0 ? \"2020-01-01\" : \"2021-01-01\"\nn = timestamp(text)",
         "n = timeframe.in_seconds(\"D\")",
         "n = math.sign(bar_index - 2)",
         "n = bar_index[bar_index]",
@@ -662,6 +663,7 @@ fn live_ticks_give_the_same_results_without_the_unused_code() {
         volume: 1.0,
         time: bar_index as i64 * 60_000,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     };
     let options = RunOptions {

@@ -51,6 +51,11 @@ pub(crate) fn remove(hir: &mut HirProgram) {
 
 const NONE: u32 = u32::MAX;
 
+/// The number that the next entry of a list with `length` entries gets.
+fn number(length: usize) -> u32 {
+    u32::try_from(length).expect("a program has fewer than 2^32 statements and reads")
+}
+
 /// One statement. Its number is its place in the source order of the program,
 /// a block's statements after the statement that holds them.
 struct Node<'a> {
@@ -128,7 +133,7 @@ impl<'a> Flat<'a> {
 
     fn block(&mut self, stmts: &'a [HirStmt], parent: u32, around: u32, symbols: &[Symbol]) {
         for stmt in stmts {
-            let node = self.nodes.len() as u32;
+            let node = number(self.nodes.len());
             self.enter(stmt, parent, around, symbols);
             match stmt {
                 HirStmt::If {
@@ -144,7 +149,7 @@ impl<'a> Flat<'a> {
                 }
                 _ => {}
             }
-            self.nodes[node as usize].end = self.nodes.len() as u32;
+            self.nodes[node as usize].end = number(self.nodes.len());
         }
     }
 
@@ -152,8 +157,8 @@ impl<'a> Flat<'a> {
     /// that a deep nesting of `if` takes little stack.
     #[inline(never)]
     fn enter(&mut self, stmt: &'a HirStmt, parent: u32, around: u32, symbols: &[Symbol]) {
-        let node = self.nodes.len() as u32;
-        let first = self.reads.len() as u32;
+        let node = number(self.nodes.len());
+        let first = number(self.reads.len());
         self.nodes.push(Node {
             stmt,
             parent,
@@ -183,9 +188,9 @@ impl<'a> Flat<'a> {
                     self.writes.push((written, node));
                 }
                 let start_is_safe = self.scan(start);
-                let end_reads = self.reads.len() as u32;
+                let end_reads = number(self.reads.len());
                 let end_is_safe = self.scan(end);
-                let end_reads = end_reads..self.reads.len() as u32;
+                let end_reads = end_reads..number(self.reads.len());
                 let step_is_safe = self.scan(step);
                 let steps = *implicit_step || matches!(step.kind, HirExprKind::ConstInt(1..));
                 let candidate = start_is_safe && end_is_safe && step_is_safe && *is_int && steps;
@@ -249,7 +254,7 @@ impl<'a> Flat<'a> {
                 true
             }
         };
-        let last = self.reads.len() as u32;
+        let last = number(self.reads.len());
         let entry = &mut self.nodes[node as usize];
         entry.reads = first..last;
         entry.must_run = must_run;
@@ -270,7 +275,7 @@ impl<'a> Flat<'a> {
     fn scan(&mut self, expr: &HirExpr) -> bool {
         let mut safe = is_scalar(&expr.ty);
         expr_children(expr, &mut |child| safe &= self.scan(child));
-        let node = self.nodes.len() as u32 - 1;
+        let node = number(self.nodes.len()) - 1;
         safe & match &expr.kind {
             HirExprKind::ReadVar { symbol, .. } => {
                 self.reads.push(symbol.0);
@@ -394,7 +399,7 @@ impl<'a> Flat<'a> {
     fn mark(&self, hir: &HirProgram) -> Vec<bool> {
         let exits = Groups::new(&self.exits, self.nodes.len());
         let mut kept: Vec<bool> = self.nodes.iter().map(|node| node.must_run).collect();
-        let mut pending: Vec<u32> = (0..self.nodes.len() as u32)
+        let mut pending: Vec<u32> = (0..number(self.nodes.len()))
             .filter(|node| kept[*node as usize])
             .collect();
         let mut live = vec![false; hir.symbols.len()];
@@ -590,6 +595,8 @@ fn is_whole(expr: &HirExpr, reads: &mut dyn FnMut(u32)) -> bool {
                 | PureFunc::TimeClose
                 | PureFunc::Timestamp
                 | PureFunc::TimestampTz
+                | PureFunc::TimestampExchange
+                | PureFunc::TimestampString
                 | PureFunc::WeekOfYear
                 | PureFunc::Calendar(_) => true,
                 PureFunc::MathFloor | PureFunc::MathCeil | PureFunc::MathRound => args.len() == 1,
@@ -731,12 +738,16 @@ mod tests {
             (z ^ (z >> 31)) % choices
         }
 
+        fn index(&mut self, length: usize) -> usize {
+            usize::try_from(self.pick(length as u64)).expect("below a length")
+        }
+
         fn int(&mut self, depth: u32) -> String {
             match self.pick(if depth == 0 { 4 } else { 9 }) {
                 0 => self.pick(5).to_string(),
                 1 => "bar_index".into(),
                 2 if !self.counters.is_empty() => {
-                    let counter = self.pick(self.counters.len() as u64) as usize;
+                    let counter = self.index(self.counters.len());
                     format!("c{}", self.counters[counter])
                 }
                 2 | 3 => format!("n{}", self.pick(4)),
@@ -793,7 +804,7 @@ mod tests {
                     self.line(indent, &line);
                 }
                 4 if !self.counters.is_empty() => {
-                    let exit = ["break", "continue"][self.pick(2) as usize];
+                    let exit = ["break", "continue"][self.index(2)];
                     let line = format!("if {}", self.condition());
                     self.line(indent, &line);
                     self.line(indent + 1, exit);
@@ -827,7 +838,7 @@ mod tests {
                     self.block(indent + 1);
                 }
                 _ => {
-                    let step = ["", "", " by 2", " by 0.5"][self.pick(4) as usize];
+                    let step = ["", "", " by 2", " by 0.5"][self.index(4)];
                     let (from, to) = (self.int(1), self.int(1));
                     let line = format!("for c{} = {from} % 5 to {to} % 7{step}", self.loops);
                     self.line(indent, &line);

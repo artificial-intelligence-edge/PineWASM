@@ -9,26 +9,30 @@ use crate::analyze;
 use pinewasm_parse::parse;
 use pinewasm_span::{codes, has_errors, Diagnostic, Severity};
 
+// An explicit missing arm still supplies a typed, unavailable value. A
+// literal string declaration initialized with na now supplies empty text.
+const MISSING_STRING: &str = "string s = false ? \"\" : na\n    s";
+
 /// Each case: the value the helper `v()` returns, the rest of the script,
 /// and the error the script must report.
 const CASES: &[(&str, &str, &str)] = &[
     (
-        "string s = na\n    s",
+        MISSING_STRING,
         "library(v())\nexport h() => 1\n",
         codes::E0205,
     ),
     (
-        "string s = na\n    s",
+        MISSING_STRING,
         "indicator(v())\nplot(close)\n",
         codes::E0205,
     ),
     (
-        "string s = na\n    s",
+        MISSING_STRING,
         "indicator(\"x\", scale = v())\nplot(close)\n",
         codes::E0205,
     ),
     (
-        "string s = na\n    s",
+        MISSING_STRING,
         "strategy(\"x\", currency = v())\nplot(close)\n",
         codes::E0205,
     ),
@@ -53,7 +57,7 @@ const CASES: &[(&str, &str, &str)] = &[
         codes::E0230,
     ),
     (
-        "string s = na\n    s",
+        MISSING_STRING,
         "indicator(\"x\")\na = input.string(v())\nplot(close)\n",
         codes::E0230,
     ),
@@ -67,13 +71,9 @@ const CASES: &[(&str, &str, &str)] = &[
         "indicator(\"x\")\nplot(input.int(1, options = [1, v()]))\n",
         codes::E0230,
     ),
+    (MISSING_STRING, "strategy(v())\nplot(close)\n", codes::E0205),
     (
-        "string s = na\n    s",
-        "strategy(v())\nplot(close)\n",
-        codes::E0205,
-    ),
-    (
-        "string s = na\n    s",
+        MISSING_STRING,
         "strategy(\"x\", default_qty_type = v())\nplot(close)\n",
         codes::E0205,
     ),
