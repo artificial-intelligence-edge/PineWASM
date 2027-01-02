@@ -295,6 +295,21 @@ fn the_deepest_accepted_ta_calls_compile_and_run() {
         assert!(result.success, "{call}: {:?}", result.diagnostics);
         assert_refused(call, &nested(call, depth + 1));
     }
+    // In code that some bars skip, these two calls take another route.
+    for (call, depth) in [
+        ("ta.mom(X, 1)", 97),
+        ("ta.roc(X, 1)", 97),
+        ("ta.mom(X, bar_index + 1)", 97),
+        ("ta.roc(X, bar_index + 1)", 97),
+        ("ta.roc(close, int(X))", 48),
+    ] {
+        let plot = nested(call, depth);
+        let value = plot.trim_start_matches("plot(");
+        let value = &value[..value.len() - 1];
+        let script = format!("x = 0.0\nif close > open\n    x := {value}\nplot(x)");
+        let result = compile_script(&script);
+        assert!(result.success, "{call}: {:?}", result.diagnostics);
+    }
 }
 
 /// `depth` collection keywords nested around `int`: `open` is the text up to

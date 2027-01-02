@@ -17,9 +17,9 @@ use std::{
 use pinewasm_csil::{CsilInstr, InputActiveExpr, InputValue};
 use pinewasm_hir::{
     request_tree::{
-        is_exact_input, is_worked_out, request_tree_is_constant, request_tree_reads_chart,
-        RequestCall, BASE_CURRENCY_PREFIX, INPUT_TREE_PREFIX, MAX_REQUEST_TREE_DEPTH,
-        RUN_TREE_PREFIX,
+        is_exact_input, is_worked_out, request_tree_is_constant, request_tree_measured_timeframes,
+        request_tree_reads_chart, RequestCall, BASE_CURRENCY_PREFIX, INPUT_TREE_PREFIX,
+        MAX_REQUEST_TREE_DEPTH, RUN_TREE_PREFIX,
     },
     InputActiveBinaryOp, InputActiveUnaryOp, MAX_INPUT_ACTIVE_STRING_BYTES,
 };
@@ -544,7 +544,11 @@ impl Vm {
             }
         }
         self.check_security_timeframe(seconds, pc)?;
-        Ok(DynamicFeed::Chart((seconds, calendar, pair.chart_period)))
+        Ok(DynamicFeed::Chart(self.chart_security_timeframe(
+            seconds,
+            calendar,
+            pair.chart_period,
+        )))
     }
 }
 
@@ -576,9 +580,20 @@ fn decode_tree(encoded: &str) -> Result<InputActiveExpr, String> {
 }
 
 impl Vm {
+    /// Request arguments can be evaluated without ever pushing a string on the
+    /// VM stack. Apply the same limit to the script's text, before building any
+    /// (potentially much larger) host keys.
+    fn check_request_text(&self, text: &str, pc: usize) -> Result<(), RuntimeError> {
+        if pinewasm_hir::exceeds_string_limit(text) {
+            return Err(self.string_length_error(pc));
+        }
+        Ok(())
+    }
+
     /// Check a string supplied by the script before any duration conversion.
     /// A chart's own metadata keeps the host's nominal fallback rules.
     pub(crate) fn check_script_timeframe(&self, text: &str, pc: usize) -> Result<(), RuntimeError> {
+        self.check_request_text(text, pc)?;
         pinewasm_hir::check_script_timeframe(text)
             .map_err(|message| self.fail(RuntimeErrorKind::Unsupported, message, pc))
     }
@@ -654,10 +669,27 @@ impl Vm {
                 self.check_script_timeframe(text, pc)?;
             }
         }
-        let is_charts = text.as_deref().is_none_or(|text| {
-            request_tree_reads_chart(&tree) && bars(text) == bars(&self.data.timeframe)
-        });
+        let is_charts = match text.as_deref() {
+            None => true,
+            Some(text) => {
+                bars(text) == bars(&self.data.timeframe)
+                    && (request_tree_reads_chart(&tree) || self.measures_chart(&tree, pc))
+            }
+        };
         Ok(WorkedOutTimeframe { text, is_charts })
+    }
+
+    /// Whether `tree` holds a `timeframe.in_seconds` of an empty string, which
+    /// measures the chart's timeframe as the call without an argument does.
+    fn measures_chart(&mut self, tree: &InputActiveExpr, pc: usize) -> bool {
+        request_tree_measured_timeframes(tree)
+            .into_iter()
+            .any(|timeframe| {
+                matches!(
+                    self.worked_out_value(timeframe, "timeframe", pc),
+                    Ok(Value::String(text)) if text.trim().is_empty()
+                )
+            })
     }
 
     /// The string that the tree in `encoded` gives, or `None` for `na`, and the tree.
@@ -668,15 +700,16 @@ impl Vm {
         encoded: &str,
         pc: usize,
     ) -> Result<(Option<String>, InputActiveExpr), RuntimeError> {
-        let text = decode_tree(encoded).and_then(|tree| {
-            let text = match self.worked_out_value(&tree, pc)? {
-                Value::String(text) => Some(text),
-                Value::Na => None,
-                other => return Err(format!("it gives {}, not a string", other.type_name())),
-            };
-            Ok((text, tree))
-        });
-        text.map_err(|why| self.unworkable(argument, &why, pc))
+        let tree = decode_tree(encoded).map_err(|why| self.unworkable(argument, &why, pc))?;
+        let text = match self.worked_out_value(&tree, argument, pc)? {
+            Value::String(text) => Some(text),
+            Value::Na => None,
+            other => {
+                let why = format!("it gives {}, not a string", other.type_name());
+                return Err(self.unworkable(argument, &why, pc));
+            }
+        };
+        Ok((text, tree))
     }
 
     /// The error for an `argument` of `request.security` that has no value.
@@ -691,9 +724,13 @@ impl Vm {
     /// The value of `tree` in this run, by the operators and functions that the
     /// script's own code runs, or why it has none. An int that overflows and a
     /// remainder by zero are `na` in a script, but no symbol or timeframe.
-    fn worked_out_value(&mut self, tree: &InputActiveExpr, pc: usize) -> Result<Value, String> {
-        let mistyped = |_| "it mixes values of different types".to_string();
-        match tree {
+    fn worked_out_value(
+        &mut self,
+        tree: &InputActiveExpr,
+        argument: &str,
+        pc: usize,
+    ) -> Result<Value, RuntimeError> {
+        let value: Result<Value, String> = match tree {
             InputActiveExpr::Value { value } => match value {
                 InputValue::String(text) => Ok(Value::String(text.clone())),
                 InputValue::Int(value) => Ok(Value::Int(*value)),
@@ -704,18 +741,19 @@ impl Vm {
             InputActiveExpr::Input { input } => {
                 let declared = self.program.inputs.get(*input as usize);
                 if !declared.is_some_and(is_exact_input) {
-                    return Err(format!(
-                        "input {input} is not a string, an int or a bool input"
-                    ));
+                    let why = format!("input {input} is not a string, an int or a bool input");
+                    return Err(self.unworkable(argument, &why, pc));
                 }
                 self.resolve_input_uncached(*input, pc)
                     .map_err(|error| error.message)
             }
             InputActiveExpr::Unary { op, operand } => {
-                let operand = self.worked_out_value(operand, pc)?;
+                let operand = self.worked_out_value(operand, argument, pc)?;
                 match op {
                     InputActiveUnaryOp::Neg => {
-                        let value = vm_ops::int_neg(&operand).map_err(mistyped)?;
+                        let value = vm_ops::int_neg(&operand).map_err(|_| {
+                            self.unworkable(argument, "it mixes values of different types", pc)
+                        })?;
                         in_range(value, &[&operand])
                     }
                     InputActiveUnaryOp::Not => vm_ops::bool_operand(operand)
@@ -725,7 +763,7 @@ impl Vm {
                 }
             }
             InputActiveExpr::Binary { op, lhs, rhs } => {
-                let lhs = self.worked_out_value(lhs, pc)?;
+                let lhs = self.worked_out_value(lhs, argument, pc)?;
                 // A script evaluates the right side of `and` and `or` only when it
                 // decides.
                 match (op, &lhs) {
@@ -733,16 +771,29 @@ impl Vm {
                     | (InputActiveBinaryOp::Or, Value::Bool(true)) => return Ok(lhs),
                     _ => {}
                 }
-                let rhs = self.worked_out_value(rhs, pc)?;
+                let rhs = self.worked_out_value(rhs, argument, pc)?;
+                // Preserve the independent byte bound on selector evaluation.
+                // If both limits would fail, report the script error first.
+                if let (InputActiveBinaryOp::Add, Value::String(a), Value::String(b)) =
+                    (op, &lhs, &rhs)
+                {
+                    if a.len() + b.len() > MAX_INPUT_ACTIVE_STRING_BYTES
+                        && a.chars().count() + b.chars().count() > pinewasm_hir::MAX_STRING_CHARS
+                    {
+                        return Err(self.string_length_error(pc));
+                    }
+                }
                 combine(*op, &lhs, &rhs)
             }
             InputActiveExpr::Ternary {
                 condition,
                 when_true,
                 when_false,
-            } => match self.worked_out_value(condition, pc)? {
-                Value::Bool(true) => self.worked_out_value(when_true, pc),
-                Value::Bool(false) | Value::Na => self.worked_out_value(when_false, pc),
+            } => match self.worked_out_value(condition, argument, pc)? {
+                Value::Bool(true) => return self.worked_out_value(when_true, argument, pc),
+                Value::Bool(false) | Value::Na => {
+                    return self.worked_out_value(when_false, argument, pc)
+                }
                 _ => Err("it chooses by a value that is not a bool".into()),
             },
             InputActiveExpr::Call { function, args } => {
@@ -751,7 +802,7 @@ impl Vm {
                     Some(RequestCall::Function(func)) => {
                         let args = args
                             .iter()
-                            .map(|arg| self.worked_out_value(arg, pc))
+                            .map(|arg| self.worked_out_value(arg, argument, pc))
                             .collect::<Result<Vec<_>, _>>()?;
                         // None of these functions takes from the budget itself.
                         let mut budget = u64::MAX;
@@ -764,7 +815,12 @@ impl Vm {
                     )),
                 }
             }
+        };
+        let value = value.map_err(|why| self.unworkable(argument, &why, pc))?;
+        if let Value::String(text) = &value {
+            self.check_request_text(text, pc)?;
         }
+        Ok(value)
     }
 
     /// The current bar's value of the host's series that `selector` names, or
@@ -914,7 +970,16 @@ impl Vm {
                 let why = "the program does not name the default of its input";
                 return Err(self.unworkable("symbol", why, pc));
             }
-            return Ok(RequestedSeries::named(self.chart_symbol_selector(selector)));
+            let name = self.chart_symbol_selector(selector, pc)?;
+            // Non-security requests store their literal arguments in a flat
+            // host key. A slash can be inside an argument too, so only reject
+            // a part that independently proves an argument was too long.
+            if name.len() > pinewasm_hir::MAX_STRING_CHARS {
+                for part in name.split('/').skip(1) {
+                    self.check_request_text(part, pc)?;
+                }
+            }
+            return Ok(RequestedSeries::named(name));
         };
         let timeframe = match parts.timeframe {
             SelectorTimeframe::Chart => None,
@@ -943,8 +1008,12 @@ impl Vm {
             let (symbol, tree) = self.worked_out_text("symbol", parts.symbol, pc)?;
             match symbol {
                 // The compiler does not fold every constant. Each is as good as
-                // written out.
-                Some(symbol) if !symbol.is_empty() && request_tree_is_constant(&tree) => {
+                // written out, unless it depends on the chart's length.
+                Some(symbol)
+                    if !symbol.is_empty()
+                        && request_tree_is_constant(&tree)
+                        && !self.measures_chart(&tree, pc) =>
+                {
                     return Ok(RequestedSeries::named(parts.name(&symbol, &timeframe)));
                 }
                 symbol => symbol,
@@ -952,8 +1021,12 @@ impl Vm {
         } else {
             // A symbol that the script names is the host's, also when it is the
             // chart's.
+            self.check_request_text(parts.symbol, pc)?;
             return Ok(RequestedSeries::named(parts.name(parts.symbol, &timeframe)));
         };
+        if let Some(symbol) = symbol.as_deref() {
+            self.check_request_text(symbol, pc)?;
+        }
         Ok(RequestedSeries {
             is_charts: symbol
                 .as_deref()
@@ -965,17 +1038,19 @@ impl Vm {
 
     /// `selector` with the chart's own symbol in it, where it asks for that: the
     /// selectors of `request.dividends` and the others that take a symbol.
-    fn chart_symbol_selector(&self, selector: &str) -> String {
-        let filled = selector.split_once('/').and_then(|(head, rest)| {
-            let (member, symbol) = if let Some(member) = head.strip_suffix("_chart_tickerid") {
-                (member, self.chart_tickerid())
-            } else {
-                let member = head.strip_suffix("_chart_ticker")?;
-                (member, self.data.syminfo.ticker.clone())
-            };
-            Some(format!("{member}/{symbol}/{rest}"))
-        });
-        filled.unwrap_or_else(|| selector.to_owned())
+    fn chart_symbol_selector(&self, selector: &str, pc: usize) -> Result<String, RuntimeError> {
+        let Some((head, rest)) = selector.split_once('/') else {
+            return Ok(selector.to_owned());
+        };
+        let (member, symbol) = if let Some(member) = head.strip_suffix("_chart_tickerid") {
+            (member, self.chart_tickerid())
+        } else if let Some(member) = head.strip_suffix("_chart_ticker") {
+            (member, self.data.syminfo.ticker.clone())
+        } else {
+            return Ok(selector.to_owned());
+        };
+        self.check_request_text(&symbol, pc)?;
+        Ok(format!("{member}/{symbol}/{rest}"))
     }
 
     /// `syminfo.tickerid`.

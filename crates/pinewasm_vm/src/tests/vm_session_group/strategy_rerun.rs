@@ -44,6 +44,7 @@ fn tick(bar_index: usize, price: f64, is_bar_close: bool) -> Tick {
         volume: 1.0,
         time: T0 + bar_index as i64 * HOUR,
         trading_day: None,
+        time_now: None,
         is_bar_close,
     }
 }

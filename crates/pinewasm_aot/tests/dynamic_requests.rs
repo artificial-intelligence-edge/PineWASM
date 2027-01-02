@@ -35,11 +35,16 @@ fn changing_identifiers_have_a_named_blocker_on_each_route() {
 /// Each compiled route refuses a plot of `value` with the `parts` in its reason.
 fn refused_by_name(value: &str, parts: [&str; 2]) {
     let source = format!("//@version=6\nindicator('Dynamic')\nplot({value})\n");
-    let program = compile(&source, CompileOptions::all()).program.unwrap();
+    assert_blocked(&source, parts);
+}
+
+/// Each compiled route refuses `source` with the `parts` in its reason.
+fn assert_blocked(source: &str, parts: [&str; 2]) {
+    let program = compile(source, CompileOptions::all()).program.unwrap();
     let check = |error: AotError| {
         assert!(
             matches!(&error, AotError::UnsupportedOpcode(message) if parts.iter().all(|part| message.contains(part))),
-            "{value}: {error:?}"
+            "{source}: {error:?}"
         );
     };
     check(compile_program(&program).err().unwrap());
