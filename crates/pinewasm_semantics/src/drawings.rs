@@ -5,6 +5,21 @@
 use crate::inputs::ConstValue;
 use crate::*;
 
+/// The `chart.point` form of a drawing constructor: each leading point parameter with
+/// the two coordinate fields it fills, then the names of the other parameters.
+type PointForm = (
+    &'static [(&'static str, [&'static str; 2])],
+    &'static [&'static str],
+);
+
+/// The drawings that `name` lists, if it is `line.all`, `label.all`,
+/// `box.all`, `linefill.all`, `polyline.all` or `table.all`.
+pub(crate) fn drawing_list(name: &str) -> Option<DrawKind> {
+    name.strip_suffix(".all")
+        .and_then(DrawKind::from_tag)
+        .filter(|kind| kind.is_registered())
+}
+
 impl<'r> Analyzer<'r> {
     /// Analyze an object field read: read object variable `head_id`, then follow the
     /// dot-separated `path` (e.g. `child.x`) as a chain of field accesses. A
@@ -60,6 +75,45 @@ impl<'r> Analyzer<'r> {
         self.read_object_field(receiver, &field.name, span)
     }
 
+    /// Whether `name`, whose first part is a variable of type `type_name` and the
+    /// rest `path`, is a value of a built-in namespace: the type is a built-in one
+    /// without such a field, and the whole name is a built-in variable, a constant or
+    /// a drawing list. A variable of a user-defined type hides the namespace.
+    pub(crate) fn names_built_in_value_behind(
+        &self,
+        type_name: &str,
+        path: &str,
+        name: &str,
+    ) -> bool {
+        let field = path.split('.').next().unwrap_or(path);
+        !self.is_declared_type(type_name)
+            && (self.types.get(type_name)).is_some_and(|info| info.field(field).is_none())
+            && (self.builtin_receiver_type(name).is_some()
+                || name
+                    .strip_suffix(".all")
+                    .and_then(DrawKind::from_tag)
+                    .is_some_and(DrawKind::is_registered))
+    }
+
+    /// Whether a script or library declares the object type. Built-in types
+    /// (`label`, `footprint`) have no place in a source.
+    fn is_declared_type(&self, type_name: &str) -> bool {
+        (self.types.get(type_name)).is_some_and(|info| info.name_span != Span::dummy())
+    }
+
+    /// The type whose own function `prefix.member(...)` calls, if `prefix` names an
+    /// object type. A variable with the name of a user-defined type takes every
+    /// member but `new` and `copy`: `foo.run()` is then a method call on `foo`. Under
+    /// the name of a built-in namespace (`type math`), `math.max()` would be unclear.
+    pub(crate) fn type_called_by(&self, prefix: &str, member: &str) -> Option<String> {
+        let type_name = self.object_type_name(prefix)?;
+        let on_variable = !matches!(member, "new" | "copy")
+            && self.lookup_variable(prefix).is_some()
+            && self.is_declared_type(&type_name)
+            && !self.registry.is_builtin_type_or_namespace(prefix);
+        (!on_variable).then_some(type_name)
+    }
+
     fn read_object_field(&mut self, current: HirExpr, segment: &str, span: Span) -> HirExpr {
         if current.ty.is_error() {
             return current;
@@ -81,6 +135,7 @@ impl<'r> Analyzer<'r> {
             .get(&type_name)
             .expect("object type is always collected");
         let Some((idx, field)) = info.field(segment) else {
+            let type_name = ObjectTypeDecl::display_name(&type_name);
             self.error(
                 codes::E0237,
                 format!("type `{type_name}` has no field `{segment}`"),
@@ -158,6 +213,7 @@ impl<'r> Analyzer<'r> {
             .get(&type_name)
             .expect("object type is always collected");
         let Some((idx, field)) = info.field(last) else {
+            let type_name = ObjectTypeDecl::display_name(&type_name);
             self.error(
                 codes::E0237,
                 format!("type `{type_name}` has no field `{last}`"),
@@ -204,6 +260,7 @@ impl<'r> Analyzer<'r> {
                 name: name.clone(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types
                 .insert(name.clone(), TypeInfo::new(type_id, fields, Span::dummy()));
@@ -247,6 +304,7 @@ impl<'r> Analyzer<'r> {
                 name: name.to_string(),
                 field_count: fields.len() as u32,
                 field_lanes: Vec::new(),
+                varip_fields: Vec::new(),
             });
             self.types.insert(
                 name.to_string(),
@@ -298,12 +356,7 @@ impl<'r> Analyzer<'r> {
         // two dots; the rest have one.
         let (kind, member) = self.split_drawing_callee(&callee.name)?;
         if pinewasm_hir::drawing::drawing_function_spec(&callee.name).is_none() {
-            self.error(
-                codes::E0238,
-                format!("`{}` has no member `{member}`", kind.namespace()),
-                callee.span,
-                "unknown drawing-object member",
-            );
+            self.report_unknown_drawing_member(kind, &member, callee.span);
             for arg in args {
                 let _ = self.analyze_expr(&arg.value);
             }
@@ -321,13 +374,7 @@ impl<'r> Analyzer<'r> {
                     span,
                 ));
             }
-            // `line`, `label` and `box` also accept `chart.point` corners instead
-            // of raw coordinates.
-            if let Some(new_expr) = self.analyze_drawing_new_pointwise(kind, args, span) {
-                return Some(self.wrap_drawing_new(kind, new_expr, span));
-            }
-            let new_expr = self.analyze_object_new(kind.type_name(), args, span);
-            return Some(self.wrap_drawing_new(kind, new_expr, span));
+            return Some(self.analyze_drawing_new(kind, args, span));
         }
         // `chart.point.from_index(index, price)` / `.from_time(time, price)` /
         // `.now(price)` — convenience constructors that bind a subset of fields.
@@ -409,11 +456,27 @@ impl<'r> Analyzer<'r> {
         Some(self.error_expr(span))
     }
 
+    /// Report a member that a drawing namespace does not have (`E0238`).
+    pub(crate) fn report_unknown_drawing_member(
+        &mut self,
+        kind: DrawKind,
+        member: &str,
+        span: Span,
+    ) {
+        self.error(
+            codes::E0238,
+            format!("`{}` has no member `{member}`", kind.namespace()),
+            span,
+            "unknown drawing-object member",
+        );
+    }
+
     /// Resolve a dotted callee to `(DrawKind, member)` if it names a drawing
     /// namespace member; otherwise `None`.
     pub(crate) fn split_drawing_callee(&self, name: &str) -> Option<(DrawKind, String)> {
         if let Some(rest) = name.strip_prefix("chart.point.") {
-            if !rest.contains('.') {
+            // A library under the alias `chart` may export a type `point`.
+            if !rest.contains('.') && self.names_built_in_point("chart.point") {
                 return Some((DrawKind::Point, rest.to_string()));
             }
         }
@@ -457,27 +520,57 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// The `chart.point`-taking overload of `line.new` / `label.new` /
-    /// `box.new`: `line.new(first_point, second_point, xloc, ...)`,
-    /// `label.new(point, text, ...)`, `box.new(top_left, bottom_right, ...)`.
-    /// Returns `None` when the call is not that overload, so the caller falls
-    /// through to the coordinate form.
-    ///
-    /// Each point expression is captured once at the call site. The drawing's
-    /// xloc selects the point's time or index, while price supplies y. Captured
-    /// scalar fields are copied into the drawing; later point mutations do not
-    /// move an existing object. The existing DTO carries xloc and supports both
-    /// logical indices and epoch-millisecond anchors.
-    pub(crate) fn analyze_drawing_new_pointwise(
+    /// `line.new`, `label.new`, `box.new` and the other constructors of registered
+    /// drawings. The first three take coordinates or `chart.point` values: a point
+    /// parameter's name selects the point form, and so does a positional first
+    /// argument whose type is `chart.point`. That argument is analyzed once, here,
+    /// and the chosen form takes its value.
+    #[inline(never)]
+    fn analyze_drawing_new(
         &mut self,
         kind: DrawKind,
         args: &[ast::CallArg],
         span: Span,
-    ) -> Option<HirExpr> {
-        // (parameter name, the two coordinate fields it fills) for the leading
-        // point parameters, then the tail parameters shared with the
-        // coordinate form.
-        let (points, tail): (&[(&str, [&str; 2])], &[&str]) = match kind {
+    ) -> HirExpr {
+        let Some(form) = Self::point_form(kind) else {
+            let new_expr = self.analyze_object_new(kind.type_name(), args, span);
+            return self.wrap_drawing_new(kind, new_expr, span);
+        };
+        let named_point = args.iter().any(|a| {
+            a.name
+                .as_ref()
+                .is_some_and(|n| form.0.iter().any(|(p, _)| *p == n.name))
+        });
+        // An `na` takes the type of the first coordinate, unless a named point has
+        // already ruled out the coordinate form. Then it is a missing point.
+        let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
+        let expected = if named_point {
+            point_ty.clone()
+        } else {
+            kind.fields()[0].ty()
+        };
+        let first = args
+            .first()
+            .filter(|a| a.name.is_none())
+            .map(|a| self.analyze_expr_expecting(&a.value, Some(&expected)));
+        let first_ty = first.as_ref().map(|value| &value.ty);
+        let new_expr = if named_point || first_ty == Some(&point_ty) {
+            self.analyze_drawing_new_pointwise(kind, form, first, args, span)
+        } else if first_ty.is_some_and(Type::is_error) {
+            // The form is not known, so only the arguments' own errors are certain.
+            for arg in &args[1..] {
+                let _ = self.analyze_expr_expecting(&arg.value, Some(&Type::Error));
+            }
+            self.error_expr(span)
+        } else {
+            self.analyze_object_new_with(kind.type_name(), first, args, span)
+        };
+        self.wrap_drawing_new(kind, new_expr, span)
+    }
+
+    /// The point form of a constructor, for the drawings that have one.
+    fn point_form(kind: DrawKind) -> Option<PointForm> {
+        Some(match kind {
             DrawKind::Line => (
                 &[
                     ("first_point", ["x1", "y1"]),
@@ -526,30 +619,38 @@ impl<'r> Analyzer<'r> {
                 ],
             ),
             _ => return None,
-        };
+        })
+    }
 
-        // Pick the overload syntactically: an argument named after a point
-        // parameter, or a leading positional argument that is already known to
-        // be a `chart.point`. Peeking rather than analyzing keeps this free of
-        // duplicate diagnostics when the call is really the coordinate form.
-        let named_point = args.iter().any(|a| {
-            a.name
-                .as_ref()
-                .is_some_and(|n| points.iter().any(|(p, _)| *p == n.name))
-        });
-        let positional_point = args
-            .first()
-            .is_some_and(|a| a.name.is_none() && self.is_chart_point_expr(&a.value));
-        if !named_point && !positional_point {
-            return None;
-        }
-
+    /// The `chart.point`-taking overload of `line.new` / `label.new` /
+    /// `box.new`: `line.new(first_point, second_point, xloc, ...)`,
+    /// `label.new(point, text, ...)`, `box.new(top_left, bottom_right, ...)`.
+    /// The caller has chosen it, and `first` is the value of a positional first
+    /// argument, which it has analyzed.
+    ///
+    /// Each point expression is captured once at the call site. The drawing's
+    /// xloc selects the point's time or index, while price supplies y. Captured
+    /// scalar fields are copied into the drawing; later point mutations do not
+    /// move an existing object. The existing DTO carries xloc and supports both
+    /// logical indices and epoch-millisecond anchors.
+    fn analyze_drawing_new_pointwise(
+        &mut self,
+        kind: DrawKind,
+        (points, tail): PointForm,
+        mut first: Option<HirExpr>,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
         let param_names: Vec<&str> = points
             .iter()
             .map(|(name, _)| *name)
             .chain(tail.iter().copied())
             .collect();
-        let (bound, overflow) = self.bind_call_args(kind.namespace(), &param_names, args)?;
+        let Some((bound, overflow)) = self.bind_call_args(kind.namespace(), &param_names, args)
+        else {
+            return self.error_expr(span);
+        };
+        debug_assert!(first.is_none() || bound[0].is_some());
         if !overflow.is_empty() {
             self.error(
                 codes::E0237,
@@ -564,14 +665,14 @@ impl<'r> Analyzer<'r> {
             for e in overflow {
                 let _ = self.analyze_expr(e);
             }
-            return Some(self.error_expr(span));
+            return self.error_expr(span);
         }
 
         // Start from the coordinate form's declared defaults, then overwrite the
         // slots this call supplies.
         let schema = kind.fields();
         if let Some(too_much) = self.count_object(kind.type_name(), schema.len(), span) {
-            return Some(too_much);
+            return too_much;
         }
         let mut values: Vec<HirExpr> = schema
             .iter()
@@ -597,8 +698,12 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             };
-            let point = self.analyze_expr(arg);
             let point_ty = Type::Object(DrawKind::Point.type_name().to_string());
+            // A positional first argument always binds to the first point.
+            let point = match first.take() {
+                Some(value) => value,
+                None => self.analyze_expr_expecting(arg, Some(&point_ty)),
+            };
             if point.ty.is_error() {
                 ok = false;
                 continue;
@@ -644,7 +749,9 @@ impl<'r> Analyzer<'r> {
                     arg.span(),
                 );
             }
-            if *name == "force_overlay" && hir.qualifier != Qualifier::Const {
+            if *name == "force_overlay"
+                && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
+            {
                 self.error(
                     codes::E0206,
                     format!(
@@ -673,7 +780,7 @@ impl<'r> Analyzer<'r> {
         }
 
         if !ok {
-            return Some(self.error_expr(span));
+            return self.error_expr(span);
         }
         let xloc =
             values[kind.field_index("xloc").expect("point drawing has xloc") as usize].clone();
@@ -697,7 +804,7 @@ impl<'r> Analyzer<'r> {
             qualifier,
             span,
         };
-        Some(Self::drawing_eval_sequence(bindings, result))
+        Self::drawing_eval_sequence(bindings, result)
     }
 
     /// Keep a drawing operand inside the expression rather than hoisting it
@@ -788,104 +895,6 @@ impl<'r> Analyzer<'r> {
             ty: Type::Int,
             qualifier: point.qualifier.join(xloc.qualifier),
             span,
-        }
-    }
-
-    /// Inspect declared types without analyzing (or duplicating diagnostics
-    /// and effects) while selecting the coordinate or point overload.
-    pub(crate) fn is_chart_point_expr(&self, expr: &ast::Expr) -> bool {
-        matches!(self.drawing_operand_type(expr), Some(Type::Object(name)) if name == DrawKind::Point.type_name())
-    }
-
-    fn drawing_operand_type(&self, expr: &ast::Expr) -> Option<Type> {
-        let field_type = |ty: Type, field: &str| {
-            let Type::Object(name) = ty else { return None };
-            self.types
-                .get(&name)?
-                .field(field)
-                .map(|(_, field)| field.ty.clone())
-        };
-        let collection_value = |ty: Type| match ty {
-            Type::Array(value) | Type::Matrix(value) | Type::Map(_, value) => Some(*value),
-            _ => None,
-        };
-        match expr {
-            ast::Expr::Ident(ident) => {
-                let mut path = ident.name.split('.');
-                let id = self.lookup_variable(path.next()?)?;
-                let mut ty = self.symbols[id.0 as usize].ty.clone();
-                for field in path {
-                    ty = field_type(ty, field)?;
-                }
-                Some(ty)
-            }
-            ast::Expr::Group { inner, .. } => self.drawing_operand_type(inner),
-            ast::Expr::FieldAccess {
-                receiver, field, ..
-            } => field_type(self.drawing_operand_type(receiver)?, &field.name),
-            ast::Expr::Call { callee, args, .. } => {
-                if callee.name.starts_with("chart.point.") {
-                    return Some(Type::Object(DrawKind::Point.type_name().into()));
-                }
-                if matches!(
-                    callee.name.as_str(),
-                    "array.get"
-                        | "array.pop"
-                        | "array.shift"
-                        | "array.first"
-                        | "array.last"
-                        | "map.get"
-                        | "matrix.get"
-                ) {
-                    let receiver = args
-                        .iter()
-                        .find(|a| a.name.as_ref().is_some_and(|n| n.name == "id"))
-                        .or_else(|| args.first())?;
-                    return collection_value(self.drawing_operand_type(&receiver.value)?);
-                }
-                // A simple dotted receiver such as `points.pop()` is parsed
-                // as a named Call, whereas expression receivers use MethodCall.
-                // Inspect both forms without evaluating either receiver.
-                if let Some((receiver, method)) = callee.name.rsplit_once('.') {
-                    if matches!(method, "get" | "pop" | "shift" | "first" | "last") {
-                        let receiver = ast::Expr::Ident(ast::Ident {
-                            name: receiver.to_string(),
-                            span: callee.span,
-                        });
-                        return collection_value(self.drawing_operand_type(&receiver)?);
-                    }
-                }
-                // A local wrapper can return a point directly (for example
-                // `pt(x,y) => chart.point.from_time(x,y)`). Select the point
-                // overload before analyzing its scalar-coordinate alternative.
-                if let Some(definitions) = self.current_functions().get(&callee.name) {
-                    if !definitions.is_empty()
-                        && definitions.iter().all(|definition| {
-                            matches!(definition.body.last(), Some(ast::Stmt::Expr {
-                            expr: ast::Expr::Call { callee, .. }, ..
-                        }) if callee.name.starts_with("chart.point."))
-                        })
-                    {
-                        return Some(Type::Object(DrawKind::Point.type_name().into()));
-                    }
-                }
-                None
-            }
-            ast::Expr::MethodCall {
-                receiver, method, ..
-            } if matches!(
-                method.name.as_str(),
-                "get" | "pop" | "shift" | "first" | "last"
-            ) =>
-            {
-                collection_value(self.drawing_operand_type(receiver)?)
-            }
-            ast::Expr::Ternary { then_e, else_e, .. } => {
-                let a = self.drawing_operand_type(then_e)?;
-                let b = self.drawing_operand_type(else_e)?;
-                (a == b).then_some(a)
-            }
-            _ => None,
         }
     }
 
@@ -1031,20 +1040,8 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let id = self.analyze_expr(&args[0].value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !id.ty.is_error() && id.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.delete` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    id.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
+        let id = self.analyze_drawing_receiver(kind, "delete", &args[0].value);
+        if id.ty.is_error() {
             return self.error_expr(span);
         }
         HirExpr {
@@ -1157,18 +1154,38 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_receiver(kind, member, &args[0], span);
+        let obj = self.analyze_drawing_receiver(kind, member, &args[0].value);
         let mut writes = Vec::with_capacity(fields.len());
+        let mut anchor_args = Vec::new();
         let mut any_error = obj.ty.is_error();
         for ((field_idx, field_ty), arg) in fields.iter().zip(&args[1..]) {
             let hir = self.analyze_expr_expecting(&arg.value, Some(field_ty));
             match self.coerce_to_field(hir, field_ty, arg.value.span(), Span::dummy()) {
+                Some(v) if member == "set_xloc" => {
+                    let arg = self.capture_drawing_operand(v, &mut anchor_args);
+                    writes.push((*field_idx, arg));
+                }
                 Some(v) => writes.push((*field_idx, v)),
                 None => any_error = true,
             }
         }
         if any_error {
             return self.error_expr(span);
+        }
+        if !anchor_args.is_empty() {
+            // Stage both coordinates under the unrestricted time anchor. The
+            // final xloc write checks the new pair together, just like a
+            // direct field write. The last write of the list runs first, so
+            // the list holds them backwards, and its first value evaluates
+            // every argument once, in signature order.
+            let field = kind.field_index("xloc").expect("set_xloc anchor");
+            let time =
+                self.drawing_field_default(&DrawDefault::Str("xloc.bar_time"), &Type::String);
+            writes.reverse();
+            let (anchor, value) = writes.remove(0);
+            let value = Self::drawing_eval_sequence(anchor_args, value);
+            writes.insert(0, (anchor, value));
+            writes.push((field, time));
         }
         let recv_slot =
             self.allocate_synthetic_slot(Type::Object(kind.type_name().to_string()), span);
@@ -1201,15 +1218,10 @@ impl<'r> Analyzer<'r> {
         let Some(bound) = self.bind_optional_args(&callee, &["id", "point"], 2, args, span) else {
             return self.error_expr(span);
         };
-        let receiver_arg = ast::CallArg {
-            name: None,
-            value: bound[0].expect("required id").clone(),
-            span,
-        };
-        let obj = self.analyze_drawing_receiver(kind, member, &receiver_arg, span);
+        let obj = self.analyze_drawing_receiver(kind, member, bound[0].expect("required id"));
         let point_arg = bound[1].expect("required point");
-        let point = self.analyze_expr(point_arg);
         let point_ty = Type::Object("chart.point".to_string());
+        let point = self.analyze_expr_expecting(point_arg, Some(&point_ty));
         if !point.ty.is_error() && point.ty != point_ty {
             self.error(
                 codes::E0238,
@@ -1277,7 +1289,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args("line.get_price", args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_drawing_getter_receiver(DrawKind::Line, "get_price", &args[0]);
+        let obj = self.analyze_drawing_receiver(DrawKind::Line, "get_price", &args[0].value);
         // The `x` argument is an integer bar index. Widen it only after the
         // signature check because interpolation arithmetic uses float values.
         let x_hir = self.analyze_expr_expecting(&args[1].value, Some(&Type::Int));
@@ -1314,63 +1326,37 @@ impl<'r> Analyzer<'r> {
         Self::drawing_eval_sequence(bindings, Self::na_drawing_reads_na(&obj, read))
     }
 
-    /// [`Self::analyze_drawing_receiver`] for a getter, whose `id` parameter
-    /// also types a bare `na` argument: a getter on an `na` id returns `na`
-    /// ([`Self::na_drawing_reads_na`]).
-    fn analyze_drawing_getter_receiver(
+    /// Analyze and type-check the receiver argument (the object handle) of a
+    /// drawing getter, setter, `delete` or table-cell call. The parameter's
+    /// type also types a bare `na`, so `line.delete(na)` means the same as
+    /// `line.delete(l)` with an `na` line `l`. Reports a wrong receiver type.
+    fn analyze_drawing_receiver(
         &mut self,
         kind: DrawKind,
         member: &str,
-        arg: &ast::CallArg,
+        receiver: &ast::Expr,
     ) -> HirExpr {
         let expected = Type::Object(kind.type_name().to_string());
-        let obj = self.analyze_expr_expecting(&arg.value, Some(&expected));
+        let obj = self.analyze_expr_expecting(receiver, Some(&expected));
         if !obj.ty.is_error() && obj.ty != expected {
             self.error(
                 codes::E0238,
                 format!(
                     "`{}.{member}` expects a {} object, found {}",
                     kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
+                    expected.describe_beside(&obj.ty),
+                    obj.ty.describe_beside(&expected)
                 ),
-                arg.value.span(),
+                receiver.span(),
                 "wrong receiver type",
             );
-            return self.error_expr(arg.value.span());
+            return self.error_expr(receiver.span());
         }
         obj
     }
 
-    /// Analyze and type-check a drawing setter's receiver argument (the object
-    /// handle), emitting a wrong-receiver diagnostic on a type mismatch.
-    pub(crate) fn analyze_drawing_receiver(
-        &mut self,
-        kind: DrawKind,
-        member: &str,
-        arg: &ast::CallArg,
-        _span: Span,
-    ) -> HirExpr {
-        let obj = self.analyze_expr(&arg.value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.{member}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                arg.value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(arg.value.span());
-        }
-        obj
-    }
-
-    /// `<ns>.set_<field>(id, value)` — a field write producing void.
+    /// `<ns>.set_<field>(id, value)` — a field write producing void. A value that
+    /// Pine documents as optional takes the field's default when it is omitted.
     pub(crate) fn analyze_drawing_setter(
         &mut self,
         kind: DrawKind,
@@ -1390,70 +1376,19 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         };
-        let table_value_optional = kind == DrawKind::Table
-            && matches!(
-                field,
-                "bgcolor" | "frame_color" | "frame_width" | "border_color" | "border_width"
-            );
-        if table_value_optional {
-            let callee = format!("{}.set_{field}", kind.namespace());
-            let Some(bound) = self.bind_optional_args(&callee, &["table_id", field], 1, args, span)
-            else {
-                return self.error_expr(span);
-            };
-            let Some(receiver) = bound[0].as_ref() else {
-                return self.error_expr(span);
-            };
-            let obj = self.analyze_expr(receiver);
-            let expected = Type::Object(kind.type_name().to_string());
-            if !obj.ty.is_error() && obj.ty != expected {
-                self.error(
-                    codes::E0238,
-                    format!(
-                        "`{}.set_{field}` expects a {} object, found {}",
-                        kind.namespace(),
-                        kind.namespace(),
-                        obj.ty.describe()
-                    ),
-                    receiver.span(),
-                    "wrong receiver type",
-                );
-            }
-            let value = if let Some(value) = bound[1].as_ref() {
-                let value_hir = self.analyze_expr_expecting(value, Some(&field_ty));
-                let Some(value) = self.coerce_drawing_field(
-                    value_hir,
-                    &field_ty,
-                    value.span(),
-                    Span::dummy(),
-                    false,
-                ) else {
-                    return self.error_expr(span);
-                };
-                value
-            } else {
-                HirExpr {
-                    kind: HirExprKind::ConstNa,
-                    ty: field_ty,
-                    qualifier: Qualifier::Const,
-                    span,
-                }
-            };
-            return HirExpr {
-                kind: HirExprKind::SetFieldExpr {
-                    obj: Box::new(obj),
-                    field_idx: idx,
-                    value: Box::new(value),
-                },
-                ty: Type::Void,
-                qualifier: Qualifier::Simple,
-                span,
-            };
-        }
-        if args.len() != 2 {
+        // The public setter argument can differ from its storage field
+        // (`box.set_bgcolor(id, color)`). Bind against the public signature,
+        // then write the value into the canonical object slot.
+        let callee = format!("{}.set_{field}", kind.namespace());
+        let spec = pinewasm_hir::drawing::drawing_function_spec(&callee)
+            .expect("caller checked membership");
+        let params = &spec.overloads[0];
+        let names: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+        let value_required = params[1].required;
+        if value_required && args.len() != 2 {
             self.error(
                 codes::E0238,
-                format!("`{}.set_{field}` takes (object, value)", kind.namespace()),
+                format!("`{callee}` takes (object, value)"),
                 span,
                 "pass the object then the new value",
             );
@@ -1462,43 +1397,35 @@ impl<'r> Analyzer<'r> {
             }
             return self.error_expr(span);
         }
-        // The public setter argument can differ from its storage field
-        // (`box.set_bgcolor(id, color)`). Bind against the public signature,
-        // then write the value into the canonical object slot.
-        let callee = format!("{}.set_{field}", kind.namespace());
-        let Some(args) = self.bind_drawing_args(&callee, args, span) else {
+        let required = if value_required { 2 } else { 1 };
+        let Some(bound) = self.bind_optional_args(&callee, &names, required, args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_expr(&args[0].value);
-        let expected = Type::Object(kind.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.set_{field}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
-        }
-        let text_size_union = (kind == DrawKind::Label && field == "size")
-            || (kind == DrawKind::Box && field == "text_size");
-        let value_hir = if text_size_union {
-            self.analyze_expr(&args[1].value)
+        let receiver = bound[0].expect("the receiver is required");
+        let obj = self.analyze_drawing_receiver(kind, &format!("set_{field}"), receiver);
+        let value = if let Some(value) = bound[1] {
+            let text_size_union = (kind == DrawKind::Label && field == "size")
+                || (kind == DrawKind::Box && field == "text_size");
+            let value_hir = if text_size_union {
+                self.analyze_expr(value)
+            } else {
+                self.analyze_expr_expecting(value, Some(&field_ty))
+            };
+            let Some(value) = self.coerce_drawing_field(
+                value_hir,
+                &field_ty,
+                value.span(),
+                Span::dummy(),
+                text_size_union,
+            ) else {
+                return self.error_expr(span);
+            };
+            value
         } else {
-            self.analyze_expr_expecting(&args[1].value, Some(&field_ty))
-        };
-        let Some(value) = self.coerce_drawing_field(
-            value_hir,
-            &field_ty,
-            args[1].value.span(),
-            Span::dummy(),
-            text_size_union,
-        ) else {
-            return self.error_expr(span);
+            HirExpr {
+                span,
+                ..self.drawing_field_default(&kind.fields()[idx as usize].default, &field_ty)
+            }
         };
         HirExpr {
             kind: HirExprKind::SetFieldExpr {
@@ -1551,24 +1478,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args(&callee, args, span) else {
             return self.error_expr(span);
         };
-        // The `id` parameter types a bare `na` argument, as for any other
-        // function argument.
-        let expected = Type::Object(kind.type_name().to_string());
-        let obj = self.analyze_expr_expecting(&args[0].value, Some(&expected));
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`{}.get_{field}` expects a {} object, found {}",
-                    kind.namespace(),
-                    kind.namespace(),
-                    obj.ty.describe()
-                ),
-                args[0].value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(span);
-        }
+        let obj = self.analyze_drawing_receiver(kind, &format!("get_{field}"), &args[0].value);
         if obj.ty.is_error() {
             return self.error_expr(span);
         }
@@ -1689,8 +1599,9 @@ impl<'r> Analyzer<'r> {
             self.error(
                 codes::E0245,
                 format!(
-                    "`{ns}.{member}` expects a {ns} object, found {}",
-                    obj.ty.describe()
+                    "`{ns}.{member}` expects a {} object, found {}",
+                    expected.describe_beside(&obj.ty),
+                    obj.ty.describe_beside(&expected)
                 ),
                 receiver.span(),
                 "wrong receiver type",
@@ -1847,13 +1758,14 @@ impl<'r> Analyzer<'r> {
                 ok = false;
                 continue;
             }
-            if value.qualifier > Qualifier::Simple {
+            let found = self.limited_qualifier(&value, Qualifier::Simple);
+            if found > Qualifier::Simple {
                 self.error(
                     codes::E0206,
                     format!(
                         "`{CALL}` argument `{name}` must be {} or weaker, found {}",
                         Qualifier::Simple.describe(),
-                        value.qualifier.describe()
+                        found.describe()
                     ),
                     arg.span(),
                     format!("expected a {} value", Qualifier::Simple.describe()),
@@ -2014,25 +1926,6 @@ impl<'r> Analyzer<'r> {
         self.coerce_to_field(hir, &Type::Int, arg.value.span(), Span::dummy())
     }
 
-    /// Analyze the receiver of a table-cell call: it must be a `table` object.
-    pub(crate) fn analyze_table_receiver(&mut self, member: &str, arg: &ast::CallArg) -> HirExpr {
-        let obj = self.analyze_expr(&arg.value);
-        let expected = Type::Object(DrawKind::Table.type_name().to_string());
-        if !obj.ty.is_error() && obj.ty != expected {
-            self.error(
-                codes::E0238,
-                format!(
-                    "`table.{member}` expects a table object, found {}",
-                    obj.ty.describe()
-                ),
-                arg.value.span(),
-                "wrong receiver type",
-            );
-            return self.error_expr(arg.value.span());
-        }
-        obj
-    }
-
     /// `table.cell(t, column, row, text?, width?, height?, text_color?,
     /// text_halign?, text_valign?, text_size?, bgcolor?, tooltip?,
     /// text_font_family?)` — replace one cell, including omitted defaults.
@@ -2105,7 +1998,7 @@ impl<'r> Analyzer<'r> {
         // Analyze table.cell arguments in parameter order, even when the caller
         // names them in a different order. Inlined helpers emit effects during
         // analysis, so changing this order can change the effects seen at runtime.
-        let obj = self.analyze_table_receiver("cell", bound[0].unwrap());
+        let obj = self.analyze_drawing_receiver(DrawKind::Table, "cell", &bound[0].unwrap().value);
         let column = self.analyze_cell_coord(bound[1].unwrap());
         let row = self.analyze_cell_coord(bound[2].unwrap());
         let mut writes: Vec<(CellAttr, HirExpr)> = Vec::new();
@@ -2148,7 +2041,7 @@ impl<'r> Analyzer<'r> {
         span: Span,
     ) -> HirExpr {
         let callee = format!("table.cell_set_{}", attr.setter_suffix());
-        let value_required = matches!(attr, CellAttr::TextFontFamily | CellAttr::TextFormatting);
+        let value_required = attr == CellAttr::TextFontFamily;
         let value_parameter = attr.name();
         let Some(bound) = self.bind_optional_args(
             &callee,
@@ -2169,9 +2062,10 @@ impl<'r> Analyzer<'r> {
                 })
             })
             .collect();
-        let obj = self.analyze_table_receiver(
+        let obj = self.analyze_drawing_receiver(
+            DrawKind::Table,
             &format!("cell_set_{}", attr.setter_suffix()),
-            bound_args[0].as_ref().expect("table_id required"),
+            bound[0].expect("table_id required"),
         );
         let column = self.analyze_cell_coord(bound_args[1].as_ref().expect("column required"));
         let row = self.analyze_cell_coord(bound_args[2].as_ref().expect("row required"));
@@ -2184,11 +2078,15 @@ impl<'r> Analyzer<'r> {
                 self.analyze_expr_expecting(&value.value, Some(&ty))
             }
         } else {
+            // Pine documents a default for these two values only. Without one,
+            // an omitted value stays `na`.
+            let default = match attr {
+                CellAttr::TextSize | CellAttr::TextFormatting => attr.default(),
+                _ => DrawDefault::Na,
+            };
             HirExpr {
-                kind: HirExprKind::ConstNa,
-                ty: ty.clone(),
-                qualifier: Qualifier::Const,
                 span,
+                ..self.drawing_field_default(&default, &ty)
             }
         };
         let value = if text_size_union {
@@ -2265,8 +2163,11 @@ impl<'r> Analyzer<'r> {
                 })
             })
             .collect();
-        let obj =
-            self.analyze_table_receiver("clear", args[0].as_ref().expect("table_id required"));
+        let obj = self.analyze_drawing_receiver(
+            DrawKind::Table,
+            "clear",
+            &args[0].as_ref().expect("table_id required").value,
+        );
         let sc = self.analyze_cell_coord(args[1].as_ref().expect("start_column required"));
         let sr = self.analyze_cell_coord(args[2].as_ref().expect("start_row required"));
         // The end coordinates default to the start (a single-cell clear).
@@ -2320,7 +2221,7 @@ impl<'r> Analyzer<'r> {
         let Some(args) = self.bind_drawing_args("table.merge_cells", args, span) else {
             return self.error_expr(span);
         };
-        let obj = self.analyze_table_receiver("merge_cells", &args[0]);
+        let obj = self.analyze_drawing_receiver(DrawKind::Table, "merge_cells", &args[0].value);
         let sc = self.analyze_cell_coord(&args[1]);
         let sr = self.analyze_cell_coord(&args[2]);
         let ec = self.analyze_cell_coord(&args[3]);
@@ -2371,6 +2272,18 @@ impl<'r> Analyzer<'r> {
         args: &[ast::CallArg],
         span: Span,
     ) -> HirExpr {
+        self.analyze_object_new_with(type_name, None, args, span)
+    }
+
+    /// [`Self::analyze_object_new`], where `first` is the value of a positional first
+    /// argument that the caller has analyzed as the first field.
+    fn analyze_object_new_with(
+        &mut self,
+        type_name: &str,
+        mut first: Option<HirExpr>,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> HirExpr {
         // Snapshot the field list (name, type, whether a default exists) so the
         // analyzer can borrow `self` mutably while iterating.
         let info = self
@@ -2416,14 +2329,15 @@ impl<'r> Analyzer<'r> {
         }
 
         let name_refs: Vec<&str> = field_names.iter().map(String::as_str).collect();
-        let Some((bound, overflow)) = self.bind_call_args(type_name, &name_refs, args) else {
+        let display_name = ObjectTypeDecl::display_name(type_name);
+        let Some((bound, overflow)) = self.bind_call_args(display_name, &name_refs, args) else {
             return self.error_expr(span);
         };
         if !overflow.is_empty() {
             self.error(
                 codes::E0237,
                 format!(
-                    "too many arguments for `{type_name}.new` (type `{type_name}` has {} field(s))",
+                    "too many arguments for `{display_name}.new` (type `{display_name}` has {} field(s))",
                     field_names.len()
                 ),
                 span,
@@ -2457,10 +2371,10 @@ impl<'r> Analyzer<'r> {
                 Some(expr) => {
                     let text_size_union = (type_name == "label" && field_names[i] == "size")
                         || (type_name == "box" && field_names[i] == "text_size");
-                    let hir = if text_size_union {
-                        self.analyze_expr(expr)
-                    } else {
-                        self.analyze_expr_expecting(expr, Some(field_ty))
+                    let hir = match first.take() {
+                        Some(value) => value,
+                        None if text_size_union => self.analyze_expr(expr),
+                        None => self.analyze_expr_expecting(expr, Some(field_ty)),
                     };
                     let is_drawing_object = DrawKind::all()
                         .iter()
@@ -2475,7 +2389,7 @@ impl<'r> Analyzer<'r> {
                     }
                     if is_drawing_object
                         && field_names[i] == "force_overlay"
-                        && hir.qualifier != Qualifier::Const
+                        && self.limited_qualifier(&hir, Qualifier::Const) != Qualifier::Const
                     {
                         self.error(
                             codes::E0206,
@@ -2506,6 +2420,16 @@ impl<'r> Analyzer<'r> {
                     Some(default) => {
                         if let HirExprKind::ConstString(text) = &default.kind {
                             self.copy_const_text(text.as_str().len(), span);
+                        }
+                        if let Some(variable) = self.undeclared_strategy_read(default) {
+                            self.error(
+                                codes::E0241,
+                                format!("`{variable}` requires a `strategy(...)` declaration"),
+                                span,
+                                format!("field `{}` has this default", field_names[i]),
+                            );
+                            any_error = true;
+                            continue;
                         }
                         default.clone()
                     }
@@ -2552,6 +2476,8 @@ impl<'r> Analyzer<'r> {
             .get(type_name)
             .expect("caller checked membership")
             .type_id;
+        let expected = Type::Object(type_name.to_string());
+        let type_name = ObjectTypeDecl::display_name(type_name);
         let callee = format!("{type_name}.copy");
         let Some((bound, overflow)) = self.bind_call_args(&callee, &["id"], args) else {
             return self.error_expr(span);
@@ -2561,7 +2487,7 @@ impl<'r> Analyzer<'r> {
                 codes::E0237,
                 format!("`{type_name}.copy` takes exactly one argument"),
                 span,
-                "call it as `{type_name}.copy(id)`",
+                format!("call it as `{type_name}.copy(id)`"),
             );
             for expr in overflow {
                 let _ = self.analyze_expr(expr);
@@ -2577,7 +2503,6 @@ impl<'r> Analyzer<'r> {
             );
             return self.error_expr(span);
         };
-        let expected = Type::Object(type_name.to_string());
         let obj = self.analyze_expr_expecting(obj_expr, Some(&expected));
         if obj.ty.is_error() {
             return self.error_expr(span);
@@ -2586,8 +2511,9 @@ impl<'r> Analyzer<'r> {
             self.error(
                 codes::E0237,
                 format!(
-                    "`{type_name}.copy` expects a `{type_name}`, found {}",
-                    obj.ty.describe()
+                    "`{type_name}.copy` expects a `{}`, found {}",
+                    expected.describe_beside(&obj.ty),
+                    obj.ty.describe_beside(&expected)
                 ),
                 obj_expr.span(),
                 format!("expected an object of type `{type_name}`"),
@@ -2630,8 +2556,8 @@ impl<'r> Analyzer<'r> {
                 codes::E0237,
                 format!(
                     "field expects {}, found {}",
-                    field_ty.describe(),
-                    value.ty.describe()
+                    field_ty.describe_beside(&value.ty),
+                    value.ty.describe_beside(field_ty)
                 ),
             )
             .with_label(

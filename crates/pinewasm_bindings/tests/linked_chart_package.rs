@@ -145,6 +145,46 @@ const plain = (value) =>
 const interpret = (runOptions) =>
   plain(api.runProgram(program, { ...data, mintick: 0.01 }, runOptions));
 
+// A symbol evaluated at the call site needs the interpreter. A chart
+// can read the same series by its fixed key. Check that it also constructs
+// exactly that key and recovers the standard symbol.
+const modifiedId = '@ticker1+Z|A|extended||||heikinashi';
+const tickerSource = (symbol) => [
+  '//@version=6',
+  'indicator("Ticker")',
+  's = ticker.heikinashi(ticker.new("Z", "A", session.extended))',
+  `v = request.security(${symbol}, "1W", close)`,
+  `plot(s == "${modifiedId}" and ticker.standard(s) == "Z:A" ? v : -1)`,
+].join('\n');
+const dynamicSource = tickerSource('s');
+const ticker = api.compile(dynamicSource);
+assert.equal(ticker.success, true, JSON.stringify(ticker.diagnostics));
+assert.match(api.compileChartWasmProgram(ticker.program).unsupported, /symbol or timeframe/);
+const fixed = api.compile(tickerSource(JSON.stringify(modifiedId)));
+assert.equal(fixed.success, true, JSON.stringify(fixed.diagnostics));
+const tickerWasm = api.compileChartWasmProgram(fixed.program);
+assert.equal(tickerWasm.unsupported, undefined);
+assert.equal(tickerWasm.linkedVm, true);
+const tickerModule = new WebAssembly.Module(tickerWasm.wasm);
+for (const supply of [false, true]) {
+  const requestData = { 'security/Z:A/1W/close': Array(bars).fill(99) };
+  const prices = Array.from({length: bars}, (_, i) => i + 3);
+  if (supply) requestData[`security/${modifiedId}/1W/close`] = prices;
+  const feed = { ...data, requestData };
+  const expected = supply ? prices : Array(bars).fill(null);
+  for (const outcome of [api.runProgram(ticker.program, feed, null),
+                         api.compileAndRun(dynamicSource, feed, null, null),
+                         api.runProgram(fixed.program, feed, null)]) {
+    assert.deepEqual(outcome.runtimeErrors, []);
+    assert.deepEqual(outcome.plots[0].values, expected);
+  }
+  const r = runLinked({}, tickerModule, JSON.stringify({ data: feed, runOptions: {}, bars }));
+  assert.equal(r.status, 0, JSON.stringify(r.command(1)));
+  const offset = new DataView(r.memory.buffer).getUint32(0x18, true);
+  const values = new Float64Array(r.memory.buffer, offset, bars);
+  assert.deepEqual(Array.from(values, n => Number.isNaN(n) ? null : n), expected);
+}
+
 const { status, command, memory } = runLinked({});
 assert.equal(status, 0, JSON.stringify(command(1)));
 const reference = interpret(null);
@@ -235,6 +275,28 @@ assert.ok(stopped >= 6, `${stopped} budgets stopped the run`);
     const values = Array.from(new Float64Array(chart.memory.buffer, base, bars));
     assert.deepEqual(values.slice(0, 2), draws, `run seed ${randomSeed}`);
     assert.deepEqual(values, api.runProgram(random, data, runOptions).plots[0].values);
+  }
+}
+// The run's clock reaches the VM inside the module through the request text that the
+// package writes.
+{
+  const { program: clock } = api.compileWithLibraries(
+    '//@version=6\nindicator("Clock")\nplot(timenow)\n', [],
+  );
+  const linked = new WebAssembly.Module(api.compileChartWasmProgram(clock).wasm);
+  const close = data.time[bars - 1] + 86_400_000;
+  for (const [timeNow, value] of [
+    [1_700_000_000_123, 1_700_000_000_123],
+    [1_700_000_000_123n, 1_700_000_000_123],
+    [null, close],
+  ]) {
+    const runOptions = { timeNow };
+    const chart = runLinked(runOptions, linked, api.chartRequestJson(data, runOptions, bars));
+    assert.equal(chart.status, 0);
+    const base = new DataView(chart.memory.buffer).getUint32(0x18, true);
+    const values = Array.from(new Float64Array(chart.memory.buffer, base, bars));
+    assert.deepEqual(values, Array(bars).fill(value), `run clock ${timeNow}`);
+    assert.deepEqual(values, api.runProgram(clock, data, runOptions).plots[0].values);
   }
 }
 console.log(

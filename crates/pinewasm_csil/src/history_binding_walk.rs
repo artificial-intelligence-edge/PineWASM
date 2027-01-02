@@ -714,6 +714,7 @@ mod tests {
             | I::ReadBuiltinDynamic { .. }
             | I::ReadInput { .. }
             | I::ReadDynamicSecurity { .. }
+            | I::ReadDynamicRequest { .. }
             | I::ReadSecurity { .. }
             | I::ReadSecurityExpr { .. }
             | I::ReadRequestProgram { .. }
@@ -721,6 +722,7 @@ mod tests {
             | I::BuildFootprint { .. }
             | I::BuildFootprintRows { .. }
             | I::ReadSecurityLowerTf { .. }
+            | I::ReadLowerTfProgram { .. }
             | I::ReadPivotLevels { .. }
             | I::BuildFootprintRequest
             | I::CallPivotPointLevels { .. }
@@ -761,6 +763,7 @@ mod tests {
             | I::PlotStyledF64 { .. }
             | I::VisualColor { .. }
             | I::FillColor { .. }
+            | I::LimitRequest { .. }
             | I::RuntimeError
             | I::NewObject { .. }
             | I::CopyObject { .. }
