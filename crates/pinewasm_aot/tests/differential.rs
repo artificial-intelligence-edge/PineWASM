@@ -10019,6 +10019,72 @@ fn strategy_feed() -> MarketData {
     data
 }
 
+/// The broker inside a compiled module reports a plain zero where the
+/// interpreter does: flat, in a short trade at its entry price, and after
+/// that trade closed there.
+#[test]
+fn a_compiled_strategy_reads_zeros_without_a_minus_sign() {
+    const GETTERS: [&str; 7] = [
+        "strategy.position_size",
+        "strategy.openprofit",
+        "strategy.openprofit_percent",
+        "strategy.opentrades.profit(0)",
+        "strategy.opentrades.max_drawdown(0)",
+        "strategy.closedtrades.profit(0)",
+        "strategy.closedtrades.profit_percent(0)",
+    ];
+    let mut source = String::from(
+        "//@version=6\nstrategy(\"Zero\", initial_capital=1000)\n\
+         if bar_index == 1\n    strategy.entry(\"S\", strategy.short)\n\
+         if bar_index == 3\n    strategy.close(\"S\")\n",
+    );
+    for getter in GETTERS {
+        source.push_str(&format!("plot({getter})\n"));
+    }
+    let mut data = window(&strategy_feed(), 6);
+    for lane in [
+        &mut data.open,
+        &mut data.high,
+        &mut data.low,
+        &mut data.close,
+    ] {
+        lane.fill(10.0);
+    }
+    let program = compile_csil(&source);
+    let outcome = run(&program, &data, &RunOptions::default());
+    let wasm = compile_standalone_wasm_program(
+        &program,
+        &StandaloneWasmOptions {
+            signal_plot: None,
+            module_type: StandaloneWasmModuleType::Strategy,
+        },
+    )
+    .expect("the strategy compiles natively");
+    let mut host = StandaloneWasmHost::new(&wasm);
+    host.evaluate(&standalone_wasm_wire(&data, None))
+        .expect("the module runs");
+    for (plot, getter) in GETTERS.iter().enumerate() {
+        let compiled = host.plot_lane(plot);
+        assert_eq!(compiled.len(), 6, "{getter}");
+        let mut zeros = 0;
+        for (bar, (compiled, interpreted)) in
+            compiled.iter().zip(&outcome.plots[plot].values).enumerate()
+        {
+            match interpreted {
+                Value::Float(value) => {
+                    assert_eq!(compiled.to_bits(), value.to_bits(), "{getter} at bar {bar}");
+                    if *value == 0.0 {
+                        assert!(value.is_sign_positive(), "{getter} at bar {bar}");
+                        zeros += 1;
+                    }
+                }
+                _ => assert!(compiled.is_nan(), "{getter} at bar {bar}"),
+            }
+        }
+        assert!(zeros > 0, "{getter} is zero on some bar");
+    }
+}
+
 #[test]
 fn strategy_fraction_truncates_the_evaluated_window() {
     // Under `fraction`, the evaluated window is max(1, floor(n × fraction))

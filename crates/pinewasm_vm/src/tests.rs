@@ -8931,6 +8931,92 @@ fn a_plain_message_field_shows_zero_without_a_sign() {
     );
 }
 
+/// A number pattern keeps the sign of a negative zero, so each of these
+/// values must be zero without one: without a position, with an open trade at
+/// its entry price, and after trades that close where they opened.
+#[test]
+fn strategy_values_of_zero_have_no_minus_sign() {
+    const GETTERS: [&str; 24] = [
+        "strategy.position_size",
+        "strategy.openprofit",
+        "strategy.openprofit_percent",
+        "strategy.netprofit",
+        "strategy.netprofit_percent",
+        "strategy.grossprofit",
+        "strategy.grossloss",
+        "strategy.avg_trade",
+        "strategy.avg_trade_percent",
+        "strategy.max_runup",
+        "strategy.max_drawdown",
+        "strategy.max_drawdown_percent",
+        "strategy.opentrades.profit(0)",
+        "strategy.opentrades.profit_percent(0)",
+        "strategy.opentrades.commission(0)",
+        "strategy.opentrades.max_runup(0)",
+        "strategy.opentrades.max_drawdown(0)",
+        "strategy.opentrades.max_drawdown_percent(0)",
+        "strategy.closedtrades.profit(0)",
+        "strategy.closedtrades.profit_percent(0)",
+        "strategy.closedtrades.commission(0)",
+        "strategy.closedtrades.max_runup(0)",
+        "strategy.closedtrades.max_drawdown(0)",
+        "strategy.closedtrades.max_drawdown_percent(0)",
+    ];
+    let fields: String = GETTERS
+        .iter()
+        .map(|getter| {
+            format!(
+                "text += str.tostring({getter}, \"#.00\") + \
+                 str.format(\" {{0,number,#.##}},\", {getter})\n"
+            )
+        })
+        .collect();
+    for (side, properties) in [
+        ("long", ""),
+        ("short", ""),
+        ("short", ", commission_value=-0.0"),
+    ] {
+        let source = format!(
+            "//@version=6\nstrategy(\"S\", initial_capital=1000{properties})\n\
+             if bar_index == 1\n    strategy.entry(\"E\", strategy.{side})\n\
+             if bar_index == 3\n    strategy.close(\"E\")\n\
+             string text = \"\"\n{fields}log.info(text)\n\
+             plot(strategy.position_size)\n"
+        );
+        let result = run_strategy_full(&source, &[(10.0, 10.0, 10.0, 10.0); 6]);
+        assert_eq!(result.logs.len(), 6);
+        for log in &result.logs {
+            let (size, values) = log.message.split_once(',').expect("values");
+            let held = &result.plots[0].values[log.bar as usize];
+            // Only the size of an open short position is negative.
+            let negative = side == "short" && *held != Value::Float(0.0);
+            assert_eq!(size.contains('-'), negative, "{side}{properties}: {size}");
+            assert!(!values.contains('-'), "{side}{properties}: {values}");
+        }
+        let strategy = result.strategy.as_ref().expect("strategy");
+        assert_eq!(strategy.trades.len(), 1);
+        let wire = serde_json::to_string(strategy).expect("serializes");
+        assert!(!wire.contains(":-0"), "{side}{properties}: {wire}");
+    }
+}
+
+/// With half of its value as margin, a long position that took the whole
+/// account is covered down to a price of zero:
+/// `(10 / 1 - 10) / (0.5 - 1)` is a negative zero.
+#[test]
+fn a_margin_call_price_of_zero_has_no_minus_sign() {
+    let result = run_strategy_full(
+        "//@version=6\nstrategy(\"S\", initial_capital=10, margin_long=50)\n\
+         if bar_index == 0\n    strategy.entry(\"L\", strategy.long)\n\
+         plot(strategy.margin_liquidation_price)\n",
+        &[(10.0, 10.0, 10.0, 10.0); 2],
+    );
+    let Value::Float(price) = result.plots[0].values[1] else {
+        panic!("{:?}", result.plots[0].values);
+    };
+    assert_eq!(price.to_bits(), 0.0_f64.to_bits());
+}
+
 #[test]
 fn str_format_na_format_string_is_na() {
     // An na format string propagates to na (bare na adopts the string

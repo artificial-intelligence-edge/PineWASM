@@ -294,7 +294,7 @@ long enough history, whatever the route's speed.
   Those checks now also compare the position, open profit, closed-trade
   count, percentage drawdown, open entry commission and first retained trade
   index. They pass with no signed-zero exception: a flat final position is
-  `-0.0` on both routes.
+  `0.0` on both routes.
 - [`order_reservation_bound.rs`](../crates/pinewasm_aot/tests/order_reservation_bound.rs)
   pins the per-order reservation through the public API.
 
