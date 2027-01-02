@@ -2119,20 +2119,7 @@ impl<'r> Analyzer<'r> {
                     .and_then(|p| p.declaration)
             })
             .flatten()
-            .filter(|_| {
-                declared_qualifier.is_none()
-                    && matches!(
-                        declared_ty,
-                        Type::Int
-                            | Type::Float
-                            | Type::Bool
-                            | Type::String
-                            | Type::Color
-                            | Type::Enum(_)
-                            | Type::PlotStyle
-                            | Type::HlineStyle
-                    )
-            });
+            .filter(|_| declared_qualifier.is_none() && has_carried_floor(&declared_ty));
         // An explicit ceiling constrains initialization and writes; it does
         // not make a supported carried read fixed for earlier consumers.
         let known_carried_scalar = (is_var || is_varip)
@@ -2140,17 +2127,7 @@ impl<'r> Analyzer<'r> {
                 .persistent_write_plan
                 .known_carried_reads
                 .contains(&name.span)
-            && matches!(
-                declared_ty,
-                Type::Int
-                    | Type::Float
-                    | Type::Bool
-                    | Type::String
-                    | Type::Color
-                    | Type::Enum(_)
-                    | Type::PlotStyle
-                    | Type::HlineStyle
-            );
+            && has_carried_floor(&declared_ty);
         let symbol_qualifier = value_hir
             .qualifier
             .join(persistent_floor.unwrap_or(Qualifier::Const))
@@ -2620,17 +2597,7 @@ impl<'r> Analyzer<'r> {
                     .map(|p| p.assignment)
                     .filter(|_| {
                         !self.declared_qualifiers.contains_key(&symbol_id)
-                            && matches!(
-                                symbol.ty,
-                                Type::Int
-                                    | Type::Float
-                                    | Type::Bool
-                                    | Type::String
-                                    | Type::Color
-                                    | Type::Enum(_)
-                                    | Type::PlotStyle
-                                    | Type::HlineStyle
-                            )
+                            && has_carried_floor(&symbol.ty)
                     })
                     .unwrap_or(Qualifier::Series)
             })
@@ -4871,6 +4838,17 @@ impl<'r> Analyzer<'r> {
             HirStmt::Continue { span }
         })
     }
+}
+
+/// The types whose persistent variables take their qualifier from the measured
+/// floors of their writes. Other types stay series.
+fn has_carried_floor(ty: &Type) -> bool {
+    ty.is_ticker_option()
+        || ty.is_output_style()
+        || matches!(
+            ty,
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Color | Type::Enum(_)
+        )
 }
 
 /// Call `check` on every top-level expression of `stmt` and of the

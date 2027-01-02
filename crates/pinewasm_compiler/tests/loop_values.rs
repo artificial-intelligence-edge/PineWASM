@@ -376,6 +376,8 @@ fn a_type_without_a_missing_value_is_refused() {
         "x = for i = 0 to 2\n    display.all",
         "x = while false\n    plot.style_line",
         "x = for i = 0 to 2\n    hline.style_solid",
+        "x = while false\n    backadjustment.on",
+        "x = for i = 0 to 2\n    settlement_as_close.off",
         "f() =>\n    for v in array.from(1)\n        [v, plot.style_line]\n[a, b] = f()",
         "p = plot(close)\nf() =>\n    for i = 0 to 2\n        [i, p]\n[a, b] = f()",
     ] {

@@ -7684,7 +7684,7 @@ fn fa1_barmerge_constants_are_const_string() {
 #[test]
 fn display_style_constants_are_const_strings() {
     // A representative from each namespace preserves its declared type and
-    // value. Formatting constants are nominal, unlike the string selectors.
+    // value. Display, formatting and ticker options have nominal types.
     for member in [
         "plot.style_area",
         "plot.style_columns",
@@ -7727,7 +7727,11 @@ fn display_style_constants_are_const_strings() {
                     "font.family_monospace" => "monospace",
                     _ => member.strip_prefix("position.").unwrap_or(member),
                 },
-                if formatting {
+                if member.starts_with("backadjustment.") {
+                    "backadjustment"
+                } else if member.starts_with("settlement_as_close.") {
+                    "settlement"
+                } else if formatting {
                     "text_format"
                 } else if matches!(member, "display.all" | "display.none") {
                     "plot_simple_display"
@@ -7749,6 +7753,10 @@ fn display_style_constants_are_const_strings() {
             c.ty,
             if formatting {
                 pinewasm_hir::Type::TextFormat
+            } else if member.starts_with("backadjustment.") {
+                pinewasm_hir::Type::BackAdjustment
+            } else if member.starts_with("settlement_as_close.") {
+                pinewasm_hir::Type::Settlement
             } else if matches!(member, "display.all" | "display.none") {
                 pinewasm_hir::Type::PlotSimpleDisplay
             } else if display {
@@ -7849,6 +7857,10 @@ fn display_style_member_lists_are_registered() {
             c.ty,
             if member.starts_with("text.format_") {
                 pinewasm_hir::Type::TextFormat
+            } else if member.starts_with("backadjustment.") {
+                pinewasm_hir::Type::BackAdjustment
+            } else if member.starts_with("settlement_as_close.") {
+                pinewasm_hir::Type::Settlement
             } else if matches!(member, "display.all" | "display.none") {
                 pinewasm_hir::Type::PlotSimpleDisplay
             } else if member.starts_with("display.") {

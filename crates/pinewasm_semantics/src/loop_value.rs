@@ -92,6 +92,7 @@ impl Analyzer<'_> {
                 return None;
             }
             if element.ty.is_text_format()
+                || element.ty.is_ticker_option()
                 || element.ty.is_output_option()
                 || matches!(element.ty, Type::Plot | Type::Hline)
             {

@@ -12346,20 +12346,19 @@ fn array_every_and_some_empty_array_vacuous_cases() {
 
 #[test]
 fn backadjustment_and_settlement_consts_are_usable_in_ticker_new() {
-    // A backadjustment const folds into the canonical ticker id as the
-    // `adjustment` positional arg (const-string tokens carry their own name).
+    // Each selector keeps its own slot and the skipped slots stay empty.
     assert_eq!(
         str_eq_check(
-            "ticker.new(\"EXCHANGE\", \"ACME\", \"regular\", backadjustment.on)",
-            "new:EXCHANGE:ACME:regular:backadjustment.on"
+            "ticker.new(\"EXCHANGE\", \"ACME\", \"regular\", backadjustment = backadjustment.on)",
+            "new:EXCHANGE:ACME:regular::backadjustment.on"
         ),
         Some(1.0)
     );
     // A settlement_as_close const likewise (via ticker.modify).
     assert_eq!(
         str_eq_check(
-            "ticker.modify(\"ACME\", \"regular\", settlement_as_close.inherit)",
-            "modify:ACME:regular:settlement_as_close.inherit"
+            "ticker.modify(\"ACME\", \"regular\", settlement_as_close = settlement_as_close.inherit)",
+            "modify:ACME:regular:::settlement_as_close.inherit"
         ),
         Some(1.0)
     );

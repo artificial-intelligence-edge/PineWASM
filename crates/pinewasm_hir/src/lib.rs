@@ -155,6 +155,10 @@ pub enum Type {
     Unknown,
     /// Produced by checker failures; suppresses cascading diagnostics.
     Error,
+    /// Built-in `backadjustment.*` options, encoded by member name.
+    BackAdjustment,
+    /// Built-in `settlement_as_close.*` options, encoded by member name.
+    Settlement,
 }
 
 impl Type {
@@ -165,6 +169,8 @@ impl Type {
             Type::Float => "float".into(),
             Type::String => "string".into(),
             Type::TextFormat => text_format::TEXT_FORMAT_TYPE.into(),
+            Type::BackAdjustment => "backadjustment".into(),
+            Type::Settlement => "settlement".into(),
             Type::PlotDisplay => display_set::PLOT_DISPLAY_TYPE.into(),
             Type::PlotSimpleDisplay => "plot_simple_display".into(),
             Type::PlotStyle => "plot_style".into(),
@@ -209,6 +215,10 @@ impl Type {
 
     pub fn is_error(&self) -> bool {
         matches!(self, Type::Error)
+    }
+
+    pub fn is_ticker_option(&self) -> bool {
+        matches!(self, Type::BackAdjustment | Type::Settlement)
     }
 
     /// A nominal built-in constant type; it is not a string or a valid

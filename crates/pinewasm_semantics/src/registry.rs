@@ -1424,6 +1424,10 @@ impl BuiltinRegistry {
                 Type::Enum(STRATEGY_DIRECTION_TYPE.to_string())
             } else if name.starts_with("text.format_") {
                 Type::TextFormat
+            } else if name.starts_with("backadjustment.") {
+                Type::BackAdjustment
+            } else if name.starts_with("settlement_as_close.") {
+                Type::Settlement
             } else if matches!(name, "display.all" | "display.none") {
                 Type::PlotSimpleDisplay
             } else if name.starts_with("display.") {
@@ -3213,9 +3217,9 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
     };
     // A `simple` selector-token parameter (`backadjustment.*`,
     // `settlement_as_close.*`), `simple` in both overload families.
-    let token = |name: &'static str| ParamSpec {
-        max_qualifier: Qualifier::Simple,
-        ..sym(name, false)
+    let token = |name, ty| ParamSpec {
+        default_string: Some(""),
+        ..declared_param(name, ty, Qualifier::Simple, false)
     };
     // A required count (`ticker.linebreak`'s `number_of_lines`,
     // `ticker.pointfigure`'s `reversal`): `int` in both overload families,
@@ -3241,8 +3245,8 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
                 // `backadjustment.*` / `settlement_as_close.*` const tokens.
                 // Each is a separate parameter, not a value passed through the
                 // `adjustment` slot.
-                token("backadjustment"),
-                token("settlement_as_close"),
+                token("backadjustment", Type::BackAdjustment),
+                token("settlement_as_close", Type::Settlement),
             ],
             PureResult::String,
         ),
@@ -3253,8 +3257,8 @@ fn ticker_functions() -> Vec<BuiltinFunction> {
                 sym("tickerid", true),
                 sym("session", false),
                 sym("adjustment", false),
-                token("backadjustment"),
-                token("settlement_as_close"),
+                token("backadjustment", Type::BackAdjustment),
+                token("settlement_as_close", Type::Settlement),
             ],
             PureResult::String,
         ),

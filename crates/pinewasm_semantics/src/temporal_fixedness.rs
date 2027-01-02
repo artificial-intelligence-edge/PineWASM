@@ -404,6 +404,8 @@ impl Analyzer<'_> {
                     | Type::Color
                     | Type::Enum(_)
                     | Type::TextFormat
+                    | Type::BackAdjustment
+                    | Type::Settlement
                     | Type::PlotDisplay
                     | Type::PlotSimpleDisplay
                     | Type::PlotStyle

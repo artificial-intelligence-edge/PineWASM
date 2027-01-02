@@ -3554,16 +3554,12 @@ impl<'r> Analyzer<'r> {
             .map(|p| gap_default_expr(p, span))
             .collect();
         let gap_refs: Vec<Option<&ast::Expr>> = gap_defaults.iter().map(Option::as_ref).collect();
-        let bound = match self.bind_positional_with_defaults(
-            func.name,
-            &param_names,
-            &gap_refs,
-            args,
-            span,
-        ) {
-            Some(a) => a,
-            None => return self.error_expr(span),
+        // `choices` holds where each operand came from.
+        let Some(choices) = self.bind_arg_choices(func.name, &param_names, &gap_refs, args, span)
+        else {
+            return self.error_expr(span);
         };
+        let bound = Self::dense_exprs(args, &gap_refs, &choices);
         let args = bound.as_slice();
         // Arity (E0204): variadic functions repeat their last parameter up
         // to `variadic_max` total arguments.
@@ -3614,7 +3610,13 @@ impl<'r> Analyzer<'r> {
                 Type::Array(elem) | Type::Matrix(elem) => elems.contains(elem.as_ref()),
                 _ => false,
             };
-            let type_ok = if pure == PureFunc::StrTostring && args.len() == 2 && i == 0 {
+            let type_ok = if param.ty.is_ticker_option()
+                && matches!(choices.get(i), Some(binder::Choice::Default(_)))
+            {
+                // Only the binder can emit the empty interior slot in a ticker
+                // id. Even a literal "" is invalid as an explicit selector.
+                true
+            } else if pure == PureFunc::StrTostring && args.len() == 2 && i == 0 {
                 // The formatted overload accepts numeric values only.
                 is_numeric(&hir.ty) || collection_of(&hir.ty, &[Type::Int, Type::Float])
             } else {
@@ -3627,9 +3629,15 @@ impl<'r> Analyzer<'r> {
                     ParamTypeRule::NumericOrColor => is_numeric(&hir.ty) || hir.ty == Type::Color,
                     ParamTypeRule::AnyValue => hir.ty != Type::Void,
                     ParamTypeRule::NonBooleanValue => {
-                        !matches!(hir.ty, Type::Void | Type::Bool) && !hir.ty.is_text_format()
+                        !matches!(hir.ty, Type::Void | Type::Bool)
+                            && !hir.ty.is_text_format()
+                            && !hir.ty.is_ticker_option()
                     }
-                    ParamTypeRule::StringOnly => hir.ty == Type::String,
+                    ParamTypeRule::StringOnly => {
+                        // Keep str.length on built-in option names for compatibility.
+                        hir.ty == Type::String
+                            || (pure == PureFunc::StrLength && hir.ty.is_ticker_option())
+                    }
                     ParamTypeRule::Stringable if pure == PureFunc::StrFormat => {
                         format_substitution(&hir.ty)
                     }

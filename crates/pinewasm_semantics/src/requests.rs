@@ -635,8 +635,9 @@ impl<'r> Analyzer<'r> {
         }
     }
 
-    /// Report a style or a display set where a request needs a string. Both are
-    /// constant text in the program, so their type is what tells them apart.
+    /// Report a style, a display set or a ticker option where a request needs a
+    /// string. All are constant text in the program, so their type is what tells
+    /// them apart.
     fn refuse_option_as_string(
         &mut self,
         callee: &str,
@@ -644,7 +645,7 @@ impl<'r> Analyzer<'r> {
         value: &HirExpr,
         span: Span,
     ) -> bool {
-        if !value.ty.is_output_option() {
+        if !value.ty.is_output_option() && !value.ty.is_ticker_option() {
             return false;
         }
         self.error(
@@ -3290,7 +3291,7 @@ impl<'r> Analyzer<'r> {
         );
         let timeframe = match self
             .known_request_text(&tf_hir)
-            .filter(|_| !tf_hir.ty.is_output_option())
+            .filter(|_| !tf_hir.ty.is_output_option() && !tf_hir.ty.is_ticker_option())
         {
             Some(tf) => tf,
             None => {
