@@ -25,8 +25,7 @@
 //! `1W`/`1M` and fixed-width `7D`/`30D`.
 
 use pinewasm_tz::{
-    week_bucket_of_day, CalendarPeriod, DaySession, SessionBucket, SessionMiss, SessionShape,
-    TradingDay,
+    CalendarPeriod, DaySession, SessionBucket, SessionMiss, SessionShape, TradingDay,
 };
 
 mod time_offsets;
@@ -819,14 +818,26 @@ pub(crate) enum BarDates {
     /// The last date of a weekly or monthly chart bar
     /// ([`SessionShape::last_date`]).
     Last(SessionShape, CalendarPeriod),
-    /// The close, an instant on the exchange clock. Subtracting one millisecond
-    /// keeps a bar that closes exactly at midnight in the calendar day it
-    /// completed.
+    /// The close, an instant on the exchange clock, or a whole day after the open
+    /// of a daily bar without a supplied close ([`MarketData::span_end_at`]).
+    /// Subtracting one millisecond keeps a bar that closes exactly at midnight in
+    /// the calendar day it completed.
     Close,
 }
 
 impl BarDates {
     fn in_weeks(data: &MarketData) -> Self {
+        // An explicit exchange week can end at a change of schedule. An
+        // unstamped daily bar must stay on the date the session covers.
+        let shape = data.session_shape();
+        if data.time_close.is_empty()
+            && shape.has_explicit_week()
+            && timeframe_in_seconds(&data.timeframe) == 86_400
+        {
+            if let Some(hours) = shape.daily_hours() {
+                return Self::Covered(hours);
+            }
+        }
         match data.calendar_period() {
             Some(period) if data.time_close.is_empty() => Self::Last(data.session_shape(), period),
             _ => Self::Close,
@@ -834,7 +845,7 @@ impl BarDates {
     }
 
     /// As in weeks, except that a daily bar has the day that it covers. It
-    /// closes 24 hours after its stamp, which can be the next day, and the last
+    /// reaches 24 hours past its stamp, which can be the next day, and the last
     /// day of a month has to stay in it.
     fn in_months(data: &MarketData) -> Self {
         let daily = timeframe_in_seconds(&data.timeframe) == 86_400;
@@ -855,7 +866,7 @@ impl BarDates {
             Self::Covered(hours) => hours.date_of(&zone, data.time_at(i)),
             Self::Last(shape, period) => shape.last_date(&zone, data.time_at(i), period),
             Self::Close => {
-                let last = data.time_close_at(i).saturating_sub(1);
+                let last = data.span_end_at(i).saturating_sub(1);
                 last.saturating_add(data.exchange_offset_at(last).saturating_mul(1000))
                     .div_euclid(DAY_MS)
             }
@@ -917,13 +928,13 @@ pub(crate) fn host_timeframe_key(tf: &str) -> Option<(i64, CalendarAlignment)> {
     Some((seconds, calendar))
 }
 
-/// Monday-based calendar weeks, with multiweek blocks restarted at the first
-/// Monday of the year containing that week's Monday. A week crossing New Year
-/// is grouped by the year that contains its Monday. Host trading days are UTC date
-/// identities. Without them, `BarDates` dates a bar.
+/// Calendar weeks beginning after the exchange's declared weekly break.
+/// Multiweek blocks follow the annual restart of the corresponding Monday
+/// calendar. Host trading days are UTC date identities. Without them,
+/// `BarDates` dates a bar.
 pub fn resample_calendar_weeks(data: &MarketData, weeks: u32) -> Resampled {
-    let (weeks, dates) = (i64::from(weeks.max(1)), BarDates::in_weeks(data));
-    resample_by_bucket(data, |i| week_bucket_of_day(dates.of(data, i), weeks))
+    let buckets = TimeframeBuckets::resolved(data, 0, CalendarAlignment::Weeks(weeks));
+    resample_by_bucket(data, |i| buckets.bucket_id(data, i))
 }
 
 impl MarketData {
@@ -966,6 +977,13 @@ impl MarketData {
         self.bucket_refusal_with(seconds, calendar, host_feeds, &mut FeedScan::default())
     }
 
+    pub(crate) fn has_requested_clock(&self, seconds: i64, calendar: CalendarAlignment) -> bool {
+        self.request_bars
+            .keys()
+            .chain(self.request_time_close.keys())
+            .any(|tf| host_timeframe_key(tf) == Some((seconds, calendar)))
+    }
+
     /// [`Self::bucket_refusal`], remembering in `scan` which bars the checks
     /// have read, so an incremental caller scans only new bars.
     pub(crate) fn bucket_refusal_with(
@@ -975,11 +993,7 @@ impl MarketData {
         host_feeds: bool,
         scan: &mut FeedScan,
     ) -> Option<String> {
-        let host_feed = |tf: &String| host_timeframe_key(tf) == Some((seconds, calendar));
-        if host_feeds
-            && (self.request_bars.keys().any(host_feed)
-                || self.request_time_close.keys().any(host_feed))
-        {
+        if host_feeds && self.has_requested_clock(seconds, calendar) {
             return None;
         }
         let own_or_lower = match calendar {
@@ -1222,7 +1236,11 @@ enum TimeframeBuckets {
     /// Calendar months ([`resample_calendar_months`]).
     Months { months: i64, dates: BarDates },
     /// Calendar weeks ([`resample_calendar_weeks`]).
-    Weeks { weeks: i64, dates: BarDates },
+    Weeks {
+        weeks: i64,
+        dates: BarDates,
+        calendar: pinewasm_tz::WeekCalendar,
+    },
 }
 
 impl TimeframeBuckets {
@@ -1244,6 +1262,7 @@ impl TimeframeBuckets {
             CalendarAlignment::Weeks(count) => Self::Weeks {
                 weeks: i64::from(count.max(1)),
                 dates: BarDates::in_weeks(data),
+                calendar: data.session_shape().week_calendar(),
             },
             CalendarAlignment::Fixed => {
                 let step_ms = fixed_step_ms(seconds);
@@ -1274,7 +1293,11 @@ impl TimeframeBuckets {
             } => fixed_id_at(data, data.time_at(i), step_ms, first_offset),
             Self::Session { session, width_ms } => session_bucket_open(data, session, width_ms, i),
             Self::Months { months, dates } => calendar_month_bucket_id(dates, data, i, months),
-            Self::Weeks { weeks, dates } => week_bucket_of_day(dates.of(data, i), weeks),
+            Self::Weeks {
+                weeks,
+                dates,
+                calendar,
+            } => calendar.bounds(dates.of(data, i), weeks).0,
         }
     }
 }
@@ -1574,7 +1597,8 @@ pub(super) fn host_bar(feed: &crate::RequestTimeframeBars, bar: usize) -> HtfBar
 
 /// Place the supplied bars of the chart's own symbol on the executed prefix.
 /// Nothing trades between two chart bars, so a bar that closes in such a gap
-/// is known on the chart bar before it. The final chart bar
+/// is known on the chart bar before it, and a daily chart bar without a supplied
+/// close reaches over the gap after its session. The final chart bar
 /// cannot use a later open outside that prefix to publish a forming bucket.
 pub(super) fn host_bar_buckets(
     data: &MarketData,
@@ -1595,7 +1619,7 @@ pub(super) fn host_bar_buckets(
     for (chart_bar, &bucket) in bucket_of.iter().enumerate() {
         bars[bucket].last_chart_bar = chart_bar;
         if bars[bucket].publication_chart_bar == usize::MAX
-            && (data.time_close_at(chart_bar) >= feed.time_close[bucket]
+            && (data.span_end_at(chart_bar) >= feed.time_close[bucket]
                 || (chart_bar + 1 < n && data.time_at(chart_bar + 1) >= feed.time_close[bucket]))
         {
             bars[bucket].publication_chart_bar = chart_bar;
