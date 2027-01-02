@@ -381,10 +381,22 @@ pub(crate) fn instruction_issues_with_primitives<P: StructurePrimitives>(
                 output: *output,
             });
         }
-        CsilInstr::ReadDynamicRequest { func } if func.identifiers().is_empty() => {
-            issues.push(StructureIssue::RequestSymbol {
-                problem: "takes no identifiers from the script",
-            });
+        CsilInstr::ReadDynamicRequest { func, currency } => {
+            if func.identifiers().is_empty() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "takes no identifiers from the script",
+                });
+            }
+            if currency.is_given() && !func.takes_currency() {
+                issues.push(StructureIssue::RequestSymbol {
+                    problem: "takes no currency",
+                });
+            }
+        }
+        CsilInstr::ReadRequest { func, selector } => {
+            if let Some(problem) = crate::request_selectors::currency_problem(*func, selector) {
+                issues.push(StructureIssue::RequestSymbol { problem });
+            }
         }
         CsilInstr::ReadDynamicSecurity { spec } => {
             if !spec.source.is_price_source() {

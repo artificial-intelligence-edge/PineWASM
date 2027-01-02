@@ -75,6 +75,29 @@ fn changing_identifiers_have_a_named_blocker_on_each_route() {
     }
 }
 
+#[test]
+fn a_changing_currency_has_a_named_blocker_on_each_route() {
+    for (identifiers, reason) in [
+        ("'A', 'F', 'FQ'", ": its currency is read"),
+        (
+            "input.string('A'), 'F', 'FQ'",
+            ": its identifiers or its currency are read",
+        ),
+    ] {
+        for currency in ["input.string('EUR')", "bar_index == 0 ? 'EUR' : 'JPY'"] {
+            refused_by_name(
+                &format!("request.financial({identifiers}, currency = {currency})"),
+                ["request.financial", reason],
+            );
+        }
+    }
+    let id = "bar_index == 0 ? 'A' : 'B'";
+    refused_by_name(
+        &format!("request.dividends({id}, currency = currency.EUR)"),
+        ["request.dividends", "identifiers or its currency"],
+    );
+}
+
 /// A fixed currency is a part of the selector, which the host of a chart module reads.
 /// The standalone module has no host.
 #[test]

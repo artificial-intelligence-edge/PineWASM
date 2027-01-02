@@ -2605,9 +2605,13 @@ fn typed_reqs<T: TypedTables>(tables: &T, instr: &CsilInstr) -> Vec<Req> {
         CsilInstr::CallCollection { func, argc } => tables.collection_reqs(*func, *argc),
         // Arguments are emitted in signature order; the stack is top-first.
         CsilInstr::ReadDynamicSecurity { .. } => vec![Req::Exact(Str), Req::Exact(Str)],
-        CsilInstr::ReadDynamicRequest { func } => {
-            let mut reqs = vec![Req::Exact(Bool)];
-            reqs.resize_with(func.identifiers().len() + 1, || Req::Exact(Str));
+        CsilInstr::ReadDynamicRequest { func, currency } => {
+            let mut reqs = Vec::new();
+            if currency.is_given() {
+                reqs.push(Req::Exact(Str));
+            }
+            reqs.push(Req::Exact(Bool));
+            reqs.extend(func.identifiers().iter().map(|_| Req::Exact(Str)));
             reqs
         }
         CsilInstr::CallPivotPointLevels { .. } => {
@@ -4015,7 +4019,7 @@ fn validate_ta_input_formulas(
     let inline = crate::ta_inputs::secondary_formulas(program);
     let abi = program.header.runtime_abi_version;
     let code = || program.functions.iter().flat_map(|f| &f.code);
-    let identifiers = code().any(|instr| matches!(instr, CsilInstr::ReadDynamicRequest { .. }));
+    let identifiers = crate::request_selectors::needs_dynamic_request_abi(program);
     let dynamic = code().any(|instr| matches!(instr, CsilInstr::ReadDynamicSecurity { .. }));
     let runtime_parameters = program
         .ta_states
@@ -4060,7 +4064,8 @@ fn validate_ta_input_formulas(
         }
         _ if abi == crate::DYNAMIC_REQUEST_ABI_VERSION && !identifiers => {
             errors.push(ValidationError::Header(
-                "runtime ABI 10 requires a request with per-execution identifiers".into(),
+                "runtime ABI 10 requires a request with per-execution identifiers or a currency"
+                    .into(),
             ));
         }
         _ if !dynamic

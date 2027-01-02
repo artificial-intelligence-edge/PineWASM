@@ -1490,6 +1490,50 @@ fn input_driven_requests_match_the_interpreter_on_each_run() {
     }
 }
 
+/// One linked module, whose requests name a currency. Each run decides whether that is
+/// the chart's own on the chart's own symbol.
+#[test]
+fn requests_in_a_currency_match_the_interpreter_on_each_run() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Currency\")\nplot(request.financial(syminfo.tickerid, \"F\", \"FQ\", currency = currency.EUR))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = syminfo.currency))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = currency.JPY))\n",
+    );
+    let module = compile_chart_wasm_program(&program).expect("compiles");
+    let mut data = synthetic_data(37);
+    let lane = |sign: f64| (0..37).map(|bar| sign * f64::from(bar)).collect::<Vec<_>>();
+    for (name, sign) in [
+        ("financial/X:Y/F/FQ", 1.0),
+        ("currency/EUR/financial/X:Y/F/FQ", 2.0),
+        ("currency/USD/financial/X:Y/F/FQ", 3.0),
+        ("currency/EUR/financial/X:Z/F/FQ", 4.0),
+    ] {
+        data.request_data.insert(name.into(), lane(sign));
+    }
+    for (symbol, currency, signs) in [
+        ("X:Y", "USD", [2.0, 1.0]),
+        ("X:Y", "EUR", [1.0, 1.0]),
+        ("X:Z", "USD", [4.0, 3.0]),
+    ] {
+        data.syminfo.tickerid = symbol.into();
+        (data.syminfo.prefix, data.syminfo.ticker) = ("X".into(), symbol[2..].into());
+        data.syminfo.currency = currency.into();
+        let options = RunOptions::default();
+        let reference = run(&program, &data, &options);
+        for (plot, sign) in signs.into_iter().enumerate() {
+            let host: Vec<Value> = lane(sign).into_iter().map(Value::Float).collect();
+            assert_eq!(reference.plots[plot].values, host, "{symbol} {currency}");
+        }
+        assert_eq!(reference.plots[2].values, vec![Value::Na; 37]);
+        let chart = run_chart(&module, &program, &data, &options);
+        assert_run_matches(&reference, &chart, data.bars(), symbol);
+    }
+    // A chart without a currency stops both.
+    data.syminfo.currency.clear();
+    let reference = run(&program, &data, &RunOptions::default());
+    let chart = run_chart(&module, &program, &data, &RunOptions::default());
+    let agreement = assert_agrees(&reference, &chart, "no currency");
+    assert_eq!(agreement, Agreement::Stopped);
+}
+
 /// One linked module, whose runs work the symbol and the timeframe of its
 /// requests out: the chart's own symbol, which reads the chart's bars, another
 /// one, which reads the host's series, and strings that stop the run.

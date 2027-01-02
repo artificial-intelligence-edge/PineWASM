@@ -175,6 +175,7 @@ fn operand_taking_instructions() -> Vec<CsilInstr> {
         },
         I::ReadDynamicRequest {
             func: pinewasm_hir::RequestFunc::Financial,
+            currency: pinewasm_hir::CurrencyOperand::Absent,
         },
         I::CallPivotPointLevels { argc: 3 },
         I::BuildFootprintRequest,

@@ -298,6 +298,22 @@ fn plotted_averages_and_extrema_keep_their_requested_sources() {
 }
 
 #[test]
+fn a_currency_makes_another_call() {
+    let (decls, sum) = terms(63, price);
+    let eur = "request.dividends('X:T0',currency=currency.EUR)";
+    for (other, over) in [
+        (eur, false),
+        ("request.dividends('X:T0',currency=currency.GBP)", true),
+        ("request.dividends('X:T0')", true),
+        ("request.dividends('X:T1',currency=currency.EUR)", true),
+        // The chart's currency can be the other one.
+        ("request.dividends('X:T0',currency=syminfo.currency)", false),
+    ] {
+        check(&format!("{decls}plot({sum}+{eur}+{other})\n"), over);
+    }
+}
+
+#[test]
 fn programs_count_one_call() {
     for n in [63, 64] {
         let (decls, sum) = terms(n, price);

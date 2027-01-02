@@ -15926,6 +15926,42 @@ fn a_chart_strategy_takes_run_overrides_of_its_properties() {
     );
 }
 
+/// A native module reads a request in a fixed currency through its host. The values
+/// are the ones that the test wrote.
+#[test]
+fn requests_in_a_currency_match_in_vm_and_wasm() {
+    let program = compile_csil(
+        "//@version=6\nindicator(\"Currency\")\nplot(request.financial(syminfo.tickerid, \"F\", \"FQ\", currency = currency.EUR))\nplot(request.financial(\"X:Y\", \"F\", \"FQ\", currency = currency.USD))\n",
+    );
+    let aot = compile_program(&program).expect("lowers natively");
+    let mut data = synthetic_data(40);
+    data.syminfo.tickerid = "X:Y".into();
+    let lane = |scale: f64| {
+        (0..40)
+            .map(|bar| f64::from(bar) * scale)
+            .collect::<Vec<_>>()
+    };
+    for (name, scale) in [
+        ("financial/X:Y/F/FQ", 1.0),
+        ("currency/EUR/financial/X:Y/F/FQ", 2.0),
+        ("currency/USD/financial/X:Y/F/FQ", 3.0),
+    ] {
+        data.request_data.insert(name.into(), lane(scale));
+    }
+    for (currency, scales) in [("USD", [2.0, 1.0]), ("EUR", [1.0, 3.0])] {
+        data.syminfo.currency = currency.into();
+        let options = RunOptions::default();
+        let expected = run(&program, &data, &options);
+        for (plot, scale) in scales.into_iter().enumerate() {
+            let values: Vec<_> = lane(scale).into_iter().map(Value::Float).collect();
+            assert_eq!(expected.plots[plot].values, values, "{currency}");
+        }
+        let actual = run_aot(&aot, &program, &data, &options);
+        assert_eq!(actual.status, status::OK, "{currency}");
+        assert_outcomes_match(&expected, &actual, data.bars(), currency);
+    }
+}
+
 const CHART_FX: &str = "//@version=6
 strategy(\"FX account\", overlay=true, initial_capital=50000, currency=\"EUR\", default_qty_type=strategy.cash, default_qty_value=5000)
 if bar_index % 23 == 0

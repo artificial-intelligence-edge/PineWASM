@@ -457,9 +457,11 @@ pub struct MarketData {
     pub syminfo: SymInfo,
     /// Optional per-run host tables backing the scalar `request.*` interfaces
     /// (`request.dividends/splits/earnings/financial/economic/
-    /// currency_rate`). Keyed by the request's compile-time selector (e.g.
-    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`); the
-    /// value is a per-bar float series. A missing key (the default: an empty
+    /// currency_rate`). Keyed by the name that the run looks up, with the chart's
+    /// symbol and currency in it where the request asks for them (e.g.
+    /// `"financial/AAPL/TOTAL_REVENUE/FQ"`, `"currency_rate/EUR/USD"`, or
+    /// `"currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ"` for a request in a
+    /// currency); the value is a per-bar float series. A missing key (the default: an empty
     /// map) makes the interface return `na` every bar, so the language surface
     /// is complete without the VM needing a second data feed. A present series
     /// shorter than the bar count reads `na` on the uncovered bars.
@@ -2718,14 +2720,15 @@ pub struct RequestedFeed {
 }
 
 /// One series that a scalar `request.*` call named while the script ran, such as
-/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+/// `financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`, or a series in a currency, such as
+/// `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
 ///
 /// A host can supply a missing one under this name in [`MarketData::request_data`]
 /// and rerun the program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestedData {
-    /// The key of [`MarketData::request_data`], as constant identifiers give it.
+    /// The key of [`MarketData::request_data`], as constant arguments give it.
     pub name: String,
     /// Whether the host supplied the series. A bar of it can still be `na`.
     pub supplied: bool,
@@ -2737,7 +2740,8 @@ pub struct RunOutcome {
     /// Unique per-bar request contexts in historical first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_feeds: Vec<RequestedFeed>,
-    /// Host series that requests named in the run, in historical first-use order.
+    /// Host series that requests named in the run or in a currency, in historical
+    /// first-use order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_data: Vec<RequestedData>,
     /// Numeric plot outputs in compiled slot order.
@@ -16643,8 +16647,8 @@ impl Vm {
             CsilInstr::ReadDynamicSecurity { spec } => {
                 self.exec_dynamic_security(*spec, pc, budget)?;
             }
-            CsilInstr::ReadDynamicRequest { func } => {
-                self.exec_dynamic_request(*func, pc, budget)?;
+            CsilInstr::ReadDynamicRequest { func, currency } => {
+                self.exec_dynamic_request(*func, *currency, pc, budget)?;
             }
             CsilInstr::ReadSecurity {
                 selector,
@@ -16717,8 +16721,8 @@ impl Vm {
                     budget,
                 )?;
             }
-            CsilInstr::ReadRequest { func: _, selector } => {
-                self.exec_read_request(selector, pc, budget)?;
+            CsilInstr::ReadRequest { func, selector } => {
+                self.exec_read_request(*func, selector, pc, budget)?;
             }
             CsilInstr::BuildFootprint { selector } | CsilInstr::BuildFootprintRows { selector } => {
                 let levels = matches!(instr, CsilInstr::BuildFootprintRows { .. });

@@ -128,7 +128,7 @@ pub(crate) enum CallKind {
     /// `DeleteDrawing`: argument 0 is the drawing id.
     DeleteDrawing(DrawKind),
     ReadDynamicSecurity(pinewasm_hir::DynamicSecurity),
-    ReadDynamicRequest(pinewasm_hir::RequestFunc),
+    ReadDynamicRequest(pinewasm_hir::RequestFunc, pinewasm_hir::CurrencyOperand),
     /// The remaining kinds read external data and take no argument.
     ReadSecurity {
         selector: Option<String>,
@@ -566,9 +566,10 @@ fn call_instr(kind: CallKind, dst: ValueId, args: Vec<ValueId>, span: Span) -> M
             args,
             span,
         },
-        CallKind::ReadDynamicRequest(func) => MirInstr::ReadDynamicRequest {
+        CallKind::ReadDynamicRequest(func, currency) => MirInstr::ReadDynamicRequest {
             dst,
             func,
+            currency,
             args,
             span,
         },

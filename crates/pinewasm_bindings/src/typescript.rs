@@ -381,7 +381,10 @@ export interface RequestedFeed {
   readonly supplied: boolean;
 }
 
-/** One `requestData` series that a request named while the script ran. */
+/**
+ * One `requestData` series that a request named while the script ran, or a series in a
+ * currency, such as `currency/EUR/financial/NASDAQ:AAPL/TOTAL_REVENUE/FQ`.
+ */
 export interface RequestedData {
   readonly name: string;
   readonly supplied: boolean;

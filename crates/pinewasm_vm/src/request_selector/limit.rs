@@ -7,7 +7,9 @@ use crate::{
     vm_fault_location, RuntimeError, RuntimeErrorKind, Vm,
 };
 use pinewasm_csil::CsilInstr;
-use pinewasm_hir::{BuiltinSeries, DynamicSecurity, SecuritySymbol, MAX_UNIQUE_REQUESTS};
+use pinewasm_hir::{
+    BuiltinSeries, CurrencySelector, DynamicSecurity, SecuritySymbol, MAX_UNIQUE_REQUESTS,
+};
 use pinewasm_span::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -187,7 +189,12 @@ impl Vm {
             F::CurrencyRate | F::Seed | F::Economic => false,
             F::Quandl | F::SecurityExpression => return Ok(()),
         };
-        let Some((head, path)) = name.split_once('/') else {
+        // A currency is a part of the call.
+        let (code, key) = match CurrencySelector::parse(name) {
+            Some(parts) if func.takes_currency() => (parts.code.unwrap_or_default(), parts.plain),
+            _ => ("", name),
+        };
+        let Some((head, path)) = key.split_once('/') else {
             return Ok(());
         };
         let Some((first, tail)) = path.split_once('/') else {
@@ -203,7 +210,7 @@ impl Vm {
         } else {
             first
         };
-        let mut canonical = format!("{head}/{}", first.trim());
+        let mut canonical = format!("{code} {head}/{}", first.trim());
         for part in tail.split('/') {
             canonical.push('/');
             canonical.push_str(part.trim());

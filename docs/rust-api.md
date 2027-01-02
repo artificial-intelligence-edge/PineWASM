@@ -78,7 +78,8 @@ in a struct literal must add the new fields. That also holds for
 `RunOptions::time_now` and `Tick::time_now`, the
 [clock that `timenow` reads](runtime.md#the-clock-that-timenow-reads).
 For [identifiers read on each
-execution](runtime.md#identifiers-read-on-each-execution),
+execution](runtime.md#identifiers-read-on-each-execution) and for [requests in a
+currency](runtime.md#currency-of-dividends-earnings-and-financials),
 `RunResult::requested_data` names the missing entries of
 `MarketData::request_data` in the same way.
 

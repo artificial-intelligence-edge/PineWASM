@@ -1106,8 +1106,9 @@ impl LogLevel {
 /// by the semantic analyzer. Selectors are constant except for chart-symbol
 /// references in corporate-action and financial requests, which the VM binds
 /// to the run's market metadata. Identifiers that are known only in the run
-/// travel as operands of `ReadDynamicRequest` instead. Trailing feed controls
-/// are not executed, so these interfaces are only partially implemented.
+/// travel as operands of `ReadDynamicRequest` instead. A currency is a part of the
+/// key. The other feed controls are not executed, so these interfaces are only
+/// partially implemented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestFunc {
@@ -1223,6 +1224,108 @@ impl RequestFunc {
             | RequestFunc::Seed => 2,
         };
         &self.param_names()[..count]
+    }
+
+    /// Whether the script can choose the currency of the values.
+    pub fn takes_currency(self) -> bool {
+        matches!(
+            self,
+            RequestFunc::Dividends | RequestFunc::Earnings | RequestFunc::Financial
+        )
+    }
+}
+
+/// The currencies of `currency.*`, in order. `NONE` stands for no currency.
+pub const CURRENCY_CODES: [&str; 56] = [
+    "AED", "ARS", "AUD", "BDT", "BHD", "BRL", "BTC", "CAD", "CHF", "CLP", "CNY", "COP", "CZK",
+    "DKK", "EGP", "ETH", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK", "JPY", "KES",
+    "KRW", "KWD", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NONE", "NZD", "PEN", "PHP", "PKR",
+    "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB", "TND", "TRY", "TWD", "USD",
+    "USDT", "VES", "VND", "ZAR",
+];
+
+/// The code that stands for no currency.
+pub const NO_CURRENCY: &str = "NONE";
+
+/// Whether `text` is one of [`CURRENCY_CODES`].
+pub fn is_currency_code(text: &str) -> bool {
+    CURRENCY_CODES.binary_search(&text).is_ok()
+}
+
+/// Whether a request can name `text` as its currency: one of [`CURRENCY_CODES`], or
+/// three capital letters. The host knows more currencies than `currency.*` has.
+pub fn is_request_currency_code(text: &str) -> bool {
+    is_currency_code(text) || (text.len() == 3 && text.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+/// The currency that the fixed selector of a request names, and the rest of the
+/// selector, which is the one of the same call without a currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrencySelector<'a> {
+    /// The code, or `None` for the chart's own currency (`syminfo.currency`).
+    pub code: Option<&'a str>,
+    pub plain: &'a str,
+}
+
+/// How the selectors and the host's names with a currency start: this, then the
+/// code and a slash.
+const CURRENCY_HEAD: &str = "currency/";
+const CHART_CURRENCY_HEAD: &str = "currency_chart/";
+
+impl<'a> CurrencySelector<'a> {
+    /// The parts of `selector`, or `None` when it names no currency.
+    pub fn parse(selector: &'a str) -> Option<Self> {
+        if let Some(plain) = selector.strip_prefix(CHART_CURRENCY_HEAD) {
+            return Some(Self { code: None, plain });
+        }
+        let rest = selector.strip_prefix(CURRENCY_HEAD)?;
+        let (code, plain) = rest.split_once('/').unwrap_or((rest, ""));
+        Some(Self {
+            code: Some(code),
+            plain,
+        })
+    }
+
+    /// The text that [`Self::parse`] takes apart. With a code and the name of a host's
+    /// series it is the name of that series in the currency.
+    pub fn text(self) -> String {
+        let plain = self.plain;
+        match self.code {
+            Some(code) => format!("{CURRENCY_HEAD}{code}/{plain}"),
+            None => format!("{CHART_CURRENCY_HEAD}{plain}"),
+        }
+    }
+
+    /// The bytes of a name in the currency `code`, besides the name without one.
+    pub fn name_bytes(code: &str) -> usize {
+        CURRENCY_HEAD.len() + code.len() + 1
+    }
+}
+
+/// What a scalar request that reads its identifiers from the stack does about a
+/// currency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurrencyOperand {
+    /// The call names none.
+    #[default]
+    Absent,
+    /// The currency is the last operand.
+    Given,
+    /// The currency is the last operand, and the identifiers are the same whenever
+    /// the call runs. A live bar can then read a supplied series that no historical
+    /// bar read, and a missing one without a currency is `na`.
+    GivenForFixedIdentifiers,
+}
+
+impl CurrencyOperand {
+    pub fn is_given(self) -> bool {
+        self != Self::Absent
+    }
+
+    /// For the wire format, which leaves [`Self::Absent`] out.
+    pub fn is_absent(&self) -> bool {
+        !self.is_given()
     }
 }
 
@@ -3481,10 +3584,12 @@ pub enum HirExprKind {
         args: Vec<HirExpr>,
     },
     /// A scalar `request.*` call with an identifier that is read each time the call
-    /// executes. `args` are the strings of [`RequestFunc::identifiers`] and then
-    /// the bool that says whether an `na` one gives `na`.
+    /// executes, or whose currency is. `args` are the strings of
+    /// [`RequestFunc::identifiers`], the bool that says whether an `na` one gives `na`,
+    /// and the currency if `currency` says so.
     ReadDynamicRequest {
         func: RequestFunc,
+        currency: CurrencyOperand,
         args: Vec<HirExpr>,
     },
     /// `request.security(sym, tf, expr)` restricted to a plain builtin series
@@ -4782,8 +4887,16 @@ fn dump_expr_kind(
                 dump_expr(out, program, arg, depth + 1, annotate);
             }
         }
-        HirExprKind::ReadDynamicRequest { func, args } => {
-            let _ = writeln!(out, "ReadDynamicRequest {} : {ty}", func.member());
+        HirExprKind::ReadDynamicRequest {
+            func,
+            currency,
+            args,
+        } => {
+            let named = match currency {
+                CurrencyOperand::Absent => String::new(),
+                named => format!(" {named:?}"),
+            };
+            let _ = writeln!(out, "ReadDynamicRequest {}{named} : {ty}", func.member());
             for arg in args {
                 dump_expr(out, program, arg, depth + 1, annotate);
             }

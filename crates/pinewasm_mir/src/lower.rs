@@ -1145,9 +1145,11 @@ fn call_shape(expr: &HirExpr) -> Option<ExprShape> {
         HirExprKind::ReadDynamicSecurity { spec, args } => {
             (CallKind::ReadDynamicSecurity(*spec), args.len())
         }
-        HirExprKind::ReadDynamicRequest { func, args } => {
-            (CallKind::ReadDynamicRequest(*func), args.len())
-        }
+        HirExprKind::ReadDynamicRequest {
+            func,
+            currency,
+            args,
+        } => (CallKind::ReadDynamicRequest(*func, *currency), args.len()),
         HirExprKind::ReadSecurity {
             selector,
             symbol_input,
