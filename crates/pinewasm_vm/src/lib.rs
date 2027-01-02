@@ -2014,7 +2014,7 @@ pub struct StrategyRunOverrides {
     pub close_entries_rule: Option<String>,
     /// Whether the strategy recalculates on each realtime tick.
     pub calc_on_every_tick: Option<bool>,
-    /// Whether a fill triggers an additional strategy calculation.
+    /// Whether the strategy also calculates on each tick that fills an order.
     pub calc_on_order_fills: Option<bool>,
     /// Whether historical bars replay their available intrabar ticks.
     pub calc_on_every_history_tick: Option<bool>,
@@ -17477,7 +17477,9 @@ impl Vm {
     /// persist.
     /// This realizes `calc_on_order_fills` and the
     /// `calc_on_every_history_tick` flag without exposing future high/low data
-    /// to an earlier tick.
+    /// to an earlier tick. A tick runs the script once, with its fills applied,
+    /// even when it also has a regular calculation. A fill between two ticks,
+    /// and a fill that the regular calculation creates, add a run.
     fn run_strategy_history_bar(&mut self, bar: usize) -> Result<(), RuntimeError> {
         let (open, high, low, close, volume) = (
             self.data.open[bar],
@@ -17558,9 +17560,10 @@ impl Vm {
                 }
             }
 
-            // A fill-triggered calculation and the normal close-tick
-            // calculation are distinct events when both apply.
-            if fills > 0 && on_fill {
+            // A fill at this tick is already in the book when the regular
+            // calculation runs, so it needs no run of its own. A fill between
+            // two ticks comes first and keeps one.
+            if fills > 0 && on_fill && (crossed || !regular_execution) {
                 // A historical bar is recalculated after a fill with
                 // the whole bar's prices, not the path up to the fill: an
                 // exit placed from `ta.atr(14)` after a fill at the open uses
@@ -17577,6 +17580,14 @@ impl Vm {
                         if let Some(broker) = self.broker.as_mut() {
                             broker.fill_markets_after_crossing(bar, price);
                         }
+                    }
+                    if regular_execution {
+                        // The calculation below is on the tick of these fills
+                        // and sees them.
+                        if let Some(broker) = self.broker.as_mut() {
+                            broker.take_immediate_fill_count();
+                        }
+                        return Ok(());
                     }
                     self.recalculate_after_immediate_fills(
                         bar,
@@ -17600,17 +17611,9 @@ impl Vm {
                     if let Some(broker) = self.broker.as_mut() {
                         broker.record_snapshot(bar, price, price, price, price);
                     }
-                    self.run_bar()?;
-                    self.recalculate_after_immediate_fills(
-                        bar,
-                        bar_snapshot.as_ref(),
-                        open,
-                        running_high,
-                        running_low,
-                        price,
-                    )?;
                 }
-            } else if regular_execution {
+            }
+            if regular_execution {
                 self.run_bar()?;
                 self.recalculate_after_immediate_fills(
                     bar,
@@ -17878,40 +17881,9 @@ impl Vm {
                     (broker.calc_on_every_tick(), broker.calc_on_order_fills())
                 });
                 let regular_execution = !is_strategy || every_tick || tick.is_bar_close;
-                if fills > 0 && on_fill {
-                    self.run_bar()?;
-                    if let Some(snap) = &driver.bar_snapshot {
-                        self.recalculate_after_immediate_fills(
-                            bar,
-                            Some(snap),
-                            tick.open,
-                            tick.high,
-                            tick.low,
-                            tick.close,
-                        )?;
-                    }
-                    if regular_execution {
-                        if let Some(snap) = &driver.bar_snapshot {
-                            self.restore(bar, snap)?;
-                        }
-                        if let Some(broker) = self.broker.as_mut() {
-                            broker.record_snapshot(
-                                bar, tick.close, tick.close, tick.close, tick.close,
-                            );
-                        }
-                        self.run_bar()?;
-                        if let Some(snap) = &driver.bar_snapshot {
-                            self.recalculate_after_immediate_fills(
-                                bar,
-                                Some(snap),
-                                tick.open,
-                                tick.high,
-                                tick.low,
-                                tick.close,
-                            )?;
-                        }
-                    }
-                } else if regular_execution {
+                // The fills are at this tick's price and already in the book,
+                // so one run serves them and the regular calculation.
+                if regular_execution || (fills > 0 && on_fill) {
                     self.run_bar()?;
                     if let Some(snap) = &driver.bar_snapshot {
                         self.recalculate_after_immediate_fills(

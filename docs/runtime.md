@@ -1631,20 +1631,55 @@ The defaults in this table are PineWASM's own choices.
 | `pyramiding`              | `0`         | honored (concurrent-entry cap)                                                                                         |
 | `process_orders_on_close` | `false`     | honored (same-bar-close fills)                                                                                         |
 | `calc_on_every_tick`      | `false`     | metadata — the tick-vs-close behavior maps onto the `RunOptions.realtime` tick model (see the indicator section above) |
-| `calc_on_order_fills`     | `false`     | reruns the strategy after a tick fills one or more orders (interpreter only)                                            |
+| `calc_on_order_fills`     | `false`     | also runs the strategy on each tick that fills one or more orders (interpreter only)                                    |
 | `currency`                | `"NONE"`    | honored (converts profit and equity when the host supplies the currency rate)                                          |
 | `margin_long`             | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
 | `margin_short`            | `100.0`     | honored (margin percent for entries and margin calls; `0` turns the check off)                                         |
 | `use_bar_magnifier`       | `false`     | honored on historical bars that have lower bars — see [bar magnifier](#bar-magnifier) (interpreter only)               |
 
-With `calc_on_order_fills = true`, multiple fills on one tick trigger a
-single extra calculation. The broker keeps the fills. The script rolls back
-to its bar-open state, except for `varip`. On historical bars this extra
-calculation sees the whole bar's prices. Orders it creates can fill only
-from that point in the price path onward. An immediate close can trigger
-another calculation at the same price. The regular close calculation still
-runs even if the closing tick triggered a recalculation. Standalone strategy
-modules refuse this setting.
+With `calc_on_order_fills = true`, the script runs once on each tick that
+fills orders, however many it fills
+([execution model](https://www.tradingview.com/pine-script-docs/language/execution-model/)).
+The broker keeps the fills. The script rolls back to its bar-open state,
+except for `varip`.
+
+If the tick also has a regular calculation, the two are the same run, and it
+sees the fills. A regular calculation belongs to the closing tick, to each
+historical tick with `calc_on_every_history_tick`, and to each live tick with
+`calc_on_every_tick`. So a historical bar whose four ticks all fill orders
+runs four times (`a_bar_that_fills_on_all_four_ticks_runs_four_times`,
+`a_live_tick_that_fills_an_order_runs_once`).
+
+These fills still add a run:
+
+- A historical fill between two ticks has its own run, before the run of the
+  next tick. A bar with such fills can run more than four times (**assumed**,
+  `fills_between_ticks_add_runs_on_each_part_of_the_path`). If another order
+  fills at the next tick on the same move, there is only the run at that tick
+  (`a_move_with_a_fill_at_its_end_runs_once`).
+- A market order or an immediate close from a run between two ticks fills at
+  the next tick. If that tick has no regular calculation, the script runs once
+  more there. If it has one, that calculation sees the fill, and no run is
+  added (`an_order_from_a_run_between_ticks_shares_the_closing_run`).
+- A limit, stop or trailing order placed on a historical tick before the close
+  can have a price that is already reached. It fills at the price of the tick
+  that placed it, and counts as a fill between two ticks. A limit order that
+  `backtest_fill_limits_assumption` delays until the end of a move counts as
+  one too.
+- An immediate close from a run at a tick, or a fill of
+  `process_orders_on_close`, comes after the last calculation of that tick, so
+  the script runs once more
+  (`an_immediate_close_from_the_shared_closing_run_adds_a_run`,
+  `a_fill_of_the_close_pass_adds_a_run_after_the_shared_closing_run`).
+
+On historical bars, a run for a fill between two ticks, or for a fill at a tick
+without a regular calculation, sees the whole bar's prices. A regular
+calculation sees the prices up to its tick (**assumed** when it is not the
+closing tick). A run that only an immediate close causes sees the same prices
+as the run that made the close
+(`a_run_after_an_immediate_close_keeps_the_prices_of_its_tick`).
+Orders from any of these runs can fill only from that point in the price path
+onward. Standalone strategy modules refuse `calc_on_order_fills`.
 
 The enum-like string parameters (`default_qty_type`, `commission_type`) are
 validated against the assumed token sets above; an out-of-set token is
@@ -1721,9 +1756,11 @@ volume of the finished lower bars plus a quarter of the current one for each of
 its prices, up to the chart bar's volume (**assumed**). A `1D` chart with 24 hourly bars runs
 96 times per bar, so a long replay can reach the instruction limit. A script
 that places orders in most of these runs can reach the memory limit
-(`max_vm_bytes_per_run`) first, because each order call reserves memory. A
-calculation after a fill (`calc_on_order_fills`) sees the whole chart bar, as
-without the magnifier.
+(`max_vm_bytes_per_run`) first, because each order call reserves memory. With
+`calc_on_order_fills`, each lower price counts as a tick, and only the last one
+is the closing tick
+(`a_fill_at_every_lower_price_runs_the_script_once_each`). A calculation that
+only a fill causes sees the whole chart bar, as without the magnifier.
 
 The lower bars need not cover the whole chart. PineWASM sets no limit on their
 number: the app decides how far back it sends them. They count toward the VM
@@ -1977,13 +2014,14 @@ close-tick processing keep their own fill rules.
 With `calc_on_every_history_tick`, a regular historical execution of
 `request.security` uses chart prices and volume through the current tick.
 It cannot see a later tick or chart bar, even if the current request was
-first evaluated earlier in the run. With `calc_on_order_fills`,
-a fill-triggered execution keeps its own price snapshot. The VM discards
+first evaluated earlier in the run. With `calc_on_order_fills`, a fill at a
+tick shares that tick's execution and its prices. A fill between two ticks
+has its own execution, which sees the whole bar's prices. The VM discards
 cached request results between executions. A long replay can reach the instruction
 limit because each execution rebuilds the requested series
 (`each_history_tick_sees_the_request_through_that_tick`,
 `a_historical_request_cannot_trade_on_a_later_tick`,
-`fill_and_regular_history_ticks_do_not_share_a_request_snapshot`).
+`a_fill_on_a_history_tick_shares_that_ticks_request_snapshot`).
 
 A complete `requestBars` feed or a `requestData` result supplied once per
 chart bar has no intrabar prices to replay. (The lower bars of the
